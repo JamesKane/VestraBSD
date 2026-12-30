@@ -9,10 +9,12 @@ compile_commands.json
 *.obj
 *.a
 *.so
-*.dylib
+*.d
+!tests/measure/*.dylib
 *.bc
 *.ll
 *.d
+!tests/measure/*.d
 *.img
 *.raw
 *.qcow2
