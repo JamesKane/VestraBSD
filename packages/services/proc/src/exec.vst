@@ -364,6 +364,7 @@ func buildInitialStack(
     initialSp
 }
 
+@inline(.never)
 func loadInterpreter(vmId: UInt32, mainVid: UInt32, interpOff: UInt64, interpLen: UInt64) throws(errno.Errno) -> UInt64 {
     var interpPath: [256]UInt8 = [0; 256]
     var ipSpan = interpPath.mutSpan()
@@ -385,6 +386,7 @@ func loadInterpreter(vmId: UInt32, mainVid: UInt32, interpOff: UInt64, interpLen
     iInfo.entry &+ ibase
 }
 
+@inline(.never)
 func rewriteShebangArgv(
     sb: elf.ShebangInfo,
     curPath: Span[UInt8],
@@ -568,6 +570,7 @@ public func procExecve(
     tf = trap.tfInitUser(entryPc: entryPc, userSp: initialSp, arg0: initialSp)
 }
 
+@inline(.never)
 public func procLaunchInit(interactive: Bool) throws(errno.Errno) {
     let root = vnode.vfsRootId()
     let consPath = "/dev/console"

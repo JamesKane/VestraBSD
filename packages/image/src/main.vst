@@ -29,7 +29,6 @@ import machine.graph
 // Kept in static .bss (not on the 16 KiB boot stack).
 static gMachineGraph: sync.StaticCell[graph.Graph] = sync.StaticCell[graph.Graph].make(graph.Graph.empty())
 static gBootInfo: sync.StaticCell[boot_info.BootInfo] = sync.StaticCell[boot_info.BootInfo].make(boot_info.BootInfo.empty())
-static gPostSmpStage: sync.StaticCell[(fn() -> Bool)?] = sync.StaticCell.make(nil)
 
 @panic_handler
 @nopanic
@@ -124,6 +123,7 @@ func logStepErr(_ msg: Str, _ e: errno.Errno) {
     lb.flush()
 }
 
+@inline(.never)
 func runEarlyBoot(
     metadataVa: UInt64,
     kernendVa: UInt64,
@@ -213,23 +213,17 @@ func runEarlyBoot(
         if !apOk {
             return false
         }
-        // Safety: single-CPU boot stores immutable BootInfo and selects the post-SMP
-        // stage indirectly so LLVM does not inline runM2Boot/runM1Boot into vb_kernel_main
-        // while runEarlyBoot's stack frame is live on CPU 0's 16 KiB boot stack.
-        let hasMfs = info.hasMfsRoot && info.mfsRootAddr != 0 && info.mfsRootSize > 0
+        // Safety: single-CPU boot stores immutable BootInfo before returning to kernelMain
+        // so runEarlyBoot's stack frame is popped before @inline(.never) runM2Boot / runM1Boot.
         var bi = MutSpan.raw(gBootInfo.ptr(), count: 1)
         bi[0] = info
-        if hasMfs {
-            gPostSmpStage.ptr().store(runM2Boot)
-        } else {
-            gPostSmpStage.ptr().store(runM1Boot)
-        }
         true
     }
 
     smpOk
 }
 
+@inline(.never)
 func runM2Boot() -> Bool {
     // Safety: gBootInfo is immutable read-only state after runEarlyBoot.
     with RawMemory {
@@ -249,6 +243,7 @@ func runM2Boot() -> Bool {
     exec_sched.schedBootEnterIdle()
 }
 
+@inline(.never)
 func runM1Boot() -> Bool {
     // Safety: gMachineGraph is immutable read-only state after runEarlyBoot.
     with RawMemory {
@@ -264,9 +259,12 @@ public func kernelMain(_ metadataVa: UInt64, _ kernendVa: UInt64, _ physBase: UI
         runEarlyBoot(metadataVa: metadataVa, kernendVa: kernendVa, physBase: physBase)
     })
     let passed: Bool = if earlyOk {
-        // Safety: gPostSmpStage was stored once by runEarlyBoot on CPU 0.
-        let stage = with RawMemory { gPostSmpStage.ptr().load() }
-        if let f = stage { f() } else { false }
+        // Safety: gBootInfo is immutable read-only state after runEarlyBoot.
+        let hasMfs: Bool = with RawMemory {
+            let bi = Span.raw(gBootInfo.ptr(), count: 1)
+            bi[0].hasMfsRoot && bi[0].mfsRootAddr != 0 && bi[0].mfsRootSize > 0
+        }
+        if hasMfs { runM2Boot() } else { runM1Boot() }
     } else {
         false
     }
