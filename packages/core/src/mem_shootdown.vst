@@ -1,0 +1,135 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Cross-CPU TLB shootdown protocol (docs/lld/kernel-memory.md).
+// Hardware broadcast on arm64 (tlbi ish) and riscv64 (SBI RFNC);
+// lockless pending-bitmask IPI protocol on amd64.
+
+module core.mem_shootdown
+
+import arch.console
+import arch.mmu_ops
+import arch.percpu
+import foundation.sync
+import foundation.types
+
+// Hooks implemented by `core.exec_sched` and `core.exec_platform`.
+@extern("C") func vb_core_shootdown_send_ipi(_ targetCpu: UInt32)
+@extern("C") func vb_core_pin()
+@extern("C") func vb_core_unpin()
+
+struct ShootdownReq {
+    var va: Atomic[UInt64]
+    var pages: Atomic[UInt64]
+    var remaining: Atomic[UInt32]
+
+    comptime static func empty() -> ShootdownReq {
+        ShootdownReq(va: Atomic(0), pages: Atomic(0), remaining: Atomic(0))
+    }
+}
+
+static gOnlineCpus: Atomic[UInt32] = Atomic(1)
+static gReqs: sync.StaticCell[[64]ShootdownReq] = sync.StaticCell[[64]ShootdownReq].make([ShootdownReq.empty(); 64])
+static gPending: sync.StaticCell[[64]Atomic[UInt64]] = sync.StaticCell[[64]Atomic[UInt64]].make([Atomic(0); 64])
+
+public func tlbShootdownSetCpus(_ count: UInt32) {
+    gOnlineCpus.store(count, order: .release)
+}
+
+func ctz64(_ v: UInt64) -> UInt32 {
+    var x = v
+    var n: UInt32 = 0
+    while (x & 1) == 0 && n < 64 {
+        x = x >> 1
+        n = n &+ 1
+    }
+    n
+}
+
+public func tlbShootdown(_ va: types.KernVAddr, pages: UInt64) {
+    atomicFence(.seqCst)
+    let ncpus = gOnlineCpus.load(order: .acquire)
+
+    if !mmu_ops.archMmuUsesIpiShootdown() {
+        var mask: UInt64 = 0
+        var i: UInt32 = 0
+        while i < ncpus && i < 64 {
+            mask = mask | (1 << i.to[UInt64]())
+            i = i &+ 1
+        }
+        mmu_ops.archTlbInvlRemote(va, pages: pages, cpuMask: mask)
+        return
+    }
+
+    // Safety: pins current thread to its CPU while executing lockless IPI shootdown protocol.
+    with Extern { vb_core_pin() }
+    defer {
+        // Safety: unpins current thread upon completion of shootdown.
+        with Extern { vb_core_unpin() }
+    }
+
+    let me = percpu.archCpuId()
+    if ncpus <= 1 || me.to[Int]() >= types.MAX_CPUS {
+        mmu_ops.archTlbInvlLocal(va, pages: pages)
+        return
+    }
+
+    // Safety: writes per-CPU shootdown request slot and sets target pending bitmasks atomically.
+    with RawMemory {
+        let reqs = gReqs.ptr().cast[ShootdownReq]()
+        let myReq = Span.raw(reqs.offset(by: me.to[Int]()), count: 1)
+        myReq[0].va.store(va.raw, order: .relaxed)
+        myReq[0].pages.store(pages, order: .relaxed)
+        myReq[0].remaining.store(ncpus &- 1, order: .release)
+
+        let pend = gPending.ptr().cast[Atomic[UInt64]]()
+        let myBit: UInt64 = 1 << me.to[UInt64]()
+        var target: UInt32 = 0
+        while target < ncpus {
+            if target != me {
+                let tp = Span.raw(pend.offset(by: target.to[Int]()), count: 1)
+                let prev = tp[0].fetchOr(myBit, order: .acqRel)
+                if prev == 0 {
+                    // Safety: sends shootdown IPI to target CPU.
+                    with Extern { vb_core_shootdown_send_ipi(target) }
+                }
+            }
+            target = target &+ 1
+        }
+
+        mmu_ops.archTlbInvlLocal(va, pages: pages)
+
+        while myReq[0].remaining.load(order: .acquire) != 0 {
+            console.platformCpuRelax()
+        }
+    }
+}
+
+public func tlbShootdownIpi() {
+    let me = percpu.archCpuId()
+    if me.to[Int]() >= types.MAX_CPUS {
+        return
+    }
+    // Safety: drains this CPU's pending shootdown bitmask, invalidates locally, then acks initiator.
+    with RawMemory {
+        let pend = gPending.ptr().cast[Atomic[UInt64]]()
+        let myPend = Span.raw(pend.offset(by: me.to[Int]()), count: 1)
+        let reqs = gReqs.ptr().cast[ShootdownReq]()
+
+        while true {
+            var mask = myPend[0].exchange(0, order: .acqRel)
+            if mask == 0 {
+                break
+            }
+            while mask != 0 {
+                let initCpu = ctz64(mask)
+                mask = mask & (mask &- 1)
+                let rq = Span.raw(reqs.offset(by: initCpu.to[Int]()), count: 1)
+                let va = types.KernVAddr(raw: rq[0].va.load(order: .acquire))
+                let pages = rq[0].pages.load(order: .acquire)
+                mmu_ops.archTlbInvlLocal(va, pages: pages)
+                let _ = rq[0].remaining.fetchSub(1, order: .release)
+            }
+        }
+    }
+}

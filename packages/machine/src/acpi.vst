@@ -1,0 +1,657 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Pure zero-unsafe EFI System Table locator and ACPI 2.0+ fixed table parser
+// (RSDP, XSDT, MADT, FADT, GTDT, HPET, MCFG, SPCR). (docs/lld/machine-graph.md)
+
+module machine.acpi
+forbid RawMemory, Mmio, Asm, Extern
+
+import foundation.errno
+import foundation.types
+import machine.graph
+import machine.resolve
+
+const ACPI_MAX_TABLE_LEN: Int = 8192
+
+func readLE16(_ s: Span[UInt8], at off: Int) -> UInt16 {
+    let b0 = (s.get(off) ?? 0).to[UInt16]()
+    let b1 = (s.get(off &+ 1) ?? 0).to[UInt16]()
+    b0 | (b1 << 8)
+}
+
+func readLE32(_ s: Span[UInt8], at off: Int) -> UInt32 {
+    let b0 = (s.get(off) ?? 0).to[UInt32]()
+    let b1 = (s.get(off &+ 1) ?? 0).to[UInt32]()
+    let b2 = (s.get(off &+ 2) ?? 0).to[UInt32]()
+    let b3 = (s.get(off &+ 3) ?? 0).to[UInt32]()
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+func readLE64(_ s: Span[UInt8], at off: Int) -> UInt64 {
+    let lo = readLE32(s, at: off).to[UInt64]()
+    let hi = readLE32(s, at: off &+ 4).to[UInt64]()
+    lo | (hi << 32)
+}
+
+func acpiChecksumOk(_ s: Span[UInt8], len: Int) -> Bool {
+    var sum: UInt8 = 0
+    var i: Int = 0
+    while i < len {
+        sum = sum &+ (s.get(i) ?? 0)
+        i = i &+ 1
+    }
+    sum == 0
+}
+
+func sigMatches(_ s: Span[UInt8], at off: Int, _ target: Str) -> Bool {
+    let tb = target.bytes()
+    var i: Int = 0
+    while i < tb.count {
+        if (s.get(off &+ i) ?? 0) != (tb.get(i) ?? 0) {
+            return false
+        }
+        i = i &+ 1
+    }
+    true
+}
+
+func guidMatches(_ s: Span[UInt8], at off: Int, _ g: [16]UInt8) -> Bool {
+    var i: Int = 0
+    while i < 16 {
+        if (s.get(off &+ i) ?? 0) != g[i] {
+            return false
+        }
+        i = i &+ 1
+    }
+    true
+}
+
+public struct EfiTables {
+    public var rsdpPa: types.PhysAddr
+    public var dtbPa: types.PhysAddr
+}
+
+public func efiFindTables[R: graph.FwReader](
+    _ rd: R,
+    efiSystab: types.PhysAddr
+) throws(errno.Errno) -> EfiTables {
+    if efiSystab.raw == 0 {
+        throw errno.ENOENT
+    }
+    var hdrBuf: [120]UInt8 = [0; 120]
+    var hdrSpan = hdrBuf.mutSpan()
+    if !rd.readInto(efiSystab, &hdrSpan, len: 120) {
+        throw errno.EINVAL
+    }
+    let hb = hdrBuf.span()
+    if !sigMatches(hb, at: 0, "IBI SYST") {
+        throw errno.EINVAL
+    }
+    let count = readLE64(hb, at: 104)
+    let tablePa = readLE64(hb, at: 112)
+    if count == 0 || count > 256 || tablePa == 0 {
+        throw errno.ENOENT
+    }
+
+    // EFI_ACPI_20_TABLE_GUID: 8868e871-e4f1-11d3-bc22-0080c73c8881
+    let guidAcpi20: [16]UInt8 = [
+        0x71, 0xe8, 0x68, 0x88, 0xf1, 0xe4, 0xd3, 0x11,
+        0xbc, 0x22, 0x00, 0x80, 0xc7, 0x3c, 0x88, 0x81,
+    ]
+    // EFI_DTB_TABLE_GUID: b1b621d5-f19c-41a5-830b-d9152c69aae0
+    let guidFdt: [16]UInt8 = [
+        0xd5, 0x21, 0xb6, 0xb1, 0x9c, 0xf1, 0xa5, 0x41,
+        0x83, 0x0b, 0xd9, 0x15, 0x2c, 0x69, 0xaa, 0xe0,
+    ]
+
+    var rsdp: UInt64 = 0
+    var dtb: UInt64 = 0
+    var entryBuf: [24]UInt8 = [0; 24]
+    var i: UInt64 = 0
+    while i < count {
+        let entryPa = types.PhysAddr(raw: tablePa &+ i * 24)
+        var entrySpan = entryBuf.mutSpan()
+        if !rd.readInto(entryPa, &entrySpan, len: 24) {
+            throw errno.EINVAL
+        }
+        let eb = entryBuf.span()
+        let ptr = readLE64(eb, at: 16)
+        if guidMatches(eb, at: 0, guidAcpi20) && rsdp == 0 {
+            rsdp = ptr
+        } else if guidMatches(eb, at: 0, guidFdt) && dtb == 0 {
+            dtb = ptr
+        }
+        i = i &+ 1
+    }
+    if rsdp == 0 && dtb == 0 {
+        throw errno.ENOENT
+    }
+    EfiTables(rsdpPa: types.PhysAddr(raw: rsdp), dtbPa: types.PhysAddr(raw: dtb))
+}
+
+func madtFlagsTrigger(_ flags: UInt16) -> UInt8 {
+    let pol = flags & 3
+    let trg = (flags >> 2) & 3
+    if trg == 3 {
+        if pol == 3 { graph.IRQ_LEVEL_LOW } else { graph.IRQ_LEVEL_HIGH }
+    } else {
+        if pol == 3 { graph.IRQ_EDGE_FALLING } else { graph.IRQ_EDGE_RISING }
+    }
+}
+
+func parseMadt(_ g: inout graph.Graph, _ tbl: Span[UInt8], _ len: Int, _ bootHwCpu: UInt64) {
+    if len < 44 {
+        return
+    }
+    var lapicAddr = readLE32(tbl, at: 36).to[UInt64]()
+    let madtFlags = readLE32(tbl, at: 40)
+    g.hasLegacy8259 = (madtFlags & 1) != 0
+
+    var sawLapicCpu = false
+    var pos: Int = 44
+
+    while pos &+ 2 <= len {
+        let typ = tbl.get(pos) ?? 0
+        let elen = (tbl.get(pos &+ 1) ?? 0).to[Int]()
+        if elen < 2 || pos &+ elen > len {
+            break
+        }
+        let e = pos
+        pos = pos &+ elen
+
+        if typ == 0 && elen >= 8 {
+            // Processor Local APIC
+            let uid = (tbl.get(e &+ 2) ?? 0).to[UInt32]()
+            let apicId = (tbl.get(e &+ 3) ?? 0).to[UInt64]()
+            let flags = readLE32(tbl, at: e &+ 4)
+            if (flags & 3) != 0 {
+                sawLapicCpu = true
+                let _ = graph.graphAddCpu(
+                    &g,
+                    cpu: graph.CpuDesc(
+                        hwId: apicId,
+                        acpiUid: uid,
+                        clusterId: 0,
+                        capacity: 0,
+                        canStart: true,
+                        isBootCpu: apicId == bootHwCpu
+                    )
+                )
+            }
+        } else if typ == 9 && elen >= 16 {
+            // Processor Local x2APIC
+            let x2apicId = readLE32(tbl, at: e &+ 4).to[UInt64]()
+            let flags = readLE32(tbl, at: e &+ 8)
+            let uid = readLE32(tbl, at: e &+ 12)
+            if (flags & 3) != 0 {
+                sawLapicCpu = true
+                let _ = graph.graphAddCpu(
+                    &g,
+                    cpu: graph.CpuDesc(
+                        hwId: x2apicId,
+                        acpiUid: uid,
+                        clusterId: 0,
+                        capacity: 0,
+                        canStart: true,
+                        isBootCpu: x2apicId == bootHwCpu
+                    )
+                )
+            }
+        } else if typ == 5 && elen >= 12 {
+            // Local APIC Address Override
+            lapicAddr = readLE64(tbl, at: e &+ 4)
+        } else if typ == 1 && elen >= 12 {
+            // I/O APIC
+            let ioAddr = readLE32(tbl, at: e &+ 4).to[UInt64]()
+            let gsiBase = readLE32(tbl, at: e &+ 8)
+            let bid = graph.graphAddBlockStr(
+                &g,
+                kind: graph.BLK_INTC,
+                subModel: graph.INTC_IOAPIC,
+                name: "ioapic",
+                compat: "acpi,ioapic"
+            )
+            if bid != graph.BLOCK_NONE {
+                g.blocks[bid.to[Int]()].gsiBase = gsiBase
+                let _ = graph.graphAddRange(
+                    &g,
+                    blockId: bid,
+                    range: graph.RegRange(base: ioAddr, size: 0x1000, regShift: 0, isIoPort: false)
+                )
+            }
+        } else if typ == 2 && elen >= 10 {
+            // Interrupt Source Override
+            let ic = g.isoCount.to[Int]()
+            if ic < graph.GRAPH_MAX_ISOS {
+                g.isos[ic] = graph.IrqIso(
+                    sourceIrq: tbl.get(e &+ 3) ?? 0,
+                    gsi: readLE32(tbl, at: e &+ 4),
+                    trigger: madtFlagsTrigger(readLE16(tbl, at: e &+ 8))
+                )
+                g.isoCount = g.isoCount &+ 1
+            }
+        } else if typ == 11 && elen >= 76 {
+            // GICC (ARM64)
+            let uid = readLE32(tbl, at: e &+ 8)
+            let flags = readLE32(tbl, at: e &+ 12)
+            let mpidr = readLE64(tbl, at: e &+ 68) & 0x00ff_ffff
+            if (flags & 1) != 0 {
+                let _ = graph.graphAddCpu(
+                    &g,
+                    cpu: graph.CpuDesc(
+                        hwId: mpidr,
+                        acpiUid: uid,
+                        clusterId: 0,
+                        capacity: 0,
+                        canStart: true,
+                        isBootCpu: mpidr == bootHwCpu
+                    )
+                )
+            }
+        } else if typ == 12 && elen >= 24 {
+            // GICD (ARM64)
+            let base = readLE64(tbl, at: e &+ 8)
+            let bid = graph.graphAddBlockStr(
+                &g,
+                kind: graph.BLK_INTC,
+                subModel: graph.INTC_GICV3_DIST,
+                name: "gicd",
+                compat: "arm,gic-v3"
+            )
+            if bid != graph.BLOCK_NONE {
+                let _ = graph.graphAddRange(
+                    &g,
+                    blockId: bid,
+                    range: graph.RegRange(base: base, size: 0x10000, regShift: 0, isIoPort: false)
+                )
+            }
+        } else if typ == 14 && elen >= 16 {
+            // GICR (ARM64)
+            let base = readLE64(tbl, at: e &+ 4)
+            let rlen = readLE32(tbl, at: e &+ 12).to[UInt64]()
+            let bid = graph.graphAddBlockStr(
+                &g,
+                kind: graph.BLK_INTC,
+                subModel: graph.INTC_GICV3_REDIST,
+                name: "gicr",
+                compat: "arm,gic-v3-redist"
+            )
+            if bid != graph.BLOCK_NONE {
+                let _ = graph.graphAddRange(
+                    &g,
+                    blockId: bid,
+                    range: graph.RegRange(base: base, size: rlen, regShift: 0, isIoPort: false)
+                )
+            }
+        } else if typ == 15 && elen >= 20 {
+            // GIC ITS
+            let base = readLE64(tbl, at: e &+ 8)
+            let bid = graph.graphAddBlockStr(
+                &g,
+                kind: graph.BLK_INTC,
+                subModel: graph.INTC_GICV3_ITS,
+                name: "gic-its",
+                compat: "arm,gic-v3-its"
+            )
+            if bid != graph.BLOCK_NONE {
+                let _ = graph.graphAddRange(
+                    &g,
+                    blockId: bid,
+                    range: graph.RegRange(base: base, size: 0x20000, regShift: 0, isIoPort: false)
+                )
+            }
+        }
+    }
+
+    if sawLapicCpu && lapicAddr != 0 {
+        let lapicBlk = graph.graphAddBlockStr(
+            &g,
+            kind: graph.BLK_INTC,
+            subModel: graph.INTC_LAPIC,
+            name: "lapic",
+            compat: "acpi,lapic"
+        )
+        if lapicBlk != graph.BLOCK_NONE {
+            let _ = graph.graphAddRange(
+                &g,
+                blockId: lapicBlk,
+                range: graph.RegRange(base: lapicAddr, size: 0x1000, regShift: 0, isIoPort: false)
+            )
+        }
+        let tmr = graph.graphAddBlockStr(
+            &g,
+            kind: graph.BLK_TIMER,
+            subModel: graph.TIMER_LAPIC,
+            name: "lapic-timer",
+            compat: "acpi,lapic-timer"
+        )
+        if tmr != graph.BLOCK_NONE && lapicBlk != graph.BLOCK_NONE {
+            let _ = graph.graphAddEdge(
+                &g,
+                edge: graph.Edge(
+                    kind: graph.EDGE_INTERRUPT,
+                    fromBlock: tmr,
+                    toBlock: lapicBlk,
+                    targetPhandle: 0,
+                    index: 0,
+                    irq: graph.IrqSpec.empty(),
+                    resolved: true
+                )
+            )
+        }
+        let _ = graph.graphAddBlockStr(
+            &g,
+            kind: graph.BLK_PEER,
+            subModel: graph.PEER_SIPI,
+            name: "sipi",
+            compat: "acpi,sipi"
+        )
+    }
+}
+
+func parseFadt(_ g: inout graph.Graph, _ tbl: Span[UInt8], _ len: Int) {
+    // PM_TMR_BLK at offset 76
+    if len >= 80 {
+        let pmTmr = readLE32(tbl, at: 76).to[UInt64]()
+        if pmTmr != 0 {
+            let bid = graph.graphAddBlockStr(
+                &g,
+                kind: graph.BLK_TIMER,
+                subModel: graph.TIMER_PMTIMER,
+                name: "pm-timer",
+                compat: "acpi,pmtimer"
+            )
+            if bid != graph.BLOCK_NONE {
+                g.blocks[bid.to[Int]()].freqHz = 3_579_545
+                let _ = graph.graphAddRange(
+                    &g,
+                    blockId: bid,
+                    range: graph.RegRange(base: pmTmr, size: 4, regShift: 0, isIoPort: true)
+                )
+            }
+        }
+    }
+    // ARM_BOOT_ARCH at offset 129
+    if len >= 131 {
+        let armArch = readLE16(tbl, at: 129)
+        if (armArch & 1) != 0 {
+            let model = if (armArch & 2) != 0 { graph.PEER_PSCI_HVC } else { graph.PEER_PSCI_SMC }
+            let _ = graph.graphAddBlockStr(
+                &g,
+                kind: graph.BLK_PEER,
+                subModel: model,
+                name: "psci",
+                compat: "arm,psci-1.0"
+            )
+        }
+    }
+}
+
+func parseGtdt(_ g: inout graph.Graph, _ tbl: Span[UInt8], _ len: Int) {
+    if len < 80 {
+        return
+    }
+    let nonsecEl1 = readLE32(tbl, at: 56)
+    let virtGsiv = readLE32(tbl, at: 64)
+    let nonsecEl2 = readLE32(tbl, at: 72)
+    let bid = graph.graphAddBlockStr(
+        &g,
+        kind: graph.BLK_TIMER,
+        subModel: graph.TIMER_ARM_GENERIC,
+        name: "arm-timer",
+        compat: "arm,armv8-timer"
+    )
+    if bid != graph.BLOCK_NONE {
+        let bi = bid.to[Int]()
+        g.blocks[bi].irqNums[0] = nonsecEl1
+        g.blocks[bi].irqNums[1] = virtGsiv
+        g.blocks[bi].irqNums[2] = nonsecEl2
+        g.blocks[bi].irqCount = 3
+    }
+}
+
+func parseHpet(_ g: inout graph.Graph, _ tbl: Span[UInt8], _ len: Int) {
+    if len < 52 {
+        return
+    }
+    let space = tbl.get(40) ?? 0
+    let addr = readLE64(tbl, at: 44)
+    if space == 0 && addr != 0 {
+        let bid = graph.graphAddBlockStr(
+            &g,
+            kind: graph.BLK_TIMER,
+            subModel: graph.TIMER_HPET,
+            name: "hpet",
+            compat: "acpi,hpet"
+        )
+        if bid != graph.BLOCK_NONE {
+            let _ = graph.graphAddRange(
+                &g,
+                blockId: bid,
+                range: graph.RegRange(base: addr, size: 0x1000, regShift: 0, isIoPort: false)
+            )
+        }
+    }
+}
+
+func parseMcfg(_ g: inout graph.Graph, _ tbl: Span[UInt8], _ len: Int) {
+    var off: Int = 44
+    while off &+ 16 <= len {
+        let base = readLE64(tbl, at: off)
+        let startBus = tbl.get(off &+ 10) ?? 0
+        let endBus = tbl.get(off &+ 11) ?? 0
+        if base != 0 && endBus >= startBus {
+            let sz = (endBus.to[UInt64]() &- startBus.to[UInt64]() &+ 1) * 1024 * 1024
+            let bid = graph.graphAddBlockStr(
+                &g,
+                kind: graph.BLK_PCI_HOST,
+                subModel: 0,
+                name: "pci-ecam",
+                compat: "acpi,mcfg"
+            )
+            if bid != graph.BLOCK_NONE {
+                let _ = graph.graphAddRange(
+                    &g,
+                    blockId: bid,
+                    range: graph.RegRange(base: base, size: sz, regShift: 0, isIoPort: false)
+                )
+            }
+        }
+        off = off &+ 16
+    }
+}
+
+func parseSpcr(_ g: inout graph.Graph, _ tbl: Span[UInt8], _ len: Int) {
+    if len < 60 {
+        return
+    }
+    let iface = tbl.get(36) ?? 0
+    let space = tbl.get(40) ?? 0
+    let addr = readLE64(tbl, at: 44)
+    let gsi = readLE32(tbl, at: 54)
+    if addr == 0 {
+        return
+    }
+    let isIo = (space == 1)
+    var model = graph.UART_NONE
+    if iface == 3 || iface == 14 {
+        model = graph.UART_PL011
+    } else if iface == 0 || iface == 1 || iface == 2 || iface == 18 {
+        model = if isIo { graph.UART_16550_IO } else { graph.UART_16550_MMIO }
+    }
+    if model == graph.UART_NONE {
+        return
+    }
+    let bid = graph.graphAddBlockStr(
+        &g,
+        kind: graph.BLK_UART,
+        subModel: model,
+        name: "spcr-uart",
+        compat: "acpi,spcr"
+    )
+    if bid != graph.BLOCK_NONE {
+        let sz: UInt64 = if isIo { 8 } else { 0x1000 }
+        let _ = graph.graphAddRange(
+            &g,
+            blockId: bid,
+            range: graph.RegRange(base: addr, size: sz, regShift: 0, isIoPort: isIo)
+        )
+        if gsi != 0 {
+            g.blocks[bid.to[Int]()].irqNums[0] = gsi
+            g.blocks[bid.to[Int]()].irqCount = 1
+        }
+        g.consoleBlock = bid
+    }
+}
+
+func readSlice[R: graph.FwReader](
+    _ rd: R,
+    _ pa: types.PhysAddr,
+    _ dst: inout MutSpan[UInt8],
+    _ len: Int
+) -> Bool {
+    if len < 0 || len > dst.count {
+        return false
+    }
+    rd.readInto(pa, &dst, len: len)
+}
+
+public func graphFromAcpi[R: graph.FwReader](
+    _ rd: R,
+    rsdpPa: types.PhysAddr,
+    bootHwCpu: UInt64,
+    out: inout graph.Graph
+) throws(errno.Errno) {
+    if rsdpPa.raw == 0 {
+        throw errno.EINVAL
+    }
+    var rsdpBuf: [128]UInt8 = [0; 128]
+    var rsdpSpan = rsdpBuf.mutSpan()
+    if !readSlice(rd, rsdpPa, &rsdpSpan, 36) {
+        throw errno.EINVAL
+    }
+    let rb = rsdpBuf.span()
+    if !sigMatches(rb, at: 0, "RSD PTR ") || (rb.get(15) ?? 0) < 2 {
+        throw errno.EINVAL
+    }
+    let rlen = readLE32(rb, at: 20).to[Int]()
+    if rlen < 36 || rlen > 128 || !acpiChecksumOk(rb, len: 20) {
+        throw errno.EINVAL
+    }
+    var rsdpSpan2 = rsdpBuf.mutSpan()
+    if !readSlice(rd, rsdpPa, &rsdpSpan2, rlen) {
+        throw errno.EINVAL
+    }
+    if !acpiChecksumOk(rsdpBuf.span(), len: rlen) {
+        throw errno.EINVAL
+    }
+
+    let xsdtPa = readLE64(rsdpBuf.span(), at: 24)
+    if xsdtPa == 0 {
+        throw errno.EINVAL
+    }
+
+    var xsdtBuf: [1024]UInt8 = [0; 1024]
+    var xsdtSpan = xsdtBuf.mutSpan()
+    if !readSlice(rd, types.PhysAddr(raw: xsdtPa), &xsdtSpan, 36) {
+        throw errno.EINVAL
+    }
+    if !sigMatches(xsdtBuf.span(), at: 0, "XSDT") {
+        throw errno.EINVAL
+    }
+    let xlen = readLE32(xsdtBuf.span(), at: 4).to[Int]()
+    if xlen < 36 || xlen > 1024 || ((xlen &- 36) & 7) != 0 {
+        throw errno.EINVAL
+    }
+    var xsdtSpan2 = xsdtBuf.mutSpan()
+    if !readSlice(rd, types.PhysAddr(raw: xsdtPa), &xsdtSpan2, xlen) {
+        throw errno.EINVAL
+    }
+    if !acpiChecksumOk(xsdtBuf.span(), len: xlen) {
+        throw errno.EINVAL
+    }
+
+    graph.graphReset(&out)
+    out.fromAcpi = true
+    out.bootHwCpuId = bootHwCpu
+
+    // Copy OEM ID (6 bytes at offset 10) into machineId (trimming trailing spaces).
+    var midLen: Int = 0
+    var mi: Int = 0
+    while mi < 6 {
+        let ch = xsdtBuf[10 &+ mi]
+        if ch == 0 { break }
+        out.machineId.bytes[midLen] = ch
+        midLen = midLen &+ 1
+        mi = mi &+ 1
+    }
+    while midLen > 0 && out.machineId.bytes[midLen &- 1] == b' ' {
+        midLen = midLen &- 1
+    }
+    out.machineId.len = midLen.toWrapping[UInt8]()
+
+    var tblBuf: [8192]UInt8 = [0; 8192]
+    let nTables = (xlen &- 36) / 8
+    var ti: Int = 0
+    while ti < nTables {
+        let tpa = readLE64(xsdtBuf.span(), at: 36 &+ ti * 8)
+        ti = ti &+ 1
+        if tpa == 0 {
+            continue
+        }
+        var tblSpan = tblBuf.mutSpan()
+        if !readSlice(rd, types.PhysAddr(raw: tpa), &tblSpan, 36) {
+            continue
+        }
+        let tlen = readLE32(tblBuf.span(), at: 4).to[Int]()
+        if tlen < 36 || tlen > ACPI_MAX_TABLE_LEN {
+            continue
+        }
+        var tblSpan2 = tblBuf.mutSpan()
+        if !readSlice(rd, types.PhysAddr(raw: tpa), &tblSpan2, tlen) {
+            continue
+        }
+        let tb = tblBuf.span()
+        if !acpiChecksumOk(tb, len: tlen) {
+            continue
+        }
+        if sigMatches(tb, at: 0, "APIC") {
+            parseMadt(&out, tb, tlen, bootHwCpu)
+        } else if sigMatches(tb, at: 0, "FACP") {
+            parseFadt(&out, tb, tlen)
+        } else if sigMatches(tb, at: 0, "GTDT") {
+            parseGtdt(&out, tb, tlen)
+        } else if sigMatches(tb, at: 0, "HPET") {
+            parseHpet(&out, tb, tlen)
+        } else if sigMatches(tb, at: 0, "MCFG") {
+            parseMcfg(&out, tb, tlen)
+        } else if sigMatches(tb, at: 0, "SPCR") {
+            parseSpcr(&out, tb, tlen)
+        }
+    }
+
+    // Default COM1 console on amd64 when LAPIC is present and no SPCR overrides it.
+    if out.consoleBlock == graph.BLOCK_NONE
+        && graph.graphFindFirst(out, kind: graph.BLK_INTC, subModel: graph.INTC_LAPIC) != graph.BLOCK_NONE
+    {
+        let bid = graph.graphAddBlockStr(
+            &out,
+            kind: graph.BLK_UART,
+            subModel: graph.UART_16550_IO,
+            name: "com1",
+            compat: "isa,ns16550"
+        )
+        if bid != graph.BLOCK_NONE {
+            let _ = graph.graphAddRange(
+                &out,
+                blockId: bid,
+                range: graph.RegRange(base: 0x3f8, size: 8, regShift: 0, isIoPort: true)
+            )
+            out.consoleBlock = bid
+        }
+    }
+
+    resolve.applyCorrections(&out)
+    resolve.resolveGraph(&out)
+}

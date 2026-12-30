@@ -23,6 +23,7 @@ public struct BootInfo {
     public var hasFwHandle: Bool
     public var fwHandle: UInt64
     public var hasEfiMap: Bool
+    public var efiMapAddr: UInt64
     public var efiDescCount: UInt32
     public var efiDescSize: UInt64
     public var efiDescVersion: UInt32
@@ -85,6 +86,7 @@ public func parseBootInfo(
         hasFwHandle: false,
         fwHandle: 0,
         hasEfiMap: false,
+        efiMapAddr: 0,
         efiDescCount: 0,
         efiDescSize: 0,
         efiDescVersion: 0,
@@ -163,6 +165,7 @@ public func parseBootInfo(
                             let avail = (lenInt &- hdrAligned).to[UInt64]()
                             let mapBytes = if hdr.memorySize < avail { hdr.memorySize } else { avail }
                             info.hasEfiMap = true
+                            info.efiMapAddr = metadataVa &+ (consumed &+ 8 &+ hdrAligned).to[UInt64]()
                             info.efiDescSize = hdr.descriptorSize
                             info.efiDescVersion = hdr.descriptorVersion
                             info.efiDescCount = (mapBytes / hdr.descriptorSize).toWrapping[UInt32]()
@@ -200,7 +203,7 @@ public func parseBootInfo(
 
 @nopanic public func printBootInfo(_ info: BootInfo) {
     var lb = log.LogBuf.empty()
-    lb.appendStr("VestraBSD M0 booting on ")
+    lb.appendStr("VestraBSD M1 booting on ")
     lb.appendStr(platform.isaName())
     lb.flush()
 

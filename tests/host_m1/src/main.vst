@@ -1,0 +1,743 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Native host unit tests for M1 zero-unsafe libraries:
+//   - lib/mmu (3-ISA PTE encode/decode)
+//   - lib/mem (boot_memory EFI coalescing, buddy, page-table walker on 3 ISAs)
+//   - machine (synthetic ACPI 2.0, synthetic FDT v17, reserved-memory walker,
+//     cycle detection, dangling phandles, MMIO overlaps, board corrections)
+
+module host_m1
+
+import foundation.errno
+import foundation.types
+import machine.acpi
+import machine.fdt
+import machine.graph
+import machine.resolve
+import memlib.boot_memory
+import memlib.buddy
+import memlib.walker
+import mmu
+import std.io
+
+// Platform stubs required by foundation.log / foundation.sync on host.
+@extern("C") @symbol("vb_platform_irq_save") public func hostIrqSave() -> UInt64 { 0x200 }
+@extern("C") @symbol("vb_platform_irq_restore") public func hostIrqRestore(_ s: UInt64) { let _ = s }
+@extern("C") @symbol("vb_platform_cpu_relax") public func hostCpuRelax() {}
+@extern("C") @symbol("vb_platform_lock_check_acquire") public func hostLockAcq(_ r: UInt8) { let _ = r }
+@extern("C") @symbol("vb_platform_lock_check_release") public func hostLockRel(_ r: UInt8) { let _ = r }
+@extern("C") @symbol("vb_platform_post_irq_enable") public func hostPostIrq() {}
+@extern("C") @symbol("vb_platform_log_write") public func hostLogWrite(_ buf: Ptr[UInt8], _ len: UInt) {
+    let _ = buf
+    let _ = len
+}
+
+// MARK: - 1. lib/mmu tests (all 3 ISAs)
+
+func testMmuLayouts() -> Bool {
+    let layouts: [4]mmu.MmuLayout = [
+        mmu.layoutAmd64(allow1g: true),
+        mmu.layoutArm64(),
+        mmu.layoutRiscv64(hasSvpbmt: true),
+        mmu.layoutRiscv64(hasSvpbmt: false),
+    ]
+    var i: Int = 0
+    while i < 4 {
+        let lay = layouts[i]
+        let pa = types.PhysAddr(raw: 0x4000_0000)
+
+        // Table PTE round-trip
+        let tpte = lay.makeTable(pa)
+        let tdec = lay.decode(tpte, level: lay.topLevel)
+        if tdec.kind != mmu.PTE_TABLE || tdec.pa.raw != pa.raw {
+            io.printError("FAIL: mmu table PTE decode mismatch")
+            return false
+        }
+
+        // Leaf PTEs: RO, RW, RX across Normal & Device
+        let prots: [3]UInt8 = [mmu.PROT_RO, mmu.PROT_RW, mmu.PROT_RX]
+        var pi: Int = 0
+        while pi < 3 {
+            let prot = prots[pi]
+            if let lpte = lay.makeLeaf(pa: pa, level: 0, prot: prot, memtype: mmu.MEM_NORMAL, user: false, global: true) {
+                let ldec = lay.decode(lpte, level: 0)
+                if ldec.kind != mmu.PTE_LEAF || ldec.pa.raw != pa.raw || ldec.prot != prot || !ldec.global || ldec.user {
+                    io.printError("FAIL: mmu leaf PTE decode mismatch")
+                    return false
+                }
+            } else {
+                io.printError("FAIL: mmu makeLeaf returned nil")
+                return false
+            }
+            pi = pi &+ 1
+        }
+
+        // Misaligned 2 MiB leaf MUST be rejected
+        if lay.makeLeaf(pa: types.PhysAddr(raw: 0x1000), level: 1, prot: mmu.PROT_RW, memtype: mmu.MEM_NORMAL, user: false, global: true) != nil {
+            io.printError("FAIL: mmu accepted misaligned 2 MiB leaf")
+            return false
+        }
+        i = i &+ 1
+    }
+    true
+}
+
+// MARK: - 2. lib/mem tests (boot_memory, buddy, generic page-table walker)
+
+struct MockPtOps {
+    var pages: [32][512]UInt64
+    var used: Int
+
+    static func empty() -> MockPtOps {
+        MockPtOps(pages: [[0; 512]; 32], used: 0)
+    }
+}
+
+extension MockPtOps: walker.PtOps {
+    public func readPte(_ tablePa: types.PhysAddr, index: Int) -> UInt64 {
+        let idx = (tablePa.raw / 4096).to[Int]()
+        self.pages[idx][index]
+    }
+
+    public inout func writePte(_ tablePa: types.PhysAddr, index: Int, value: UInt64) {
+        let idx = (tablePa.raw / 4096).to[Int]()
+        self.pages[idx][index] = value
+    }
+
+    public inout func allocZeroedTable() -> types.PhysAddr? {
+        if self.used >= 32 {
+            return nil
+        }
+        let idx = self.used
+        self.used = self.used &+ 1
+        var i: Int = 0
+        while i < 512 {
+            self.pages[idx][i] = 0
+            i = i &+ 1
+        }
+        types.PhysAddr(raw: (idx * 4096).to[UInt64]())
+    }
+}
+
+func testPageTableWalker3Isas() -> Bool {
+    let layouts: [3]mmu.MmuLayout = [
+        mmu.layoutAmd64(allow1g: true),
+        mmu.layoutArm64(),
+        mmu.layoutRiscv64(hasSvpbmt: true),
+    ]
+    var li: Int = 0
+    while li < 3 {
+        let lay = layouts[li]
+        var ops = MockPtOps.empty()
+        let rootPa = if let r = ops.allocZeroedTable() { r } else { return false }
+
+        // 1. Map 2 MiB aligned region (should create level-1 leaf)
+        let va2m = types.KernVAddr(raw: 0xffff_ffff_8020_0000)
+        let pa2m = types.PhysAddr(raw: 0x0000_0000_4020_0000)
+        let map2mOk: Bool = do {
+            try walker.ptMap(
+                lay, &ops, rootPa: rootPa,
+                va: va2m, pa: pa2m, size: 2 * 1024 * 1024,
+                prot: mmu.PROT_RW, memtype: mmu.MEM_NORMAL, user: false, global: true
+            )
+            true
+        } catch _ {
+            false
+        }
+        if !map2mOk {
+            io.printError("FAIL: walker ptMap 2 MiB failed")
+            return false
+        }
+        if let res = walker.ptLookup(lay, ops, rootPa: rootPa, va: va2m) {
+            if res.level != 1 || res.decoded.pa.raw != pa2m.raw || res.decoded.prot != mmu.PROT_RW {
+                io.printError("FAIL: walker 2 MiB lookup mismatch")
+                return false
+            }
+        } else {
+            io.printError("FAIL: walker 2 MiB lookup returned nil")
+            return false
+        }
+
+        // 2. Partial unmap of the first 4 KiB page inside the 2 MiB leaf -> must split to level 0!
+        walker.ptUnmap(lay, &ops, rootPa: rootPa, va: va2m, size: 4096)
+        if walker.ptLookup(lay, ops, rootPa: rootPa, va: va2m) != nil {
+            io.printError("FAIL: walker unmapped first 4 KiB still present")
+            return false
+        }
+        let nextVa = types.KernVAddr(raw: va2m.raw &+ 4096)
+        if let res = walker.ptLookup(lay, ops, rootPa: rootPa, va: nextVa) {
+            if res.level != 0 || res.decoded.pa.raw != pa2m.raw &+ 4096 {
+                io.printError("FAIL: walker split page +4 KiB mismatch")
+                return false
+            }
+        } else {
+            io.printError("FAIL: walker split page +4 KiB missing")
+            return false
+        }
+
+        // 3. Map a 4 KiB Device RX/RW page and verify lookup + full unmap
+        let devVa = types.KernVAddr(raw: 0xffff_ffff_9000_0000)
+        let devPa = types.PhysAddr(raw: 0x0900_0000)
+        let mapDevOk: Bool = do {
+            try walker.ptMap(
+                lay, &ops, rootPa: rootPa,
+                va: devVa, pa: devPa, size: 4096,
+                prot: mmu.PROT_RW, memtype: mmu.MEM_DEVICE, user: false, global: true
+            )
+            true
+        } catch _ {
+            false
+        }
+        if !mapDevOk {
+            io.printError("FAIL: walker ptMap device 4 KiB failed")
+            return false
+        }
+        if let res = walker.ptLookup(lay, ops, rootPa: rootPa, va: devVa) {
+            if res.level != 0 || res.decoded.pa.raw != devPa.raw || res.decoded.memtype != mmu.MEM_DEVICE {
+                io.printError("FAIL: walker device lookup mismatch")
+                return false
+            }
+        } else {
+            io.printError("FAIL: walker device lookup nil")
+            return false
+        }
+        walker.ptUnmap(lay, &ops, rootPa: rootPa, va: devVa, size: 4096)
+        if walker.ptLookup(lay, ops, rootPa: rootPa, va: devVa) != nil {
+            io.printError("FAIL: walker device unmap left entry")
+            return false
+        }
+        li = li &+ 1
+    }
+    true
+}
+
+func testBootMemAndBuddy() -> Bool {
+    // Test BootMem coalescing with >64 descriptors (100 adjacent 1 MiB descriptors -> 1 run!)
+    var bm = boot_memory.BootMem.empty()
+    var i: UInt64 = 0
+    while i < 100 {
+        let base = 0x1000_0000 &+ i * (1024 * 1024)
+        boot_memory.bootMemAddRam(&bm, base: base, len: 1024 * 1024)
+        boot_memory.bootMemAddUsable(&bm, base: base, len: 1024 * 1024)
+        i = i &+ 1
+    }
+    boot_memory.bootMemFinalize(&bm)
+    if bm.ramCount != 1 || bm.totalRamBytes != 100 * 1024 * 1024 {
+        io.printError("FAIL: bootMem >64 descriptor coalescing failed")
+        return false
+    }
+    boot_memory.bootMemSubtractUsable(&bm, base: 0x1010_0000, len: 0x10_0000)
+    boot_memory.bootMemFinalize(&bm)
+    if bm.usableCount != 2 {
+        io.printError("FAIL: bootMemSubtractUsable did not split run")
+        return false
+    }
+    if !boot_memory.bootMemOverlapsRam(bm, base: 0x1000_0000, len: 4096) {
+        io.printError("FAIL: bootMemOverlapsRam missed RAM")
+        return false
+    }
+    if boot_memory.bootMemOverlapsRam(bm, base: 0x0900_0000, len: 4096) {
+        io.printError("FAIL: bootMemOverlapsRam false positive on device MMIO")
+        return false
+    }
+    if boot_memory.bootMemCarve(&bm, bytes: 65536, align: 4096) == nil {
+        io.printError("FAIL: bootMemCarve failed")
+        return false
+    }
+
+    // Test Buddy allocator coalescing across orders 0..6
+    var bs = buddy.BuddyState.empty()
+    var nodes: [256]buddy.BuddyNode = [buddy.BuddyNode.empty(); 256]
+    var nSpan = nodes.mutSpan()
+    buddy.buddyInit(&bs, &nSpan, capacity: 256)
+    buddy.buddyAddRange(&bs, &nSpan, startIdx: 0, count: 256)
+    if bs.freeUnits != 256 {
+        io.printError("FAIL: buddy freeUnits != 256")
+        return false
+    }
+    let a0 = if let x = buddy.buddyAlloc(&bs, &nSpan, order: 0) { x } else { return false }
+    let a1 = if let x = buddy.buddyAlloc(&bs, &nSpan, order: 2) { x } else { return false }
+    let a2 = if let x = buddy.buddyAlloc(&bs, &nSpan, order: 4) { x } else { return false }
+    if bs.freeUnits != 256 &- 1 &- 4 &- 16 {
+        io.printError("FAIL: buddy freeUnits accounting mismatch")
+        return false
+    }
+    buddy.buddyFree(&bs, &nSpan, idx: a0, order: 0)
+    buddy.buddyFree(&bs, &nSpan, idx: a1, order: 2)
+    buddy.buddyFree(&bs, &nSpan, idx: a2, order: 4)
+    if bs.freeUnits != 256 {
+        io.printError("FAIL: buddy failed to reclaim all freed units")
+        return false
+    }
+    // Must be able to allocate full order-8 (256 units) after coalescing!
+    if let big = buddy.buddyAlloc(&bs, &nSpan, order: 8) {
+        buddy.buddyFree(&bs, &nSpan, idx: big, order: 8)
+    } else {
+        io.printError("FAIL: buddy failed to coalesce back to order 8")
+        return false
+    }
+    true
+}
+
+// MARK: - 3. Layer 2 machine graph tests (ACPI, FDT, cycles, dangling, overlaps, quirks)
+
+struct MemFwImage {
+    var bytes: [4096]UInt8
+}
+
+extension MemFwImage: graph.FwReader {
+    public func readInto(_ pa: types.PhysAddr, _ dst: inout MutSpan[UInt8], len: Int) -> Bool {
+        let off = pa.raw.to[Int]()
+        if off < 0 || len <= 0 || off &+ len > 4096 || len > dst.count {
+            return false
+        }
+        var i: Int = 0
+        while i < len {
+            dst[i] = self.bytes[off &+ i]
+            i = i &+ 1
+        }
+        true
+    }
+}
+
+func putLE16(_ buf: inout [4096]UInt8, _ off: Int, _ v: UInt16) {
+    buf[off] = (v & 0xff).toWrapping[UInt8]()
+    buf[off &+ 1] = ((v >> 8) & 0xff).toWrapping[UInt8]()
+}
+
+func putLE32(_ buf: inout [4096]UInt8, _ off: Int, _ v: UInt32) {
+    buf[off] = (v & 0xff).toWrapping[UInt8]()
+    buf[off &+ 1] = ((v >> 8) & 0xff).toWrapping[UInt8]()
+    buf[off &+ 2] = ((v >> 16) & 0xff).toWrapping[UInt8]()
+    buf[off &+ 3] = ((v >> 24) & 0xff).toWrapping[UInt8]()
+}
+
+func putLE64(_ buf: inout [4096]UInt8, _ off: Int, _ v: UInt64) {
+    putLE32(&buf, off, (v & 0xffff_ffff).toWrapping[UInt32]())
+    putLE32(&buf, off &+ 4, (v >> 32).toWrapping[UInt32]())
+}
+
+func putStrBytes(_ buf: inout [4096]UInt8, _ off: Int, _ s: Str) {
+    var i: Int = 0
+    for b in s.bytes() {
+        buf[off &+ i] = b
+        i = i &+ 1
+    }
+}
+
+func fixAcpiChecksum(_ buf: inout [4096]UInt8, _ off: Int, _ len: Int, _ csumOff: Int) {
+    buf[off &+ csumOff] = 0
+    var sum: UInt8 = 0
+    var i: Int = 0
+    while i < len {
+        sum = sum &+ buf[off &+ i]
+        i = i &+ 1
+    }
+    buf[off &+ csumOff] = (0 &- sum)
+}
+
+func testSyntheticAcpi() -> Bool {
+    var img = MemFwImage(bytes: [0; 4096])
+
+    // Layout inside 4 KiB synthetic physical memory:
+    //   0x100: RSDP (36 bytes) -> XSDT at 0x200
+    //   0x200: XSDT (60 bytes: 3 entries -> MADT 0x300, FADT 0x400, HPET 0x500)
+    //   0x300: MADT (4 CPUs + IOAPIC + LAPIC)
+    //   0x400: FADT (PM timer port 0x608)
+    //   0x500: HPET (base 0xfed00000)
+
+    // RSDP at 0x100
+    putStrBytes(&img.bytes, 0x100, "RSD PTR ")
+    putStrBytes(&img.bytes, 0x109, "BOCHS ")
+    img.bytes[0x10f] = 2 // rev 2
+    putLE32(&img.bytes, 0x114, 36)
+    putLE64(&img.bytes, 0x118, 0x200)
+    fixAcpiChecksum(&img.bytes, 0x100, 20, 8)
+    fixAcpiChecksum(&img.bytes, 0x100, 36, 32)
+
+    // XSDT at 0x200 (36 + 3*8 = 60 bytes)
+    putStrBytes(&img.bytes, 0x200, "XSDT")
+    putLE32(&img.bytes, 0x204, 60)
+    putStrBytes(&img.bytes, 0x20a, "BOCHS ")
+    putLE64(&img.bytes, 0x224, 0x300)
+    putLE64(&img.bytes, 0x22c, 0x400)
+    putLE64(&img.bytes, 0x234, 0x500)
+    fixAcpiChecksum(&img.bytes, 0x200, 60, 9)
+
+    // MADT at 0x300 (44 + 4*8 + 12 = 88 bytes)
+    putStrBytes(&img.bytes, 0x300, "APIC")
+    putLE32(&img.bytes, 0x304, 88)
+    putLE32(&img.bytes, 0x324, 0xfee0_0000) // LAPIC base
+    putLE32(&img.bytes, 0x328, 1)           // PCAT_COMPAT (8259)
+    var pos: Int = 0x32c
+    var c: UInt8 = 0
+    while c < 4 {
+        img.bytes[pos] = 0     // Processor Local APIC
+        img.bytes[pos &+ 1] = 8
+        img.bytes[pos &+ 2] = c
+        img.bytes[pos &+ 3] = c
+        putLE32(&img.bytes, pos &+ 4, 1) // enabled
+        pos = pos &+ 8
+        c = c &+ 1
+    }
+    img.bytes[pos] = 1 // IOAPIC
+    img.bytes[pos &+ 1] = 12
+    putLE32(&img.bytes, pos &+ 4, 0xfec0_0000)
+    putLE32(&img.bytes, pos &+ 8, 0)
+    fixAcpiChecksum(&img.bytes, 0x300, 88, 9)
+
+    // FADT at 0x400 (148 bytes)
+    putStrBytes(&img.bytes, 0x400, "FACP")
+    putLE32(&img.bytes, 0x404, 148)
+    putLE32(&img.bytes, 0x44c, 0x608) // PM_TMR_BLK
+    fixAcpiChecksum(&img.bytes, 0x400, 148, 9)
+
+    // HPET at 0x500 (56 bytes)
+    putStrBytes(&img.bytes, 0x500, "HPET")
+    putLE32(&img.bytes, 0x504, 56)
+    img.bytes[0x528] = 0 // MMIO
+    putLE64(&img.bytes, 0x52c, 0xfed0_0000)
+    fixAcpiChecksum(&img.bytes, 0x500, 56, 9)
+
+    var g = graph.Graph.empty()
+    let ok: Bool = do {
+        try acpi.graphFromAcpi(img, rsdpPa: types.PhysAddr(raw: 0x100), bootHwCpu: 0, out: &g)
+        true
+    } catch _ {
+        false
+    }
+    if !ok || g.cpuCount != 4 || !g.hasLegacy8259 || g.cycleCount != 0 || g.danglingCount != 0 {
+        io.printError("FAIL: synthetic ACPI graph parse failed")
+        return false
+    }
+    if graph.graphFindFirst(g, kind: graph.BLK_INTC, subModel: graph.INTC_LAPIC) == graph.BLOCK_NONE
+        || graph.graphFindFirst(g, kind: graph.BLK_TIMER, subModel: graph.TIMER_HPET) == graph.BLOCK_NONE
+        || graph.graphFindFirst(g, kind: graph.BLK_PEER, subModel: graph.PEER_SIPI) == graph.BLOCK_NONE
+    {
+        io.printError("FAIL: synthetic ACPI missing LAPIC/HPET/SIPI blocks")
+        return false
+    }
+
+    // Corrupt RSDP checksum -> must reject!
+    img.bytes[0x108] = img.bytes[0x108] ^ 0xff
+    let badRejected: Bool = do {
+        try acpi.graphFromAcpi(img, rsdpPa: types.PhysAddr(raw: 0x100), bootHwCpu: 0, out: &g)
+        false
+    } catch let e {
+        e == errno.EINVAL
+    }
+    if !badRejected {
+        io.printError("FAIL: corrupted RSDP checksum was accepted")
+        return false
+    }
+    true
+}
+
+func testGraphResolutionAndQuirks() -> Bool {
+    // 1. Cycle detection + dangling phandle + MMIO overlap
+    var g = graph.Graph.empty()
+    let a = graph.graphAddBlockStr(&g, kind: graph.BLK_TIMER, subModel: 0, name: "a", compat: "test,a")
+    let b = graph.graphAddBlockStr(&g, kind: graph.BLK_UART, subModel: 0, name: "b", compat: "test,b")
+    let c = graph.graphAddBlockStr(&g, kind: graph.BLK_UART, subModel: 0, name: "c", compat: "test,c")
+    let _ = graph.graphAddRange(&g, blockId: a, range: graph.RegRange(base: 0x1000, size: 0x2000, regShift: 0, isIoPort: false))
+    let _ = graph.graphAddRange(&g, blockId: b, range: graph.RegRange(base: 0x2000, size: 0x1000, regShift: 0, isIoPort: false))
+    // Cycle: a -> b and b -> a
+    let _ = graph.graphAddEdge(&g, edge: graph.Edge(kind: graph.EDGE_BUS, fromBlock: a, toBlock: b, targetPhandle: 0, index: 0, irq: graph.IrqSpec.empty(), resolved: true))
+    let _ = graph.graphAddEdge(&g, edge: graph.Edge(kind: graph.EDGE_BUS, fromBlock: b, toBlock: a, targetPhandle: 0, index: 0, irq: graph.IrqSpec.empty(), resolved: true))
+    // Dangling phandle on c
+    let _ = graph.graphAddEdge(&g, edge: graph.Edge(kind: graph.EDGE_INTERRUPT, fromBlock: c, toBlock: graph.BLOCK_NONE, targetPhandle: 0xdead, index: 0, irq: graph.IrqSpec.empty(), resolved: false))
+
+    resolve.resolveGraph(&g)
+    if g.cycleCount != 2 || g.danglingCount != 1 || g.overlapCount != 1 {
+        io.printError("FAIL: graph cycle/dangling/overlap detection mismatch")
+        return false
+    }
+
+    // 2. Board correction quirk test (`vestrabsd,quirk-test` forces regShift = 2 on UART)
+    var q = graph.Graph.empty()
+    q.machineId = graph.FixedStr64.fromStr("vestrabsd,quirk-test")
+    let u = graph.graphAddBlockStr(&q, kind: graph.BLK_UART, subModel: graph.UART_16550_MMIO, name: "uart0", compat: "ns16550a")
+    let _ = graph.graphAddRange(&q, blockId: u, range: graph.RegRange(base: 0x1000_0000, size: 0x100, regShift: 0, isIoPort: false))
+    resolve.applyCorrections(&q)
+    resolve.resolveGraph(&q)
+    if let r = graph.graphBlockRange(q, blockId: u, idx: 0) {
+        if r.regShift != 2 {
+            io.printError("FAIL: board correction did not set regShift = 2")
+            return false
+        }
+    } else {
+        return false
+    }
+
+    // 3. Truncated/malformed FDT blob must return EINVAL
+    let badDtb: [16]UInt8 = [0; 16]
+    let fdtRejected: Bool = do {
+        try fdt.graphFromFdt(badDtb.span(), bootHwCpu: 0, out: &q)
+        false
+    } catch let e {
+        e == errno.EINVAL
+    }
+    if !fdtRejected {
+        io.printError("FAIL: malformed FDT accepted")
+        return false
+    }
+    true
+}
+
+// MARK: - 4. Synthetic FDT v17 test (memreserve, reserved-memory, cpus, plic, uart, chosen)
+
+struct FdtBuilder {
+    var structBuf: [1024]UInt8
+    var structLen: Int
+    var strBuf: [512]UInt8
+    var strLen: Int
+
+    static func empty() -> FdtBuilder {
+        FdtBuilder(structBuf: [0; 1024], structLen: 0, strBuf: [0; 512], strLen: 0)
+    }
+
+    inout func pushBE32(_ v: UInt32) {
+        self.structBuf[self.structLen] = ((v >> 24) & 0xff).toWrapping[UInt8]()
+        self.structBuf[self.structLen &+ 1] = ((v >> 16) & 0xff).toWrapping[UInt8]()
+        self.structBuf[self.structLen &+ 2] = ((v >> 8) & 0xff).toWrapping[UInt8]()
+        self.structBuf[self.structLen &+ 3] = (v & 0xff).toWrapping[UInt8]()
+        self.structLen = self.structLen &+ 4
+    }
+
+    inout func align4() {
+        while (self.structLen & 3) != 0 {
+            self.structBuf[self.structLen] = 0
+            self.structLen = self.structLen &+ 1
+        }
+    }
+
+    inout func internStr(_ s: Str) -> UInt32 {
+        let off = self.strLen.toWrapping[UInt32]()
+        for b in s.bytes() {
+            self.strBuf[self.strLen] = b
+            self.strLen = self.strLen &+ 1
+        }
+        self.strBuf[self.strLen] = 0
+        self.strLen = self.strLen &+ 1
+        off
+    }
+
+    inout func beginNode(_ name: Str) {
+        self.pushBE32(1) // FDT_BEGIN_NODE
+        for b in name.bytes() {
+            self.structBuf[self.structLen] = b
+            self.structLen = self.structLen &+ 1
+        }
+        self.structBuf[self.structLen] = 0
+        self.structLen = self.structLen &+ 1
+        self.align4()
+    }
+
+    inout func endNode() {
+        self.pushBE32(2) // FDT_END_NODE
+    }
+
+    inout func propStr(_ name: Str, _ val: Str) {
+        let nameOff = self.internStr(name)
+        var vlen: Int = 0
+        for _ in val.bytes() { vlen = vlen &+ 1 }
+        self.pushBE32(3) // FDT_PROP
+        self.pushBE32((vlen &+ 1).toWrapping[UInt32]())
+        self.pushBE32(nameOff)
+        for b in val.bytes() {
+            self.structBuf[self.structLen] = b
+            self.structLen = self.structLen &+ 1
+        }
+        self.structBuf[self.structLen] = 0
+        self.structLen = self.structLen &+ 1
+        self.align4()
+    }
+
+    inout func propEmpty(_ name: Str) {
+        let nameOff = self.internStr(name)
+        self.pushBE32(3)
+        self.pushBE32(0)
+        self.pushBE32(nameOff)
+    }
+
+    inout func propU32(_ name: Str, _ v: UInt32) {
+        let nameOff = self.internStr(name)
+        self.pushBE32(3)
+        self.pushBE32(4)
+        self.pushBE32(nameOff)
+        self.pushBE32(v)
+    }
+
+    inout func propU64Pair(_ name: Str, _ a: UInt64, _ b: UInt64) {
+        let nameOff = self.internStr(name)
+        self.pushBE32(3)
+        self.pushBE32(16)
+        self.pushBE32(nameOff)
+        self.pushBE32((a >> 32).toWrapping[UInt32]())
+        self.pushBE32((a & 0xffff_ffff).toWrapping[UInt32]())
+        self.pushBE32((b >> 32).toWrapping[UInt32]())
+        self.pushBE32((b & 0xffff_ffff).toWrapping[UInt32]())
+    }
+}
+
+func putBE32At(_ buf: inout [2048]UInt8, _ off: Int, _ v: UInt32) {
+    buf[off] = ((v >> 24) & 0xff).toWrapping[UInt8]()
+    buf[off &+ 1] = ((v >> 16) & 0xff).toWrapping[UInt8]()
+    buf[off &+ 2] = ((v >> 8) & 0xff).toWrapping[UInt8]()
+    buf[off &+ 3] = (v & 0xff).toWrapping[UInt8]()
+}
+
+func putBE64At(_ buf: inout [2048]UInt8, _ off: Int, _ v: UInt64) {
+    putBE32At(&buf, off, (v >> 32).toWrapping[UInt32]())
+    putBE32At(&buf, off &+ 4, (v & 0xffff_ffff).toWrapping[UInt32]())
+}
+
+func testSyntheticFdt() -> Bool {
+    var b = FdtBuilder.empty()
+    b.beginNode("")
+    b.propStr("compatible", "riscv-virtio")
+    b.propU32("#address-cells", 2)
+    b.propU32("#size-cells", 2)
+
+    b.beginNode("aliases")
+    b.propStr("serial0", "/soc/serial@10000000")
+    b.endNode()
+
+    b.beginNode("chosen")
+    b.propStr("stdout-path", "serial0:115200n8")
+    b.endNode()
+
+    b.beginNode("reserved-memory")
+    b.propU32("#address-cells", 2)
+    b.propU32("#size-cells", 2)
+    b.beginNode("mmode_resv@80000000")
+    b.propU64Pair("reg", 0x8000_0000, 0x4_0000)
+    b.propEmpty("no-map")
+    b.endNode()
+    b.endNode()
+
+    b.beginNode("cpus")
+    b.propU32("#address-cells", 1)
+    b.propU32("#size-cells", 0)
+    b.propU32("timebase-frequency", 10_000_000)
+    b.beginNode("cpu@0")
+    b.propStr("device_type", "cpu")
+    b.propStr("compatible", "riscv")
+    b.propU32("reg", 0)
+    b.endNode()
+    b.beginNode("cpu@1")
+    b.propStr("device_type", "cpu")
+    b.propStr("compatible", "riscv")
+    b.propU32("reg", 1)
+    b.endNode()
+    b.endNode()
+
+    b.beginNode("soc")
+    b.propU32("#address-cells", 2)
+    b.propU32("#size-cells", 2)
+    b.beginNode("plic@c000000")
+    b.propStr("compatible", "riscv,plic0")
+    b.propEmpty("interrupt-controller")
+    b.propU32("phandle", 1)
+    b.propU64Pair("reg", 0x0c00_0000, 0x40_0000)
+    b.endNode()
+    b.beginNode("serial@10000000")
+    b.propStr("compatible", "ns16550a")
+    b.propU64Pair("reg", 0x1000_0000, 0x100)
+    b.propU32("interrupt-parent", 1)
+    b.propU32("interrupts", 10)
+    b.endNode()
+    b.endNode()
+
+    b.endNode()
+    b.pushBE32(9) // FDT_END
+
+    // Assemble complete FDT v17 blob:
+    //   0..40: header
+    //   40..72: mem_rsvmap (1 entry + terminator = 32 bytes)
+    //   72..: struct block
+    //   ..: strings block
+    var blob: [2048]UInt8 = [0; 2048]
+    let offRsv: Int = 40
+    let offStruct: Int = 72
+    let offStrings: Int = offStruct &+ b.structLen
+    let totalSize: Int = offStrings &+ b.strLen
+
+    putBE32At(&blob, 0, 0xd00d_feed)
+    putBE32At(&blob, 4, totalSize.toWrapping[UInt32]())
+    putBE32At(&blob, 8, offStruct.toWrapping[UInt32]())
+    putBE32At(&blob, 12, offStrings.toWrapping[UInt32]())
+    putBE32At(&blob, 16, offRsv.toWrapping[UInt32]())
+    putBE32At(&blob, 20, 17)
+    putBE32At(&blob, 24, 16)
+    putBE32At(&blob, 28, 0)
+    putBE32At(&blob, 32, b.strLen.toWrapping[UInt32]())
+    putBE32At(&blob, 36, b.structLen.toWrapping[UInt32]())
+
+    // One /memreserve/ entry at 0x80040000 size 0x10000
+    putBE64At(&blob, 40, 0x8004_0000)
+    putBE64At(&blob, 48, 0x1_0000)
+    putBE64At(&blob, 56, 0)
+    putBE64At(&blob, 64, 0)
+
+    var i: Int = 0
+    while i < b.structLen {
+        blob[offStruct &+ i] = b.structBuf[i]
+        i = i &+ 1
+    }
+    i = 0
+    while i < b.strLen {
+        blob[offStrings &+ i] = b.strBuf[i]
+        i = i &+ 1
+    }
+
+    let span = blob.span().slice(from: 0, to: totalSize) ?? blob.span()
+
+    // 1. Test allocation-free reserved-memory walker (expect 2 regions: memreserve + no-map)
+    var rsvCount: Int = 0
+    let rsvOk: Bool = do {
+        try fdt.fdtReservedMemory(span, { _ =>
+            rsvCount = rsvCount &+ 1
+        })
+        true
+    } catch _ {
+        false
+    }
+    if !rsvOk || rsvCount != 2 {
+        io.printError("FAIL: synthetic FDT fdtReservedMemory expected 2 regions")
+        return false
+    }
+
+    // 2. Test full graphFromFdt (2 CPUs, PLIC, 16550 UART, resolved interrupt-parent edge, chosen console)
+    var g = graph.Graph.empty()
+    let fdtOk: Bool = do {
+        try fdt.graphFromFdt(span, bootHwCpu: 0, out: &g)
+        true
+    } catch _ {
+        false
+    }
+    if !fdtOk || g.cpuCount != 2 || g.danglingCount != 0 || g.cycleCount != 0 {
+        io.printError("FAIL: synthetic FDT graphFromFdt failed")
+        return false
+    }
+    if graph.graphFindFirst(g, kind: graph.BLK_INTC, subModel: graph.INTC_PLIC) == graph.BLOCK_NONE
+        || graph.graphFindFirst(g, kind: graph.BLK_UART, subModel: graph.UART_16550_MMIO) == graph.BLOCK_NONE
+        || g.consoleBlock == graph.BLOCK_NONE
+    {
+        io.printError("FAIL: synthetic FDT missing PLIC / UART / chosen console")
+        return false
+    }
+    true
+}
+
+public func main() -> Int32 {
+    if !testMmuLayouts() { return 1 }
+    if !testBootMemAndBuddy() { return 2 }
+    if !testPageTableWalker3Isas() { return 3 }
+    if !testSyntheticAcpi() { return 4 }
+    if !testSyntheticFdt() { return 5 }
+    if !testGraphResolutionAndQuirks() { return 6 }
+    io.print("HOST_M1_OK (mmu 3-ISA + walker 3-ISA + boot_memory + buddy + ACPI + FDT + resolve/quirks)")
+    0
+}

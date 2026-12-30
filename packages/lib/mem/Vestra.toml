@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: BSD-2-Clause
+# Copyright (c) 2026, James R Kane
+#
+# Zero-unsafe core memory algorithms: EFI boot memory map, generic buddy
+# allocator, and generic page-table walker (docs/lld/kernel-memory.md).
+
+[package]
+name = "memlib"
+targets = ["vestrabsd-amd64", "vestrabsd-arm64", "vestrabsd-riscv64"]
+forbid = ["RawMemory", "Mmio", "Asm", "Extern"]
+
+[dependencies]
+platform   = { path = "../../platform" }
+foundation = { path = "../../foundation" }
+mmu        = { path = "../mmu" }
+
+[modules]
+"memlib.boot_memory" = ["src/boot_memory.vst"]
+"memlib.buddy"       = ["src/buddy.vst"]
+"memlib.walker"      = ["src/walker.vst"]
+
+[build]
+nofp = true

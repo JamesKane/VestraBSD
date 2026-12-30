@@ -1,0 +1,470 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Six M1 concurrency models + nine planted-bug mutations covering `kernel-memory`
+// and `threads` (docs/lld/kernel-memory.md, docs/lld/threads.md):
+//   1. Cross-CPU TLB shootdown IPI protocol (3 planted bugs)
+//   2. Zone per-CPU dual magazines under primary IRQ preemption (2 planted bugs)
+//   3. Lockless-thread `onCpu` stack ownership: switch vs steal (1 planted bug)
+//   4. Wakeup vs Timeout CAS race on `waitState` (1 planted bug)
+//   5. Priority change vs Enqueue Dekker seq_cst pair under weak memory (1 planted bug)
+//   6. Contested sleep-lock direct handoff (1 planted bug)
+
+module check.models
+forbid RawMemory, Mmio, Asm, Extern
+
+import check.engine
+
+// =========================================================================
+// Model 1: Cross-CPU TLB Shootdown IPI Protocol
+// =========================================================================
+
+public struct ShootdownModel {
+    public let bugSkipWait: Bool
+    public let bugAckBeforeInvl: Bool
+    public let bugNoPin: Bool
+}
+
+// Word layout:
+// 0: reqRemaining, 1: pendingCpu1, 2: tlbValidCpu1, 3: frameReused,
+// 4: pinnedCpu0, 5: staleTlbRead, 6: migrationBug
+extension ShootdownModel: engine.Model {
+    public func initWorld(_ w: inout engine.WorldState) {
+        w.actorCount = 2
+        w.actors[0].cpu = 0 // initiator
+        w.actors[1].cpu = 1 // target IPI handler
+        let _ = engine.wordAlloc(&w, initial: 0) // 0: remaining
+        let _ = engine.wordAlloc(&w, initial: 0) // 1: pendingCpu1
+        let _ = engine.wordAlloc(&w, initial: 1) // 2: tlbValidCpu1
+        let _ = engine.wordAlloc(&w, initial: 0) // 3: frameReused
+        let _ = engine.wordAlloc(&w, initial: 0) // 4: pinnedCpu0
+        let _ = engine.wordAlloc(&w, initial: 0) // 5: staleTlbRead
+        let _ = engine.wordAlloc(&w, initial: 0) // 6: migrationBug
+    }
+
+    public func stepActor(_ w: inout engine.WorldState, actorId: Int) -> UInt8 {
+        let pc = w.actors[actorId].pc
+        let cpu = w.actors[actorId].cpu
+        if actorId == 0 {
+            if pc == 0 {
+                if !self.bugNoPin {
+                    engine.wordStore(&w, cpu: cpu, 4, value: 1, mo: engine.MO_SEQ_CST)
+                }
+                engine.wordStore(&w, cpu: cpu, 0, value: 1, mo: engine.MO_RELEASE) // remaining = 1
+                w.actors[0].pc = 1
+                return engine.STEP_CONT
+            } else if pc == 1 {
+                let prev = engine.wordFetchOr(&w, cpu: cpu, 1, bits: 1)
+                if prev == 0 {
+                    engine.unblockActor(&w, 1)
+                }
+                w.actors[0].pc = 2
+                return engine.STEP_CONT
+            } else if pc == 2 {
+                if self.bugSkipWait {
+                    w.actors[0].pc = 3
+                    return engine.STEP_CONT
+                }
+                if engine.wordPeek(w, 4) == 0 {
+                    engine.wordStore(&w, cpu: cpu, 6, value: 1, mo: engine.MO_SEQ_CST)
+                }
+                if engine.wordLoad(&w, cpu: cpu, 0, mo: engine.MO_ACQUIRE) != 0 {
+                    engine.unblockActor(&w, 1)
+                    return engine.STEP_BLOCKED
+                }
+                w.actors[0].pc = 3
+                return engine.STEP_CONT
+            } else if pc == 3 {
+                if !self.bugNoPin {
+                    engine.wordStore(&w, cpu: cpu, 4, value: 0, mo: engine.MO_SEQ_CST)
+                }
+                // Reuse unmapped physical frame!
+                engine.wordStore(&w, cpu: cpu, 3, value: 1, mo: engine.MO_SEQ_CST)
+                w.actors[0].pc = 4
+                return engine.STEP_CONT
+            } else {
+                if engine.wordLoad(&w, cpu: cpu, 2, mo: engine.MO_SEQ_CST) != 0 {
+                    engine.wordStore(&w, cpu: cpu, 5, value: 1, mo: engine.MO_SEQ_CST)
+                }
+                return engine.STEP_DONE
+            }
+        } else {
+            // Target CPU 1 IPI handler
+            if pc == 0 {
+                let mask = engine.wordExchange(&w, cpu: cpu, 1, desired: 0)
+                if mask == 0 {
+                    return engine.STEP_BLOCKED
+                }
+                if self.bugAckBeforeInvl {
+                    let _ = engine.wordFetchAdd(&w, cpu: cpu, 0, delta: UInt64.max) // remaining - 1
+                    engine.unblockActor(&w, 0)
+                    w.actors[1].pc = 1
+                } else {
+                    w.actors[1].pc = 2
+                }
+                return engine.STEP_CONT
+            } else if pc == 1 {
+                // Bug path: invalidate AFTER ack!
+                if engine.wordLoad(&w, cpu: cpu, 3, mo: engine.MO_SEQ_CST) != 0 {
+                    engine.wordStore(&w, cpu: cpu, 5, value: 1, mo: engine.MO_SEQ_CST)
+                }
+                engine.wordStore(&w, cpu: cpu, 2, value: 0, mo: engine.MO_SEQ_CST)
+                return engine.STEP_DONE
+            } else {
+                // Clean path: invalidate BEFORE ack!
+                if engine.wordLoad(&w, cpu: cpu, 3, mo: engine.MO_SEQ_CST) != 0 {
+                    engine.wordStore(&w, cpu: cpu, 5, value: 1, mo: engine.MO_SEQ_CST)
+                }
+                engine.wordStore(&w, cpu: cpu, 2, value: 0, mo: engine.MO_SEQ_CST)
+                let _ = engine.wordFetchAdd(&w, cpu: cpu, 0, delta: UInt64.max)
+                engine.unblockActor(&w, 0)
+                return engine.STEP_DONE
+            }
+        }
+    }
+
+    public func checkInvariant(_ w: engine.WorldState, atEnd: Bool) -> Bool {
+        let _ = atEnd
+        engine.wordPeek(w, 5) == 0 && engine.wordPeek(w, 6) == 0
+    }
+}
+
+// =========================================================================
+// Model 2: Zone Per-CPU Dual Magazines under Primary IRQ Preemption
+// =========================================================================
+
+public struct ZoneMagModel {
+    public let bugUnmaskedIrq: Bool
+    public let bugStaleCpu: Bool
+}
+
+// Word layout:
+// 0: magCount (starts at 2), 1: threadInFastPath, 2: threadItem, 3: irqItem, 4: violated
+extension ZoneMagModel: engine.Model {
+    public func initWorld(_ w: inout engine.WorldState) {
+        w.actorCount = 2
+        w.actors[0].cpu = 0
+        w.actors[0].isIrq = false
+        w.actors[1].cpu = 0
+        w.actors[1].isIrq = true // fires on CPU 0 whenever IRQs are unmasked!
+        let _ = engine.wordAlloc(&w, initial: 2) // 0: magCount
+        let _ = engine.wordAlloc(&w, initial: 0) // 1: threadInFastPath
+        let _ = engine.wordAlloc(&w, initial: 0) // 2: threadItem
+        let _ = engine.wordAlloc(&w, initial: 0) // 3: irqItem
+        let _ = engine.wordAlloc(&w, initial: 0) // 4: violated
+    }
+
+    public func stepActor(_ w: inout engine.WorldState, actorId: Int) -> UInt8 {
+        let pc = w.actors[actorId].pc
+        let cpu = w.actors[actorId].cpu
+        if actorId == 0 {
+            if pc == 0 {
+                if !self.bugUnmaskedIrq {
+                    w.irqMasked[0] = true
+                }
+                // Read count from loaded magazine.
+                let cnt = engine.wordLoad(&w, cpu: cpu, 0, mo: engine.MO_RELAXED)
+                w.actors[0].reg0 = cnt
+                engine.wordStore(&w, cpu: cpu, 1, value: 1, mo: engine.MO_RELAXED)
+                w.actors[0].pc = 1
+                return engine.STEP_CONT
+            } else if pc == 1 {
+                let cnt = w.actors[0].reg0
+                if cnt > 0 {
+                    engine.wordStore(&w, cpu: cpu, 0, value: cnt &- 1, mo: engine.MO_RELAXED)
+                    engine.wordStore(&w, cpu: cpu, 2, value: cnt, mo: engine.MO_RELAXED)
+                }
+                engine.wordStore(&w, cpu: cpu, 1, value: 0, mo: engine.MO_RELAXED)
+                w.irqMasked[0] = false
+                w.actors[0].pc = 2
+                return engine.STEP_CONT
+            } else {
+                // Slow path refill drops IRQ mask; stale CPU/mag pointer reuse bug pushes live page.
+                if self.bugStaleCpu {
+                    // Reusing stale magazine pointer without re-masking IRQs corrupts magazine.
+                    engine.wordStore(&w, cpu: cpu, 4, value: 1, mo: engine.MO_SEQ_CST)
+                }
+                return engine.STEP_DONE
+            }
+        } else {
+            // Primary IRQ handler on CPU 0 allocating from same zone!
+            if engine.wordLoad(&w, cpu: cpu, 1, mo: engine.MO_RELAXED) != 0 {
+                // Preempted thread mid-fastpath on same CPU!
+                engine.wordStore(&w, cpu: cpu, 4, value: 1, mo: engine.MO_SEQ_CST)
+            }
+            let cnt = engine.wordLoad(&w, cpu: cpu, 0, mo: engine.MO_RELAXED)
+            if cnt > 0 {
+                engine.wordStore(&w, cpu: cpu, 0, value: cnt &- 1, mo: engine.MO_RELAXED)
+                engine.wordStore(&w, cpu: cpu, 3, value: cnt, mo: engine.MO_RELAXED)
+            }
+            return engine.STEP_DONE
+        }
+    }
+
+    public func checkInvariant(_ w: engine.WorldState, atEnd: Bool) -> Bool {
+        let _ = atEnd
+        if engine.wordPeek(w, 4) != 0 {
+            return false
+        }
+        let ti = engine.wordPeek(w, 2)
+        let ii = engine.wordPeek(w, 3)
+        if ti != 0 && ii != 0 && ti == ii {
+            return false
+        }
+        true
+    }
+}
+
+// =========================================================================
+// Model 3: Lockless-Thread `onCpu` Stack Ownership (Switch vs Work-Steal)
+// =========================================================================
+
+public struct OnCpuModel {
+    public let bugClearEarly: Bool
+}
+
+// Words: 0: onCpu (0 or 99=NONE), 1: stackCpu0, 2: stackCpu1, 3: queued
+extension OnCpuModel: engine.Model {
+    public func initWorld(_ w: inout engine.WorldState) {
+        w.actorCount = 2
+        w.actors[0].cpu = 0
+        w.actors[1].cpu = 1
+        let _ = engine.wordAlloc(&w, initial: 0) // 0: onCpu
+        let _ = engine.wordAlloc(&w, initial: 1) // 1: stackCpu0
+        let _ = engine.wordAlloc(&w, initial: 0) // 2: stackCpu1
+        let _ = engine.wordAlloc(&w, initial: 0) // 3: queued
+    }
+
+    public func stepActor(_ w: inout engine.WorldState, actorId: Int) -> UInt8 {
+        let pc = w.actors[actorId].pc
+        let cpu = w.actors[actorId].cpu
+        if actorId == 0 {
+            if pc == 0 {
+                engine.wordStore(&w, cpu: cpu, 3, value: 1, mo: engine.MO_RELEASE)
+                w.actors[0].pc = 1
+                return engine.STEP_CONT
+            } else if pc == 1 {
+                if self.bugClearEarly {
+                    engine.wordStore(&w, cpu: cpu, 0, value: 99, mo: engine.MO_RELEASE)
+                    w.actors[0].pc = 2
+                    return engine.STEP_CONT
+                } else {
+                    engine.wordStore(&w, cpu: cpu, 1, value: 0, mo: engine.MO_SEQ_CST)
+                    w.actors[0].pc = 3
+                    return engine.STEP_CONT
+                }
+            } else if pc == 2 {
+                engine.wordStore(&w, cpu: cpu, 1, value: 0, mo: engine.MO_SEQ_CST)
+                return engine.STEP_DONE
+            } else {
+                engine.wordStore(&w, cpu: cpu, 0, value: 99, mo: engine.MO_RELEASE)
+                return engine.STEP_DONE
+            }
+        } else {
+            if pc == 0 {
+                if engine.wordLoad(&w, cpu: cpu, 3, mo: engine.MO_ACQUIRE) == 0 {
+                    return engine.STEP_DONE
+                }
+                w.actors[1].pc = 1
+                return engine.STEP_CONT
+            } else {
+                if engine.wordLoad(&w, cpu: cpu, 0, mo: engine.MO_ACQUIRE) == 99 {
+                    engine.wordStore(&w, cpu: cpu, 2, value: 1, mo: engine.MO_SEQ_CST)
+                }
+                return engine.STEP_DONE
+            }
+        }
+    }
+
+    public func checkInvariant(_ w: engine.WorldState, atEnd: Bool) -> Bool {
+        let _ = atEnd
+        !(engine.wordPeek(w, 1) != 0 && engine.wordPeek(w, 2) != 0)
+    }
+}
+
+// =========================================================================
+// Model 4: Wakeup vs Timeout CAS Race (`waitState`)
+// =========================================================================
+
+public struct WaitCasModel {
+    public let bugNoCas: Bool
+}
+
+// Words: 0: waitState (1=WAITING, 2=WOKEN, 3=TIMED_OUT), 1: readyCalls
+extension WaitCasModel: engine.Model {
+    public func initWorld(_ w: inout engine.WorldState) {
+        w.actorCount = 2
+        w.actors[0].cpu = 0 // waker
+        w.actors[1].cpu = 1 // timer
+        let _ = engine.wordAlloc(&w, initial: 1) // 0: waitState
+        let _ = engine.wordAlloc(&w, initial: 0) // 1: readyCalls
+    }
+
+    public func stepActor(_ w: inout engine.WorldState, actorId: Int) -> UInt8 {
+        let pc = w.actors[actorId].pc
+        let cpu = w.actors[actorId].cpu
+        let nextSt: UInt64 = if actorId == 0 { 2 } else { 3 }
+        if self.bugNoCas {
+            if pc == 0 {
+                let s = engine.wordLoad(&w, cpu: cpu, 0, mo: engine.MO_ACQUIRE)
+                if s != 1 {
+                    return engine.STEP_DONE
+                }
+                w.actors[actorId].pc = 1
+                return engine.STEP_CONT
+            } else {
+                engine.wordStore(&w, cpu: cpu, 0, value: nextSt, mo: engine.MO_RELEASE)
+                let _ = engine.wordFetchAdd(&w, cpu: cpu, 1, delta: 1)
+                return engine.STEP_DONE
+            }
+        } else {
+            if engine.wordCas(&w, cpu: cpu, 0, expected: 1, desired: nextSt, mo: engine.MO_ACQ_REL) {
+                let _ = engine.wordFetchAdd(&w, cpu: cpu, 1, delta: 1)
+            }
+            return engine.STEP_DONE
+        }
+    }
+
+    public func checkInvariant(_ w: engine.WorldState, atEnd: Bool) -> Bool {
+        let n = engine.wordPeek(w, 1)
+        if n > 1 { return false }
+        if atEnd && n != 1 { return false }
+        true
+    }
+}
+
+// =========================================================================
+// Model 5: Priority Change vs Enqueue Dekker Pair (Weak Memory!)
+// =========================================================================
+
+public struct PrioEnqueueModel {
+    public let bugRelaxed: Bool
+}
+
+// Words: 0: priority (192->64), 1: queuedOn (0->1), 2: bucketPrio (192), 3: rqLock
+extension PrioEnqueueModel: engine.Model {
+    public func initWorld(_ w: inout engine.WorldState) {
+        w.actorCount = 2
+        w.actors[0].cpu = 0 // setPriority
+        w.actors[1].cpu = 1 // enqueue
+        let _ = engine.wordAlloc(&w, initial: 192) // 0: priority
+        let _ = engine.wordAlloc(&w, initial: 0)   // 1: queuedOn
+        let _ = engine.wordAlloc(&w, initial: 192) // 2: bucketPrio
+        let _ = engine.wordAlloc(&w, initial: 0)   // 3: rqLock
+    }
+
+    public func stepActor(_ w: inout engine.WorldState, actorId: Int) -> UInt8 {
+        let pc = w.actors[actorId].pc
+        let cpu = w.actors[actorId].cpu
+        let mo = if self.bugRelaxed { engine.MO_RELAXED } else { engine.MO_SEQ_CST }
+        if actorId == 0 {
+            if pc == 0 {
+                engine.wordStore(&w, cpu: cpu, 0, value: 64, mo: mo)
+                w.actors[0].pc = 1
+                return engine.STEP_CONT
+            } else if pc == 1 {
+                let q = engine.wordLoad(&w, cpu: cpu, 1, mo: mo)
+                if q == 1 {
+                    w.actors[0].pc = 2
+                    return engine.STEP_CONT
+                }
+                return engine.STEP_DONE
+            } else {
+                if !engine.wordCas(&w, cpu: cpu, 3, expected: 0, desired: 1, mo: engine.MO_ACQUIRE) {
+                    return engine.STEP_BLOCKED
+                }
+                engine.wordStore(&w, cpu: cpu, 2, value: 64, mo: engine.MO_SEQ_CST)
+                engine.wordStore(&w, cpu: cpu, 3, value: 0, mo: engine.MO_SEQ_CST)
+                engine.unblockAll(&w)
+                return engine.STEP_DONE
+            }
+        } else {
+            if pc == 0 {
+                if !engine.wordCas(&w, cpu: cpu, 3, expected: 0, desired: 1, mo: engine.MO_ACQUIRE) {
+                    return engine.STEP_BLOCKED
+                }
+                engine.wordStore(&w, cpu: cpu, 1, value: 1, mo: mo)
+                w.actors[1].pc = 1
+                return engine.STEP_CONT
+            } else {
+                let p = engine.wordLoad(&w, cpu: cpu, 0, mo: mo)
+                engine.wordStore(&w, cpu: cpu, 2, value: p, mo: engine.MO_SEQ_CST)
+                engine.wordStore(&w, cpu: cpu, 3, value: 0, mo: engine.MO_SEQ_CST)
+                engine.unblockAll(&w)
+                return engine.STEP_DONE
+            }
+        }
+    }
+
+    public func checkInvariant(_ w: engine.WorldState, atEnd: Bool) -> Bool {
+        if !atEnd { return true }
+        engine.wordPeek(w, 2) == 64
+    }
+}
+
+// =========================================================================
+// Model 6: Contested Sleep-Lock Direct Handoff
+// =========================================================================
+
+public struct SleepLockHandoffModel {
+    public let bugUnconditionalStore: Bool
+}
+
+// Words: 0: lockWord (0=free, 2=owner1, 3=owner1|CONTESTED, 4=owner2),
+//        1: waiterParked, 2: waiterWoken
+extension SleepLockHandoffModel: engine.Model {
+    public func initWorld(_ w: inout engine.WorldState) {
+        w.actorCount = 2
+        w.actors[0].cpu = 0 // owner unlock
+        w.actors[1].cpu = 1 // waiter lock
+        let _ = engine.wordAlloc(&w, initial: 2) // 0: word (owner1)
+        let _ = engine.wordAlloc(&w, initial: 0) // 1: waiterParked
+        let _ = engine.wordAlloc(&w, initial: 0) // 2: waiterWoken
+    }
+
+    public func stepActor(_ w: inout engine.WorldState, actorId: Int) -> UInt8 {
+        let pc = w.actors[actorId].pc
+        let cpu = w.actors[actorId].cpu
+        if actorId == 0 {
+            if self.bugUnconditionalStore {
+                engine.wordStore(&w, cpu: cpu, 0, value: 0, mo: engine.MO_RELEASE)
+            } else {
+                if !engine.wordCas(&w, cpu: cpu, 0, expected: 2, desired: 0, mo: engine.MO_RELEASE) {
+                    // Contested bit set: direct handoff to waiter!
+                    engine.wordStore(&w, cpu: cpu, 0, value: 4, mo: engine.MO_RELEASE)
+                    engine.wordStore(&w, cpu: cpu, 2, value: 1, mo: engine.MO_SEQ_CST)
+                }
+            }
+            return engine.STEP_DONE
+        } else {
+            if pc == 0 {
+                if engine.wordCas(&w, cpu: cpu, 0, expected: 0, desired: 4, mo: engine.MO_ACQUIRE) {
+                    engine.wordStore(&w, cpu: cpu, 2, value: 1, mo: engine.MO_SEQ_CST)
+                    return engine.STEP_DONE
+                }
+                w.actors[1].pc = 1
+                return engine.STEP_CONT
+            } else if pc == 1 {
+                if engine.wordCas(&w, cpu: cpu, 0, expected: 2, desired: 3, mo: engine.MO_ACQ_REL) {
+                    engine.wordStore(&w, cpu: cpu, 1, value: 1, mo: engine.MO_SEQ_CST)
+                    return engine.STEP_DONE
+                }
+                w.actors[1].pc = 2
+                return engine.STEP_CONT
+            } else {
+                if engine.wordCas(&w, cpu: cpu, 0, expected: 0, desired: 4, mo: engine.MO_ACQUIRE) {
+                    engine.wordStore(&w, cpu: cpu, 2, value: 1, mo: engine.MO_SEQ_CST)
+                }
+                return engine.STEP_DONE
+            }
+        }
+    }
+
+    public func checkInvariant(_ w: engine.WorldState, atEnd: Bool) -> Bool {
+        if !atEnd { return true }
+        if engine.wordPeek(w, 1) != 0 {
+            return engine.wordPeek(w, 2) != 0
+        }
+        true
+    }
+}

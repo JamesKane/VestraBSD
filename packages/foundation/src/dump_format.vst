@@ -1,0 +1,84 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Structured crash-dump binary format (Charter D8, docs/lld/kernel-layout.md).
+// Zero unsafe capabilities; shared between kernel `core.debug` and `./vb dump`.
+
+module foundation.dump_format
+forbid RawMemory, Mmio, Asm, Extern
+
+public const DUMP_VERSION: UInt32 = 1
+public const DUMP_MAX_BT: Int = 16
+public const DUMP_MAX_THREADS: Int = 32
+public const DUMP_LOG_TAIL_CAP: Int = 8192
+
+@repr(C)
+public struct DumpThread {
+    public var tid: UInt32
+    public var cpuId: UInt32
+    public var state: UInt8
+    public var priority: UInt8
+    public var basePriority: UInt8
+    public var pad0: UInt8
+    public var name: [20]UInt8
+
+    public comptime static func empty() -> DumpThread {
+        DumpThread(
+            tid: 0,
+            cpuId: 0,
+            state: 0,
+            priority: 0,
+            basePriority: 0,
+            pad0: 0,
+            name: [0; 20]
+        )
+    }
+}
+
+@repr(C)
+public struct DumpHeader {
+    public var magic: [8]UInt8       // "VBDMP001"
+    public var version: UInt32       // DUMP_VERSION (1)
+    public var panicCpu: UInt32
+    public var onlineCpus: UInt32
+    public var btCount: UInt32
+    public var threadCount: UInt32
+    public var logOffset: UInt32
+    public var logLen: UInt32
+    public var reserved0: UInt32
+    public var ticks: UInt64
+    public var pc: UInt64
+    public var sp: UInt64
+    public var fp: UInt64
+    public var isa: [16]UInt8
+    public var reason: [128]UInt8
+    public var bt: [16]UInt64
+    public var threads: [32]DumpThread
+
+    public comptime static func empty() -> DumpHeader {
+        DumpHeader(
+            magic: [b'V', b'B', b'D', b'M', b'P', b'0', b'0', b'1'],
+            version: DUMP_VERSION,
+            panicCpu: 0,
+            onlineCpus: 0,
+            btCount: 0,
+            threadCount: 0,
+            logOffset: 0,
+            logLen: 0,
+            reserved0: 0,
+            ticks: 0,
+            pc: 0,
+            sp: 0,
+            fp: 0,
+            isa: [0; 16],
+            reason: [0; 128],
+            bt: [0; 16],
+            threads: [DumpThread.empty(); 32]
+        )
+    }
+}
+
+comptime {
+    assert(Type.of(DumpThread).size == 32)
+    assert(Type.of(DumpHeader).size == 1368)
+}

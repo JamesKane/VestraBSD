@@ -1,0 +1,339 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Why module-level asm: RISC-V S-mode trap entry with sscratch/tp swap and
+// bit-14 kernel stack overflow check, callee-saved context switch, Sv39 satp
+// switch, SBI HSM secondary hart startup, and .fixups memory probe require
+// exact privileged instruction sequences without compiler prologues.
+
+@when(cfg.arch == .riscv64)
+module arch.asm_stubs
+
+// Safety: L1 riscv64 S-mode trap vector, context switch, satp switch,
+// SBI HSM secondary entry, and .fixups probe.
+asm {
+    """
+    .set VB_PERCPU_SCRATCH0,   24
+    .set VB_PERCPU_SCRATCH1,   32
+    .set VB_PERCPU_KSTACK_TOP, 48
+    .set VB_PERCPU_ESTACK_TOP, 56
+    .set VB_PERCPU_ON_ESTACK,  64
+
+    .section .text.trap, "ax", @progbits
+    .balign 4
+    .globl riscv_trap_vector
+    .type riscv_trap_vector, @function
+    riscv_trap_vector:
+        csrrw tp, sscratch, tp
+        bnez tp, .Lfrom_user
+
+        csrrw tp, sscratch, tp
+        sd t0, VB_PERCPU_SCRATCH0(tp)
+        addi t0, sp, -288
+        srli t0, t0, 14
+        andi t0, t0, 1
+        bnez t0, 1f
+        ld t0, VB_PERCPU_ON_ESTACK(tp)
+        bnez t0, 99f
+        li t0, 1
+        sd t0, VB_PERCPU_ON_ESTACK(tp)
+        sd sp, VB_PERCPU_SCRATCH1(tp)
+        ld sp, VB_PERCPU_ESTACK_TOP(tp)
+        addi sp, sp, -288
+        ld t0, VB_PERCPU_SCRATCH1(tp)
+        sd t0, 8(sp)
+        j .Lsave_common_kern
+    1:
+        addi sp, sp, -288
+        addi t0, sp, 288
+        sd t0, 8(sp)
+    .Lsave_common_kern:
+        sd tp, 24(sp)
+        ld t0, VB_PERCPU_SCRATCH0(tp)
+        sd t0, 32(sp)
+        j .Lsave_rest
+
+    .Lfrom_user:
+        sd sp, VB_PERCPU_SCRATCH0(tp)
+        sd t0, VB_PERCPU_SCRATCH1(tp)
+        ld sp, VB_PERCPU_KSTACK_TOP(tp)
+        addi sp, sp, -288
+        ld t0, VB_PERCPU_SCRATCH0(tp)
+        sd t0, 8(sp)
+        csrrw t0, sscratch, zero
+        sd t0, 24(sp)
+        ld t0, VB_PERCPU_SCRATCH1(tp)
+        sd t0, 32(sp)
+
+    .Lsave_rest:
+        sd ra, 0(sp)
+        sd gp, 16(sp)
+        sd t1, 40(sp)
+        sd t2, 48(sp)
+        sd t3, 56(sp)
+        sd t4, 64(sp)
+        sd t5, 72(sp)
+        sd t6, 80(sp)
+        sd s0, 88(sp)
+        sd s1, 96(sp)
+        sd s2, 104(sp)
+        sd s3, 112(sp)
+        sd s4, 120(sp)
+        sd s5, 128(sp)
+        sd s6, 136(sp)
+        sd s7, 144(sp)
+        sd s8, 152(sp)
+        sd s9, 160(sp)
+        sd s10, 168(sp)
+        sd s11, 176(sp)
+        sd a0, 184(sp)
+        sd a1, 192(sp)
+        sd a2, 200(sp)
+        sd a3, 208(sp)
+        sd a4, 216(sp)
+        sd a5, 224(sp)
+        sd a6, 232(sp)
+        sd a7, 240(sp)
+        csrr t0, sepc
+        csrr t1, sstatus
+        csrr t2, stval
+        csrr t3, scause
+        sd t0, 248(sp)
+        sd t1, 256(sp)
+        sd t2, 264(sp)
+        sd t3, 272(sp)
+
+        mv a0, sp
+        call vb_arch_trap_enter
+        csrci sstatus, 2
+
+    riscv_trap_return:
+        ld t0, 248(sp)
+        ld t1, 256(sp)
+        csrw sepc, t0
+        csrw sstatus, t1
+        ld ra, 0(sp)
+        ld gp, 16(sp)
+        ld t2, 48(sp)
+        ld t3, 56(sp)
+        ld t4, 64(sp)
+        ld t5, 72(sp)
+        ld t6, 80(sp)
+        ld s0, 88(sp)
+        ld s1, 96(sp)
+        ld s2, 104(sp)
+        ld s3, 112(sp)
+        ld s4, 120(sp)
+        ld s5, 128(sp)
+        ld s6, 136(sp)
+        ld s7, 144(sp)
+        ld s8, 152(sp)
+        ld s9, 160(sp)
+        ld s10, 168(sp)
+        ld s11, 176(sp)
+        ld a0, 184(sp)
+        ld a1, 192(sp)
+        ld a2, 200(sp)
+        ld a3, 208(sp)
+        ld a4, 216(sp)
+        ld a5, 224(sp)
+        ld a6, 232(sp)
+        ld a7, 240(sp)
+
+        andi t0, t1, 256
+        bnez t0, .Lret_kern
+
+        csrw sscratch, tp
+        ld tp, 24(sp)
+        ld t0, 32(sp)
+        ld t1, 40(sp)
+        ld sp, 8(sp)
+        sret
+
+    .Lret_kern:
+        ld t0, 32(sp)
+        ld t1, 40(sp)
+        addi sp, sp, 288
+        sret
+
+    99:
+        csrci sstatus, 2
+        wfi
+        j 99b
+    .size riscv_trap_vector, . - riscv_trap_vector
+
+    /* ---------------- Context switch & satp switch ---------------- */
+    .section .text.switch, "ax", @progbits
+    .globl vb_arch_context_switch
+    .type vb_arch_context_switch, @function
+    vb_arch_context_switch:
+        addi sp, sp, -112
+        sd ra, 0(sp)
+        sd s0, 8(sp)
+        sd s1, 16(sp)
+        sd s2, 24(sp)
+        sd s3, 32(sp)
+        sd s4, 40(sp)
+        sd s5, 48(sp)
+        sd s6, 56(sp)
+        sd s7, 64(sp)
+        sd s8, 72(sp)
+        sd s9, 80(sp)
+        sd s10, 88(sp)
+        sd s11, 96(sp)
+        sd sp, 0(a0)
+        mv sp, a1
+        ld ra, 0(sp)
+        ld s0, 8(sp)
+        ld s1, 16(sp)
+        ld s2, 24(sp)
+        ld s3, 32(sp)
+        ld s4, 40(sp)
+        ld s5, 48(sp)
+        ld s6, 56(sp)
+        ld s7, 64(sp)
+        ld s8, 72(sp)
+        ld s9, 80(sp)
+        ld s10, 88(sp)
+        ld s11, 96(sp)
+        addi sp, sp, 112
+        mv a0, a2
+        ret
+    .size vb_arch_context_switch, . - vb_arch_context_switch
+
+    .type riscv_thread_trampoline, @function
+    riscv_thread_trampoline:
+        mv a1, s1
+        mv fp, zero
+        mv ra, zero
+        call vb_core_thread_entry
+    1:
+        csrci sstatus, 2
+        wfi
+        j 1b
+    .size riscv_thread_trampoline, . - riscv_thread_trampoline
+
+    .globl vb_arch_thread_prepare
+    .type vb_arch_thread_prepare, @function
+    vb_arch_thread_prepare:
+        andi a0, a0, -16
+        addi a0, a0, -112
+        lla t0, riscv_thread_trampoline
+        sd t0, 0(a0)
+        sd a1, 8(a0)
+        sd a2, 16(a0)
+        sd zero, 24(a0)
+        sd zero, 32(a0)
+        sd zero, 40(a0)
+        sd zero, 48(a0)
+        sd zero, 56(a0)
+        sd zero, 64(a0)
+        sd zero, 72(a0)
+        sd zero, 80(a0)
+        sd zero, 88(a0)
+        sd zero, 96(a0)
+        ret
+    .size vb_arch_thread_prepare, . - vb_arch_thread_prepare
+
+    .globl vb_arch_table_switch
+    .type vb_arch_table_switch, @function
+    vb_arch_table_switch:
+        srli a0, a0, 12
+        li t0, 8
+        slli t0, t0, 60
+        or a0, a0, t0
+        sfence.vma
+        csrw satp, a0
+        sfence.vma
+        ret
+    .size vb_arch_table_switch, . - vb_arch_table_switch
+
+    /* ---------------- Fault-recovering .fixups probe ---------------- */
+    .section .text.probe, "ax", @progbits
+    .globl vb_arch_probe_read64
+    .type vb_arch_probe_read64, @function
+    vb_arch_probe_read64:
+    .Lprobe_load:
+        ld t0, 0(a0)
+        sd t0, 0(a1)
+        li a0, 1
+        ret
+    .Lprobe_fail:
+        li a0, 0
+        ret
+    .size vb_arch_probe_read64, . - vb_arch_probe_read64
+
+    .section .fixups, "a", @progbits
+    .balign 8
+        .quad .Lprobe_load
+        .quad .Lprobe_fail
+
+    /* ---------------- SBI HSM secondary hart entry (in .text.boot) ---------------- */
+    .section .text.boot, "ax", @progbits
+    .balign 16
+    .globl riscv_ap_entry
+    .type riscv_ap_entry, @function
+    riscv_ap_entry:
+        csrci sstatus, 2
+        csrw sie, zero
+        ld t0, 0(a1)
+        ld s1, 8(a1)
+        ld s2, 16(a1)
+        ld s3, 24(a1)
+        ld s4, 32(a1)
+        sfence.vma
+        csrw satp, t0
+        sfence.vma
+        la t1, riscv_ap_high
+        jr t1
+    riscv_ap_high:
+        sfence.vma
+        csrw satp, s1
+        sfence.vma
+        addi sp, s2, -16
+        mv fp, zero
+        mv ra, zero
+        mv a0, s4
+        call vb_core_ap_entry
+    99:
+        csrci sstatus, 2
+        wfi
+        j 99b
+    .size riscv_ap_entry, . - riscv_ap_entry
+
+    /* ---------------- Linker/symbol address getters ---------------- */
+    .section .text, "ax", @progbits
+    .globl vb_sym_kernel_text_start
+    vb_sym_kernel_text_start:
+        la a0, vb_kernel_text_start
+        ret
+    .globl vb_sym_kernel_data_start
+    vb_sym_kernel_data_start:
+        la a0, vb_kernel_data_start
+        ret
+    .globl vb_sym_kernel_image_end
+    vb_sym_kernel_image_end:
+        la a0, vb_kernel_image_end
+        ret
+    .globl vb_sym_fixups_start
+    vb_sym_fixups_start:
+        la a0, vb_fixups_start
+        ret
+    .globl vb_sym_fixups_end
+    vb_sym_fixups_end:
+        la a0, vb_fixups_end
+        ret
+    .globl vb_sym_riscv_trap_vector
+    vb_sym_riscv_trap_vector:
+        la a0, riscv_trap_vector
+        ret
+    .globl vb_sym_riscv_boot_tables
+    vb_sym_riscv_boot_tables:
+        la a0, riscv_boot_tables
+        ret
+    .globl vb_sym_riscv_ap_entry
+    vb_sym_riscv_ap_entry:
+        la a0, riscv_ap_entry
+        ret
+    """
+}

@@ -1,0 +1,64 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Stateless model checker runner: asserts 6/6 clean M1 protocols pass and
+// 9/9 planted-bug mutations are caught (100% detection rate).
+
+module check.main
+forbid RawMemory, Mmio, Asm, Extern
+
+import check.engine
+import check.models
+import std.io
+
+func checkClean[M: engine.Model](_ name: Str, _ model: M, weak: Bool) -> Bool {
+    let r = engine.runModel(model, weakMemory: weak, maxPreemptions: 3, maxSteps: 40, maxRuns: 5000)
+    if !r.passed {
+        io.printError("FAIL [clean]: ")
+        io.printError(name)
+        return false
+    }
+    true
+}
+
+func checkBug[M: engine.Model](_ name: Str, _ model: M, weak: Bool) -> Bool {
+    let r = engine.runModel(model, weakMemory: weak, maxPreemptions: 3, maxSteps: 40, maxRuns: 5000)
+    if r.passed {
+        io.printError("FAIL [missed planted bug]: ")
+        io.printError(name)
+        return false
+    }
+    true
+}
+
+public func main() -> Int32 {
+    // Model 1: Cross-CPU TLB shootdown (clean + 3 planted bugs)
+    if !checkClean("shootdown", models.ShootdownModel(bugSkipWait: false, bugAckBeforeInvl: false, bugNoPin: false), weak: false) { return 1 }
+    if !checkBug("shootdown/skip-wait", models.ShootdownModel(bugSkipWait: true, bugAckBeforeInvl: false, bugNoPin: false), weak: false) { return 2 }
+    if !checkBug("shootdown/ack-before-invl", models.ShootdownModel(bugSkipWait: false, bugAckBeforeInvl: true, bugNoPin: false), weak: false) { return 3 }
+    if !checkBug("shootdown/no-pin", models.ShootdownModel(bugSkipWait: false, bugAckBeforeInvl: false, bugNoPin: true), weak: false) { return 4 }
+
+    // Model 2: Zone per-CPU dual magazines (clean + 2 planted bugs)
+    if !checkClean("zone-magazines", models.ZoneMagModel(bugUnmaskedIrq: false, bugStaleCpu: false), weak: false) { return 5 }
+    if !checkBug("zone-magazines/unmasked-irq", models.ZoneMagModel(bugUnmaskedIrq: true, bugStaleCpu: false), weak: false) { return 6 }
+    if !checkBug("zone-magazines/stale-cpu", models.ZoneMagModel(bugUnmaskedIrq: false, bugStaleCpu: true), weak: false) { return 7 }
+
+    // Model 3: Lockless-thread onCpu stack ownership (clean + 1 planted bug)
+    if !checkClean("on-cpu-stack", models.OnCpuModel(bugClearEarly: false), weak: false) { return 8 }
+    if !checkBug("on-cpu-stack/clear-early", models.OnCpuModel(bugClearEarly: true), weak: false) { return 9 }
+
+    // Model 4: Wakeup vs Timeout CAS race (clean + 1 planted bug)
+    if !checkClean("wait-vs-timeout", models.WaitCasModel(bugNoCas: false), weak: false) { return 10 }
+    if !checkBug("wait-vs-timeout/no-cas", models.WaitCasModel(bugNoCas: true), weak: false) { return 11 }
+
+    // Model 5: Priority change vs Enqueue Dekker weak-memory pair (clean + 1 planted bug)
+    if !checkClean("prio-vs-enqueue", models.PrioEnqueueModel(bugRelaxed: false), weak: true) { return 12 }
+    if !checkBug("prio-vs-enqueue/relaxed", models.PrioEnqueueModel(bugRelaxed: true), weak: true) { return 13 }
+
+    // Model 6: Contested Sleep-Lock Handoff (clean + 1 planted bug)
+    if !checkClean("slock-handoff", models.SleepLockHandoffModel(bugUnconditionalStore: false), weak: false) { return 14 }
+    if !checkBug("slock-handoff/unconditional-store", models.SleepLockHandoffModel(bugUnconditionalStore: true), weak: false) { return 15 }
+
+    io.print("VB_CHECK_OK (6/6 clean models passed, 9/9 planted bugs caught)")
+    0
+}

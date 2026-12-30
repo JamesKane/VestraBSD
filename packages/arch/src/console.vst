@@ -5,7 +5,87 @@
 
 module arch.console
 
-const ARM64_PL011_BASE: UInt = 0x0900_0000
+const ARM64_PL011_PHYS: UInt64 = 0x0900_0000
+
+static gEarlyUartVa: Atomic[UInt64] = Atomic(ARM64_PL011_PHYS)
+static gConsoleMmioVa: Atomic[UInt64] = Atomic(0)
+static gConsoleModel: Atomic[UInt32] = Atomic(0)
+
+// Optional hook implemented by core.debug to mirror every log byte into the crash log ring.
+@extern("C") @nopanic func vb_debug_log_append(_ buf: Ptr[UInt8], _ len: UInt)
+
+@nopanic public func earlyConsolePhys() -> UInt64 {
+    comptime if cfg.arch == .aarch64 {
+        ARM64_PL011_PHYS
+    } else {
+        0
+    }
+}
+
+@nopanic public func earlyConsoleSetVa(_ va: UInt64) {
+    gEarlyUartVa.store(va, order: .release)
+}
+
+@nopanic public func consoleSetMmio(_ va: UInt64, model: UInt8) {
+    gConsoleMmioVa.store(va, order: .release)
+    gConsoleModel.store(model.to[UInt32](), order: .release)
+    comptime if cfg.arch == .aarch64 {
+        gEarlyUartVa.store(va, order: .release)
+    }
+}
+
+@nopanic public func consoleGetcNonblock() -> Int32 {
+    comptime if cfg.arch == .x86_64 {
+        let lsrPort: UInt16 = 0x3fd
+        let rbrPort: UInt16 = 0x3f8
+        var lsr: UInt8 = 0
+        // Safety: COM1 LSR port 0x3fd checks RX data-ready bit 0.
+        with Asm {
+            asm(in: ["dx": lsrPort], out: ["al": &lsr], options: [nomem, preservesFlags]) {
+                "in al, dx"
+            }
+        }
+        if (lsr & 1) == 0 {
+            return -1
+        }
+        var ch: UInt8 = 0
+        // Safety: COM1 RBR port 0x3f8 reads one received byte.
+        with Asm {
+            asm(in: ["dx": rbrPort], out: ["al": &ch], options: [nomem, preservesFlags]) {
+                "in al, dx"
+            }
+        }
+        ch.to[Int32]()
+    } else if cfg.arch == .aarch64 {
+        let va = gConsoleMmioVa.load(order: .acquire)
+        let base = if va != 0 { va } else { gEarlyUartVa.load(order: .acquire) }
+        if base == 0 {
+            return -1
+        }
+        // Safety: PL011 UARTFR (+0x18) bit 4 = RXFE; UARTDR (+0x00) holds RX byte.
+        with RawMemory, Mmio {
+            let fr = volatileLoad(Ptr[UInt32].fromAddress((base &+ 0x18).toWrapping[UInt]()))
+            if (fr & (1 << 4)) != 0 {
+                return -1
+            }
+            let dr = volatileLoad(Ptr[UInt32].fromAddress(base.toWrapping[UInt]()))
+            (dr & 0xff).toWrapping[Int32]()
+        }
+    } else {
+        let va = gConsoleMmioVa.load(order: .acquire)
+        if va == 0 {
+            return -1
+        }
+        // Safety: 16550 MMIO UART LSR (+5) bit 0 = Data Ready; RBR (+0) holds byte.
+        with RawMemory, Mmio {
+            let lsr = volatileLoad(Ptr[UInt8].fromAddress((va &+ 5).toWrapping[UInt]()))
+            if (lsr & 1) == 0 {
+                return -1
+            }
+            volatileLoad(Ptr[UInt8].fromAddress(va.toWrapping[UInt]())).to[Int32]()
+        }
+    }
+}
 
 @nopanic public func earlyPutc(_ byte: UInt8) {
     comptime if cfg.arch == .x86_64 {
@@ -27,11 +107,12 @@ const ARM64_PL011_BASE: UInt = 0x0900_0000
             }
         }
     } else if cfg.arch == .aarch64 {
-        // Safety: QEMU virt PL011 UART MMIO base (identity-mapped by arm64/start.S).
+        let base = gEarlyUartVa.load(order: .acquire)
+        // Safety: QEMU virt PL011 UART MMIO base (identity-mapped early, DYNAMIC_BASE after switch).
         with RawMemory, Mmio {
-            let flagReg = Ptr[UInt32].fromAddress(ARM64_PL011_BASE &+ 0x18)
+            let flagReg = Ptr[UInt32].fromAddress((base &+ 0x18).toWrapping[UInt]())
             while (volatileLoad(flagReg) & 0x20) != 0 {}
-            volatileStore(MutPtr[UInt32].fromAddress(ARM64_PL011_BASE), byte.to[UInt32]())
+            volatileStore(MutPtr[UInt32].fromAddress(base.toWrapping[UInt]()), byte.to[UInt32]())
         }
     } else {
         var a0: UInt64 = byte.to[UInt64]()
@@ -81,6 +162,20 @@ const ARM64_PL011_BASE: UInt = 0x0900_0000
         if let d = digits.span().get(n) {
             earlyPutc(d)
         }
+    }
+}
+
+@nopanic public func earlyPutHex(_ value: UInt64) {
+    earlyPutc(b'0')
+    earlyPutc(b'x')
+    var v = value
+    var i: Int = 0
+    while i < 16 {
+        let nib = ((v >> 60) & 0xf).toWrapping[UInt8]()
+        let ch: UInt8 = if nib < 10 { b'0' &+ nib } else { b'a' &+ (nib &- 10) }
+        earlyPutc(ch)
+        v = v << 4
+        i = i &+ 1
     }
 }
 
@@ -201,6 +296,10 @@ public func platformCpuRelax() {
 @symbol("vb_platform_log_write")
 @nopanic
 public func platformLogWrite(_ buf: Ptr[UInt8], _ len: UInt) {
+    // Safety: mirrors log output into core.debug's lockless/ranked crash-dump log ring.
+    with Extern {
+        vb_debug_log_append(buf, len)
+    }
     // Safety: `buf` points to `len` valid bytes from `foundation.log.LogBuf`.
     with RawMemory {
         let count = len.toWrapping[Int]()

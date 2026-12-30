@@ -1,0 +1,357 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Zero-unsafe deterministic stateless model checking engine with bounded
+// preemption depth, per-CPU IRQ masking, and TSO/weak-memory store buffers
+// (docs/design/14-verification.md).
+
+module check.engine
+forbid RawMemory, Mmio, Asm, Extern
+
+public const MAX_ACTORS: Int = 4
+public const MAX_CPUS: Int = 4
+public const MAX_WORDS: Int = 32
+public const MAX_BUF_PER_CPU: Int = 8
+
+public const MO_RELAXED: UInt8 = 0
+public const MO_ACQUIRE: UInt8 = 1
+public const MO_RELEASE: UInt8 = 2
+public const MO_ACQ_REL: UInt8 = 3
+public const MO_SEQ_CST: UInt8 = 4
+
+public const STEP_CONT: UInt8 = 0
+public const STEP_DONE: UInt8 = 1
+public const STEP_BLOCKED: UInt8 = 2
+
+public struct StoreEntry {
+    public var wordId: UInt8
+    public var value: UInt64
+
+    public comptime static func empty() -> StoreEntry {
+        StoreEntry(wordId: 0, value: 0)
+    }
+}
+
+public struct CpuStoreBuf {
+    public var count: Int
+    public var entries: [8]StoreEntry
+
+    public comptime static func empty() -> CpuStoreBuf {
+        CpuStoreBuf(count: 0, entries: [StoreEntry.empty(); 8])
+    }
+}
+
+public struct ActorState {
+    public var pc: Int
+    public var cpu: Int
+    public var isIrq: Bool
+    public var blocked: Bool
+    public var done: Bool
+    public var reg0: UInt64
+    public var reg1: UInt64
+    public var reg2: UInt64
+
+    public comptime static func empty() -> ActorState {
+        ActorState(pc: 0, cpu: 0, isIrq: false, blocked: false, done: false, reg0: 0, reg1: 0, reg2: 0)
+    }
+}
+
+public struct WorldState {
+    public var actorCount: Int
+    public var actors: [4]ActorState
+    public var words: [32]UInt64
+    public var wordCount: Int
+    public var irqMasked: [4]Bool
+    public var sbuf: [4]CpuStoreBuf
+    public var weakMemory: Bool
+    public var failed: Bool
+    public var lastActor: Int
+    public var preemptions: Int
+    public var steps: Int
+
+    public comptime static func empty() -> WorldState {
+        WorldState(
+            actorCount: 0,
+            actors: [ActorState.empty(); 4],
+            words: [0; 32],
+            wordCount: 0,
+            irqMasked: [false; 4],
+            sbuf: [CpuStoreBuf.empty(); 4],
+            weakMemory: false,
+            failed: false,
+            lastActor: -1,
+            preemptions: 0,
+            steps: 0
+        )
+    }
+}
+
+public struct RunReport {
+    public var passed: Bool
+    public var runsExplored: UInt64
+    public var statesVisited: UInt64
+}
+
+// MARK: - World Memory & Sync Primitives
+
+public func wordAlloc(_ w: inout WorldState, initial: UInt64) -> Int {
+    let id = w.wordCount
+    w.words[id] = initial
+    w.wordCount = id &+ 1
+    id
+}
+
+public func wordPeek(_ w: WorldState, _ id: Int) -> UInt64 {
+    w.words[id]
+}
+
+public func flushCpuBuf(_ w: inout WorldState, cpu: Int) {
+    var i: Int = 0
+    while i < w.sbuf[cpu].count {
+        let e = w.sbuf[cpu].entries[i]
+        w.words[e.wordId.to[Int]()] = e.value
+        i = i &+ 1
+    }
+    w.sbuf[cpu].count = 0
+}
+
+public func drainOneStore(_ w: inout WorldState, cpu: Int) {
+    let cnt = w.sbuf[cpu].count
+    if cnt <= 0 {
+        return
+    }
+    let e = w.sbuf[cpu].entries[0]
+    w.words[e.wordId.to[Int]()] = e.value
+    var i: Int = 0
+    while i &+ 1 < cnt {
+        w.sbuf[cpu].entries[i] = w.sbuf[cpu].entries[i &+ 1]
+        i = i &+ 1
+    }
+    w.sbuf[cpu].count = cnt &- 1
+}
+
+public func wordLoad(_ w: inout WorldState, cpu: Int, _ id: Int, mo: UInt8) -> UInt64 {
+    if w.weakMemory && mo == MO_SEQ_CST {
+        flushCpuBuf(&w, cpu: cpu)
+    }
+    // Store-buffer forwarding for same CPU.
+    if w.weakMemory {
+        var i = w.sbuf[cpu].count
+        while i > 0 {
+            i = i &- 1
+            let e = w.sbuf[cpu].entries[i]
+            if e.wordId.to[Int]() == id {
+                return e.value
+            }
+        }
+    }
+    w.words[id]
+}
+
+public func wordStore(_ w: inout WorldState, cpu: Int, _ id: Int, value: UInt64, mo: UInt8) {
+    if w.weakMemory && mo != MO_SEQ_CST && w.sbuf[cpu].count < MAX_BUF_PER_CPU {
+        let pos = w.sbuf[cpu].count
+        w.sbuf[cpu].entries[pos] = StoreEntry(wordId: id.toWrapping[UInt8](), value: value)
+        w.sbuf[cpu].count = pos &+ 1
+        return
+    }
+    if w.weakMemory {
+        flushCpuBuf(&w, cpu: cpu)
+    }
+    w.words[id] = value
+}
+
+public func wordCas(
+    _ w: inout WorldState,
+    cpu: Int,
+    _ id: Int,
+    expected: UInt64,
+    desired: UInt64,
+    mo: UInt8
+) -> Bool {
+    let _ = mo
+    if w.weakMemory {
+        flushCpuBuf(&w, cpu: cpu)
+    }
+    if w.words[id] == expected {
+        w.words[id] = desired
+        return true
+    }
+    false
+}
+
+public func wordFetchAdd(_ w: inout WorldState, cpu: Int, _ id: Int, delta: UInt64) -> UInt64 {
+    if w.weakMemory {
+        flushCpuBuf(&w, cpu: cpu)
+    }
+    let old = w.words[id]
+    w.words[id] = old &+ delta
+    old
+}
+
+public func wordFetchOr(_ w: inout WorldState, cpu: Int, _ id: Int, bits: UInt64) -> UInt64 {
+    if w.weakMemory {
+        flushCpuBuf(&w, cpu: cpu)
+    }
+    let old = w.words[id]
+    w.words[id] = old | bits
+    old
+}
+
+public func wordExchange(_ w: inout WorldState, cpu: Int, _ id: Int, desired: UInt64) -> UInt64 {
+    if w.weakMemory {
+        flushCpuBuf(&w, cpu: cpu)
+    }
+    let old = w.words[id]
+    w.words[id] = desired
+    old
+}
+
+public func unblockActor(_ w: inout WorldState, _ aid: Int) {
+    if aid >= 0 && aid < w.actorCount {
+        w.actors[aid].blocked = false
+    }
+}
+
+public func unblockAll(_ w: inout WorldState) {
+    var i: Int = 0
+    while i < w.actorCount {
+        w.actors[i].blocked = false
+        i = i &+ 1
+    }
+}
+
+// MARK: - Protocol for Model Definitions & Exhaustive DFS Explorer
+
+public protocol Model {
+    func initWorld(_ w: inout WorldState)
+    func stepActor(_ w: inout WorldState, actorId: Int) -> UInt8
+    func checkInvariant(_ w: WorldState, atEnd: Bool) -> Bool
+}
+
+func actorRunnable(_ w: WorldState, _ aid: Int) -> Bool {
+    if w.actors[aid].done || w.actors[aid].blocked {
+        return false
+    }
+    if w.actors[aid].isIrq && w.irqMasked[w.actors[aid].cpu] {
+        return false
+    }
+    true
+}
+
+func anyPendingStores(_ w: WorldState) -> Bool {
+    if !w.weakMemory {
+        return false
+    }
+    var c: Int = 0
+    while c < MAX_CPUS {
+        if w.sbuf[c].count > 0 {
+            return true
+        }
+        c = c &+ 1
+    }
+    false
+}
+
+func dfs[M: Model](
+    _ model: M,
+    _ w: WorldState,
+    maxPreemptions: Int,
+    maxSteps: Int,
+    maxRuns: UInt64,
+    report: inout RunReport
+) {
+    if !report.passed || report.runsExplored >= maxRuns {
+        return
+    }
+    report.statesVisited = report.statesVisited &+ 1
+
+    if w.failed || !model.checkInvariant(w, atEnd: false) {
+        report.passed = false
+        return
+    }
+
+    if w.steps >= maxSteps {
+        report.runsExplored = report.runsExplored &+ 1
+        return
+    }
+
+    // Collect runnable actors and store-buffer drain options.
+    var anyTransition = false
+
+    // 1. Try stepping each runnable actor.
+    var aid: Int = 0
+    while aid < w.actorCount {
+        if actorRunnable(w, aid) {
+            let switched = (w.lastActor >= 0 && w.lastActor != aid && actorRunnable(w, w.lastActor))
+            let nextPreempts = if switched { w.preemptions &+ 1 } else { w.preemptions }
+            if nextPreempts <= maxPreemptions {
+                anyTransition = true
+                var next = copy w
+                next.lastActor = aid
+                next.preemptions = nextPreempts
+                next.steps = w.steps &+ 1
+                let st = model.stepActor(&next, actorId: aid)
+                if st == STEP_DONE {
+                    next.actors[aid].done = true
+                } else if st == STEP_BLOCKED {
+                    next.actors[aid].blocked = true
+                }
+                dfs(model, next, maxPreemptions: maxPreemptions, maxSteps: maxSteps, maxRuns: maxRuns, report: &report)
+                if !report.passed || report.runsExplored >= maxRuns {
+                    return
+                }
+            }
+        }
+        aid = aid &+ 1
+    }
+
+    // 2. Under weak memory, also explore draining one buffered store on any CPU.
+    if w.weakMemory {
+        var c: Int = 0
+        while c < MAX_CPUS {
+            if w.sbuf[c].count > 0 {
+                anyTransition = true
+                var next = copy w
+                next.steps = w.steps &+ 1
+                drainOneStore(&next, cpu: c)
+                dfs(model, next, maxPreemptions: maxPreemptions, maxSteps: maxSteps, maxRuns: maxRuns, report: &report)
+                if !report.passed || report.runsExplored >= maxRuns {
+                    return
+                }
+            }
+            c = c &+ 1
+        }
+    }
+
+    // Terminal state: flush any remaining stores and check end-of-run invariant.
+    if !anyTransition {
+        var endW = copy w
+        if endW.weakMemory {
+            var c: Int = 0
+            while c < MAX_CPUS {
+                flushCpuBuf(&endW, cpu: c)
+                c = c &+ 1
+            }
+        }
+        report.runsExplored = report.runsExplored &+ 1
+        if endW.failed || !model.checkInvariant(endW, atEnd: true) {
+            report.passed = false
+        }
+    }
+}
+
+public func runModel[M: Model](
+    _ model: M,
+    weakMemory: Bool,
+    maxPreemptions: Int,
+    maxSteps: Int,
+    maxRuns: UInt64
+) -> RunReport {
+    var w = WorldState.empty()
+    w.weakMemory = weakMemory
+    model.initWorld(&w)
+    var report = RunReport(passed: true, runsExplored: 0, statesVisited: 0)
+    dfs(model, w, maxPreemptions: maxPreemptions, maxSteps: maxSteps, maxRuns: maxRuns, report: &report)
+    report
+}

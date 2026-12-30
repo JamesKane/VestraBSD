@@ -1,17 +1,31 @@
 // SPDX-License-Identifier: BSD-2-Clause
 // Copyright (c) 2026, James R Kane
 //
-// VestraBSD M0 kernel entry (`vb_kernel_main`) and `@panic_handler`.
+// VestraBSD M1 kernel entry (`vb_kernel_main`) and `@panic_handler`.
 
 module image
 
 import abi.syscalls
+import arch.address_map
 import arch.boot
 import arch.boot_info
 import arch.console
+import arch.percpu
+import core.debug
+import core.exec_platform
+import core.mem_kspace
+import core.m1_selftest
 import foundation.errno
 import foundation.log
 import foundation.selftest
+import foundation.sync
+import foundation.types
+import machine.acpi
+import machine.fdt
+import machine.graph
+
+// Kept in static .bss (not on the 16 KiB boot stack).
+static gMachineGraph: sync.StaticCell[graph.Graph] = sync.StaticCell[graph.Graph].make(graph.Graph.empty())
 
 @panic_handler
 @nopanic
@@ -24,29 +38,104 @@ public func onPanic(_ file: StrConst, _ line: UInt32) -> Never {
     console.haltForever()
 }
 
+func buildMachineGraph(_ info: boot_info.BootInfo, _ g: inout graph.Graph) -> Bool {
+    let bootHw: UInt64 = percpu.archHwCpuId().to[UInt64]()
+    let rd = mem_kspace.DirectFwReader()
+
+    // 1. Check EFI System Table for ACPI 2.0 RSDP (preferred on amd64 & arm64) or FDT.
+    var efiDtbPa = types.PhysAddr(raw: 0)
+    if info.hasFwHandle && info.fwHandle != 0 {
+        let tabs: acpi.EfiTables? = do {
+            try acpi.efiFindTables(rd, efiSystab: types.PhysAddr(raw: info.fwHandle))
+        } catch _ {
+            nil
+        }
+        if let t = tabs {
+            efiDtbPa = t.dtbPa
+            if t.rsdpPa.raw != 0 {
+                let ok: Bool = do {
+                    try acpi.graphFromAcpi(rd, rsdpPa: t.rsdpPa, bootHwCpu: bootHw, out: &g)
+                    true
+                } catch _ {
+                    false
+                }
+                if ok {
+                    return true
+                }
+            }
+        }
+    }
+
+    // 2. Fall back to loader-provided DTB (riscv64 virt).
+    if let (dtbVa, dtbSz) = mem_kspace.memDtbSpan(info) {
+        // Safety: passes bounded read-only Span over mapped DTB to zero-unsafe FDT parser.
+        let ok: Bool = with RawMemory {
+            let sp = Span.raw(Ptr[UInt8].fromAddress(dtbVa.toWrapping[UInt]()), count: dtbSz)
+            do {
+                try fdt.graphFromFdt(sp, bootHwCpu: bootHw, out: &g)
+                true
+            } catch _ {
+                false
+            }
+        }
+        if ok {
+            return true
+        }
+    }
+
+    // 3. Fall back to EFI configuration table DTB via direct map.
+    if efiDtbPa.raw != 0 {
+        let dtbVa = address_map.physToDirect(efiDtbPa).raw
+        // Safety: reads FDT totalsize from direct-mapped EFI DTB and parses it.
+        let ok: Bool = with RawMemory {
+            let p = Ptr[UInt8].fromAddress(dtbVa.toWrapping[UInt]())
+            let sz = ((p.byteOffset(by: 4).load().to[UInt32]() << 24)
+                | (p.byteOffset(by: 5).load().to[UInt32]() << 16)
+                | (p.byteOffset(by: 6).load().to[UInt32]() << 8)
+                | p.byteOffset(by: 7).load().to[UInt32]()).to[Int]()
+            if sz >= 40 && sz <= 2 * 1024 * 1024 {
+                let sp = Span.raw(p, count: sz)
+                do {
+                    try fdt.graphFromFdt(sp, bootHwCpu: bootHw, out: &g)
+                    true
+                } catch _ {
+                    false
+                }
+            } else {
+                false
+            }
+        }
+        if ok {
+            return true
+        }
+    }
+
+    false
+}
+
 func runEarlyBoot(
     metadataVa: UInt64,
     kernendVa: UInt64,
     physBase: UInt64
 ) using boot.BootPhase -> Bool {
-    let ok = do {
-        let info = try boot_info.parseBootInfo(
+    let infoOpt: boot_info.BootInfo? = do {
+        try boot_info.parseBootInfo(
             metadataVa: metadataVa,
             kernendVa: kernendVa,
             physBase: physBase
         )
-        boot_info.printBootInfo(info)
-        true
     } catch let e {
         var lb = log.LogBuf.empty()
         lb.appendStr("ERROR: parseBootInfo failed: ")
         lb.appendStr(errno.errnoName(e))
         lb.flush()
-        false
+        nil
     }
-    if !ok {
-        return false
-    }
+    let info = if let i = sink infoOpt { i } else { return false }
+    boot_info.printBootInfo(info)
+
+    // Initialize CPU 0 per-CPU area, GDT/TSS/IDT (amd64) or exception vectors (arm64/riscv64).
+    percpu.archCpu0Init(bootHartId: info.bootHartId)
 
     if !selftest.runFoundationSelfTests() {
         log.logLine("ERROR: foundation self-tests failed")
@@ -64,7 +153,71 @@ func runEarlyBoot(
         log.logLine("ERROR: syscallLookup(3) failed")
         return false
     }
-    true
+
+    // M1 Step 1: Bootstrap final W^X kernel page tables, direct map, frame buddy, dynamic kspace, zones.
+    let memOk: Bool = do {
+        try mem_kspace.memInit(info)
+        true
+    } catch let e {
+        var lb = log.LogBuf.empty()
+        lb.appendStr("ERROR: memInit failed: ")
+        lb.appendStr(errno.errnoName(e))
+        lb.flush()
+        false
+    }
+    if !memOk {
+        return false
+    }
+
+    // M1 Step 2: Build Layer 2 static machine graph from ACPI fixed tables or FDT.
+    // Safety: single-CPU boot owns gMachineGraph exclusively before SMP startup.
+    let graphOk: Bool = with RawMemory {
+        var gv = MutSpan.raw(gMachineGraph.ptr(), count: 1)
+        let ok = buildMachineGraph(info, &gv[0])
+        if ok {
+            graph.graphDump(gv[0])
+        }
+        ok
+    }
+    if !graphOk {
+        log.logLine("ERROR: failed to build machine graph from ACPI/FDT")
+        return false
+    }
+
+    // M1 Step 3: Initialize platform INTC/timer/WITNESS/scheduler/reaper and bring up all CPUs!
+    // Safety: gMachineGraph is immutable read-only state after Step 2.
+    let smpOk: Bool = with RawMemory {
+        let gv = Span.raw(gMachineGraph.ptr(), count: 1)
+        let initOk: Bool = do {
+            try exec_platform.execInit(gv[0])
+            true
+        } catch let e {
+            var lb = log.LogBuf.empty()
+            lb.appendStr("ERROR: execInit failed: ")
+            lb.appendStr(errno.errnoName(e))
+            lb.flush()
+            false
+        }
+        if !initOk {
+            return false
+        }
+        let apOk: Bool = do {
+            try exec_platform.smpStartAll(gv[0])
+            true
+        } catch let e {
+            var lb = log.LogBuf.empty()
+            lb.appendStr("ERROR: smpStartAll failed: ")
+            lb.appendStr(errno.errnoName(e))
+            lb.flush()
+            false
+        }
+        if !apOk {
+            return false
+        }
+        m1_selftest.runM1SelfTests(gv[0])
+    }
+
+    smpOk
 }
 
 @extern("C")

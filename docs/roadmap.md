@@ -2,7 +2,7 @@
 
 *Draft of 2026-12-30.* What is built, in what order, which low-level designs (LLDs) are written just-in-time before coding, and when each **Milestone Retrospective** is delivered to the Vestra language team. This is the single source of truth for milestone state.
 
-**Now: M1 (Core kernel). M0 (Foundations) completed on 2026-12-30:** 100% pure-Vestra freestanding kernel (zero `.S` files — all L1 entry stubs written in Vestra module-level `asm`) boots via unmodified FreeBSD 16.0-CURRENT `loader.efi` across `amd64` (first `x86_64-freestanding` boot under `vestrac`!), `arm64`, and `riscv64`, printing parsed `BootInfo`, `VB_FOUNDATION_OK`, and `VB_BOOT_OK`; `./vb abi --check` verifies 377 FreeBSD headers (`IMPORTS.tsv`), 98 errnos, 494 syscalls, 507 measured ioctls, and per-ISA `comptime` `@repr(C)` layout assertions; `./vb test` passes `vestrac check --all-targets`, `unsafe-audit.tsv`, 12/12 positive & negative compiler probes with diagnostic tag verification, native Linux Vestra host tests (`tests/host_foundation`), and 9/9 negative build-check gates; `./vb oracle tests/oracle/shell.sh` passes on all 3 ISAs; and [M0 Retrospective](retrospectives/m0-foundations.md) is published (Charter D17). VestraBSD mirrors [ModernBSD's](../../ModernBSD/docs/roadmap.md) milestone sequence (M0–M11 and Tracks C, G, H, K, Z).
+**Now: M2 (First program). M1 (Core kernel) completed on 2026-12-30:** 100% pure-Vestra 4-CPU SMP core kernel (16,722 LOC across 9 kernel packages + `check/` + `tests/host_m1`, zero `.S` assembly files, zero unsafe in all 5,327 LOC of `platform`/`abi`/`lib/mmu`/`lib/mem`/`machine`/`check`) boots 4/4 CPUs online on `amd64`, `arm64`, and `riscv64` in QEMU under unmodified FreeBSD 16.0-CURRENT `loader.efi`, switching to final W^X page tables, direct map, frame/buddy/zone allocators, ACPI 2.0 / FDT v17 machine graph, LAPIC/GICv3/PLIC + hardware timers, WITNESS lock-rank checker, priority-inheriting `SleepLock` + `capability struct Sleepable` scheduler, structured `VBDMP001` crash dumps (`./vb dump`), passing both `normal` and `random-preempt+fail-inject` 4-CPU SMP stress suites (`VB_FOUNDATION_OK`, `VB_M1_OK`, `VB_BOOT_OK`); `./vb test` passes `vestrac check --all-targets`, `unsafe-audit.tsv`, `./vb abi --check`, 12/12 probes, `tests/host_foundation`, `tests/host_m1`, `check/` stateless model checker (6/6 clean models, 9/9 planted bugs caught), `tests/test_dump.py`, and 9/9 negative build-check gates; `./vb oracle tests/oracle/shell.sh` passes on 3 ISAs; and [M1 Retrospective](retrospectives/m1-core-kernel.md) is published (Charter D17). VestraBSD mirrors [ModernBSD's](../../ModernBSD/docs/roadmap.md) milestone sequence (M0–M11 and Tracks C, G, H, K, Z).
 
 ## How to read this
 
@@ -105,22 +105,22 @@ D1–D5, D6 (first half: UFS2 first), D7 (native Vestra AML), D8–D12, D16 (out
 
 **Exit test.** *Passed on 2026-12-30:* `./vb test`, `./vb check`, `./vb abi --check`, `./vb probe`, `./vb build`, `./vb boot` (all 3 ISAs: `VB_FOUNDATION_OK` + `VB_BOOT_OK`), `./vb oracle tests/oracle/shell.sh` (all 3 ISAs), `./vb measure`, and [`docs/retrospectives/m0-foundations.md`](retrospectives/m0-foundations.md) published.
 
-## M1: Core kernel
+## M1: Core kernel *(Complete — 2026-12-30)*
 
-**Goal.** L1 and L3 without devices or userland: memory, threads, timers, SMP, debugging, and the stateless model checker.
+**Goal.** L1, L2, zero-unsafe libraries, and L3 without devices or userland: memory, threads, timers, SMP, debugging, and the stateless model checker.
 
-| Work | LLD first? |
-|---|---|
-| Entry, traps, per-CPU layout, kernel virtual memory map per ISA | ✎ **`kernel-layout`** (I) |
-| Frame allocator, generic page-table walker over `arch.mmu`, TLB shootdown, UMA-style zones | ✎ **`kernel-memory`** (I, C) |
-| Threads, context switch, preemption, wait queues, priority inheritance, lock-rank checker, AP startup | ✎ **`threads`** (I, C) |
-| Static machine graph from ACPI fixed tables and FDT (no AML yet) | ✎ **`machine-graph`** (I) |
-| Early console, `@panic_handler`, serial kernel debugger, structured crash dump + `./vb dump` | — |
-| Interrupt controllers (LAPIC, GICv3, PLIC/SBI) and timers (HPET/LAPIC, ARM Generic, RV64 SBI) | — Public specs & FreeBSD source |
-| Stateless model checker (`check/`) covering `threads` and `kernel-memory` with planted bugs | — |
-| M1 Retrospective (`docs/retrospectives/m1-core-kernel.md`) | — |
+| Work | LLD first? | Status |
+|---|---|---|
+| Entry, traps, per-CPU layout, kernel virtual memory map per ISA (100% Vestra module-level `asm`, zero `.S` files) | ✎ [**`kernel-layout`**](lld/kernel-layout.md) (I) | **Done (2026-12-30)** |
+| Frame allocator, zero-unsafe 3-ISA `lib/mmu` + `lib/mem` (`boot_memory`, `buddy`, generic `PtOps` walker), W^X final switch, TLB shootdown, 20 UMA-style slab zones | ✎ [**`kernel-memory`**](lld/kernel-memory.md) (I, C) | **Done (2026-12-30)** |
+| Threads (`capability struct Sleepable`), context switch, preemption, wait queues, priority-inheriting `SleepLock`, WITNESS lock-rank checker, AP startup (SIPI/PSCI/SBI-HSM) | ✎ [**`threads`**](lld/threads.md) (I, C) | **Done (2026-12-30)** |
+| Zero-unsafe static machine graph (`packages/machine/`) from ACPI 2.0 fixed tables and FDT v17 + phandle/cycle/overlap resolution + board corrections | ✎ [**`machine-graph`**](lld/machine-graph.md) (I) | **Done (2026-12-30)** |
+| Early console, `@panic_handler`, serial kernel debugger (`db>`), structured crash dump (`VBDMP001`) + `./vb dump` + `tests/test_dump.py` | — | **Done (2026-12-30)** |
+| Interrupt controllers (LAPIC, GICv3, PLIC/SBI) and timers (HPET/LAPIC, ARM Generic, RV64 SBI) | — Public specs & FreeBSD source | **Done (2026-12-30)** |
+| Zero-unsafe stateless model checker (`check/`, 6/6 clean models, 9/9 planted bugs caught) + `tests/host_m1` (3-ISA MMU/walker, ACPI, FDT, quirks) | — | **Done (2026-12-30)** |
+| M1 Milestone Retrospective ([`docs/retrospectives/m1-core-kernel.md`](retrospectives/m1-core-kernel.md)) | — [Retrospectives](retrospectives/README.md) | **Done (2026-12-30)** |
 
-**Exit test.** 4 CPUs online on `amd64`, `arm64`, and `riscv64` running kernel threads under preemption, SMP self-tests, model checker (100% planted bugs caught), `vestrac audit` green, and M1 retrospective published.
+**Exit test.** *Passed on 2026-12-30:* `./vb test`, `./vb check`, `./vb build`, `./vb boot` (4/4 CPUs online on `amd64`, `arm64`, and `riscv64`, passing `normal` and `random-preempt+fail-inject` SMP stress passes with `VB_FOUNDATION_OK`, `VB_M1_OK`, and `VB_BOOT_OK`), `./vb oracle tests/oracle/shell.sh` (3 ISAs), `unsafe-audit.tsv` locked (0 unsafe in zero-unsafe layers, 0 `.S` files), and [`docs/retrospectives/m1-core-kernel.md`](retrospectives/m1-core-kernel.md) published.
 
 ## M2: First program
 

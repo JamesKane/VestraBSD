@@ -1,0 +1,481 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Physical frame records (48 bytes exact), atomic CAS state transitions with
+// panic-on-mismatch, order 0..12 frame buddy, per-CPU 64-frame caches, and
+// deterministic allocation fault injection (docs/lld/kernel-memory.md).
+
+module core.mem_frames
+
+import arch.console
+import arch.percpu
+import core.debug
+import foundation.log
+import foundation.sync
+import foundation.types
+import memlib.boot_memory
+import memlib.buddy
+
+public const FRAME_ABSENT: UInt8 = 0
+public const FRAME_RESERVED: UInt8 = 1
+public const FRAME_FREE: UInt8 = 2
+public const FRAME_KERNEL: UInt8 = 3
+public const FRAME_SLAB: UInt8 = 4
+public const FRAME_OBJECT: UInt8 = 5
+public const FRAME_LENT: UInt8 = 6
+public const FRAME_QUARANTINED: UInt8 = 7
+
+public const USE_NONE: UInt8 = 0
+public const USE_PAGETABLE: UInt8 = 1
+public const USE_KMAP: UInt8 = 2
+public const USE_STACK: UInt8 = 3
+public const USE_SLAB: UInt8 = 4
+public const USE_DUMP: UInt8 = 5
+
+const FRAME_NONE: UInt32 = 0xffff_ffff
+const FRAME_FREE_CACHED: UInt32 = 0xff
+const PCPU_FRAME_CACHE_CAP: Int = 64
+
+@repr(C)
+public struct Frame {
+    public var state: Atomic[UInt64]
+    public var next: UInt32
+    public var prev: UInt32
+    public var owner: UInt64
+    public var pageIndex: UInt64
+    public var pvFirst: UInt64
+    public var pvLast: UInt64
+}
+
+comptime {
+    assert(Type.of(Frame).size == 48)
+}
+
+public func framePackState(kind: UInt8, sub: UInt32) -> UInt64 {
+    kind.to[UInt64]() | (sub.to[UInt64]() << 8)
+}
+
+public func frameKindOf(_ state: UInt64) -> UInt8 {
+    (state & 0xff).toWrapping[UInt8]()
+}
+
+// MARK: - Deterministic allocation fault injection
+
+public const FAIL_OFF: UInt64 = 0
+public const FAIL_AFTER: UInt64 = 1
+public const FAIL_EVERY: UInt64 = 2
+
+static gFailMode: Atomic[UInt64] = Atomic(0)
+static gFailParam: Atomic[UInt64] = Atomic(0)
+static gFailCounter: Atomic[UInt64] = Atomic(0)
+
+public func allocFailSet(mode: UInt64, count: UInt64) {
+    gFailCounter.store(0, order: .relaxed)
+    gFailParam.store(count, order: .relaxed)
+    gFailMode.store(mode, order: .release)
+}
+
+public func allocShouldFail() -> Bool {
+    let mode = gFailMode.load(order: .acquire)
+    if mode == FAIL_OFF {
+        return false
+    }
+    let param = gFailParam.load(order: .relaxed)
+    if param == 0 {
+        return false
+    }
+    let n = gFailCounter.fetchAdd(1, order: .acqRel) &+ 1
+    if mode == FAIL_AFTER {
+        return n == param
+    }
+    if mode == FAIL_EVERY {
+        return (n % param) == 0
+    }
+    false
+}
+
+// MARK: - Frame Table & Buddy State
+
+struct PcpuFrameCache {
+    var count: UInt32
+    var frames: [64]UInt32
+
+    comptime static func empty() -> PcpuFrameCache {
+        PcpuFrameCache(count: 0, frames: [0; 64])
+    }
+}
+
+static gFramesVa: Atomic[UInt64] = Atomic(0)
+static gMinRam: Atomic[UInt64] = Atomic(0)
+static gFrameCount: Atomic[UInt64] = Atomic(0)
+
+static gFrameLock: sync.RawSpinLock = sync.RawSpinLock.make(rank: sync.RANK_FRAMES)
+static gBuddyHeads: sync.StaticCell[[13]UInt32] = sync.StaticCell[[13]UInt32].make([FRAME_NONE; 13])
+static gFreeFrames: Atomic[UInt64] = Atomic(0)
+static gPcpuCache: sync.StaticCell[[64]PcpuFrameCache] = sync.StaticCell[[64]PcpuFrameCache].make([PcpuFrameCache.empty(); 64])
+
+func framePtr(_ idx: UInt64) using RawMemory -> MutPtr[Frame] {
+    let base = gFramesVa.load(order: .acquire)
+    MutPtr[Frame].fromAddress((base &+ idx * 48).toWrapping[UInt]())
+}
+
+func frameLoadState(_ idx: UInt64) using RawMemory -> UInt64 {
+    let addr = gFramesVa.load(order: .acquire) &+ idx * 48
+    let p = MutPtr[Atomic[UInt64]].fromAddress(addr.toWrapping[UInt]())
+    let sp = Span.raw(p, count: 1)
+    sp[0].load(order: .acquire)
+}
+
+func frameStoreState(_ idx: UInt64, _ val: UInt64) using RawMemory {
+    let addr = gFramesVa.load(order: .acquire) &+ idx * 48
+    let p = MutPtr[Atomic[UInt64]].fromAddress(addr.toWrapping[UInt]())
+    let sp = Span.raw(p, count: 1)
+    sp[0].store(val, order: .release)
+}
+
+func frameStateCas(
+    _ idx: UInt64,
+    expectedKind: UInt8,
+    newState: UInt64,
+    checkExact: Bool,
+    exactExpected: UInt64
+) {
+    // Safety: accesses valid `Frame[idx].state` atomic inside mapped FRAME_RECORDS_BASE table.
+    with RawMemory {
+        let addr = gFramesVa.load(order: .acquire) &+ idx * 48
+        let p = MutPtr[Atomic[UInt64]].fromAddress(addr.toWrapping[UInt]())
+        let sp = Span.raw(p, count: 1)
+        var cur = sp[0].load(order: .acquire)
+        while true {
+            let ok = if checkExact { cur == exactExpected } else { frameKindOf(cur) == expectedKind }
+            if !ok {
+                var lb = log.LogBuf.empty()
+                lb.appendStr("FRAME STATE MISMATCH pa=")
+                lb.appendHex(gMinRam.load(order: .acquire) &+ idx * 4096)
+                lb.appendStr(" cur=")
+                lb.appendHex(cur)
+                lb.appendStr(" exp_kind=")
+                lb.appendDec(expectedKind.to[UInt64]())
+                lb.appendStr(" new=")
+                lb.appendHex(newState)
+                lb.flush()
+                debug.corePanic("physical frame state invariant violation")
+            }
+            let (swapped, actual) = sp[0].compareExchangeWeak(
+                expected: cur,
+                desired: newState,
+                success: .acqRel,
+                failure: .acquire
+            )
+            if swapped {
+                return
+            }
+            cur = actual
+        }
+    }
+}
+
+func buddyPushLocked(_ order: UInt32, _ idx: UInt32) using RawMemory {
+    let heads = gBuddyHeads.ptr().cast[UInt32]()
+    let head = heads.offset(by: order.to[Int]()).load()
+    let fBase = gFramesVa.load(order: .acquire) &+ idx.to[UInt64]() * 48
+    // next is at +8, prev is at +12
+    MutPtr[UInt32].fromAddress((fBase &+ 12).toWrapping[UInt]()).store(FRAME_NONE)
+    MutPtr[UInt32].fromAddress((fBase &+ 8).toWrapping[UInt]()).store(head)
+    if head != FRAME_NONE {
+        let hBase = gFramesVa.load(order: .acquire) &+ head.to[UInt64]() * 48
+        MutPtr[UInt32].fromAddress((hBase &+ 12).toWrapping[UInt]()).store(idx)
+    }
+    heads.offset(by: order.to[Int]()).store(idx)
+    frameStoreState(idx.to[UInt64](), framePackState(kind: FRAME_FREE, sub: order))
+}
+
+func buddyRemoveLocked(_ order: UInt32, _ idx: UInt32) using RawMemory {
+    let heads = gBuddyHeads.ptr().cast[UInt32]()
+    let fBase = gFramesVa.load(order: .acquire) &+ idx.to[UInt64]() * 48
+    let next = Ptr[UInt32].fromAddress((fBase &+ 8).toWrapping[UInt]()).load()
+    let prev = Ptr[UInt32].fromAddress((fBase &+ 12).toWrapping[UInt]()).load()
+    if prev != FRAME_NONE {
+        let pBase = gFramesVa.load(order: .acquire) &+ prev.to[UInt64]() * 48
+        MutPtr[UInt32].fromAddress((pBase &+ 8).toWrapping[UInt]()).store(next)
+    } else {
+        heads.offset(by: order.to[Int]()).store(next)
+    }
+    if next != FRAME_NONE {
+        let nBase = gFramesVa.load(order: .acquire) &+ next.to[UInt64]() * 48
+        MutPtr[UInt32].fromAddress((nBase &+ 12).toWrapping[UInt]()).store(prev)
+    }
+    MutPtr[UInt32].fromAddress((fBase &+ 8).toWrapping[UInt]()).store(FRAME_NONE)
+    MutPtr[UInt32].fromAddress((fBase &+ 12).toWrapping[UInt]()).store(FRAME_NONE)
+}
+
+func buddyFreeLocked(_ idx: UInt32, _ order: UInt32) using RawMemory {
+    var cur = idx
+    var ord = order
+    let count = gFrameCount.load(order: .acquire)
+    let _ = gFreeFrames.fetchAdd(1 << order.to[UInt64](), order: .relaxed)
+
+    while ord < buddy.BUDDY_MAX_ORDER {
+        let mate = cur ^ (1 << ord)
+        if mate.to[UInt64]() >= count {
+            break
+        }
+        let bs = frameLoadState(mate.to[UInt64]())
+        if bs != framePackState(kind: FRAME_FREE, sub: ord) {
+            break
+        }
+        buddyRemoveLocked(ord, mate)
+        frameStoreState(mate.to[UInt64](), framePackState(kind: FRAME_RESERVED, sub: 0))
+        if mate < cur {
+            cur = mate
+        }
+        ord = ord &+ 1
+    }
+    buddyPushLocked(ord, cur)
+}
+
+func buddyAllocLocked(_ order: UInt32) using RawMemory -> UInt32? {
+    if order > buddy.BUDDY_MAX_ORDER {
+        return nil
+    }
+    let heads = gBuddyHeads.ptr().cast[UInt32]()
+    var found = order
+    while found <= buddy.BUDDY_MAX_ORDER && heads.offset(by: found.to[Int]()).load() == FRAME_NONE {
+        found = found &+ 1
+    }
+    if found > buddy.BUDDY_MAX_ORDER {
+        return nil
+    }
+    let idx = heads.offset(by: found.to[Int]()).load()
+    buddyRemoveLocked(found, idx)
+    while found > order {
+        found = found &- 1
+        let right = idx &+ (1 << found)
+        buddyPushLocked(found, right)
+    }
+    let _ = gFreeFrames.fetchSub(1 << order.to[UInt64](), order: .relaxed)
+    idx
+}
+
+public func framesBootstrap(
+    tableVa: UInt64,
+    minRam: UInt64,
+    frameCount: UInt64,
+    bm: boot_memory.BootMem
+) {
+    gFramesVa.store(tableVa, order: .release)
+    gMinRam.store(minRam, order: .release)
+    gFrameCount.store(frameCount, order: .release)
+
+    gFrameLock.lock()
+    defer { gFrameLock.unlock() }
+
+    // Safety: initializes the newly mapped FRAME_RECORDS_BASE table and buddy lists.
+    with RawMemory {
+        let heads = gBuddyHeads.ptr().cast[UInt32]()
+        var o: Int = 0
+        while o <= 12 {
+            heads.offset(by: o).store(FRAME_NONE)
+            o = o &+ 1
+        }
+        gFreeFrames.store(0, order: .relaxed)
+
+        let pcpu = gPcpuCache.ptr().cast[PcpuFrameCache]()
+        var c: Int = 0
+        while c < types.MAX_CPUS {
+            pcpu.offset(by: c).store(PcpuFrameCache.empty())
+            c = c &+ 1
+        }
+
+        // Mark all frames ABSENT first.
+        var i: UInt64 = 0
+        while i < frameCount {
+            let fBase = tableVa &+ i * 48
+            frameStoreState(i, framePackState(kind: FRAME_ABSENT, sub: 0))
+            MutPtr[UInt32].fromAddress((fBase &+ 8).toWrapping[UInt]()).store(FRAME_NONE)
+            MutPtr[UInt32].fromAddress((fBase &+ 12).toWrapping[UInt]()).store(FRAME_NONE)
+            MutPtr[UInt64].fromAddress((fBase &+ 16).toWrapping[UInt]()).store(0)
+            MutPtr[UInt64].fromAddress((fBase &+ 24).toWrapping[UInt]()).store(0)
+            MutPtr[UInt64].fromAddress((fBase &+ 32).toWrapping[UInt]()).store(0)
+            MutPtr[UInt64].fromAddress((fBase &+ 40).toWrapping[UInt]()).store(0)
+            i = i &+ 1
+        }
+
+        // Mark all RAM runs RESERVED.
+        var r: Int = 0
+        while r < bm.ramCount {
+            let start = (bm.ramRuns[r].base &- minRam) / 4096
+            let pages = bm.ramRuns[r].len / 4096
+            var p: UInt64 = 0
+            while p < pages && start &+ p < frameCount {
+                frameStoreState(start &+ p, framePackState(kind: FRAME_RESERVED, sub: 0))
+                p = p &+ 1
+            }
+            r = r &+ 1
+        }
+
+        // Hand usable runs to physical buddy allocator.
+        r = 0
+        while r < bm.usableCount {
+            var cur = (bm.usableRuns[r].base &- minRam) / 4096
+            var rem = bm.usableRuns[r].len / 4096
+            while rem > 0 && cur < frameCount {
+                var ord: UInt32 = 0
+                while ord < buddy.BUDDY_MAX_ORDER {
+                    let nextSz: UInt64 = 1 << (ord &+ 1).to[UInt64]()
+                    if nextSz > rem || (cur & (nextSz &- 1)) != 0 {
+                        break
+                    }
+                    ord = ord &+ 1
+                }
+                let sz: UInt64 = 1 << ord.to[UInt64]()
+                buddyFreeLocked(cur.toWrapping[UInt32](), ord)
+                cur = cur &+ sz
+                rem = rem &- sz
+            }
+            r = r &+ 1
+        }
+    }
+}
+
+public func frameFreeCount() -> UInt64 {
+    gFreeFrames.load(order: .acquire)
+}
+
+public func frameAllocOrder(order: UInt32, use: UInt8) -> types.PhysAddr? {
+    if gFramesVa.load(order: .acquire) == 0 || order > buddy.BUDDY_MAX_ORDER {
+        return nil
+    }
+    if allocShouldFail() {
+        return nil
+    }
+
+    // Order-0 fast path: IRQ-masked per-CPU 64-frame cache.
+    if order == 0 {
+        let saved = console.platformIrqSave()
+        let cid = percpu.archCpuId().to[Int]()
+        var cachedIdx: UInt32 = FRAME_NONE
+        if cid < types.MAX_CPUS {
+            // Safety: interrupts are masked so CPU `cid` has exclusive access to its frame cache.
+            with RawMemory {
+                let cp = gPcpuCache.ptr().cast[PcpuFrameCache]().offset(by: cid)
+                var view = MutSpan.raw(cp, count: 1)
+                if view[0].count > 0 {
+                    view[0].count = view[0].count &- 1
+                    cachedIdx = view[0].frames[view[0].count.to[Int]()]
+                }
+            }
+        }
+        console.platformIrqRestore(saved)
+        if cachedIdx != FRAME_NONE {
+            frameStateCas(
+                cachedIdx.to[UInt64](),
+                expectedKind: FRAME_FREE,
+                newState: framePackState(kind: FRAME_KERNEL, sub: use.to[UInt32]()),
+                checkExact: true,
+                exactExpected: framePackState(kind: FRAME_FREE, sub: FRAME_FREE_CACHED)
+            )
+            return types.PhysAddr(raw: gMinRam.load(order: .acquire) &+ cachedIdx.to[UInt64]() * 4096)
+        }
+    }
+
+    gFrameLock.lock()
+    // Safety: guarded by gFrameLock (rank 50).
+    let got: UInt32? = with RawMemory {
+        if let idx = buddyAllocLocked(order) {
+            let count: UInt64 = 1 << order.to[UInt64]()
+            let newState = framePackState(kind: FRAME_KERNEL, sub: use.to[UInt32]())
+            frameStateCas(idx.to[UInt64](), expectedKind: FRAME_FREE, newState: newState, checkExact: false, exactExpected: 0)
+            var i: UInt64 = 1
+            while i < count {
+                frameStoreState(idx.to[UInt64]() &+ i, newState)
+                i = i &+ 1
+            }
+            idx
+        } else {
+            nil
+        }
+    }
+    gFrameLock.unlock()
+
+    if let idx = got {
+        types.PhysAddr(raw: gMinRam.load(order: .acquire) &+ idx.to[UInt64]() * 4096)
+    } else {
+        nil
+    }
+}
+
+public func frameAlloc(use: UInt8) -> types.PhysAddr? {
+    frameAllocOrder(order: 0, use: use)
+}
+
+public func frameFreeOrder(_ pa: types.PhysAddr, order: UInt32, expectedUse: UInt8) {
+    let minRam = gMinRam.load(order: .acquire)
+    let fCount = gFrameCount.load(order: .acquire)
+    if gFramesVa.load(order: .acquire) == 0 || pa.raw < minRam || (pa.raw & 4095) != 0 {
+        debug.corePanic("frameFreeOrder: invalid physical address")
+    }
+    let idx = (pa.raw &- minRam) / 4096
+    let count: UInt64 = 1 << order.to[UInt64]()
+    if idx &+ count > fCount {
+        debug.corePanic("frameFreeOrder: frame index out of range")
+    }
+
+    let exp = framePackState(kind: FRAME_KERNEL, sub: expectedUse.to[UInt32]())
+    if order == 0 {
+        frameStateCas(
+            idx,
+            expectedKind: FRAME_KERNEL,
+            newState: framePackState(kind: FRAME_FREE, sub: FRAME_FREE_CACHED),
+            checkExact: true,
+            exactExpected: exp
+        )
+        let saved = console.platformIrqSave()
+        let cid = percpu.archCpuId().to[Int]()
+        var stored = false
+        if cid < types.MAX_CPUS {
+            // Safety: interrupts masked gives CPU `cid` exclusive access to its frame cache.
+            with RawMemory {
+                let cp = gPcpuCache.ptr().cast[PcpuFrameCache]().offset(by: cid)
+                var view = MutSpan.raw(cp, count: 1)
+                if view[0].count.to[Int]() < PCPU_FRAME_CACHE_CAP {
+                    let pos = view[0].count.to[Int]()
+                    view[0].frames[pos] = idx.toWrapping[UInt32]()
+                    view[0].count = view[0].count &+ 1
+                    stored = true
+                }
+            }
+        }
+        console.platformIrqRestore(saved)
+        if stored {
+            return
+        }
+        gFrameLock.lock()
+        // Safety: guarded by gFrameLock (rank 50).
+        with RawMemory { buddyFreeLocked(idx.toWrapping[UInt32](), 0) }
+        gFrameLock.unlock()
+        return
+    }
+
+    gFrameLock.lock()
+    // Safety: guarded by gFrameLock (rank 50).
+    with RawMemory {
+        var i: UInt64 = 0
+        while i < count {
+            frameStateCas(
+                idx &+ i,
+                expectedKind: FRAME_KERNEL,
+                newState: framePackState(kind: FRAME_RESERVED, sub: 0),
+                checkExact: true,
+                exactExpected: exp
+            )
+            i = i &+ 1
+        }
+        buddyFreeLocked(idx.toWrapping[UInt32](), order)
+    }
+    gFrameLock.unlock()
+}
+
+public func frameFree(_ pa: types.PhysAddr, expectedUse: UInt8) {
+    frameFreeOrder(pa, order: 0, expectedUse: expectedUse)
+}

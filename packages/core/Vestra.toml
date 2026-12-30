@@ -1,0 +1,32 @@
+# SPDX-License-Identifier: BSD-2-Clause
+# Copyright (c) 2026, James R Kane
+#
+# Layer 3 Core Kernel package: memory, execution, SMP, and debugging
+# (docs/lld/kernel-memory.md, docs/lld/threads.md).
+
+[package]
+name = "core"
+targets = ["vestrabsd-amd64", "vestrabsd-arm64", "vestrabsd-riscv64"]
+
+[dependencies]
+platform   = { path = "../platform" }
+foundation = { path = "../foundation" }
+abi        = { path = "../contract/abi" }
+mmu        = { path = "../lib/mmu" }
+memlib     = { path = "../lib/mem" }
+machine    = { path = "../machine" }
+arch       = { path = "../arch" }
+
+[modules]
+"core.debug"         = ["src/debug.vst"]
+"core.mem_frames"    = ["src/mem_frames.vst"]
+"core.mem_shootdown" = ["src/mem_shootdown.vst"]
+"core.mem_zone"      = ["src/mem_zone.vst"]
+"core.mem_kspace"    = ["src/mem_kspace.vst"]
+"core.exec_rank"     = ["src/exec_rank.vst"]
+"core.exec_sched"    = ["src/exec_sched.vst"]
+"core.exec_platform" = ["src/exec_platform.vst"]
+"core.m1_selftest"   = ["src/selftest.vst"]
+
+[build]
+nofp = true

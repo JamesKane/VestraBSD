@@ -18,8 +18,9 @@ platform = { path = "../platform" }
 "foundation.log"      = ["src/log.vst"]
 "foundation.abi_zero" = ["src/abi_zero.vst"]
 "foundation.mmio"     = ["src/mmio.vst"]
-"foundation.mem"      = ["src/mem.vst"]
-"foundation.selftest" = ["src/selftest.vst"]
+"foundation.mem"         = ["src/mem.vst"]
+"foundation.dump_format" = ["src/dump_format.vst"]
+"foundation.selftest"    = ["src/selftest.vst"]
 
 [build]
 nofp = true

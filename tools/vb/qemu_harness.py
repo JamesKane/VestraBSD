@@ -253,13 +253,18 @@ def boot_one_isa(ws: WorkspaceEnv, isa: str) -> int:
     print(f"==> booting VestraBSD on {isa} via FreeBSD loader.efi{' (cached)' if fb.is_shared_cache else ''}")
     timeout = 60 if isa == "amd64" else 120
     ok, serial = run_qemu_until(ws, isa, work, f"read-only=on,file=fat:{esp}", "VB_BOOT_OK", timeout)
-    pos = serial.find("VestraBSD M0")
+    pos = serial.find("VestraBSD M1")
+    if pos < 0:
+        pos = serial.find("VestraBSD M0")
     print((serial[pos:] if pos >= 0 else serial).strip())
 
     if not ok:
         return 1
     if "VB_FOUNDATION_OK" not in serial:
         print(f"error: {isa} reached VB_BOOT_OK without VB_FOUNDATION_OK", file=sys.stderr)
+        return 1
+    if "VB_M1_OK" not in serial:
+        print(f"error: {isa} reached VB_BOOT_OK without VB_M1_OK", file=sys.stderr)
         return 1
     return 0
 

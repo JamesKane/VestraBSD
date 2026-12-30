@@ -1,0 +1,412 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Per-CPU register management (`PerCpu`, 72 bytes exact) and per-ISA CPU
+// table/vector initialization (docs/lld/kernel-layout.md).
+
+module arch.percpu
+
+import foundation.sync
+import foundation.types
+
+// Offsets pinned to match `packages/arch/src/asm_*.vst`.
+public const PERCPU_SELF: Int = 0
+public const PERCPU_THREAD: Int = 8
+public const PERCPU_CPU_ID: Int = 16
+public const PERCPU_HW_ID_LOW: Int = 20
+public const PERCPU_SCRATCH0: Int = 24
+public const PERCPU_SCRATCH1: Int = 32
+public const PERCPU_PORT: Int = 40
+public const PERCPU_KSTACK_TOP: Int = 48
+public const PERCPU_ESTACK_TOP: Int = 56
+public const PERCPU_ON_ESTACK: Int = 64
+public const PERCPU_SIZE: Int = 72
+
+@repr(C)
+public struct PerCpu {
+    public var selfPtr: UInt64
+    public var threadPtr: UInt64
+    public var cpuId: UInt32
+    public var hwIdLow: UInt32
+    public var scratch0: UInt64
+    public var scratch1: UInt64
+    public var portPtr: UInt64
+    public var kernelStackTop: UInt64
+    public var emergencyStackTop: UInt64
+    public var onEmergencyStack: UInt64
+
+    public comptime static func empty() -> PerCpu {
+        PerCpu(
+            selfPtr: 0,
+            threadPtr: 0,
+            cpuId: 0,
+            hwIdLow: 0,
+            scratch0: 0,
+            scratch1: 0,
+            portPtr: 0,
+            kernelStackTop: 0,
+            emergencyStackTop: 0,
+            onEmergencyStack: 0
+        )
+    }
+}
+
+comptime {
+    assert(Type.of(PerCpu).size == PERCPU_SIZE)
+}
+
+@repr(align(64))
+static gPerCpus: sync.StaticCell[[64]PerCpu] = sync.StaticCell.make([PerCpu.empty(); 64])
+
+@repr(align(32768))
+static gCpu0EmergencySlot: sync.StaticCell[[32768]UInt8] = sync.StaticCell[[32768]UInt8].make([0; 32768])
+
+// MARK: - Per-ISA GDT/TSS/IDT or Vector symbols
+
+@when(cfg.arch == .x86_64)
+@repr(packed)
+struct Amd64Tss {
+    var reserved0: UInt32
+    var rsp0: UInt64
+    var rsp1: UInt64
+    var rsp2: UInt64
+    var reserved1: UInt64
+    var ist: [7]UInt64
+    var reserved2: UInt64
+    var reserved3: UInt16
+    var iomapBase: UInt16
+
+    comptime static func empty() -> Amd64Tss {
+        Amd64Tss(
+            reserved0: 0,
+            rsp0: 0,
+            rsp1: 0,
+            rsp2: 0,
+            reserved1: 0,
+            ist: [0; 7],
+            reserved2: 0,
+            reserved3: 0,
+            iomapBase: 0
+        )
+    }
+}
+
+@when(cfg.arch == .x86_64)
+@repr(packed)
+struct Amd64IdtEntry {
+    var offLo: UInt16
+    var selector: UInt16
+    var ist: UInt8
+    var typeAttr: UInt8
+    var offMid: UInt16
+    var offHi: UInt32
+    var zero: UInt32
+
+    comptime static func empty() -> Amd64IdtEntry {
+        Amd64IdtEntry(offLo: 0, selector: 0, ist: 0, typeAttr: 0, offMid: 0, offHi: 0, zero: 0)
+    }
+}
+
+@when(cfg.arch == .x86_64)
+@repr(packed)
+struct Amd64DescPtr {
+    var limit: UInt16
+    var base: UInt64
+}
+
+@when(cfg.arch == .x86_64)
+@repr(align(16))
+static gGdt: sync.StaticCell[[64][7]UInt64] = sync.StaticCell[[64][7]UInt64].make([[0; 7]; 64])
+
+@when(cfg.arch == .x86_64)
+@repr(align(16))
+static gGdtr: sync.StaticCell[[64]Amd64DescPtr] = sync.StaticCell[[64]Amd64DescPtr].make([Amd64DescPtr(limit: 0, base: 0); 64])
+
+@when(cfg.arch == .x86_64)
+@repr(align(16))
+static gTss: sync.StaticCell[[64]Amd64Tss] = sync.StaticCell.make([Amd64Tss.empty(); 64])
+
+@when(cfg.arch == .x86_64)
+@repr(align(16))
+static gIdt: sync.StaticCell[[256]Amd64IdtEntry] = sync.StaticCell.make([Amd64IdtEntry.empty(); 256])
+
+@when(cfg.arch == .x86_64)
+static gIdtr: sync.StaticCell[Amd64DescPtr] = sync.StaticCell.make(Amd64DescPtr(limit: 0, base: 0))
+
+@when(cfg.arch == .x86_64)
+@extern("C") func vb_sym_amd64_trap_stub_table() -> UInt64
+
+@when(cfg.arch == .x86_64)
+@extern("C") func vb_amd64_load_cpu_tables(_ gdtr: UInt64, _ tssSel: UInt16, _ gsBase: UInt64)
+
+@when(cfg.arch == .x86_64)
+@extern("C") func vb_amd64_lidt(_ idtr: UInt64)
+
+@when(cfg.arch == .aarch64)
+@extern("C") func vb_sym_arm64_vectors() -> UInt64
+
+@when(cfg.arch == .riscv64)
+@extern("C") func vb_sym_riscv_trap_vector() -> UInt64
+
+// MARK: - Fast per-CPU accessors
+
+@nopanic public func archPerCpuAddr() -> UInt64 {
+    var p: UInt64 = 0
+    comptime if cfg.arch == .x86_64 {
+        // Safety: %gs:0 holds percpu->self installed by archCpu0Init / archCpuApInit.
+        with Asm {
+            asm(out: [r: &p]) { "mov {r}, gs:[0]" }
+        }
+    } else if cfg.arch == .aarch64 {
+        // Safety: TPIDR_EL1 holds the current CPU's PerCpu pointer.
+        with Asm {
+            asm(out: [r: &p]) { "mrs {r}, tpidr_el1" }
+        }
+    } else {
+        // Safety: tp holds the current hart's PerCpu pointer.
+        with Asm {
+            asm(out: [r: &p]) { "mv {r}, tp" }
+        }
+    }
+    p
+}
+
+@nopanic public func archCpuId() -> UInt32 {
+    let addr = archPerCpuAddr()
+    if addr == 0 {
+        return 0
+    }
+    // Safety: `addr` is this CPU's initialized `PerCpu` struct; +16 is `cpuId`.
+    with RawMemory {
+        Ptr[UInt32].fromAddress((addr &+ 16).toWrapping[UInt]()).load()
+    }
+}
+
+@nopanic public func archHwCpuId() -> UInt32 {
+    let addr = archPerCpuAddr()
+    if addr == 0 {
+        return 0
+    }
+    // Safety: `addr` is this CPU's initialized `PerCpu` struct; +20 is `hwIdLow`.
+    with RawMemory {
+        Ptr[UInt32].fromAddress((addr &+ 20).toWrapping[UInt]()).load()
+    }
+}
+
+@nopanic public func archOnEmergencyStack() -> Bool {
+    let addr = archPerCpuAddr()
+    if addr == 0 {
+        return false
+    }
+    // Safety: `addr` is this CPU's initialized `PerCpu` struct; +64 is `onEmergencyStack`.
+    with RawMemory {
+        Ptr[UInt64].fromAddress((addr &+ 64).toWrapping[UInt]()).load() != 0
+    }
+}
+
+@nopanic public func archCurrentThreadPtr() -> UInt64 {
+    var t: UInt64 = 0
+    comptime if cfg.arch == .x86_64 {
+        // Safety: single load from %gs:8 (current thread pointer).
+        with Asm {
+            asm(out: [r: &t]) { "mov {r}, gs:[8]" }
+        }
+    } else if cfg.arch == .aarch64 {
+        // Safety: load current thread pointer from [TPIDR_EL1, #8].
+        with Asm {
+            asm(out: [r: &t]) {
+                """
+                mrs {r}, tpidr_el1
+                ldr {r}, [{r}, #8]
+                """
+            }
+        }
+    } else {
+        // Safety: single load from 8(tp) (current thread pointer).
+        with Asm {
+            asm(out: [r: &t]) { "ld {r}, 8(tp)" }
+        }
+    }
+    t
+}
+
+@nopanic public func archSetCurrentThreadPtr(_ threadAddr: UInt64, stackTop: UInt64) {
+    let pcAddr = archPerCpuAddr()
+    if pcAddr == 0 {
+        return
+    }
+    // Safety: updates current CPU's PerCpu fields (threadPtr, kernelStackTop) and TSS.rsp0.
+    with RawMemory {
+        MutPtr[UInt64].fromAddress((pcAddr &+ 8).toWrapping[UInt]()).store(threadAddr)
+        MutPtr[UInt64].fromAddress((pcAddr &+ 48).toWrapping[UInt]()).store(stackTop)
+        comptime if cfg.arch == .x86_64 {
+            let tssAddr = Ptr[UInt64].fromAddress((pcAddr &+ 40).toWrapping[UInt]()).load()
+            if tssAddr != 0 {
+                // TSS.rsp0 sits at byte offset +4 in packed Amd64Tss.
+                MutPtr[UInt64].fromAddress((tssAddr &+ 4).toWrapping[UInt]()).store(stackTop)
+            }
+        }
+    }
+}
+
+// MARK: - CPU Initialization
+
+func installCpuState(cpuId: UInt32, hwId: UInt32, estackTop: UInt64, isBsp: Bool) {
+    let cid = cpuId.to[Int]()
+    if cid >= types.MAX_CPUS {
+        return
+    }
+
+    // Safety: initializes CPU `cid`'s exclusive PerCpu slot and hardware vector/descriptor tables.
+    with RawMemory {
+        let basePtr = gPerCpus.ptr().cast[PerCpu]()
+        let pcPtr = basePtr.offset(by: cid)
+        let pcAddr = pcPtr.address.to[UInt64]()
+        var pc = PerCpu.empty()
+        pc.selfPtr = pcAddr
+        pc.cpuId = cpuId
+        pc.hwIdLow = hwId
+        pc.emergencyStackTop = estackTop
+
+        comptime if cfg.arch == .x86_64 {
+            let tssBase = gTss.ptr().cast[Amd64Tss]()
+            let tssPtr = tssBase.offset(by: cid)
+            let tssAddr = tssPtr.address.to[UInt64]()
+            pc.portPtr = tssAddr
+            pcPtr.store(pc)
+
+            var tss = Amd64Tss.empty()
+            tss.ist[0] = estackTop
+            tss.iomapBase = Type.of(Amd64Tss).size.toWrapping[UInt16]()
+            tssPtr.store(tss)
+
+            let gdtBase = gGdt.ptr().cast[UInt64]()
+            let gdtPtr = gdtBase.offset(by: cid * 7)
+            let gdtAddr = gdtPtr.address.to[UInt64]()
+            let lim: UInt64 = (Type.of(Amd64Tss).size &- 1).to[UInt64]()
+            gdtPtr.offset(by: 0).store(0)
+            gdtPtr.offset(by: 1).store(0x00af_9a00_0000_ffff)
+            gdtPtr.offset(by: 2).store(0x00cf_9200_0000_ffff)
+            gdtPtr.offset(by: 3).store(0x00cf_f200_0000_ffff)
+            gdtPtr.offset(by: 4).store(0x00af_fa00_0000_ffff)
+            let tssLo: UInt64 = (lim & 0xffff)
+                | ((tssAddr & 0x00ff_ffff) << 16)
+                | (0x89 << 40)
+                | (((lim >> 16) & 0xf) << 48)
+                | (((tssAddr >> 24) & 0xff) << 56)
+            gdtPtr.offset(by: 5).store(tssLo)
+            gdtPtr.offset(by: 6).store(tssAddr >> 32)
+
+            if isBsp {
+                // Safety: read address of 256-entry trap stub table emitted by asm_amd64.
+                let stubTable = with Extern { vb_sym_amd64_trap_stub_table() }
+                let idtBase = gIdt.ptr().cast[Amd64IdtEntry]()
+                var i: Int = 0
+                while i < 256 {
+                    let stubAddr = Ptr[UInt64].fromAddress((stubTable &+ (i * 8).to[UInt64]()).toWrapping[UInt]()).load()
+                    let istIdx: UInt8 = if i == 8 || i == 2 { 1 } else { 0 }
+                    idtBase.offset(by: i).store(
+                        Amd64IdtEntry(
+                            offLo: (stubAddr & 0xffff).toWrapping[UInt16](),
+                            selector: 0x08,
+                            ist: istIdx,
+                            typeAttr: 0x8e,
+                            offMid: ((stubAddr >> 16) & 0xffff).toWrapping[UInt16](),
+                            offHi: (stubAddr >> 32).toWrapping[UInt32](),
+                            zero: 0
+                        )
+                    )
+                    i = i &+ 1
+                }
+                let idtr = Amd64DescPtr(
+                    limit: (256 * Type.of(Amd64IdtEntry).size &- 1).toWrapping[UInt16](),
+                    base: idtBase.address.to[UInt64]()
+                )
+                gIdtr.ptr().store(idtr)
+            }
+
+            let gdtrSlot = gGdtr.ptr().cast[Amd64DescPtr]().offset(by: cid)
+            gdtrSlot.store(Amd64DescPtr(limit: (7 * 8 &- 1).toWrapping[UInt16](), base: gdtAddr))
+            let gdtrPtr = gdtrSlot.address.to[UInt64]()
+            let idtrAddr = gIdtr.ptr().address.to[UInt64]()
+            // Safety: loads GDT, TSS selector 0x28, MSR_GS_BASE, and IDT on current CPU.
+            with Extern {
+                vb_amd64_load_cpu_tables(gdtrPtr, 0x28, pcAddr)
+                vb_amd64_lidt(idtrAddr)
+            }
+        } else if cfg.arch == .aarch64 {
+            let _ = isBsp
+            pcPtr.store(pc)
+            // Safety: reads address of 2 KiB-aligned arm64_vectors table.
+            let vecs = with Extern { vb_sym_arm64_vectors() }
+            // Safety: installs TPIDR_EL1, clears SP_EL0, and points VBAR_EL1 at arm64_vectors.
+            with Asm {
+                asm(in: [p: pcAddr, v: vecs]) {
+                    """
+                    msr tpidr_el1, {p}
+                    msr sp_el0, xzr
+                    msr vbar_el1, {v}
+                    isb
+                    """
+                }
+            }
+        } else {
+            let _ = isBsp
+            pcPtr.store(pc)
+            // Safety: reads address of riscv_trap_vector.
+            let vecs = with Extern { vb_sym_riscv_trap_vector() }
+            // Safety: installs tp = pcAddr, sscratch = 0, stvec = riscv_trap_vector.
+            with Asm {
+                asm(in: [p: pcAddr, v: vecs]) {
+                    """
+                    mv tp, {p}
+                    csrw sscratch, zero
+                    csrw stvec, {v}
+                    """
+                }
+            }
+        }
+    }
+}
+
+public func archCpu0Init(bootHartId: UInt64) {
+    var hwId: UInt32 = bootHartId.toWrapping[UInt32]()
+    comptime if cfg.arch == .x86_64 {
+        var eax: UInt32 = 1
+        var ebx: UInt32 = 0
+        var ecx: UInt32 = 0
+        var edx: UInt32 = 0
+        // Safety: CPUID leaf 1 returns initial APIC ID in EBX[31:24].
+        with Asm {
+            asm(
+                inout: ["eax": &eax, "ecx": &ecx],
+                out: ["ebx": &ebx, "edx": &edx]
+            ) {
+                "cpuid"
+            }
+        }
+        let _ = eax
+        let _ = ecx
+        let _ = edx
+        hwId = ebx >> 24
+    } else if cfg.arch == .aarch64 {
+        var mpidr: UInt64 = 0
+        // Safety: MPIDR_EL1 identifies the boot core hardware ID.
+        with Asm {
+            asm(out: [r: &mpidr]) { "mrs {r}, mpidr_el1" }
+        }
+        hwId = (mpidr & 0x00ff_ffff).toWrapping[UInt32]()
+    }
+    // Safety: computes top of CPU 0's 32 KiB-aligned static emergency stack.
+    let estack: UInt64 = with RawMemory {
+        gCpu0EmergencySlot.ptr().address.to[UInt64]() &+ 32768 &- 16
+    }
+    installCpuState(cpuId: 0, hwId: hwId, estackTop: estack, isBsp: true)
+}
+
+public func archCpuApInit(cpuId: UInt32, hwId: UInt32, estackTop: UInt64) {
+    if cpuId == 0 || cpuId.to[Int]() >= types.MAX_CPUS {
+        return
+    }
+    installCpuState(cpuId: cpuId, hwId: hwId, estackTop: estackTop, isBsp: false)
+}

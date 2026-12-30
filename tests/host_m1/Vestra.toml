@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: BSD-2-Clause
+# Copyright (c) 2026, James R Kane
+#
+# Native host unit tests for M1 zero-unsafe libraries: lib/mmu (3 ISAs),
+# lib/mem (boot_memory, buddy, walker), and Layer 2 machine graph (ACPI, FDT,
+# corrections, cycle/dangling/overlap resolution).
+
+[package]
+name = "host_m1"
+targets = ["x86_64-linux", "aarch64-macos"]
+
+[dependencies]
+platform   = { path = "../../packages/platform" }
+foundation = { path = "../../packages/foundation" }
+mmu        = { path = "../../packages/lib/mmu" }
+memlib     = { path = "../../packages/lib/mem" }
+machine    = { path = "../../packages/machine" }
+std        = { toolchain = true }
+
+[modules]
+"host_m1" = ["src/main.vst"]
+
+[[image]]
+name = "test_m1"
+kind = "program"
+main = "host_m1.main"
+panic = "abort"

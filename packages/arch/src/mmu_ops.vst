@@ -1,0 +1,205 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Active ISA MMU layout selection and hardware TLB invalidation primitives
+// (docs/lld/kernel-layout.md).
+
+module arch.mmu_ops
+
+import foundation.types
+import mmu
+
+@extern("C") func vb_arch_table_switch(_ rootPa: UInt64)
+
+public func archMmuActiveLayout() -> mmu.MmuLayout {
+    comptime if cfg.arch == .x86_64 {
+        var eax: UInt32 = 0x8000_0001
+        var ebx: UInt32 = 0
+        var ecx: UInt32 = 0
+        var edx: UInt32 = 0
+        // Safety: CPUID extended leaf 0x80000001 bit 26 reports 1 GiB page support.
+        with Asm {
+            asm(
+                inout: ["eax": &eax, "ecx": &ecx],
+                out: ["ebx": &ebx, "edx": &edx]
+            ) {
+                "cpuid"
+            }
+        }
+        let _ = eax
+        let _ = ebx
+        let _ = ecx
+        mmu.layoutAmd64(allow1g: (edx & (1 << 26)) != 0)
+    } else if cfg.arch == .aarch64 {
+        mmu.layoutArm64()
+    } else {
+        mmu.layoutRiscv64(hasSvpbmt: false)
+    }
+}
+
+@nopanic public func archMmuUsesIpiShootdown() -> Bool {
+    comptime if cfg.arch == .x86_64 {
+        true
+    } else {
+        false
+    }
+}
+
+public func archTableSwitch(_ rootPa: UInt64) {
+    // Safety: loads final W^X kernel page table root (CR3 / BBM TTBR1 / satp).
+    with Extern {
+        vb_arch_table_switch(rootPa)
+    }
+}
+
+@nopanic public func archTlbInvlAllLocal() {
+    comptime if cfg.arch == .x86_64 {
+        var cr3: UInt64 = 0
+        // Safety: CR3 reload flushes non-global TLB entries on the current CPU.
+        with Asm {
+            asm(out: [r: &cr3]) {
+                """
+                mov {r}, cr3
+                mov cr3, {r}
+                """
+            }
+        }
+        let _ = cr3
+    } else if cfg.arch == .aarch64 {
+        // Safety: TLBI VMALLE1 flushes all EL1 translations on the current CPU.
+        with Asm {
+            asm {
+                """
+                dsb nshst
+                tlbi vmalle1
+                dsb nsh
+                isb
+                """
+            }
+        }
+    } else {
+        // Safety: sfence.vma flushes all translations on the current hart.
+        with Asm {
+            asm { "sfence.vma" }
+        }
+    }
+}
+
+@nopanic public func archTlbInvlLocal(_ va: types.KernVAddr, pages: UInt64) {
+    if pages > 32 {
+        archTlbInvlAllLocal()
+        return
+    }
+    var i: UInt64 = 0
+    while i < pages {
+        let addr = va.raw &+ (i &* 4096)
+        comptime if cfg.arch == .x86_64 {
+            // Safety: invlpg invalidates one 4 KiB translation on the current CPU.
+            with Asm {
+                asm(in: [a: addr]) { "invlpg [{a}]" }
+            }
+        } else if cfg.arch == .aarch64 {
+            let pageArg = (addr >> 12) & 0x0000_0fff_ffff_ffff
+            // Safety: TLBI VAAE1 invalidates one VA page on the current CPU.
+            with Asm {
+                asm(in: [p: pageArg]) {
+                    """
+                    dsb nshst
+                    tlbi vaae1, {p}
+                    dsb nsh
+                    isb
+                    """
+                }
+            }
+        } else {
+            // Safety: sfence.vma invalidates one VA page on the current hart.
+            with Asm {
+                asm(in: [a: addr]) { "sfence.vma {a}, zero" }
+            }
+        }
+        i = i &+ 1
+    }
+}
+
+@nopanic public func archMmuPublish(_ va: types.KernVAddr, pages: UInt64) {
+    comptime if cfg.arch == .x86_64 {
+        let _ = va
+        let _ = pages
+    } else if cfg.arch == .aarch64 {
+        let _ = va
+        let _ = pages
+        // Safety: ensures new page-table stores are visible to inner-shareable walkers.
+        with Asm {
+            asm {
+                """
+                dsb ishst
+                isb
+                """
+            }
+        }
+    } else {
+        archTlbInvlLocal(va, pages: pages)
+    }
+}
+
+@nopanic public func archTlbInvlRemote(_ va: types.KernVAddr, pages: UInt64, cpuMask: UInt64) {
+    comptime if cfg.arch == .x86_64 {
+        let _ = cpuMask
+        archTlbInvlLocal(va, pages: pages)
+    } else if cfg.arch == .aarch64 {
+        let _ = cpuMask
+        if pages > 32 {
+            // Safety: broadcast inner-shareable TLB flush across all CPUs.
+            with Asm {
+                asm {
+                    """
+                    dsb ishst
+                    tlbi vmalle1is
+                    dsb ish
+                    isb
+                    """
+                }
+            }
+        } else {
+            // Safety: inner-shareable store barrier before per-page broadcast TLBI.
+            with Asm { asm { "dsb ishst" } }
+            var i: UInt64 = 0
+            while i < pages {
+                let pageArg = ((va.raw &+ (i &* 4096)) >> 12) & 0x0000_0fff_ffff_ffff
+                // Safety: TLBI VAAE1IS broadcasts page invalidation across inner-shareable domain.
+                with Asm {
+                    asm(in: [p: pageArg]) { "tlbi vaae1is, {p}" }
+                }
+                i = i &+ 1
+            }
+            // Safety: waits for inner-shareable TLB invalidations to complete before reuse.
+            with Asm {
+                asm {
+                    """
+                    dsb ish
+                    isb
+                    """
+                }
+            }
+        }
+    } else {
+        archTlbInvlLocal(va, pages: pages)
+        var a0: UInt64 = cpuMask
+        var a1: UInt64 = 0
+        let a2: UInt64 = va.raw
+        let a3: UInt64 = pages &* 4096
+        let a6: UInt64 = 1
+        let a7: UInt64 = 0x5246_4e43 // SBI RFNC extension
+        // Safety: SBI remote_sfence_vma flushes target harts synchronously.
+        with Asm {
+            asm(
+                inout: ["a0": &a0, "a1": &a1],
+                in: ["a2": a2, "a3": a3, "a6": a6, "a7": a7]
+            ) {
+                "ecall"
+            }
+        }
+        let _ = a0
+        let _ = a1
+    }
+}

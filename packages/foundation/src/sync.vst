@@ -10,6 +10,99 @@ import foundation.errno
 @extern("C") func vb_platform_irq_save() -> UInt64
 @extern("C") func vb_platform_irq_restore(_ saved: UInt64)
 @extern("C") func vb_platform_cpu_relax()
+@extern("C") func vb_platform_lock_check_acquire(_ rank: UInt8)
+@extern("C") func vb_platform_lock_check_release(_ rank: UInt8)
+@extern("C") func vb_platform_post_irq_enable()
+
+// Global WITNESS lock-order rank table (docs/lld/threads.md).
+public const RANK_SLEEP_DEFAULT: UInt8 = 1
+public const RANK_KSPACE: UInt8 = 10
+public const RANK_PT: UInt8 = 20
+public const RANK_DEFAULT: UInt8 = 30
+public const RANK_ZONE: UInt8 = 40
+public const RANK_MAG: UInt8 = 46
+public const RANK_FRAMES: UInt8 = 50
+public const RANK_LENDING: UInt8 = 60
+public const RANK_TIMERS: UInt8 = 70
+public const RANK_RUNQ: UInt8 = 80
+public const RANK_THREADS: UInt8 = 90
+public const RANK_LOG: UInt8 = 100
+
+// MARK: - RawSpinLock (low-level IRQ-saving ranked spinlock for L3 internals)
+
+public struct RawSpinLock {
+    private var locked: Atomic[UInt32]
+    private var savedIrq: Atomic[UInt64]
+    public let rank: UInt8
+
+    public comptime static func make(rank: UInt8) -> RawSpinLock {
+        RawSpinLock(locked: Atomic(0), savedIrq: Atomic(0), rank: rank)
+    }
+
+    public func lock() {
+        // Safety: L1/host platform hook saves and disables local CPU interrupts.
+        let saved = with Extern { vb_platform_irq_save() }
+        // Safety: L3 WITNESS rank validator verifies ascending lock order.
+        with Extern { vb_platform_lock_check_acquire(self.rank) }
+        while true {
+            if self.locked.load(order: .relaxed) == 0 {
+                let (ok, _) = self.locked.compareExchangeWeak(
+                    expected: 0,
+                    desired: 1,
+                    success: .acquire,
+                    failure: .relaxed
+                )
+                if ok {
+                    self.savedIrq.store(saved, order: .relaxed)
+                    return
+                }
+            }
+            // Safety: L1/host platform spin-wait hint (pause / yield).
+            with Extern { vb_platform_cpu_relax() }
+        }
+    }
+
+    public func unlock() {
+        let saved = self.savedIrq.load(order: .relaxed)
+        self.locked.store(0, order: .release)
+        // Safety: L3 WITNESS rank pop.
+        with Extern { vb_platform_lock_check_release(self.rank) }
+        // Safety: restores the exact interrupt state saved in `lock`.
+        with Extern { vb_platform_irq_restore(saved) }
+        // Safety: allows pending reschedule / random-preempt check after IRQ re-enable.
+        with Extern { vb_platform_post_irq_enable() }
+    }
+
+    // Unlock without re-enabling interrupts (used by waitSleep before reschedule(.block)).
+    public func unlockIrqMasked() -> UInt64 {
+        let saved = self.savedIrq.load(order: .relaxed)
+        self.locked.store(0, order: .release)
+        // Safety: L3 WITNESS rank pop.
+        with Extern { vb_platform_lock_check_release(self.rank) }
+        saved
+    }
+}
+
+// Safety: `RawSpinLock` serializes access via `Atomic[UInt32]` acquire/release + IRQ mask.
+@asserted extension RawSpinLock: Shareable {}
+
+// MARK: - StaticCell[T] (audited global mutable storage for L1/L3 tables)
+
+public struct StaticCell[T] {
+    private var inner: RawCell[T]
+
+    public comptime static func make(_ initial: sink T) -> StaticCell[T] {
+        StaticCell[T](inner: RawCell(initial))
+    }
+
+    @nopanic public func ptr() -> MutPtr[T] {
+        self.inner.ptr()
+    }
+}
+
+// Safety: callers obtain raw access exclusively under `using RawMemory` and
+// enforce external synchronization (spinlock, per-CPU ownership, or boot-only init).
+@asserted extension[T] StaticCell[T]: Shareable {}
 
 // MARK: - SpinLock[T]
 

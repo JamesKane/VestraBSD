@@ -1,0 +1,484 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Bonwick-Adams slab zone allocator with IRQ-masked per-CPU dual magazines,
+// 0xdeadc0de debug poisoning, and 20 standard kmalloc size classes
+// (docs/lld/kernel-memory.md).
+
+module core.mem_zone
+
+import arch.address_map
+import arch.console
+import arch.percpu
+import core.debug
+import core.mem_frames
+import foundation.sync
+import foundation.types
+
+const POISON_U32: UInt32 = 0xdead_c0de
+const MAX_ZONES: Int = 32
+const MAG_CAP: Int = 62
+const KMALLOC_CLASS_COUNT: Int = 20
+
+const KMALLOC_SIZES: [20]UInt64 = [
+    16, 32, 48, 64, 96, 128, 192, 256, 384, 512,
+    768, 1024, 1536, 2048, 3072, 4096, 8192, 16384, 32768, 65536
+]
+
+@repr(C)
+struct Magazine {
+    var next: UInt64
+    var count: UInt16
+    var cap: UInt16
+    var pad: UInt32
+    var items: [62]UInt64
+}
+
+struct ZoneCpu {
+    var loaded: UInt64
+    var previous: UInt64
+
+    comptime static func empty() -> ZoneCpu {
+        ZoneCpu(loaded: 0, previous: 0)
+    }
+}
+
+struct Zone {
+    var itemSize: UInt64
+    var itemAlign: UInt64
+    var slabPages: UInt64
+    var magCap: UInt16
+    var useMagazines: Bool
+    var lock: sync.RawSpinLock
+    var fullMags: UInt64
+    var emptyMags: UInt64
+    var slabFreelist: UInt64
+    var allocCount: UInt64
+    var freeCount: UInt64
+    var cpus: [64]ZoneCpu
+
+    comptime static func empty() -> Zone {
+        Zone(
+            itemSize: 0,
+            itemAlign: 0,
+            slabPages: 0,
+            magCap: 0,
+            useMagazines: false,
+            lock: sync.RawSpinLock.make(rank: sync.RANK_ZONE),
+            fullMags: 0,
+            emptyMags: 0,
+            slabFreelist: 0,
+            allocCount: 0,
+            freeCount: 0,
+            cpus: [ZoneCpu.empty(); 64]
+        )
+    }
+}
+
+static gZonesLock: sync.RawSpinLock = sync.RawSpinLock.make(rank: sync.RANK_ZONE)
+static gZoneCount: Atomic[UInt32] = Atomic(0)
+static gZones: sync.StaticCell[[32]Zone] = sync.StaticCell[[32]Zone].make([Zone.empty(); 32])
+static gKmallocZoneIds: sync.StaticCell[[20]Int32] = sync.StaticCell[[20]Int32].make([-1; 20])
+
+func zeroBytes(_ va: UInt64, _ bytes: UInt64) using RawMemory {
+    let p = MutPtr[UInt8].fromAddress(va.toWrapping[UInt]())
+    var i: UInt64 = 0
+    while i < bytes {
+        p.byteOffset(by: i.to[Int]()).store(0)
+        i = i &+ 1
+    }
+}
+
+func poisonItem(_ va: UInt64, _ size: UInt64) using RawMemory {
+    let words = size / 4
+    let p = MutPtr[UInt32].fromAddress(va.toWrapping[UInt]())
+    var i: UInt64 = 0
+    while i < words {
+        p.offset(by: i.to[Int]()).store(POISON_U32)
+        i = i &+ 1
+    }
+}
+
+func checkPoison(_ va: UInt64, _ size: UInt64) using RawMemory {
+    let words = size / 4
+    let p = Ptr[UInt32].fromAddress(va.toWrapping[UInt]())
+    var i: UInt64 = 0
+    while i < words {
+        if p.offset(by: i.to[Int]()).load() != POISON_U32 {
+            debug.corePanic("slab use-after-free poison corrupted")
+        }
+        i = i &+ 1
+    }
+}
+
+func allocSlabPages(_ pages: UInt64) -> UInt64 {
+    var order: UInt32 = 0
+    while (1 << order.to[UInt64]()) < pages {
+        order = order &+ 1
+    }
+    if let pa = mem_frames.frameAllocOrder(order: order, use: mem_frames.USE_SLAB) {
+        address_map.physToDirect(pa).raw
+    } else {
+        0
+    }
+}
+
+func freeSlabPages(_ va: UInt64, _ pages: UInt64) {
+    var order: UInt32 = 0
+    while (1 << order.to[UInt64]()) < pages {
+        order = order &+ 1
+    }
+    let pa = address_map.directToPhys(types.KernVAddr(raw: va))
+    mem_frames.frameFreeOrder(pa, order: order, expectedUse: mem_frames.USE_SLAB)
+}
+
+func allocMagazine(_ magCap: UInt16) using RawMemory -> UInt64 {
+    let page = allocSlabPages(1)
+    if page == 0 {
+        return 0
+    }
+    let mp = MutPtr[Magazine].fromAddress(page.toWrapping[UInt]())
+    var m = MutSpan.raw(mp, count: 1)
+    m[0].next = 0
+    m[0].count = 0
+    m[0].cap = magCap
+    page
+}
+
+func refillSlabLocked(_ z: inout Zone, _ pageVa: UInt64) using RawMemory {
+    let bytes = z.slabPages * 4096
+    let count = bytes / z.itemSize
+    var i: UInt64 = 0
+    while i < count {
+        let item = pageVa &+ i * z.itemSize
+        poisonItem(item, z.itemSize)
+        MutPtr[UInt64].fromAddress(item.toWrapping[UInt]()).store(z.slabFreelist)
+        z.slabFreelist = item
+        i = i &+ 1
+    }
+}
+
+func popSlabLocked(_ z: inout Zone) using RawMemory -> UInt64 {
+    let item = z.slabFreelist
+    if item == 0 {
+        return 0
+    }
+    let next = Ptr[UInt64].fromAddress(item.toWrapping[UInt]()).load()
+    z.slabFreelist = next
+    poisonItem(item, 8)
+    item
+}
+
+func pushSlabLocked(_ z: inout Zone, _ item: UInt64) using RawMemory {
+    poisonItem(item, z.itemSize)
+    MutPtr[UInt64].fromAddress(item.toWrapping[UInt]()).store(z.slabFreelist)
+    z.slabFreelist = item
+}
+
+public func zoneCreate(size: UInt64, align: UInt64) -> Int32 {
+    gZonesLock.lock()
+    let id = gZoneCount.load(order: .relaxed).to[Int]()
+    if id >= MAX_ZONES {
+        gZonesLock.unlock()
+        return -1
+    }
+    gZoneCount.store((id &+ 1).toWrapping[UInt32](), order: .release)
+    gZonesLock.unlock()
+
+    let a: UInt64 = if align < 8 { 8 } else { align }
+    let s: UInt64 = if size < 8 { 8 } else { size }
+    let itemSize = (s &+ a &- 1) & ~(a &- 1)
+    let useMag = itemSize <= 8192
+    let slabPages: UInt64 = if itemSize <= 4096 { 1 } else { (itemSize &+ 4095) / 4096 }
+    var cap = 32768 / itemSize
+    if cap > MAG_CAP.to[UInt64]() { cap = MAG_CAP.to[UInt64]() }
+    if cap < 2 { cap = 2 }
+
+    // Safety: initializes exclusively claimed zone slot `id`.
+    with RawMemory {
+        let zp = gZones.ptr().cast[Zone]().offset(by: id)
+        var zv = MutSpan.raw(zp, count: 1)
+        zv[0].itemSize = itemSize
+        zv[0].itemAlign = a
+        zv[0].slabPages = slabPages
+        zv[0].magCap = cap.toWrapping[UInt16]()
+        zv[0].useMagazines = useMag
+        zv[0].fullMags = 0
+        zv[0].emptyMags = 0
+        zv[0].slabFreelist = 0
+        zv[0].allocCount = 0
+        zv[0].freeCount = 0
+        var c: Int = 0
+        while c < types.MAX_CPUS {
+            zv[0].cpus[c] = ZoneCpu.empty()
+            c = c &+ 1
+        }
+    }
+    id.toWrapping[Int32]()
+}
+
+public func zonesBootstrap() {
+    // Safety: initializes standard kmalloc zone lookup table during single-CPU boot.
+    with RawMemory {
+        let ids = gKmallocZoneIds.ptr().cast[Int32]()
+        var i: Int = 0
+        while i < KMALLOC_CLASS_COUNT {
+            let zid = zoneCreate(size: KMALLOC_SIZES[i], align: 16)
+            ids.offset(by: i).store(zid)
+            i = i &+ 1
+        }
+    }
+}
+
+public func zoneAlloc(_ zoneId: Int32) -> UInt64 {
+    if zoneId < 0 || zoneId.to[Int]() >= MAX_ZONES {
+        return 0
+    }
+    if mem_frames.allocShouldFail() {
+        return 0
+    }
+
+    // Safety: accesses initialized zone `zoneId` with IRQ-masked per-CPU magazine fast path
+    // and ranked spinlock slow path.
+    with RawMemory {
+        let zp = gZones.ptr().cast[Zone]().offset(by: zoneId.to[Int]())
+        var zv = MutSpan.raw(zp, count: 1)
+        if !zv[0].useMagazines {
+            let p = allocSlabPages(zv[0].slabPages)
+            if p != 0 {
+                zeroBytes(p, zv[0].slabPages * 4096)
+            }
+            return p
+        }
+
+        let itemSize = zv[0].itemSize
+        let slabPages = zv[0].slabPages
+
+        var attempt: Int = 0
+        while attempt < 4 {
+            let saved = console.platformIrqSave()
+            let cid = percpu.archCpuId().to[Int]()
+            if cid >= types.MAX_CPUS {
+                console.platformIrqRestore(saved)
+                return 0
+            }
+
+            // 1. Fast path: pop from loaded magazine.
+            let loadedVa = zv[0].cpus[cid].loaded
+            if loadedVa != 0 {
+                var lm = MutSpan.raw(MutPtr[Magazine].fromAddress(loadedVa.toWrapping[UInt]()), count: 1)
+                if lm[0].count > 0 {
+                    lm[0].count = lm[0].count &- 1
+                    let item = lm[0].items[lm[0].count.to[Int]()]
+                    console.platformIrqRestore(saved)
+                    checkPoison(item, itemSize)
+                    zeroBytes(item, itemSize)
+                    return item
+                }
+            }
+
+            // 2. Swap loaded <-> previous if previous has items.
+            let prevVa = zv[0].cpus[cid].previous
+            if prevVa != 0 {
+                var pm = MutSpan.raw(MutPtr[Magazine].fromAddress(prevVa.toWrapping[UInt]()), count: 1)
+                if pm[0].count > 0 {
+                    zv[0].cpus[cid].loaded = prevVa
+                    zv[0].cpus[cid].previous = loadedVa
+                    pm[0].count = pm[0].count &- 1
+                    let item = pm[0].items[pm[0].count.to[Int]()]
+                    console.platformIrqRestore(saved)
+                    checkPoison(item, itemSize)
+                    zeroBytes(item, itemSize)
+                    return item
+                }
+            }
+
+            // 3. Slow path: grab full magazine or slab item under zone lock.
+            zv[0].lock.lock()
+            if zv[0].fullMags != 0 {
+                let fullVa = zv[0].fullMags
+                var fm = MutSpan.raw(MutPtr[Magazine].fromAddress(fullVa.toWrapping[UInt]()), count: 1)
+                zv[0].fullMags = fm[0].next
+                fm[0].next = 0
+                let oldPrev = zv[0].cpus[cid].previous
+                if oldPrev != 0 {
+                    var op = MutSpan.raw(MutPtr[Magazine].fromAddress(oldPrev.toWrapping[UInt]()), count: 1)
+                    op[0].next = zv[0].emptyMags
+                    zv[0].emptyMags = oldPrev
+                }
+                zv[0].cpus[cid].previous = zv[0].cpus[cid].loaded
+                zv[0].cpus[cid].loaded = fullVa
+                fm[0].count = fm[0].count &- 1
+                let item = fm[0].items[fm[0].count.to[Int]()]
+                zv[0].lock.unlock()
+                console.platformIrqRestore(saved)
+                checkPoison(item, itemSize)
+                zeroBytes(item, itemSize)
+                return item
+            }
+
+            let slabItem = popSlabLocked(&zv[0])
+            zv[0].lock.unlock()
+            if slabItem != 0 {
+                console.platformIrqRestore(saved)
+                checkPoison(slabItem, itemSize)
+                zeroBytes(slabItem, itemSize)
+                return slabItem
+            }
+
+            // 4. Re-enable IRQs and allocate fresh backing slab page from frame allocator.
+            console.platformIrqRestore(saved)
+            let newPage = allocSlabPages(slabPages)
+            if newPage == 0 {
+                return 0
+            }
+            zv[0].lock.lock()
+            refillSlabLocked(&zv[0], newPage)
+            let got = popSlabLocked(&zv[0])
+            zv[0].lock.unlock()
+            if got != 0 {
+                checkPoison(got, itemSize)
+                zeroBytes(got, itemSize)
+                return got
+            }
+            attempt = attempt &+ 1
+        }
+        0
+    }
+}
+
+public func zoneFree(_ zoneId: Int32, _ ptrVa: UInt64) {
+    if zoneId < 0 || zoneId.to[Int]() >= MAX_ZONES || ptrVa == 0 {
+        return
+    }
+    // Safety: returns `ptrVa` to zone `zoneId` with poison + IRQ-masked magazine fast path.
+    with RawMemory {
+        let zp = gZones.ptr().cast[Zone]().offset(by: zoneId.to[Int]())
+        var zv = MutSpan.raw(zp, count: 1)
+        if !zv[0].useMagazines {
+            freeSlabPages(ptrVa, zv[0].slabPages)
+            return
+        }
+
+        poisonItem(ptrVa, zv[0].itemSize)
+        let saved = console.platformIrqSave()
+        let cid = percpu.archCpuId().to[Int]()
+        if cid >= types.MAX_CPUS {
+            console.platformIrqRestore(saved)
+            return
+        }
+
+        // 1. Fast path: push into loaded magazine.
+        let loadedVa = zv[0].cpus[cid].loaded
+        if loadedVa != 0 {
+            var lm = MutSpan.raw(MutPtr[Magazine].fromAddress(loadedVa.toWrapping[UInt]()), count: 1)
+            if lm[0].count < lm[0].cap {
+                lm[0].items[lm[0].count.to[Int]()] = ptrVa
+                lm[0].count = lm[0].count &+ 1
+                console.platformIrqRestore(saved)
+                return
+            }
+        }
+
+        // 2. Swap if previous has room.
+        let prevVa = zv[0].cpus[cid].previous
+        if prevVa != 0 {
+            var pm = MutSpan.raw(MutPtr[Magazine].fromAddress(prevVa.toWrapping[UInt]()), count: 1)
+            if pm[0].count < pm[0].cap {
+                zv[0].cpus[cid].loaded = prevVa
+                zv[0].cpus[cid].previous = loadedVa
+                pm[0].items[pm[0].count.to[Int]()] = ptrVa
+                pm[0].count = pm[0].count &+ 1
+                console.platformIrqRestore(saved)
+                return
+            }
+        }
+
+        // 3. Slow path under zone lock.
+        zv[0].lock.lock()
+        if zv[0].emptyMags != 0 {
+            let emptyVa = zv[0].emptyMags
+            var em = MutSpan.raw(MutPtr[Magazine].fromAddress(emptyVa.toWrapping[UInt]()), count: 1)
+            zv[0].emptyMags = em[0].next
+            em[0].next = 0
+            let oldPrev = zv[0].cpus[cid].previous
+            if oldPrev != 0 {
+                var op = MutSpan.raw(MutPtr[Magazine].fromAddress(oldPrev.toWrapping[UInt]()), count: 1)
+                op[0].next = zv[0].fullMags
+                zv[0].fullMags = oldPrev
+            }
+            zv[0].cpus[cid].previous = zv[0].cpus[cid].loaded
+            zv[0].cpus[cid].loaded = emptyVa
+            em[0].items[em[0].count.to[Int]()] = ptrVa
+            em[0].count = em[0].count &+ 1
+            zv[0].lock.unlock()
+            console.platformIrqRestore(saved)
+            return
+        }
+
+        let needMag = (zv[0].cpus[cid].loaded == 0)
+        let magCap = zv[0].magCap
+        pushSlabLocked(&zv[0], ptrVa)
+        zv[0].lock.unlock()
+        console.platformIrqRestore(saved)
+
+        if needMag {
+            let mVa = allocMagazine(magCap)
+            if mVa != 0 {
+                zv[0].lock.lock()
+                var nm = MutSpan.raw(MutPtr[Magazine].fromAddress(mVa.toWrapping[UInt]()), count: 1)
+                nm[0].next = zv[0].emptyMags
+                zv[0].emptyMags = mVa
+                zv[0].lock.unlock()
+            }
+        }
+    }
+}
+
+func pickKmallocZone(_ size: UInt64, _ align: UInt64) -> Int32 {
+    let need = if size > align { size } else { align }
+    var i: Int = 0
+    while i < KMALLOC_CLASS_COUNT {
+        if KMALLOC_SIZES[i] >= need {
+            // Safety: reads immutable boot-populated kmalloc zone ID table.
+            return with RawMemory { gKmallocZoneIds.ptr().cast[Int32]().offset(by: i).load() }
+        }
+        i = i &+ 1
+    }
+    -1
+}
+
+public func kmalloc(size: UInt64, align: UInt64) -> UInt64 {
+    let zid = pickKmallocZone(size, align)
+    if zid >= 0 {
+        return zoneAlloc(zid)
+    }
+    let need = if size > align { size } else { align }
+    if need == 0 || need > (4096 << 12) {
+        return 0
+    }
+    let pages = (need &+ 4095) >> 12
+    let p = allocSlabPages(pages)
+    if p != 0 {
+        // Safety: zeroes newly allocated multi-page direct-map buffer.
+        with RawMemory { zeroBytes(p, pages * 4096) }
+    }
+    p
+}
+
+public func kfree(_ ptrVa: UInt64, size: UInt64, align: UInt64) {
+    if ptrVa == 0 {
+        return
+    }
+    let zid = pickKmallocZone(size, align)
+    if zid >= 0 {
+        zoneFree(zid, ptrVa)
+        return
+    }
+    let need = if size > align { size } else { align }
+    if need == 0 || need > (4096 << 12) {
+        debug.corePanic("kfree: invalid size/align")
+    }
+    let pages = (need &+ 4095) >> 12
+    freeSlabPages(ptrVa, pages)
+}

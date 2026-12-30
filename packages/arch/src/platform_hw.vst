@@ -1,0 +1,963 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// L1 Hardware Platform Drivers: Local APIC + HPET + SIPI (amd64),
+// GICv3 + Generic Timer + PSCI (arm64), S-mode Timer + PLIC + SBI HSM/IPI (riscv64).
+
+module arch.platform_hw
+
+import arch.address_map
+import arch.console
+import foundation.errno
+import foundation.sync
+import foundation.types
+
+// Normalized architectural IRQ/IPI tokens returned by archIntcAck().
+public const IRQ_SPURIOUS: UInt32 = 0xffff_ffff
+public const IRQ_TIMER: UInt32 = 0xffff_fffe
+public const IRQ_IPI_RESCHED: UInt32 = 0xffff_fffd
+public const IRQ_IPI_SHOOTDOWN: UInt32 = 0xffff_fffc
+public const IRQ_IPI_STOP: UInt32 = 0xffff_fffb
+
+public const IPI_RESCHED: UInt8 = 0
+public const IPI_SHOOTDOWN: UInt8 = 1
+public const IPI_STOP: UInt8 = 2
+
+public struct IntcCfg {
+    public var lapicVa: UInt64
+    public var ioapicVa: UInt64
+    public var gicdVa: UInt64
+    public var gicrVa: UInt64
+    public var gicrSize: UInt64
+    public var plicVa: UInt64
+    public var bspHwId: UInt32
+    public var timerIrq: UInt32
+    public var hasLegacy8259: Bool
+
+    public comptime static func empty() -> IntcCfg {
+        IntcCfg(
+            lapicVa: 0,
+            ioapicVa: 0,
+            gicdVa: 0,
+            gicrVa: 0,
+            gicrSize: 0,
+            plicVa: 0,
+            bspHwId: 0,
+            timerIrq: 0,
+            hasLegacy8259: false
+        )
+    }
+}
+
+public struct TimerCfg {
+    public var hpetVa: UInt64
+    public var pmTimerPort: UInt32
+    public var freqHz: UInt64
+
+    public comptime static func empty() -> TimerCfg {
+        TimerCfg(hpetVa: 0, pmTimerPort: 0, freqHz: 0)
+    }
+}
+
+static gImgVaBase: Atomic[UInt64] = Atomic(0)
+static gImgPaBase: Atomic[UInt64] = Atomic(0)
+
+public func archSetImageBases(vaBase: UInt64, paBase: UInt64) {
+    gImgVaBase.store(vaBase, order: .release)
+    gImgPaBase.store(paBase, order: .release)
+}
+
+func imgVaToPa(_ va: UInt64) -> UInt64 {
+    gImgPaBase.load(order: .acquire) &+ (va &- gImgVaBase.load(order: .acquire))
+}
+
+@nopanic func mmioRead32(_ addr: UInt64) -> UInt32 {
+    // Safety: caller passes a mapped L1 hardware controller MMIO address.
+    with RawMemory, Mmio {
+        volatileLoad(Ptr[UInt32].fromAddress(addr.toWrapping[UInt]()))
+    }
+}
+
+@nopanic func mmioWrite32(_ addr: UInt64, _ val: UInt32) {
+    // Safety: caller passes a mapped L1 hardware controller MMIO address.
+    with RawMemory, Mmio {
+        volatileStore(MutPtr[UInt32].fromAddress(addr.toWrapping[UInt]()), val)
+    }
+}
+
+@nopanic func mmioRead64(_ addr: UInt64) -> UInt64 {
+    // Safety: caller passes a mapped L1 hardware controller MMIO address.
+    with RawMemory, Mmio {
+        volatileLoad(Ptr[UInt64].fromAddress(addr.toWrapping[UInt]()))
+    }
+}
+
+@nopanic func mmioWrite64(_ addr: UInt64, _ val: UInt64) {
+    // Safety: caller passes a mapped L1 hardware controller MMIO address.
+    with RawMemory, Mmio {
+        volatileStore(MutPtr[UInt64].fromAddress(addr.toWrapping[UInt]()), val)
+    }
+}
+
+// MARK: - Interrupt Enable / Disable / Idle / Fence
+
+@nopanic public func archIrqEnable() {
+    comptime if cfg.arch == .x86_64 {
+        // Safety: enables maskable interrupts on current x86-64 CPU.
+        with Asm { asm { "sti" } }
+    } else if cfg.arch == .aarch64 {
+        // Safety: unmasks IRQ (bit 1 of DAIF) on current ARM64 CPU.
+        with Asm { asm { "msr daifclr, #2" } }
+    } else {
+        // Safety: sets SSTATUS.SIE on current RISC-V hart.
+        with Asm { asm { "csrsi sstatus, 2" } }
+    }
+}
+
+@nopanic public func archIrqDisable() {
+    comptime if cfg.arch == .x86_64 {
+        // Safety: masks interrupts on current x86-64 CPU.
+        with Asm { asm { "cli" } }
+    } else if cfg.arch == .aarch64 {
+        // Safety: masks IRQ/FIQ on current ARM64 CPU.
+        with Asm { asm { "msr daifset, #3" } }
+    } else {
+        // Safety: clears SSTATUS.SIE on current RISC-V hart.
+        with Asm { asm { "csrci sstatus, 2" } }
+    }
+}
+
+@nopanic public func archIrqIsEnabled() -> Bool {
+    var v: UInt64 = 0
+    comptime if cfg.arch == .x86_64 {
+        // Safety: reads RFLAGS.IF (bit 9).
+        with Asm {
+            asm(out: [r: &v]) {
+                """
+                pushfq
+                pop {r}
+                """
+            }
+        }
+        (v & (1 << 9)) != 0
+    } else if cfg.arch == .aarch64 {
+        // Safety: reads DAIF.I (bit 7; 0 = unmasked).
+        with Asm {
+            asm(out: [r: &v]) { "mrs {r}, daif" }
+        }
+        (v & (1 << 7)) == 0
+    } else {
+        // Safety: reads SSTATUS.SIE (bit 1).
+        with Asm {
+            asm(out: [r: &v]) { "csrr {r}, sstatus" }
+        }
+        (v & 2) != 0
+    }
+}
+
+@nopanic public func archIdleWait() {
+    comptime if cfg.arch == .x86_64 {
+        // Safety: STI;HLT atomically enables interrupts and halts until next IRQ/IPI.
+        with Asm {
+            asm {
+                """
+                sti
+                hlt
+                """
+            }
+        }
+    } else if cfg.arch == .aarch64 {
+        // Safety: ARM64 WFI wakes on pending IRQ even while masked; unmask right after.
+        with Asm {
+            asm {
+                """
+                dsb sy
+                wfi
+                msr daifclr, #2
+                isb
+                """
+            }
+        }
+    } else {
+        // Safety: RISC-V WFI wakes on pending SIP even while masked; unmask right after.
+        with Asm {
+            asm {
+                """
+                wfi
+                csrsi sstatus, 2
+                """
+            }
+        }
+    }
+}
+
+public func archFenceAfterSeqCst() {
+    comptime if cfg.arch == .aarch64 {
+        // Safety: explicit inner-shareable barrier after seq_cst store (QEMU ARM64 TCG).
+        with Asm { asm { "dmb ish" } }
+    } else {
+        atomicFence(.seqCst)
+    }
+}
+
+// =========================================================================
+// Per-ISA Hardware State & Implementations
+// =========================================================================
+
+// ---- amd64 state ----
+@when(cfg.arch == .x86_64) const LAPIC_VEC_TIMER: UInt32 = 0x20
+@when(cfg.arch == .x86_64) const LAPIC_VEC_RESCHED: UInt32 = 0xf0
+@when(cfg.arch == .x86_64) const LAPIC_VEC_SHOOTDOWN: UInt32 = 0xf1
+@when(cfg.arch == .x86_64) const LAPIC_VEC_STOP: UInt32 = 0xf2
+@when(cfg.arch == .x86_64) const LAPIC_VEC_SPURIOUS: UInt32 = 0xff
+
+@when(cfg.arch == .x86_64) static gLapicVa: Atomic[UInt64] = Atomic(0)
+@when(cfg.arch == .x86_64) static gIoapicVa: Atomic[UInt64] = Atomic(0)
+@when(cfg.arch == .x86_64) static gBspApicId: Atomic[UInt32] = Atomic(0)
+@when(cfg.arch == .x86_64) static gHpetVa: Atomic[UInt64] = Atomic(0)
+@when(cfg.arch == .x86_64) static gTicksFreq: Atomic[UInt64] = Atomic(10_000_000)
+@when(cfg.arch == .x86_64) static gLapicTimerHz: Atomic[UInt64] = Atomic(100_000_000)
+
+@when(cfg.arch == .x86_64)
+@repr(align(4096))
+static gApPml4: sync.StaticCell[[512]UInt64] = sync.StaticCell[[512]UInt64].make([0; 512])
+
+@when(cfg.arch == .x86_64)
+@repr(align(4096))
+static gApPdpt: sync.StaticCell[[512]UInt64] = sync.StaticCell[[512]UInt64].make([0; 512])
+
+@when(cfg.arch == .x86_64)
+@repr(align(4096))
+static gApPd: sync.StaticCell[[512]UInt64] = sync.StaticCell[[512]UInt64].make([0; 512])
+
+@when(cfg.arch == .x86_64) @extern("C") func vb_sym_amd64_ap_tramp_start() -> UInt64
+@when(cfg.arch == .x86_64) @extern("C") func vb_sym_amd64_ap_tramp_end() -> UInt64
+@when(cfg.arch == .x86_64) @extern("C") func vb_sym_amd64_ap_high() -> UInt64
+
+@when(cfg.arch == .x86_64)
+@nopanic func outb(_ port: UInt16, _ val: UInt8) {
+    // Safety: x86 legacy I/O port write (8259 PIC mask).
+    with Asm {
+        asm(in: ["dx": port, "al": val], options: [nomem, preservesFlags]) {
+            "out dx, al"
+        }
+    }
+}
+
+@when(cfg.arch == .x86_64)
+@nopanic func lapicRead(_ off: UInt64) -> UInt32 {
+    mmioRead32(gLapicVa.load(order: .acquire) &+ off)
+}
+
+@when(cfg.arch == .x86_64)
+@nopanic func lapicWrite(_ off: UInt64, _ val: UInt32) {
+    mmioWrite32(gLapicVa.load(order: .acquire) &+ off, val)
+}
+
+@when(cfg.arch == .x86_64)
+@nopanic func lapicWaitIcr() {
+    while (lapicRead(0x300) & (1 << 12)) != 0 {
+        console.platformCpuRelax()
+    }
+}
+
+// ---- arm64 state ----
+@when(cfg.arch == .aarch64) const ARM64_SGI_RESCHED: UInt32 = 0
+@when(cfg.arch == .aarch64) const ARM64_SGI_SHOOTDOWN: UInt32 = 1
+@when(cfg.arch == .aarch64) const ARM64_SGI_STOP: UInt32 = 2
+
+@when(cfg.arch == .aarch64) static gGicdVa: Atomic[UInt64] = Atomic(0)
+@when(cfg.arch == .aarch64) static gGicrVa: Atomic[UInt64] = Atomic(0)
+@when(cfg.arch == .aarch64) static gGicrSize: Atomic[UInt64] = Atomic(0)
+@when(cfg.arch == .aarch64) static gArmTimerPpi: Atomic[UInt32] = Atomic(27)
+@when(cfg.arch == .aarch64) static gArmCntfrq: Atomic[UInt64] = Atomic(62_500_000)
+
+@when(cfg.arch == .aarch64)
+@repr(C)
+struct Arm64ApMailbox {
+    var bootTtbr0Pa: UInt64
+    var finalTtbr1Pa: UInt64
+    var emptyTtbr0Pa: UInt64
+    var stackTop: UInt64
+    var entryVa: UInt64
+    var cpuId: UInt64
+}
+
+@when(cfg.arch == .aarch64)
+@repr(align(64))
+static gArm64Mailbox: sync.StaticCell[Arm64ApMailbox] = sync.StaticCell.make(
+    Arm64ApMailbox(bootTtbr0Pa: 0, finalTtbr1Pa: 0, emptyTtbr0Pa: 0, stackTop: 0, entryVa: 0, cpuId: 0)
+)
+
+@when(cfg.arch == .aarch64) @extern("C") func vb_sym_arm64_boot_tables() -> UInt64
+@when(cfg.arch == .aarch64) @extern("C") func vb_sym_arm64_empty_table() -> UInt64
+@when(cfg.arch == .aarch64) @extern("C") func vb_sym_arm64_ap_entry() -> UInt64
+
+@when(cfg.arch == .aarch64)
+func findMyGicrVa() -> UInt64 {
+    var mpidr: UInt64 = 0
+    // Safety: reads MPIDR_EL1 to match this CPU's GICv3 redistributor frame.
+    with Asm { asm(out: [r: &mpidr]) { "mrs {r}, mpidr_el1" } }
+    let myAff: UInt32 = ((mpidr & 0x00ff_ffff) | ((mpidr >> 8) & 0xff00_0000)).toWrapping[UInt32]()
+    let gicrVa = gGicrVa.load(order: .acquire)
+    let gicrSz = gGicrSize.load(order: .acquire)
+    var off: UInt64 = 0
+    while off &+ 0x2_0000 <= gicrSz {
+        let base = gicrVa &+ off
+        let typer = mmioRead64(base &+ 0x08)
+        if (typer >> 32).toWrapping[UInt32]() == myAff {
+            return base
+        }
+        if (typer & (1 << 4)) != 0 {
+            break
+        }
+        off = off &+ 0x2_0000
+    }
+    0
+}
+
+// ---- riscv64 state ----
+@when(cfg.arch == .riscv64) static gRvFreq: Atomic[UInt64] = Atomic(10_000_000)
+@when(cfg.arch == .riscv64) static gPlicVa: Atomic[UInt64] = Atomic(0)
+@when(cfg.arch == .riscv64) static gPlicSctx: Atomic[UInt32] = Atomic(1)
+@when(cfg.arch == .riscv64) static gRvIpiPending: sync.StaticCell[[64]UInt32] = sync.StaticCell[[64]UInt32].make([0; 64])
+
+@when(cfg.arch == .riscv64)
+@repr(C)
+struct RvApMailbox {
+    var bootSatp: UInt64
+    var finalSatp: UInt64
+    var stackTop: UInt64
+    var entryVa: UInt64
+    var cpuId: UInt64
+}
+
+@when(cfg.arch == .riscv64)
+@repr(align(64))
+static gRvMailbox: sync.StaticCell[RvApMailbox] = sync.StaticCell.make(
+    RvApMailbox(bootSatp: 0, finalSatp: 0, stackTop: 0, entryVa: 0, cpuId: 0)
+)
+
+@when(cfg.arch == .riscv64) @extern("C") func vb_sym_riscv_boot_tables() -> UInt64
+@when(cfg.arch == .riscv64) @extern("C") func vb_sym_riscv_ap_entry() -> UInt64
+
+@when(cfg.arch == .riscv64)
+@nopanic func sbiCall(_ eid: UInt64, _ fid: UInt64, _ p0: UInt64, _ p1: UInt64, _ p2: UInt64) -> Int64 {
+    var a0: UInt64 = p0
+    var a1: UInt64 = p1
+    // Safety: RISC-V SBI ecall into M-mode OpenSBI firmware.
+    with Asm {
+        asm(
+            inout: ["a0": &a0, "a1": &a1],
+            in: ["a2": p2, "a6": fid, "a7": eid]
+        ) {
+            "ecall"
+        }
+    }
+    let _ = a1
+    a0.toWrapping[Int64]()
+}
+
+// MARK: - Unified L1 Platform API
+
+public func archIntcInitAp(_ cpuId: UInt32) {
+    comptime if cfg.arch == .x86_64 {
+        let _ = cpuId
+        if gLapicVa.load(order: .acquire) == 0 {
+            return
+        }
+        lapicWrite(0x080, 0)
+        lapicWrite(0x0f0, 0x100 | LAPIC_VEC_SPURIOUS)
+        lapicWrite(0x320, (1 << 16) | LAPIC_VEC_TIMER)
+        lapicWrite(0x3e0, 0x3)
+    } else if cfg.arch == .aarch64 {
+        let _ = cpuId
+        let rbase = findMyGicrVa()
+        if rbase != 0 {
+            let waker = mmioRead32(rbase &+ 0x14)
+            mmioWrite32(rbase &+ 0x14, waker & ~(1 << 1))
+            while (mmioRead32(rbase &+ 0x14) & (1 << 2)) != 0 {
+                console.platformCpuRelax()
+            }
+            let sgiBase = rbase &+ 0x1_0000
+            mmioWrite32(sgiBase &+ 0x080, 0xffff_ffff)
+            mmioWrite32(sgiBase &+ 0xd00, 0)
+            var i: UInt64 = 0
+            while i < 32 {
+                mmioWrite32(sgiBase &+ 0x400 &+ i, 0x8080_8080)
+                i = i &+ 4
+            }
+            let ppi = gArmTimerPpi.load(order: .acquire)
+            let enableMask: UInt32 = (1 << ARM64_SGI_RESCHED)
+                | (1 << ARM64_SGI_SHOOTDOWN)
+                | (1 << ARM64_SGI_STOP)
+                | (1 << ppi)
+            mmioWrite32(sgiBase &+ 0x100, enableMask)
+        }
+        var sre: UInt64 = 0
+        // Safety: enables GICv3 system register CPU interface (ICC_SRE_EL1).
+        with Asm {
+            asm(out: [r: &sre]) {
+                """
+                mrs {r}, S3_0_C12_C12_5
+                orr {r}, {r}, #1
+                msr S3_0_C12_C12_5, {r}
+                isb
+                """
+            }
+        }
+        let _ = sre
+        let pmr: UInt64 = 0xff
+        let bpr: UInt64 = 0
+        let grp: UInt64 = 1
+        // Safety: configures ICC_PMR_EL1, ICC_BPR1_EL1, and enables ICC_IGRPEN1_EL1.
+        with Asm {
+            asm(in: [p: pmr, b: bpr, g: grp]) {
+                """
+                msr S3_0_C4_C6_0, {p}
+                msr S3_0_C12_C12_3, {b}
+                msr S3_0_C12_C12_7, {g}
+                isb
+                """
+            }
+        }
+    } else {
+        var mask: UInt64 = (1 << 1) | (1 << 5)
+        if cpuId == 0 && gPlicVa.load(order: .acquire) != 0 {
+            mask = mask | (1 << 9)
+        }
+        // Safety: enables SSIE, STIE, and (on BSP) SEIE bits in supervisor sie CSR.
+        with Asm {
+            asm(in: [m: mask]) { "csrs sie, {m}" }
+        }
+    }
+}
+
+public func archIntcInitBsp(_ cfgIn: IntcCfg) {
+    comptime if cfg.arch == .x86_64 {
+        gLapicVa.store(cfgIn.lapicVa, order: .release)
+        gIoapicVa.store(cfgIn.ioapicVa, order: .release)
+        gBspApicId.store(cfgIn.bspHwId, order: .release)
+        if cfgIn.hasLegacy8259 {
+            outb(0xa1, 0xff)
+            outb(0x21, 0xff)
+        }
+        archIntcInitAp(0)
+    } else if cfg.arch == .aarch64 {
+        gGicdVa.store(cfgIn.gicdVa, order: .release)
+        gGicrVa.store(cfgIn.gicrVa, order: .release)
+        gGicrSize.store(cfgIn.gicrSize, order: .release)
+        if cfgIn.timerIrq != 0 {
+            gArmTimerPpi.store(cfgIn.timerIrq, order: .release)
+        }
+        if cfgIn.gicdVa != 0 {
+            mmioWrite32(cfgIn.gicdVa, (1 << 4) | (1 << 1))
+            while (mmioRead32(cfgIn.gicdVa) & (1 << 31)) != 0 {
+                console.platformCpuRelax()
+            }
+        }
+        archIntcInitAp(0)
+    } else {
+        gPlicVa.store(cfgIn.plicVa, order: .release)
+        let sctx = cfgIn.bspHwId * 2 &+ 1
+        gPlicSctx.store(sctx, order: .release)
+        if cfgIn.plicVa != 0 {
+            mmioWrite32(cfgIn.plicVa &+ 0x20_0000 &+ sctx.to[UInt64]() * 0x1000, 0)
+        }
+        archIntcInitAp(0)
+    }
+}
+
+@nopanic public func archIntcAck(_ trapVector: UInt32) -> UInt32 {
+    comptime if cfg.arch == .x86_64 {
+        if trapVector == LAPIC_VEC_TIMER { return IRQ_TIMER }
+        if trapVector == LAPIC_VEC_RESCHED { return IRQ_IPI_RESCHED }
+        if trapVector == LAPIC_VEC_SHOOTDOWN { return IRQ_IPI_SHOOTDOWN }
+        if trapVector == LAPIC_VEC_STOP { return IRQ_IPI_STOP }
+        if trapVector == LAPIC_VEC_SPURIOUS { return IRQ_SPURIOUS }
+        trapVector
+    } else if cfg.arch == .aarch64 {
+        let _ = trapVector
+        var iar: UInt64 = 0
+        // Safety: reads GICv3 ICC_IAR1_EL1 to acknowledge highest-priority pending IRQ.
+        with Asm { asm(out: [r: &iar]) { "mrs {r}, S3_0_C12_C12_0" } }
+        let id = (iar & 0x00ff_ffff).toWrapping[UInt32]()
+        if id >= 1020 { return IRQ_SPURIOUS }
+        if id == gArmTimerPpi.load(order: .acquire) { return IRQ_TIMER }
+        if id == ARM64_SGI_RESCHED { return IRQ_IPI_RESCHED }
+        if id == ARM64_SGI_SHOOTDOWN { return IRQ_IPI_SHOOTDOWN }
+        if id == ARM64_SGI_STOP { return IRQ_IPI_STOP }
+        id
+    } else {
+        if trapVector == 5 { return IRQ_TIMER }
+        if trapVector == 1 {
+            // Safety: clears pending software interrupt SSIP (bit 1) in sip CSR.
+            with Asm { asm { "csrci sip, 2" } }
+            return IRQ_IPI_RESCHED
+        }
+        let plic = gPlicVa.load(order: .acquire)
+        if trapVector == 9 && plic != 0 {
+            let sctx = gPlicSctx.load(order: .acquire).to[UInt64]()
+            let claim = mmioRead32(plic &+ 0x20_0004 &+ (sctx &* 0x1000))
+            return if claim != 0 { claim } else { IRQ_SPURIOUS }
+        }
+        IRQ_SPURIOUS
+    }
+}
+
+@nopanic public func archIntcEoi(_ irqToken: UInt32) {
+    if irqToken == IRQ_SPURIOUS {
+        return
+    }
+    comptime if cfg.arch == .x86_64 {
+        if gLapicVa.load(order: .acquire) != 0 {
+            lapicWrite(0x0b0, 0)
+        }
+    } else if cfg.arch == .aarch64 {
+        var id: UInt64 = irqToken.to[UInt64]()
+        if irqToken == IRQ_TIMER {
+            id = gArmTimerPpi.load(order: .acquire).to[UInt64]()
+        } else if irqToken == IRQ_IPI_RESCHED {
+            id = ARM64_SGI_RESCHED.to[UInt64]()
+        } else if irqToken == IRQ_IPI_SHOOTDOWN {
+            id = ARM64_SGI_SHOOTDOWN.to[UInt64]()
+        } else if irqToken == IRQ_IPI_STOP {
+            id = ARM64_SGI_STOP.to[UInt64]()
+        }
+        // Safety: writes GICv3 ICC_EOIR1_EL1 to signal end-of-interrupt.
+        with Asm {
+            asm(in: [v: id]) {
+                """
+                msr S3_0_C12_C12_1, {v}
+                isb
+                """
+            }
+        }
+    } else {
+        let plic = gPlicVa.load(order: .acquire)
+        if plic != 0 && irqToken > 0 && irqToken < 1024 {
+            let sctx = gPlicSctx.load(order: .acquire).to[UInt64]()
+            mmioWrite32(plic &+ 0x20_0004 &+ (sctx &* 0x1000), irqToken)
+        }
+    }
+}
+
+public func archIpiSend(targetCpu: UInt32, targetHwId: UInt32, kind: UInt8) {
+    comptime if cfg.arch == .x86_64 {
+        let _ = targetCpu
+        if gLapicVa.load(order: .acquire) == 0 {
+            return
+        }
+        var vec = LAPIC_VEC_RESCHED
+        if kind == IPI_SHOOTDOWN {
+            vec = LAPIC_VEC_SHOOTDOWN
+        } else if kind == IPI_STOP {
+            vec = LAPIC_VEC_STOP
+        }
+        let saved = console.platformIrqSave()
+        lapicWaitIcr()
+        lapicWrite(0x310, targetHwId << 24)
+        lapicWrite(0x300, vec | (1 << 14))
+        lapicWaitIcr()
+        console.platformIrqRestore(saved)
+    } else if cfg.arch == .aarch64 {
+        let _ = targetCpu
+        var sgi: UInt64 = ARM64_SGI_RESCHED.to[UInt64]()
+        if kind == IPI_SHOOTDOWN {
+            sgi = ARM64_SGI_SHOOTDOWN.to[UInt64]()
+        } else if kind == IPI_STOP {
+            sgi = ARM64_SGI_STOP.to[UInt64]()
+        }
+        let hw = targetHwId.to[UInt64]()
+        let aff0 = hw & 0xf
+        let aff1 = (hw >> 8) & 0xff
+        let aff2 = (hw >> 16) & 0xff
+        let val: UInt64 = (1 << aff0) | (aff1 << 16) | (sgi << 24) | (aff2 << 32)
+        // Safety: sends GICv3 SGI via ICC_SGI1R_EL1 after inner-shareable store barrier.
+        with Asm {
+            asm(in: [v: val]) {
+                """
+                dsb ishst
+                msr S3_0_C12_C11_5, {v}
+                isb
+                """
+            }
+        }
+    } else {
+        if targetCpu.to[Int]() >= types.MAX_CPUS {
+            return
+        }
+        let bit: UInt32 = 1 << kind.to[UInt32]()
+        // Safety: sets pending IPI bit for target hart before SBI sPI ecall.
+        with RawMemory {
+            let slot = gRvIpiPending.ptr().cast[UInt32]().offset(by: targetCpu.to[Int]())
+            let addr = slot.address.to[UInt64]()
+            // Safety: atomic OR on target hart's 32-bit pending IPI word.
+            with Asm {
+                asm(in: [a: addr, b: bit]) { "amoor.w.aqrl zero, {b}, ({a})" }
+            }
+        }
+        let _ = sbiCall(0x73_5049, 0, 1 << targetHwId.to[UInt64](), 0, 0)
+    }
+}
+
+@nopanic public func archIpiTakePending(_ cpuId: UInt32) -> UInt32 {
+    comptime if cfg.arch == .riscv64 {
+        if cpuId.to[Int]() >= types.MAX_CPUS {
+            return 0
+        }
+        var old: UInt32 = 0
+        // Safety: computes address of current hart's pending IPI slot.
+        with RawMemory {
+            let slot = gRvIpiPending.ptr().cast[UInt32]().offset(by: cpuId.to[Int]())
+            let addr = slot.address.to[UInt64]()
+            // Safety: atomic swap of current hart's pending IPI bitmask with 0.
+            with Asm {
+                asm(in: [a: addr], out: [r: &old]) { "amoswap.w.aqrl {r}, zero, ({a})" }
+            }
+        }
+        old
+    } else {
+        let _ = cpuId
+        0
+    }
+}
+
+// MARK: - Monotonic Counter & One-Shot Timer
+
+@nopanic public func archTicksNow() -> UInt64 {
+    comptime if cfg.arch == .x86_64 {
+        let hpet = gHpetVa.load(order: .acquire)
+        if hpet != 0 {
+            return mmioRead64(hpet &+ 0xf0)
+        }
+        var lo: UInt32 = 0
+        var hi: UInt32 = 0
+        // Safety: RDTSC fallback when HPET is unavailable.
+        with Asm {
+            asm(out: ["eax": &lo, "edx": &hi]) { "rdtsc" }
+        }
+        (hi.to[UInt64]() << 32) | lo.to[UInt64]()
+    } else if cfg.arch == .aarch64 {
+        var v: UInt64 = 0
+        // Safety: reads virtual counter CNTVCT_EL0 with preceding ISB.
+        with Asm {
+            asm(out: [r: &v]) {
+                """
+                isb
+                mrs {r}, cntvct_el0
+                """
+            }
+        }
+        v
+    } else {
+        var t: UInt64 = 0
+        // Safety: rdtime reads monotonic platform time counter on RV64.
+        with Asm { asm(out: [r: &t]) { "rdtime {r}" } }
+        t
+    }
+}
+
+@nopanic public func archTicksFreq() -> UInt64 {
+    comptime if cfg.arch == .x86_64 {
+        gTicksFreq.load(order: .acquire)
+    } else if cfg.arch == .aarch64 {
+        gArmCntfrq.load(order: .acquire)
+    } else {
+        gRvFreq.load(order: .acquire)
+    }
+}
+
+public func archTimerInitAp() {
+    comptime if cfg.arch == .x86_64 {
+        if gLapicVa.load(order: .acquire) != 0 {
+            lapicWrite(0x3e0, 0x3)
+            lapicWrite(0x320, (1 << 16) | LAPIC_VEC_TIMER)
+            lapicWrite(0x380, 0)
+        }
+    } else if cfg.arch == .aarch64 {
+        let ctl: UInt64 = 2
+        // Safety: masks ARM generic virtual timer initially on each CPU.
+        with Asm {
+            asm(in: [c: ctl]) {
+                """
+                msr cntv_ctl_el0, {c}
+                isb
+                """
+            }
+        }
+    } else {
+        let _ = sbiCall(0x5449_4d45, 0, UInt64.max, 0, 0)
+    }
+}
+
+public func archTimerInitBsp(_ cfgIn: TimerCfg) {
+    comptime if cfg.arch == .x86_64 {
+        gHpetVa.store(cfgIn.hpetVa, order: .release)
+        if cfgIn.hpetVa != 0 {
+            let cap = mmioRead64(cfgIn.hpetVa)
+            let periodFs = cap >> 32
+            if periodFs > 0 {
+                gTicksFreq.store(1_000_000_000_000_000 / periodFs, order: .release)
+            }
+            let conf = mmioRead64(cfgIn.hpetVa &+ 0x10)
+            mmioWrite64(cfgIn.hpetVa &+ 0x10, conf | 1)
+
+            if gLapicVa.load(order: .acquire) != 0 {
+                lapicWrite(0x3e0, 0x3)
+                lapicWrite(0x320, (1 << 16) | LAPIC_VEC_TIMER)
+                let waitTicks = archTicksFreq() / 200
+                let t0 = archTicksNow()
+                lapicWrite(0x380, 0xffff_ffff)
+                while (archTicksNow() &- t0) < waitTicks {
+                    console.platformCpuRelax()
+                }
+                let rem = lapicRead(0x390)
+                lapicWrite(0x380, 0)
+                let elapsed = (0xffff_ffff &- rem).to[UInt64]()
+                if elapsed > 100 {
+                    gLapicTimerHz.store(elapsed * 200, order: .release)
+                }
+            }
+        }
+    } else if cfg.arch == .aarch64 {
+        let _ = cfgIn
+        var frq: UInt64 = 0
+        // Safety: CNTFRQ_EL0 holds the architectural counter frequency in Hz.
+        with Asm { asm(out: [r: &frq]) { "mrs {r}, cntfrq_el0" } }
+        if frq > 0 {
+            gArmCntfrq.store(frq, order: .release)
+        }
+        archTimerInitAp()
+    } else {
+        if cfgIn.freqHz > 0 {
+            gRvFreq.store(cfgIn.freqHz, order: .release)
+        }
+        archTimerInitAp()
+    }
+}
+
+public func archTimerArmOneshot(_ deltaTicks: UInt64) {
+    comptime if cfg.arch == .x86_64 {
+        if gLapicVa.load(order: .acquire) == 0 {
+            return
+        }
+        if deltaTicks == 0 {
+            lapicWrite(0x320, (1 << 16) | LAPIC_VEC_TIMER)
+            lapicWrite(0x380, 0)
+            return
+        }
+        let freqK = archTicksFreq() / 1000
+        let lapicK = gLapicTimerHz.load(order: .acquire) / 1000
+        var count: UInt64 = if freqK > 0 { (deltaTicks * lapicK) / freqK } else { deltaTicks }
+        if count == 0 { count = 1 }
+        if count > 0xffff_ffff { count = 0xffff_ffff }
+        lapicWrite(0x3e0, 0x3)
+        lapicWrite(0x320, LAPIC_VEC_TIMER)
+        lapicWrite(0x380, count.toWrapping[UInt32]())
+    } else if cfg.arch == .aarch64 {
+        if deltaTicks == 0 {
+            let ctl: UInt64 = 2
+            // Safety: disarms ARM generic virtual timer.
+            with Asm {
+                asm(in: [c: ctl]) {
+                    """
+                    msr cntv_ctl_el0, {c}
+                    isb
+                    """
+                }
+            }
+            return
+        }
+        let cval = archTicksNow() &+ deltaTicks
+        let ctl: UInt64 = 1
+        // Safety: programs CNTV_CVAL_EL0 and enables virtual timer interrupt.
+        with Asm {
+            asm(in: [v: cval, c: ctl]) {
+                """
+                msr cntv_cval_el0, {v}
+                msr cntv_ctl_el0, {c}
+                isb
+                """
+            }
+        }
+    } else {
+        let target: UInt64 = if deltaTicks == 0 { UInt64.max } else { archTicksNow() &+ deltaTicks }
+        let _ = sbiCall(0x5449_4d45, 0, target, 0, 0)
+    }
+}
+
+@nopanic public func archTimerAck() {
+    comptime if cfg.arch == .x86_64 {
+        // LAPIC one-shot auto-stops at 0.
+    } else if cfg.arch == .aarch64 {
+        let ctl: UInt64 = 2
+        // Safety: masks virtual timer interrupt line upon firing.
+        with Asm {
+            asm(in: [c: ctl]) {
+                """
+                msr cntv_ctl_el0, {c}
+                isb
+                """
+            }
+        }
+    } else {
+        let _ = sbiCall(0x5449_4d45, 0, UInt64.max, 0, 0)
+    }
+}
+
+// MARK: - Secondary CPU Bringup (3 ISAs)
+
+public func archSmpStartCpu(
+    cpuId: UInt32,
+    hwId: UInt64,
+    stackTop: UInt64,
+    kernelRootPa: UInt64,
+    entryVa: UInt64,
+    peerModel: UInt8
+) throws(errno.Errno) {
+    comptime if cfg.arch == .x86_64 {
+        let _ = peerModel
+        if gLapicVa.load(order: .acquire) == 0 || cpuId.to[Int]() >= types.MAX_CPUS {
+            throw errno.EINVAL
+        }
+        // Safety: builds 32-bit-reachable AP bootstrap PML4, copies 16->32->64 trampoline to
+        // physical 0x8000, populates mailbox at 0x8100, and sends INIT + SIPI via LAPIC.
+        with RawMemory, Extern {
+            let krootVa = address_map.physToDirect(types.PhysAddr(raw: kernelRootPa)).raw
+            let pml4 = gApPml4.ptr().cast[UInt64]()
+            let pdpt = gApPdpt.ptr().cast[UInt64]()
+            let pd = gApPd.ptr().cast[UInt64]()
+            var i: Int = 0
+            while i < 512 {
+                pml4.offset(by: i).store(0)
+                pdpt.offset(by: i).store(0)
+                pd.offset(by: i).store(0)
+                i = i &+ 1
+            }
+            i = 256
+            while i < 512 {
+                let v = Ptr[UInt64].fromAddress((krootVa &+ (i * 8).to[UInt64]()).toWrapping[UInt]()).load()
+                pml4.offset(by: i).store(v)
+                i = i &+ 1
+            }
+            let pdptPa = imgVaToPa(pdpt.address.to[UInt64]())
+            let pdPa = imgVaToPa(pd.address.to[UInt64]())
+            let pml4Pa = imgVaToPa(pml4.address.to[UInt64]())
+            pml4.offset(by: 0).store(pdptPa | 3)
+            pdpt.offset(by: 0).store(pdPa | 3)
+            pd.offset(by: 0).store(0x0000_0000_0000_0083)
+
+            let tStart = vb_sym_amd64_ap_tramp_start()
+            let tEnd = vb_sym_amd64_ap_tramp_end()
+            let tLen = (tEnd &- tStart).to[Int]()
+            let dstVa = address_map.physToDirect(types.PhysAddr(raw: 0x8000)).raw
+            var k: Int = 0
+            while k < tLen {
+                let b = Ptr[UInt8].fromAddress((tStart &+ k.to[UInt64]()).toWrapping[UInt]()).load()
+                MutPtr[UInt8].fromAddress((dstVa &+ k.to[UInt64]()).toWrapping[UInt]()).store(b)
+                k = k &+ 1
+            }
+
+            let mboxVa = dstVa &+ 0x100
+            MutPtr[UInt32].fromAddress((mboxVa &+ 0).toWrapping[UInt]()).store(pml4Pa.toWrapping[UInt32]())
+            MutPtr[UInt32].fromAddress((mboxVa &+ 4).toWrapping[UInt]()).store(cpuId)
+            MutPtr[UInt64].fromAddress((mboxVa &+ 8).toWrapping[UInt]()).store(kernelRootPa)
+            MutPtr[UInt64].fromAddress((mboxVa &+ 16).toWrapping[UInt]()).store(stackTop)
+            MutPtr[UInt64].fromAddress((mboxVa &+ 24).toWrapping[UInt]()).store(entryVa)
+            MutPtr[UInt64].fromAddress((mboxVa &+ 32).toWrapping[UInt]()).store(vb_sym_amd64_ap_high())
+        }
+        atomicFence(.seqCst)
+
+        // INIT IPI
+        lapicWaitIcr()
+        lapicWrite(0x310, hwId.toWrapping[UInt32]() << 24)
+        lapicWrite(0x300, 0x0000_4500)
+        lapicWaitIcr()
+
+        let t0 = archTicksNow()
+        let wait2ms = archTicksFreq() / 500
+        while (archTicksNow() &- t0) < wait2ms {
+            console.platformCpuRelax()
+        }
+
+        // STARTUP IPI (vector 0x08 -> phys 0x8000)
+        lapicWaitIcr()
+        lapicWrite(0x310, hwId.toWrapping[UInt32]() << 24)
+        lapicWrite(0x300, 0x0000_4608)
+        lapicWaitIcr()
+    } else if cfg.arch == .aarch64 {
+        // Safety: populates AP mailbox, cleans cache line to PoC, and invokes PSCI CPU_ON_64.
+        let mboxVa: UInt64 = with RawMemory, Extern {
+            let bootTbls = imgVaToPa(vb_sym_arm64_boot_tables())
+            let emptyTbl = imgVaToPa(vb_sym_arm64_empty_table())
+            let p = gArm64Mailbox.ptr()
+            p.store(
+                Arm64ApMailbox(
+                    bootTtbr0Pa: bootTbls,
+                    finalTtbr1Pa: kernelRootPa,
+                    emptyTtbr0Pa: emptyTbl,
+                    stackTop: stackTop,
+                    entryVa: entryVa,
+                    cpuId: cpuId.to[UInt64]()
+                )
+            )
+            p.address.to[UInt64]()
+        }
+        // Safety: cleans mailbox cache line to PoC before starting secondary CPU with MMU off.
+        with Asm {
+            asm(in: [m: mboxVa]) {
+                """
+                dc cvac, {m}
+                dsb sy
+                """
+            }
+        }
+        // Safety: reads physical address of arm64_ap_entry symbol.
+        let apEntryVa = with Extern { vb_sym_arm64_ap_entry() }
+        let apEntryPa = imgVaToPa(apEntryVa)
+        let mboxPa = imgVaToPa(mboxVa)
+        var x0: UInt64 = 0xc400_0003 // PSCI_CPU_ON_64
+        if peerModel == 2 {
+            // Safety: PSCI SMC conduit.
+            with Asm {
+                asm(inout: ["x0": &x0], in: ["x1": hwId, "x2": apEntryPa, "x3": mboxPa]) {
+                    "smc #0"
+                }
+            }
+        } else {
+            // Safety: PSCI HVC conduit (QEMU virt EL1).
+            with Asm {
+                asm(inout: ["x0": &x0], in: ["x1": hwId, "x2": apEntryPa, "x3": mboxPa]) {
+                    "hvc #0"
+                }
+            }
+        }
+        if x0.toWrapping[Int64]() != 0 {
+            throw errno.EIO
+        }
+    } else {
+        let _ = peerModel
+        // Safety: populates RV64 AP mailbox and invokes SBI HSM hart_start.
+        let (apEntryPa, mboxPa): (UInt64, UInt64) = with RawMemory, Extern {
+            let bootSatp: UInt64 = (8 << 60) | (imgVaToPa(vb_sym_riscv_boot_tables()) >> 12)
+            let finalSatp: UInt64 = (8 << 60) | (kernelRootPa >> 12)
+            let p = gRvMailbox.ptr()
+            p.store(
+                RvApMailbox(
+                    bootSatp: bootSatp,
+                    finalSatp: finalSatp,
+                    stackTop: stackTop,
+                    entryVa: entryVa,
+                    cpuId: cpuId.to[UInt64]()
+                )
+            )
+            (imgVaToPa(vb_sym_riscv_ap_entry()), imgVaToPa(p.address.to[UInt64]()))
+        }
+        atomicFence(.seqCst)
+        let rc = sbiCall(0x48_534d, 0, hwId, apEntryPa, mboxPa)
+        if rc != 0 {
+            throw errno.EIO
+        }
+    }
+}

@@ -1,0 +1,158 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// WITNESS-style runtime spinlock rank stack checker (docs/lld/threads.md).
+// Implements `vb_platform_lock_check_acquire` / `release` called by `foundation.sync.RawSpinLock`.
+
+module core.exec_rank
+
+import arch.console
+import arch.percpu
+import core.debug
+import foundation.log
+import foundation.sync
+import foundation.types
+
+const MAX_RANK_DEPTH: Int = 16
+
+struct CpuRankStack {
+    var stack: [16]UInt8
+    var depth: UInt32
+
+    comptime static func empty() -> CpuRankStack {
+        CpuRankStack(stack: [0; 16], depth: 0)
+    }
+}
+
+static gRanks: sync.StaticCell[[64]CpuRankStack] = sync.StaticCell[[64]CpuRankStack].make([CpuRankStack.empty(); 64])
+static gRanksEnabled: Atomic[UInt32] = Atomic(0)
+
+public func rankEnable() {
+    gRanksEnabled.store(1, order: .release)
+}
+
+public func rankDepth() -> UInt32 {
+    if gRanksEnabled.load(order: .acquire) == 0 {
+        return 0
+    }
+    let saved = console.platformIrqSave()
+    let cid = percpu.archCpuId().to[Int]()
+    var d: UInt32 = 0
+    if cid < types.MAX_CPUS {
+        // Safety: interrupts masked gives CPU `cid` exclusive access to its rank stack.
+        with RawMemory {
+            let p = gRanks.ptr().cast[CpuRankStack]().offset(by: cid)
+            let sp = Span.raw(p, count: 1)
+            d = sp[0].depth
+        }
+    }
+    console.platformIrqRestore(saved)
+    d
+}
+
+public func rankAssertNoSpinlocks(_ whereStr: Str) {
+    if gRanksEnabled.load(order: .acquire) == 0 {
+        return
+    }
+    let saved = console.platformIrqSave()
+    let cid = percpu.archCpuId().to[Int]()
+    var depth: UInt32 = 0
+    var top: UInt8 = 0
+    if cid < types.MAX_CPUS {
+        // Safety: interrupts masked gives CPU `cid` exclusive access to its rank stack.
+        with RawMemory {
+            let p = gRanks.ptr().cast[CpuRankStack]().offset(by: cid)
+            let sp = Span.raw(p, count: 1)
+            depth = sp[0].depth
+            if depth > 0 {
+                top = sp[0].stack[(depth &- 1).to[Int]()]
+            }
+        }
+    }
+    console.platformIrqRestore(saved)
+    if depth != 0 {
+        var lb = log.LogBuf.empty()
+        lb.appendStr("WITNESS: sleep/resched holding spinlock cpu=")
+        lb.appendDec(cid.to[UInt64]())
+        lb.appendStr(" depth=")
+        lb.appendDec(depth.to[UInt64]())
+        lb.appendStr(" top=")
+        lb.appendDec(top.to[UInt64]())
+        lb.appendStr(" at ")
+        lb.appendStr(whereStr)
+        lb.flush()
+        debug.corePanic("WITNESS: sleep while holding spinlock")
+    }
+}
+
+@extern("C")
+@symbol("vb_platform_lock_check_acquire")
+public func platformLockCheckAcquire(_ rank: UInt8) {
+    if gRanksEnabled.load(order: .acquire) == 0 || rank == 0 {
+        return
+    }
+    let cid = percpu.archCpuId().to[Int]()
+    if cid >= types.MAX_CPUS {
+        return
+    }
+    // Safety: called with local interrupts already masked by RawSpinLock.lock().
+    with RawMemory {
+        let p = gRanks.ptr().cast[CpuRankStack]().offset(by: cid)
+        var view = MutSpan.raw(p, count: 1)
+        let d = view[0].depth.to[Int]()
+        if d > 0 {
+            let top = view[0].stack[d &- 1]
+            if rank < top || (rank == top && rank != sync.RANK_RUNQ) {
+                var lb = log.LogBuf.empty()
+                lb.appendStr("WITNESS: lock order reversal cpu=")
+                lb.appendDec(cid.to[UInt64]())
+                lb.appendStr(" acquiring=")
+                lb.appendDec(rank.to[UInt64]())
+                lb.appendStr(" holding=")
+                lb.appendDec(top.to[UInt64]())
+                lb.flush()
+                debug.corePanic("WITNESS: spinlock rank inversion")
+            }
+        }
+        if d >= MAX_RANK_DEPTH {
+            debug.corePanic("WITNESS: spinlock nesting depth exceeded")
+        }
+        view[0].stack[d] = rank
+        view[0].depth = (d &+ 1).toWrapping[UInt32]()
+    }
+}
+
+@extern("C")
+@symbol("vb_platform_lock_check_release")
+public func platformLockCheckRelease(_ rank: UInt8) {
+    if gRanksEnabled.load(order: .acquire) == 0 || rank == 0 {
+        return
+    }
+    let cid = percpu.archCpuId().to[Int]()
+    if cid >= types.MAX_CPUS {
+        return
+    }
+    // Safety: called with local interrupts masked by RawSpinLock.unlock().
+    with RawMemory {
+        let p = gRanks.ptr().cast[CpuRankStack]().offset(by: cid)
+        var view = MutSpan.raw(p, count: 1)
+        let d = view[0].depth.to[Int]()
+        if d == 0 {
+            debug.corePanic("WITNESS: spinlock release underflow")
+        }
+        var i = d
+        while i > 0 {
+            i = i &- 1
+            if view[0].stack[i] == rank {
+                var j = i
+                while j &+ 1 < d {
+                    view[0].stack[j] = view[0].stack[j &+ 1]
+                    j = j &+ 1
+                }
+                view[0].depth = (d &- 1).toWrapping[UInt32]()
+                return
+            }
+        }
+        debug.corePanic("WITNESS: releasing spinlock rank not on stack")
+    }
+}

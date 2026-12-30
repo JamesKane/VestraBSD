@@ -1,0 +1,281 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Machine graph board corrections, phandle edge resolution, cycle &
+// dangling-reference detection, MMIO overlap checks, and Kahn topological sort.
+
+module machine.resolve
+forbid RawMemory, Mmio, Asm, Extern
+
+import machine.graph
+
+// MARK: - Declarative Board Corrections (board names appear ONLY here)
+
+public func applyCorrections(_ g: inout graph.Graph) {
+    if g.machineId.len == 0 {
+        return
+    }
+    if g.machineId.startsWith("riscv-virtio") {
+        if graph.graphFindFirst(g, kind: graph.BLK_PEER, subModel: graph.PEER_SBI) == graph.BLOCK_NONE {
+            let _ = graph.graphAddBlockStr(
+                &g,
+                kind: graph.BLK_PEER,
+                subModel: graph.PEER_SBI,
+                name: "sbi-peer",
+                compat: "riscv,sbi"
+            )
+        }
+        if graph.graphFindFirst(g, kind: graph.BLK_TIMER, subModel: graph.TIMER_RISCV_SBI) == graph.BLOCK_NONE {
+            let tid = graph.graphAddBlockStr(
+                &g,
+                kind: graph.BLK_TIMER,
+                subModel: graph.TIMER_RISCV_SBI,
+                name: "sbi-timer",
+                compat: "riscv,timer"
+            )
+            if tid != graph.BLOCK_NONE && g.blocks[tid.to[Int]()].freqHz == 0 {
+                g.blocks[tid.to[Int]()].freqHz = 10_000_000
+            }
+        }
+    } else if g.machineId.startsWith("vestrabsd,quirk-test") {
+        var i: Int = 0
+        let n = g.blockCount.to[Int]()
+        while i < n {
+            if g.blocks[i].kind == graph.BLK_UART && g.blocks[i].rangeCount > 0 {
+                let ridx = g.blocks[i].firstRange.to[Int]()
+                g.ranges[ridx].regShift = 2
+            }
+            i = i &+ 1
+        }
+    } else if g.machineId.startsWith("cix,sky1") || g.machineId.startsWith("CIX") {
+        var i: Int = 0
+        let cn = g.cpuCount.to[Int]()
+        while i < cn {
+            if g.cpus[i].capacity == 0 {
+                if i < 4 {
+                    g.cpus[i].capacity = 512
+                    g.cpus[i].clusterId = 0
+                } else if i < 8 {
+                    g.cpus[i].capacity = 820
+                    g.cpus[i].clusterId = 1
+                } else {
+                    g.cpus[i].capacity = 1024
+                    g.cpus[i].clusterId = 2
+                }
+            }
+            i = i &+ 1
+        }
+    }
+}
+
+// MARK: - Resolution, Overlap Detection & Kahn Topological Sort
+
+func findByPhandle(_ g: graph.Graph, _ phandle: UInt32) -> UInt16 {
+    if phandle == 0 {
+        return graph.BLOCK_NONE
+    }
+    let n = g.blockCount.to[Int]()
+    var i: Int = 0
+    while i < n {
+        if g.blocks[i].phandle == phandle {
+            return i.toWrapping[UInt16]()
+        }
+        i = i &+ 1
+    }
+    graph.BLOCK_NONE
+}
+
+func blockTier(_ kind: UInt8) -> UInt8 {
+    if kind == graph.BLK_CLOCK { return 0 }
+    if kind == graph.BLK_PEER { return 1 }
+    if kind == graph.BLK_INTC { return 2 }
+    if kind == graph.BLK_TIMER { return 3 }
+    if kind == graph.BLK_UART { return 4 }
+    if kind == graph.BLK_CPU { return 5 }
+    if kind == graph.BLK_IOMMU || kind == graph.BLK_BUS { return 6 }
+    if kind == graph.BLK_PCI_HOST { return 7 }
+    8
+}
+
+func checkMmioOverlaps(_ g: inout graph.Graph) {
+    g.overlapCount = 0
+    let n = g.blockCount.to[Int]()
+    var a: Int = 0
+    while a < n {
+        let aState = g.blocks[a].state
+        let aKind = g.blocks[a].kind
+        let aFirst = g.blocks[a].firstRange.to[Int]()
+        let aCount = g.blocks[a].rangeCount.to[Int]()
+        if aState != graph.START_DISABLED && aKind != graph.BLK_BUS {
+            var ra: Int = 0
+            while ra < aCount {
+                let r1 = g.ranges[aFirst &+ ra]
+                if r1.size != 0 {
+                    let (end1, ovf1) = r1.base.addingChecked(r1.size)
+                    if !ovf1 {
+                        var b = a &+ 1
+                        while b < n {
+                            let bState = g.blocks[b].state
+                            let bKind = g.blocks[b].kind
+                            let bFirst = g.blocks[b].firstRange.to[Int]()
+                            let bCount = g.blocks[b].rangeCount.to[Int]()
+                            if bState != graph.START_DISABLED && bKind != graph.BLK_BUS {
+                                var rb: Int = 0
+                                while rb < bCount {
+                                    let r2 = g.ranges[bFirst &+ rb]
+                                    if r2.size != 0 && r1.isIoPort == r2.isIoPort {
+                                        let (end2, ovf2) = r2.base.addingChecked(r2.size)
+                                        if !ovf2 && r1.base < end2 && r2.base < end1 {
+                                            g.overlapCount = g.overlapCount &+ 1
+                                        }
+                                    }
+                                    rb = rb &+ 1
+                                }
+                            }
+                            b = b &+ 1
+                        }
+                    }
+                }
+                ra = ra &+ 1
+            }
+        }
+        a = a &+ 1
+    }
+}
+
+public func resolveGraph(_ g: inout graph.Graph) {
+    g.danglingCount = 0
+    g.cycleCount = 0
+    g.startCount = 0
+
+    let n = g.blockCount.to[Int]()
+    let en = g.edgeCount.to[Int]()
+
+    // 1. Resolve phandle references and detect dangling edges.
+    var i: Int = 0
+    while i < en {
+        var e = g.edges[i]
+        let fromIdx = e.fromBlock.to[Int]()
+        if fromIdx < n && g.blocks[fromIdx].state != graph.START_DISABLED {
+            if !e.resolved && e.targetPhandle != 0 {
+                let tgt = findByPhandle(g, e.targetPhandle)
+                if tgt != graph.BLOCK_NONE {
+                    e.toBlock = tgt
+                    e.resolved = true
+                }
+            }
+            let toIdx = e.toBlock.to[Int]()
+            if !e.resolved || toIdx >= n {
+                g.danglingCount = g.danglingCount &+ 1
+                g.blocks[fromIdx].state = graph.START_WRONG
+            } else if g.blocks[toIdx].state == graph.START_DISABLED {
+                g.danglingCount = g.danglingCount &+ 1
+                g.blocks[fromIdx].state = graph.START_WRONG
+            }
+            g.edges[i] = e
+        }
+        i = i &+ 1
+    }
+
+    // 2. Detect overlapping MMIO/IO ranges.
+    checkMmioOverlaps(&g)
+
+    // 3. Kahn topological sort: edge (from -> to) means `from` depends on `to`.
+    var indeg: [128]UInt16 = [0; 128]
+    var active: [128]Bool = [false; 128]
+    var done: [128]Bool = [false; 128]
+
+    i = 0
+    while i < n {
+        active[i] = (g.blocks[i].state == graph.START_OK)
+        i = i &+ 1
+    }
+
+    i = 0
+    while i < en {
+        let e = g.edges[i]
+        let fi = e.fromBlock.to[Int]()
+        let ti = e.toBlock.to[Int]()
+        if e.resolved && fi < n && ti < n && active[fi] && active[ti] {
+            if !(fi == ti && g.blocks[fi].kind == graph.BLK_INTC) {
+                indeg[fi] = indeg[fi] &+ 1
+            }
+        }
+        i = i &+ 1
+    }
+
+    var step: Int = 0
+    while step < n {
+        var best: Int = -1
+        var bestTier: UInt8 = 255
+        var j: Int = 0
+        while j < n {
+            if active[j] && !done[j] && indeg[j] == 0 {
+                let t = blockTier(g.blocks[j].kind)
+                if best < 0 || t < bestTier {
+                    best = j
+                    bestTier = t
+                }
+            }
+            j = j &+ 1
+        }
+        if best < 0 {
+            break
+        }
+        done[best] = true
+        let sc = g.startCount.to[Int]()
+        g.startOrder[sc] = best.toWrapping[UInt16]()
+        g.startCount = g.startCount &+ 1
+
+        var k: Int = 0
+        while k < en {
+            let e = g.edges[k]
+            let fi = e.fromBlock.to[Int]()
+            let ti = e.toBlock.to[Int]()
+            if e.resolved && ti == best && fi < n {
+                if !(fi == ti && g.blocks[fi].kind == graph.BLK_INTC) {
+                    if active[fi] && indeg[fi] > 0 {
+                        indeg[fi] = indeg[fi] &- 1
+                    }
+                }
+            }
+            k = k &+ 1
+        }
+        step = step &+ 1
+    }
+
+    // 4. Mark active unvisited blocks as participating in a cycle.
+    i = 0
+    while i < n {
+        if active[i] && !done[i] {
+            g.blocks[i].state = graph.START_WRONG
+            g.cycleCount = g.cycleCount &+ 1
+        }
+        i = i &+ 1
+    }
+
+    // 5. Ensure boot CPU is marked.
+    let cn = g.cpuCount.to[Int]()
+    if cn > 0 {
+        var anyBoot = false
+        var c: Int = 0
+        while c < cn {
+            if g.cpus[c].hwId == g.bootHwCpuId {
+                g.cpus[c].isBootCpu = true
+                anyBoot = true
+            }
+            c = c &+ 1
+        }
+        if !anyBoot {
+            g.cpus[0].isBootCpu = true
+        }
+    }
+
+    // 6. Pick console block if none selected yet.
+    if g.consoleBlock == graph.BLOCK_NONE
+        || g.consoleBlock.to[Int]() >= n
+        || g.blocks[g.consoleBlock.to[Int]()].state != graph.START_OK
+    {
+        g.consoleBlock = graph.graphFindFirst(g, kind: graph.BLK_UART, subModel: graph.UART_NONE)
+    }
+}

@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: BSD-2-Clause
+# Copyright (c) 2026, James R Kane
+#
+# Zero-unsafe 3-ISA page-table entry encoder/decoder (docs/lld/kernel-layout.md).
+
+[package]
+name = "mmu"
+targets = ["vestrabsd-amd64", "vestrabsd-arm64", "vestrabsd-riscv64"]
+forbid = ["RawMemory", "Mmio", "Asm", "Extern"]
+
+[dependencies]
+platform   = { path = "../../platform" }
+foundation = { path = "../../foundation" }
+
+[modules]
+"mmu" = ["src/mmu.vst"]
+
+[build]
+nofp = true

@@ -1,0 +1,536 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Layer 2 Machine Graph: flat, cycle-checked, immutable hardware description
+// parsed from ACPI 2.0+ fixed tables or Flattened Devicetree (FDT).
+// Zero unsafe capabilities (docs/lld/machine-graph.md).
+
+module machine.graph
+forbid RawMemory, Mmio, Asm, Extern
+
+import foundation.log
+import foundation.types
+
+public const BLOCK_NONE: UInt16 = 0xffff
+public const GRAPH_MAX_BLOCKS: Int = 128
+public const GRAPH_MAX_EDGES: Int = 512
+public const GRAPH_MAX_RANGES: Int = 256
+public const GRAPH_MAX_CPUS: Int = 64
+public const GRAPH_MAX_ISOS: Int = 32
+
+// Checked firmware physical memory reader supplied by kernel direct-map or host tests.
+public protocol FwReader {
+    func readInto(_ pa: types.PhysAddr, _ dst: inout MutSpan[UInt8], len: Int) -> Bool
+}
+
+// Block kinds
+public const BLK_UNKNOWN: UInt8 = 0
+public const BLK_CPU: UInt8 = 1
+public const BLK_INTC: UInt8 = 2
+public const BLK_TIMER: UInt8 = 3
+public const BLK_UART: UInt8 = 4
+public const BLK_CLOCK: UInt8 = 5
+public const BLK_PCI_HOST: UInt8 = 6
+public const BLK_PEER: UInt8 = 7
+public const BLK_BUS: UInt8 = 8
+public const BLK_IOMMU: UInt8 = 9
+
+// INTC sub-models
+public const INTC_NONE: UInt8 = 0
+public const INTC_LAPIC: UInt8 = 1
+public const INTC_IOAPIC: UInt8 = 2
+public const INTC_GICV3_DIST: UInt8 = 3
+public const INTC_GICV3_REDIST: UInt8 = 4
+public const INTC_GICV3_ITS: UInt8 = 5
+public const INTC_PLIC: UInt8 = 6
+public const INTC_RISCV_INTC: UInt8 = 7
+
+// UART sub-models
+public const UART_NONE: UInt8 = 0
+public const UART_16550_IO: UInt8 = 1
+public const UART_16550_MMIO: UInt8 = 2
+public const UART_PL011: UInt8 = 3
+public const UART_SBI: UInt8 = 4
+public const UART_DW_APB: UInt8 = 5
+
+// Timer sub-models
+public const TIMER_NONE: UInt8 = 0
+public const TIMER_LAPIC: UInt8 = 1
+public const TIMER_HPET: UInt8 = 2
+public const TIMER_PMTIMER: UInt8 = 3
+public const TIMER_ARM_GENERIC: UInt8 = 4
+public const TIMER_RISCV_SBI: UInt8 = 5
+
+// Peer sub-models
+public const PEER_NONE: UInt8 = 0
+public const PEER_SIPI: UInt8 = 1
+public const PEER_PSCI_SMC: UInt8 = 2
+public const PEER_PSCI_HVC: UInt8 = 3
+public const PEER_SBI: UInt8 = 4
+public const PEER_SCMI: UInt8 = 5
+
+// Block start states
+public const START_OK: UInt8 = 0
+public const START_DISABLED: UInt8 = 1
+public const START_WRONG: UInt8 = 2
+
+// Edge kinds
+public const EDGE_BUS: UInt8 = 0
+public const EDGE_INTERRUPT: UInt8 = 1
+public const EDGE_MSI: UInt8 = 2
+public const EDGE_STARTED_BY: UInt8 = 3
+
+// IRQ triggers
+public const IRQ_LEVEL_HIGH: UInt8 = 0
+public const IRQ_LEVEL_LOW: UInt8 = 1
+public const IRQ_EDGE_RISING: UInt8 = 2
+public const IRQ_EDGE_FALLING: UInt8 = 3
+
+public struct IrqSpec {
+    public var number: UInt32
+    public var trigger: UInt8
+    public var valid: Bool
+
+    public comptime static func empty() -> IrqSpec {
+        IrqSpec(number: 0, trigger: IRQ_LEVEL_HIGH, valid: false)
+    }
+}
+
+public struct RegRange {
+    public var base: UInt64
+    public var size: UInt64
+    public var regShift: UInt8
+    public var isIoPort: Bool
+
+    public comptime static func empty() -> RegRange {
+        RegRange(base: 0, size: 0, regShift: 0, isIoPort: false)
+    }
+}
+
+public struct Edge {
+    public var kind: UInt8
+    public var fromBlock: UInt16
+    public var toBlock: UInt16
+    public var targetPhandle: UInt32
+    public var index: UInt32
+    public var irq: IrqSpec
+    public var resolved: Bool
+
+    public comptime static func empty() -> Edge {
+        Edge(
+            kind: EDGE_BUS,
+            fromBlock: BLOCK_NONE,
+            toBlock: BLOCK_NONE,
+            targetPhandle: 0,
+            index: 0,
+            irq: IrqSpec.empty(),
+            resolved: false
+        )
+    }
+}
+
+public struct CpuDesc {
+    public var hwId: UInt64
+    public var acpiUid: UInt32
+    public var clusterId: UInt16
+    public var capacity: UInt16
+    public var canStart: Bool
+    public var isBootCpu: Bool
+
+    public comptime static func empty() -> CpuDesc {
+        CpuDesc(hwId: 0, acpiUid: 0, clusterId: 0, capacity: 0, canStart: false, isBootCpu: false)
+    }
+}
+
+public struct IrqIso {
+    public var sourceIrq: UInt8
+    public var gsi: UInt32
+    public var trigger: UInt8
+
+    public comptime static func empty() -> IrqIso {
+        IrqIso(sourceIrq: 0, gsi: 0, trigger: IRQ_LEVEL_HIGH)
+    }
+}
+
+public struct FixedStr32 {
+    public var len: UInt8
+    public var bytes: [32]UInt8
+
+    public comptime static func empty() -> FixedStr32 {
+        FixedStr32(len: 0, bytes: [0; 32])
+    }
+
+    public static func fromStr(_ s: Str) -> FixedStr32 {
+        var out = FixedStr32.empty()
+        var n: Int = 0
+        for b in s.bytes() {
+            if n >= 32 { break }
+            out.bytes[n] = b
+            n = n &+ 1
+        }
+        out.len = n.toWrapping[UInt8]()
+        out
+    }
+
+    public static func fromSpan(_ s: Span[UInt8]) -> FixedStr32 {
+        var out = FixedStr32.empty()
+        var n: Int = 0
+        while n < s.count && n < 32 {
+            let b = s.get(n) ?? 0
+            if b == 0 { break }
+            out.bytes[n] = b
+            n = n &+ 1
+        }
+        out.len = n.toWrapping[UInt8]()
+        out
+    }
+}
+
+public struct FixedStr64 {
+    public var len: UInt8
+    public var bytes: [64]UInt8
+
+    public comptime static func empty() -> FixedStr64 {
+        FixedStr64(len: 0, bytes: [0; 64])
+    }
+
+    public static func fromStr(_ s: Str) -> FixedStr64 {
+        var out = FixedStr64.empty()
+        var n: Int = 0
+        for b in s.bytes() {
+            if n >= 64 { break }
+            out.bytes[n] = b
+            n = n &+ 1
+        }
+        out.len = n.toWrapping[UInt8]()
+        out
+    }
+
+    public static func fromSpan(_ s: Span[UInt8]) -> FixedStr64 {
+        var out = FixedStr64.empty()
+        var n: Int = 0
+        while n < s.count && n < 64 {
+            let b = s.get(n) ?? 0
+            if b == 0 { break }
+            out.bytes[n] = b
+            n = n &+ 1
+        }
+        out.len = n.toWrapping[UInt8]()
+        out
+    }
+
+    public func startsWith(_ prefix: Str) -> Bool {
+        let p = prefix.bytes()
+        if self.len.to[Int]() < p.count {
+            return false
+        }
+        var i: Int = 0
+        while i < p.count {
+            let a = self.bytes.span().get(i) ?? 0
+            let b = p.get(i) ?? 0
+            if a != b {
+                return false
+            }
+            i = i &+ 1
+        }
+        true
+    }
+}
+derive(Clone) for FixedStr64
+
+public struct Block {
+    public var id: UInt16
+    public var kind: UInt8
+    public var state: UInt8
+    public var subModel: UInt8
+    public var phandle: UInt32
+    public var firstRange: UInt16
+    public var rangeCount: UInt16
+    public var firstEdge: UInt16
+    public var edgeCount: UInt16
+    public var gsiBase: UInt32
+    public var freqHz: UInt64
+    public var irqNums: [4]UInt32
+    public var irqCount: UInt8
+    public var name: FixedStr32
+    public var compat: FixedStr64
+
+    public comptime static func empty() -> Block {
+        Block(
+            id: BLOCK_NONE,
+            kind: BLK_UNKNOWN,
+            state: START_OK,
+            subModel: 0,
+            phandle: 0,
+            firstRange: 0,
+            rangeCount: 0,
+            firstEdge: 0,
+            edgeCount: 0,
+            gsiBase: 0,
+            freqHz: 0,
+            irqNums: [0; 4],
+            irqCount: 0,
+            name: FixedStr32.empty(),
+            compat: FixedStr64.empty()
+        )
+    }
+}
+
+public struct Graph {
+    public var machineId: FixedStr64
+    public var fromAcpi: Bool
+    public var hasLegacy8259: Bool
+    public var bootHwCpuId: UInt64
+    public var blockCount: UInt16
+    public var edgeCount: UInt16
+    public var rangeCount: UInt16
+    public var cpuCount: UInt16
+    public var isoCount: UInt16
+    public var startCount: UInt16
+    public var consoleBlock: UInt16
+    public var overlapCount: UInt16
+    public var danglingCount: UInt16
+    public var cycleCount: UInt16
+    public var blocks: [128]Block
+    public var edges: [512]Edge
+    public var ranges: [256]RegRange
+    public var cpus: [64]CpuDesc
+    public var isos: [32]IrqIso
+    public var startOrder: [128]UInt16
+
+    public comptime static func empty() -> Graph {
+        Graph(
+            machineId: FixedStr64.empty(),
+            fromAcpi: false,
+            hasLegacy8259: false,
+            bootHwCpuId: 0,
+            blockCount: 0,
+            edgeCount: 0,
+            rangeCount: 0,
+            cpuCount: 0,
+            isoCount: 0,
+            startCount: 0,
+            consoleBlock: BLOCK_NONE,
+            overlapCount: 0,
+            danglingCount: 0,
+            cycleCount: 0,
+            blocks: [Block.empty(); 128],
+            edges: [Edge.empty(); 512],
+            ranges: [RegRange.empty(); 256],
+            cpus: [CpuDesc.empty(); 64],
+            isos: [IrqIso.empty(); 32],
+            startOrder: [0; 128]
+        )
+    }
+}
+
+public func graphReset(_ g: inout Graph) {
+    g.machineId = FixedStr64.empty()
+    g.fromAcpi = false
+    g.hasLegacy8259 = false
+    g.bootHwCpuId = 0
+    g.blockCount = 0
+    g.edgeCount = 0
+    g.rangeCount = 0
+    g.cpuCount = 0
+    g.isoCount = 0
+    g.startCount = 0
+    g.consoleBlock = BLOCK_NONE
+    g.overlapCount = 0
+    g.danglingCount = 0
+    g.cycleCount = 0
+}
+
+public func graphAddBlock(
+    _ g: inout Graph,
+    kind: UInt8,
+    subModel: UInt8,
+    name: FixedStr32,
+    compat: sink FixedStr64
+) -> UInt16 {
+    let idx = g.blockCount.to[Int]()
+    if idx >= GRAPH_MAX_BLOCKS {
+        return BLOCK_NONE
+    }
+    let id = g.blockCount
+    g.blockCount = g.blockCount &+ 1
+    var b = Block.empty()
+    b.id = id
+    b.kind = kind
+    b.state = START_OK
+    b.subModel = subModel
+    b.firstRange = g.rangeCount
+    b.firstEdge = g.edgeCount
+    b.name = name
+    b.compat = compat
+    g.blocks[idx] = b
+    id
+}
+
+public func graphAddBlockStr(
+    _ g: inout Graph,
+    kind: UInt8,
+    subModel: UInt8,
+    name: Str,
+    compat: Str
+) -> UInt16 {
+    graphAddBlock(
+        &g,
+        kind: kind,
+        subModel: subModel,
+        name: FixedStr32.fromStr(name),
+        compat: FixedStr64.fromStr(compat)
+    )
+}
+
+public func graphAddRange(_ g: inout Graph, blockId: UInt16, range: RegRange) -> Bool {
+    let bid = blockId.to[Int]()
+    let ridx = g.rangeCount.to[Int]()
+    if bid >= g.blockCount.to[Int]() || ridx >= GRAPH_MAX_RANGES {
+        return false
+    }
+    if g.blocks[bid].rangeCount == 0 {
+        g.blocks[bid].firstRange = g.rangeCount
+    } else if (g.blocks[bid].firstRange.to[Int]() &+ g.blocks[bid].rangeCount.to[Int]()) != ridx {
+        return false
+    }
+    g.ranges[ridx] = range
+    g.rangeCount = g.rangeCount &+ 1
+    g.blocks[bid].rangeCount = g.blocks[bid].rangeCount &+ 1
+    true
+}
+
+public func graphAddEdge(_ g: inout Graph, edge: Edge) -> Bool {
+    let eidx = g.edgeCount.to[Int]()
+    if edge.fromBlock.to[Int]() >= g.blockCount.to[Int]() || eidx >= GRAPH_MAX_EDGES {
+        return false
+    }
+    g.edges[eidx] = edge
+    g.edgeCount = g.edgeCount &+ 1
+    true
+}
+
+public func graphAddCpu(_ g: inout Graph, cpu: CpuDesc) -> Bool {
+    let n = g.cpuCount.to[Int]()
+    var i: Int = 0
+    while i < n {
+        if g.cpus[i].hwId == cpu.hwId {
+            if cpu.isBootCpu {
+                g.cpus[i].isBootCpu = true
+            }
+            return true
+        }
+        i = i &+ 1
+    }
+    if n >= GRAPH_MAX_CPUS {
+        return false
+    }
+    g.cpus[n] = cpu
+    g.cpuCount = g.cpuCount &+ 1
+    true
+}
+
+public func graphFindFirst(_ g: Graph, kind: UInt8, subModel: UInt8) -> UInt16 {
+    let n = g.blockCount.to[Int]()
+    var i: Int = 0
+    while i < n {
+        if g.blocks[i].state == START_OK
+            && g.blocks[i].kind == kind
+            && (subModel == 0 || g.blocks[i].subModel == subModel)
+        {
+            return g.blocks[i].id
+        }
+        i = i &+ 1
+    }
+    BLOCK_NONE
+}
+
+public func graphBlockRange(_ g: Graph, blockId: UInt16, idx: Int) -> RegRange? {
+    let bid = blockId.to[Int]()
+    if bid >= g.blockCount.to[Int]() {
+        return nil
+    }
+    if idx < 0 || idx >= g.blocks[bid].rangeCount.to[Int]() {
+        return nil
+    }
+    let pos = g.blocks[bid].firstRange.to[Int]() &+ idx
+    if pos >= g.rangeCount.to[Int]() {
+        return nil
+    }
+    g.ranges[pos]
+}
+
+@nopanic func appendFixed32(_ lb: inout log.LogBuf, _ s: FixedStr32) {
+    let n = s.len.to[Int]()
+    var i: Int = 0
+    while i < n && i < 32 {
+        lb.appendByte(s.bytes.span().get(i) ?? 0)
+        i = i &+ 1
+    }
+}
+
+@nopanic func appendFixed64(_ lb: inout log.LogBuf, _ s: FixedStr64) {
+    let n = s.len.to[Int]()
+    var i: Int = 0
+    while i < n && i < 64 {
+        lb.appendByte(s.bytes.span().get(i) ?? 0)
+        i = i &+ 1
+    }
+}
+
+public func graphDump(_ g: Graph) {
+    var lb = log.LogBuf.empty()
+    lb.appendStr("  machine: src=")
+    lb.appendStr(if g.fromAcpi { "ACPI" } else { "FDT" })
+    lb.appendStr(" id='")
+    appendFixed64(&lb, g.machineId)
+    lb.appendStr("' cpus=")
+    lb.appendDec(g.cpuCount.to[UInt64]())
+    lb.appendStr(" blocks=")
+    lb.appendDec(g.blockCount.to[UInt64]())
+    lb.appendStr(" start=")
+    lb.appendDec(g.startCount.to[UInt64]())
+    lb.appendStr(" overlaps=")
+    lb.appendDec(g.overlapCount.to[UInt64]())
+    lb.appendStr(" dangling=")
+    lb.appendDec(g.danglingCount.to[UInt64]())
+    lb.appendStr(" cycles=")
+    lb.appendDec(g.cycleCount.to[UInt64]())
+    lb.flush()
+
+    var s: Int = 0
+    let sc = g.startCount.to[Int]()
+    while s < sc {
+        let bid = g.startOrder[s].to[Int]()
+        if bid < g.blockCount.to[Int]() {
+            let k = g.blocks[bid].kind
+            if k != BLK_CPU && k != BLK_BUS && k != BLK_UNKNOWN {
+                var base: UInt64 = 0
+                var sz: UInt64 = 0
+                if g.blocks[bid].rangeCount > 0 {
+                    let r = g.ranges[g.blocks[bid].firstRange.to[Int]()]
+                    base = r.base
+                    sz = r.size
+                }
+                lb.appendStr("    [")
+                lb.appendDec(g.blocks[bid].id.to[UInt64]())
+                lb.appendStr("] ")
+                appendFixed32(&lb, g.blocks[bid].name)
+                lb.appendStr(" kind=")
+                lb.appendDec(k.to[UInt64]())
+                lb.appendStr(" model=")
+                lb.appendDec(g.blocks[bid].subModel.to[UInt64]())
+                lb.appendStr(" base=")
+                lb.appendHex(base)
+                lb.appendStr(" size=")
+                lb.appendHex(sz)
+                if g.blocks[bid].freqHz != 0 {
+                    lb.appendStr(" freq=")
+                    lb.appendDec(g.blocks[bid].freqHz)
+                }
+                lb.flush()
+            }
+        }
+        s = s &+ 1
+    }
+}

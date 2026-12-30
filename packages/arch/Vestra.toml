@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: BSD-2-Clause
 # Copyright (c) 2026, James R Kane
 #
-# L1 Architecture package (docs/design/02-arch-boot.md).
+# L1 Architecture package (docs/design/02-arch-boot.md, docs/lld/kernel-layout.md).
+# Zero raw .S files: all privileged instruction sequences live in audited Vestra asm blocks.
 
 [package]
 name = "arch"
@@ -11,12 +12,19 @@ targets = ["vestrabsd-amd64", "vestrabsd-arm64", "vestrabsd-riscv64"]
 platform   = { path = "../platform" }
 foundation = { path = "../foundation" }
 abi        = { path = "../contract/abi" }
+mmu        = { path = "../lib/mmu" }
 
 [modules]
-"arch.start"     = ["src/start_amd64.vst", "src/start_arm64.vst", "src/start_riscv64.vst"]
-"arch.console"   = ["src/console.vst"]
-"arch.boot_info" = ["src/boot_info.vst"]
-"arch.boot"      = ["src/boot.vst"]
+"arch.start"       = ["src/start_amd64.vst", "src/start_arm64.vst", "src/start_riscv64.vst"]
+"arch.asm_stubs"   = ["src/asm_amd64.vst", "src/asm_arm64.vst", "src/asm_riscv64.vst"]
+"arch.address_map" = ["src/address_map.vst"]
+"arch.console"     = ["src/console.vst"]
+"arch.boot_info"   = ["src/boot_info.vst"]
+"arch.boot"        = ["src/boot.vst"]
+"arch.percpu"      = ["src/percpu.vst"]
+"arch.trap"        = ["src/trap.vst"]
+"arch.mmu_ops"     = ["src/mmu_ops.vst"]
+"arch.platform_hw" = ["src/platform_hw.vst"]
 
 [build]
 nofp = true

@@ -1,0 +1,1848 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Layer 3 Execution Engine: compile-time `Sleepable` capability, lockless-thread
+// SMP scheduler, per-CPU priority run queues, per-CPU tickless timer min-heaps,
+// wait lists, priority-inheriting sleep locks, reaper, and random-preemption mode
+// (docs/lld/threads.md).
+
+module core.exec_sched
+
+import arch.console
+import arch.percpu
+import arch.platform_hw
+import arch.trap
+import core.debug
+import core.exec_rank
+import core.mem_kspace
+import foundation.dump_format
+import foundation.errno
+import foundation.log
+import foundation.sync
+import foundation.types
+
+// MARK: - Compile-time Execution Context Capability
+
+public capability struct Sleepable {
+    private let token: Unit
+}
+
+public func withSleepable[R: Escapable, using C, throws E: Escapable](
+    _ body: sink nonescaping linear () using Sleepable, C throws(E) -> R
+) using C throws(E) -> R {
+    exec_rank.rankAssertNoSpinlocks("withSleepable")
+    with Sleepable = Sleepable(token: ()) {
+        try body()
+    }
+}
+
+// MARK: - Thread Constants & Types
+
+public const PRIO_REALTIME: UInt8 = 32
+public const PRIO_HIGH: UInt8 = 64
+public const PRIO_NORMAL: UInt8 = 128
+public const PRIO_LOW: UInt8 = 192
+public const PRIO_IDLE: UInt8 = 255
+
+public const TH_UNUSED: UInt8 = 0
+public const TH_NEW: UInt8 = 1
+public const TH_RUNNABLE: UInt8 = 2
+public const TH_RUNNING: UInt8 = 3
+public const TH_BLOCKED: UInt8 = 4
+public const TH_DEAD: UInt8 = 5
+
+public const WAIT_NONE: UInt32 = 0
+public const WAIT_WAITING: UInt32 = 1
+public const WAIT_WOKEN: UInt32 = 2
+public const WAIT_TIMED_OUT: UInt32 = 3
+
+public const SCHED_PREEMPT: UInt8 = 0
+public const SCHED_YIELD: UInt8 = 1
+public const SCHED_BLOCK: UInt8 = 2
+public const SCHED_EXIT: UInt8 = 3
+
+public const MAX_THREADS: Int = 128
+public const THREAD_NONE: UInt16 = 0xffff
+public const SLOCK_NONE: UInt16 = 0xffff
+public const MAX_SLOCKS: Int = 32
+const MAX_CPU_TIMERS: Int = 64
+
+// Platform hooks implemented in `core.exec_platform`.
+@extern("C") func vb_core_online_cpus() -> UInt32
+@extern("C") func vb_core_send_resched_ipi(_ targetCpu: UInt32)
+
+public struct Thread {
+    public var inUse: Bool
+    public var refs: sync.RefCount
+    public var tid: UInt32
+    public var name: [20]UInt8
+    public var stackTop: UInt64
+    public var savedSp: UInt64
+    public var entry: (fn(UInt64) using Sleepable -> Unit)?
+    public var entryArg: UInt64
+    public var isIdle: Bool
+    public var isReaper: Bool
+
+    // Lockless-thread concurrency atomics (docs/lld/threads.md).
+    public var onCpu: Atomic[UInt32]
+    public var waitState: Atomic[UInt32]
+    public var queuedOn: Atomic[UInt32]
+    public var priority: Atomic[UInt32] // 0..255 (lower = higher urgency)
+    public var basePriority: UInt8
+    public var state: UInt8
+    public var exited: Bool
+    public var hasTimer: Bool
+
+    public var pinCount: UInt32
+    public var cpuBinding: UInt32
+    public var timerDeadline: UInt64
+    public var timerCpu: UInt32
+
+    // Separate index-based intrusive links (never aliasing!).
+    public var rqNext: UInt16
+    public var rqPrev: UInt16
+    public var waitNext: UInt16
+    public var deadNext: UInt16
+    public var joinHead: UInt16
+
+    // Priority inheritance fields (guarded by gLendingLock, rank 60).
+    public var waitingLock: UInt16
+    public var lockWaitNext: UInt16
+    public var ownedLocksHead: UInt16
+
+    comptime static func empty() -> Thread {
+        Thread(
+            inUse: false,
+            refs: sync.RefCount.make(0),
+            tid: 0,
+            name: [0; 20],
+            stackTop: 0,
+            savedSp: 0,
+            entry: nil,
+            entryArg: 0,
+            isIdle: false,
+            isReaper: false,
+            onCpu: Atomic(types.CPU_NONE),
+            waitState: Atomic(WAIT_NONE),
+            queuedOn: Atomic(types.CPU_NONE),
+            priority: Atomic(128),
+            basePriority: PRIO_NORMAL,
+            state: TH_UNUSED,
+            exited: false,
+            hasTimer: false,
+            pinCount: 0,
+            cpuBinding: types.CPU_NONE,
+            timerDeadline: 0,
+            timerCpu: 0,
+            rqNext: THREAD_NONE,
+            rqPrev: THREAD_NONE,
+            waitNext: THREAD_NONE,
+            deadNext: THREAD_NONE,
+            joinHead: THREAD_NONE,
+            waitingLock: SLOCK_NONE,
+            lockWaitNext: THREAD_NONE,
+            ownedLocksHead: SLOCK_NONE
+        )
+    }
+}
+
+struct CpuRq {
+    var lock: sync.RawSpinLock
+    var head: UInt16
+    var tail: UInt16
+    var readyCount: Atomic[UInt32]
+    var isIdle: Atomic[UInt32]
+    var needsResched: Atomic[UInt32]
+    var idleSlot: UInt16
+
+    comptime static func empty() -> CpuRq {
+        CpuRq(
+            lock: sync.RawSpinLock.make(rank: sync.RANK_RUNQ),
+            head: THREAD_NONE,
+            tail: THREAD_NONE,
+            readyCount: Atomic(0),
+            isIdle: Atomic(0),
+            needsResched: Atomic(0),
+            idleSlot: THREAD_NONE
+        )
+    }
+}
+
+struct CpuTimerHeap {
+    var lock: sync.RawSpinLock
+    var heap: [64]UInt16
+    var count: UInt32
+
+    comptime static func empty() -> CpuTimerHeap {
+        CpuTimerHeap(
+            lock: sync.RawSpinLock.make(rank: sync.RANK_TIMERS),
+            heap: [THREAD_NONE; 64],
+            count: 0
+        )
+    }
+}
+
+public struct WaitList {
+    public var head: UInt16
+    public var tail: UInt16
+
+    public comptime static func empty() -> WaitList {
+        WaitList(head: THREAD_NONE, tail: THREAD_NONE)
+    }
+}
+
+const SLOCK_CONTESTED: UInt64 = 1
+
+struct SleepLockSlot {
+    var word: Atomic[UInt64] // ((ownerSlot + 1) << 1) | CONTESTED_BIT, or 0
+    var waitersHead: UInt16
+    var ownerNextLock: UInt16
+    var inOwnerList: Bool
+    var rank: UInt8
+
+    comptime static func empty() -> SleepLockSlot {
+        SleepLockSlot(
+            word: Atomic(0),
+            waitersHead: THREAD_NONE,
+            ownerNextLock: SLOCK_NONE,
+            inOwnerList: false,
+            rank: sync.RANK_SLEEP_DEFAULT
+        )
+    }
+}
+
+// MARK: - Global Scheduler, Timer, and SleepLock Tables
+
+static gThreads: sync.StaticCell[[128]Thread] = sync.StaticCell[[128]Thread].make([Thread.empty(); 128])
+@repr(align(64))
+static gRqs: sync.StaticCell[[64]CpuRq] = sync.StaticCell[[64]CpuRq].make([CpuRq.empty(); 64])
+@repr(align(64))
+static gTimers: sync.StaticCell[[64]CpuTimerHeap] = sync.StaticCell[[64]CpuTimerHeap].make([CpuTimerHeap.empty(); 64])
+static gSlocks: sync.StaticCell[[32]SleepLockSlot] = sync.StaticCell[[32]SleepLockSlot].make([SleepLockSlot.empty(); 32])
+
+static gThreadsLock: sync.RawSpinLock = sync.RawSpinLock.make(rank: sync.RANK_THREADS)
+static gLendingLock: sync.RawSpinLock = sync.RawSpinLock.make(rank: sync.RANK_LENDING)
+static gDeadHead: sync.StaticCell[UInt16] = sync.StaticCell[UInt16].make(THREAD_NONE)
+static gReaperWait: sync.StaticCell[WaitList] = sync.StaticCell[WaitList].make(WaitList.empty())
+static gNextTid: Atomic[UInt32] = Atomic(100001)
+static gRrCpu: Atomic[UInt32] = Atomic(0)
+static gNextSlockId: Atomic[UInt32] = Atomic(0)
+
+static gRandomPreempt: Atomic[UInt32] = Atomic(0)
+static gPrngState: Atomic[UInt64] = Atomic(0x9e37_79b9_7f4a_7c15)
+
+func nextRand64() -> UInt64 {
+    var x = gPrngState.load(order: .relaxed)
+    x = x ^ (x >> 12)
+    x = x ^ (x << 25)
+    x = x ^ (x >> 27)
+    gPrngState.store(x, order: .relaxed)
+    x &* 0x2545_f491_4f6c_dd1d
+}
+
+public func schedSetRandomPreempt(enabled: Bool, seed: UInt64) {
+    if seed != 0 {
+        gPrngState.store(seed, order: .relaxed)
+    }
+    gRandomPreempt.store(if enabled { 1 } else { 0 }, order: .release)
+}
+
+func threadPtr(_ slot: UInt16) using RawMemory -> MutPtr[Thread] {
+    gThreads.ptr().cast[Thread]().offset(by: slot.to[Int]())
+}
+
+func rqPtr(_ cid: UInt32) using RawMemory -> MutPtr[CpuRq] {
+    gRqs.ptr().cast[CpuRq]().offset(by: cid.to[Int]())
+}
+
+func timerPtr(_ cid: UInt32) using RawMemory -> MutPtr[CpuTimerHeap] {
+    gTimers.ptr().cast[CpuTimerHeap]().offset(by: cid.to[Int]())
+}
+
+func slockPtr(_ id: UInt16) using RawMemory -> MutPtr[SleepLockSlot] {
+    gSlocks.ptr().cast[SleepLockSlot]().offset(by: id.to[Int]())
+}
+
+public func currentThreadSlot() -> UInt16 {
+    let raw = percpu.archCurrentThreadPtr()
+    if raw == 0 || raw > MAX_THREADS.to[UInt64]() {
+        debug.corePanic("currentThreadSlot called before thread adoption")
+    }
+    (raw &- 1).toWrapping[UInt16]()
+}
+
+public func setThreadName(_ slot: UInt16, _ name: Str) {
+    // Safety: writes up to 19 bytes + NUL into Thread[slot].name.
+    with RawMemory {
+        var tv = MutSpan.raw(threadPtr(slot), count: 1)
+        var i: Int = 0
+        while i < 20 {
+            tv[0].name[i] = 0
+            i = i &+ 1
+        }
+        i = 0
+        for b in name.bytes() {
+            if i >= 19 { break }
+            tv[0].name[i] = b
+            i = i &+ 1
+        }
+    }
+}
+
+public func threadPriority(_ slot: UInt16) -> UInt8 {
+    // Safety: atomic load of effective priority.
+    with RawMemory {
+        let tv = Span.raw(threadPtr(slot), count: 1)
+        tv[0].priority.load(order: .acquire).toWrapping[UInt8]()
+    }
+}
+
+public func threadBasePriority(_ slot: UInt16) -> UInt8 {
+    // Safety: reads basePriority of valid thread slot.
+    with RawMemory {
+        let tv = Span.raw(threadPtr(slot), count: 1)
+        tv[0].basePriority
+    }
+}
+
+// MARK: - Initialization & Idle/Boot Thread Setup
+
+public func schedGlobalInit() {
+    gThreadsLock.lock()
+    // Safety: boot-time initialization of thread/dead/reaper globals.
+    with RawMemory {
+        gDeadHead.ptr().store(THREAD_NONE)
+        gReaperWait.ptr().store(WaitList.empty())
+        var i: Int = 0
+        while i < MAX_THREADS {
+            var tv = MutSpan.raw(gThreads.ptr().cast[Thread]().offset(by: i), count: 1)
+            tv[0].inUse = false
+            tv[0].state = TH_UNUSED
+            i = i &+ 1
+        }
+    }
+    gThreadsLock.unlock()
+}
+
+public func schedInitCpu(cpuId: UInt32, idleSlot: UInt16, idleStackTop: UInt64) {
+    if cpuId.to[Int]() >= types.MAX_CPUS {
+        return
+    }
+    // Safety: initializes CPU `cpuId`'s idle thread slot, run queue, and timer heap.
+    with RawMemory {
+        var tv = MutSpan.raw(threadPtr(idleSlot), count: 1)
+        tv[0].inUse = true
+        tv[0].refs = sync.RefCount.make(1)
+        tv[0].tid = cpuId
+        tv[0].stackTop = idleStackTop
+        tv[0].entry = nil
+        tv[0].entryArg = 0
+        tv[0].isIdle = true
+        tv[0].isReaper = false
+        tv[0].onCpu.store(types.CPU_NONE, order: .relaxed)
+        tv[0].waitState.store(WAIT_NONE, order: .relaxed)
+        tv[0].queuedOn.store(types.CPU_NONE, order: .relaxed)
+        tv[0].priority.store(PRIO_IDLE.to[UInt32](), order: .relaxed)
+        tv[0].basePriority = PRIO_IDLE
+        tv[0].state = TH_RUNNABLE
+        tv[0].exited = false
+        tv[0].hasTimer = false
+        tv[0].pinCount = 0
+        tv[0].cpuBinding = cpuId
+        tv[0].rqNext = THREAD_NONE
+        tv[0].rqPrev = THREAD_NONE
+        tv[0].waitNext = THREAD_NONE
+        tv[0].deadNext = THREAD_NONE
+        tv[0].joinHead = THREAD_NONE
+        tv[0].waitingLock = SLOCK_NONE
+        tv[0].lockWaitNext = THREAD_NONE
+        tv[0].ownedLocksHead = SLOCK_NONE
+
+        var rq = MutSpan.raw(rqPtr(cpuId), count: 1)
+        rq[0].head = THREAD_NONE
+        rq[0].tail = THREAD_NONE
+        rq[0].readyCount.store(0, order: .relaxed)
+        rq[0].isIdle.store(0, order: .relaxed)
+        rq[0].needsResched.store(0, order: .relaxed)
+        rq[0].idleSlot = idleSlot
+
+        var th = MutSpan.raw(timerPtr(cpuId), count: 1)
+        th[0].count = 0
+    }
+    setThreadName(idleSlot, "idle")
+}
+
+public func schedPrepareIdleContext(idleSlot: UInt16, idleStackTop: UInt64) {
+    let sp = trap.archThreadPrepare(stackTop: idleStackTop, entryAddr: 0, arg: 0)
+    // Safety: stores prepared initial SP for idle thread slot.
+    with RawMemory {
+        var tv = MutSpan.raw(threadPtr(idleSlot), count: 1)
+        tv[0].savedSp = sp
+    }
+}
+
+public func schedAdoptBootThread(_ bootSlot: UInt16) {
+    // Safety: initializes CPU 0's boot thread slot and installs it in PerCpu.
+    with RawMemory {
+        var tv = MutSpan.raw(threadPtr(bootSlot), count: 1)
+        tv[0].inUse = true
+        tv[0].refs = sync.RefCount.make(1)
+        tv[0].tid = 100000
+        tv[0].stackTop = 0
+        tv[0].savedSp = 0
+        tv[0].entry = nil
+        tv[0].entryArg = 0
+        tv[0].isIdle = false
+        tv[0].isReaper = false
+        tv[0].onCpu.store(0, order: .relaxed)
+        tv[0].waitState.store(WAIT_NONE, order: .relaxed)
+        tv[0].queuedOn.store(types.CPU_NONE, order: .relaxed)
+        tv[0].priority.store(PRIO_NORMAL.to[UInt32](), order: .relaxed)
+        tv[0].basePriority = PRIO_NORMAL
+        tv[0].state = TH_RUNNING
+        tv[0].exited = false
+        tv[0].hasTimer = false
+        tv[0].pinCount = 0
+        tv[0].cpuBinding = types.CPU_NONE
+        tv[0].rqNext = THREAD_NONE
+        tv[0].rqPrev = THREAD_NONE
+        tv[0].waitNext = THREAD_NONE
+        tv[0].deadNext = THREAD_NONE
+        tv[0].joinHead = THREAD_NONE
+        tv[0].waitingLock = SLOCK_NONE
+        tv[0].lockWaitNext = THREAD_NONE
+        tv[0].ownedLocksHead = SLOCK_NONE
+    }
+    setThreadName(bootSlot, "boot")
+    percpu.archSetCurrentThreadPtr(bootSlot.to[UInt64]() &+ 1, stackTop: 0)
+}
+
+public func schedStartApIdle(cpuId: UInt32, idleSlot: UInt16) {
+    // Safety: marks AP's idle thread RUNNING on `cpuId` and updates PerCpu.
+    let stackTop: UInt64 = with RawMemory {
+        var tv = MutSpan.raw(threadPtr(idleSlot), count: 1)
+        tv[0].state = TH_RUNNING
+        tv[0].onCpu.store(cpuId, order: .release)
+        tv[0].stackTop
+    }
+    percpu.archSetCurrentThreadPtr(idleSlot.to[UInt64]() &+ 1, stackTop: stackTop)
+}
+
+// MARK: - Run Queue Operations (rank 80)
+
+func rqInsertSortedLocked(_ rq: inout CpuRq, _ slot: UInt16) using RawMemory {
+    let tpSpan = Span.raw(threadPtr(slot), count: 1)
+    let tp = tpSpan[0].priority.load(order: .seqCst)
+    var cur = rq.head
+    while cur != THREAD_NONE {
+        let curSpan = Span.raw(threadPtr(cur), count: 1)
+        let cp = curSpan[0].priority.load(order: .relaxed)
+        let prev = curSpan[0].rqPrev
+        let nextCur = curSpan[0].rqNext
+        if tp < cp {
+            var sv = MutSpan.raw(threadPtr(slot), count: 1)
+            sv[0].rqNext = cur
+            sv[0].rqPrev = prev
+            var cv = MutSpan.raw(threadPtr(cur), count: 1)
+            cv[0].rqPrev = slot
+            if prev != THREAD_NONE {
+                var pv = MutSpan.raw(threadPtr(prev), count: 1)
+                pv[0].rqNext = slot
+            } else {
+                rq.head = slot
+            }
+            return
+        }
+        cur = nextCur
+    }
+    // Append at tail.
+    var sv = MutSpan.raw(threadPtr(slot), count: 1)
+    sv[0].rqNext = THREAD_NONE
+    sv[0].rqPrev = rq.tail
+    if rq.tail != THREAD_NONE {
+        var tailv = MutSpan.raw(threadPtr(rq.tail), count: 1)
+        tailv[0].rqNext = slot
+    } else {
+        rq.head = slot
+    }
+    rq.tail = slot
+}
+
+func rqRemoveLocked(_ rq: inout CpuRq, _ slot: UInt16) using RawMemory {
+    var sv = MutSpan.raw(threadPtr(slot), count: 1)
+    let prev = sv[0].rqPrev
+    let next = sv[0].rqNext
+    sv[0].rqPrev = THREAD_NONE
+    sv[0].rqNext = THREAD_NONE
+    if prev != THREAD_NONE {
+        MutSpan.raw(threadPtr(prev), count: 1)[0].rqNext = next
+    } else {
+        rq.head = next
+    }
+    if next != THREAD_NONE {
+        MutSpan.raw(threadPtr(next), count: 1)[0].rqPrev = prev
+    } else {
+        rq.tail = prev
+    }
+}
+
+func chooseTargetCpu(_ slot: UInt16) -> UInt32 {
+    // Safety: reads online CPU count from platform.
+    var online = with Extern { vb_core_online_cpus() }
+    if online == 0 { online = 1 }
+    if online.to[Int]() > types.MAX_CPUS { online = types.MAX_CPUS.toWrapping[UInt32]() }
+
+    // Safety: reads thread cpuBinding.
+    let binding: UInt32 = with RawMemory {
+        Span.raw(threadPtr(slot), count: 1)[0].cpuBinding
+    }
+    if binding != types.CPU_NONE && binding < online {
+        return binding
+    }
+
+    // Prefer an idle CPU first, otherwise round-robin.
+    var c: UInt32 = 0
+    while c < online {
+        // Safety: reads CPU `c`'s atomic isIdle flag.
+        let idle = with RawMemory {
+            Span.raw(rqPtr(c), count: 1)[0].isIdle.load(order: .acquire)
+        }
+        if idle != 0 {
+            return c
+        }
+        c = c &+ 1
+    }
+    gRrCpu.fetchAdd(1, order: .relaxed) % online
+}
+
+public func schedMakeReady(_ slot: UInt16) {
+    // Safety: checks thread idle/dead state before enqueueing.
+    let skip: Bool = with RawMemory {
+        let tv = Span.raw(threadPtr(slot), count: 1)
+        tv[0].isIdle || tv[0].state == TH_DEAD
+    }
+    if skip {
+        return
+    }
+
+    let target = chooseTargetCpu(slot)
+    // Safety: locks target run queue (rank 80) and enqueues `slot` in priority order.
+    with RawMemory {
+        var rq = MutSpan.raw(rqPtr(target), count: 1)
+        rq[0].lock.lock()
+        var tv = MutSpan.raw(threadPtr(slot), count: 1)
+        tv[0].state = TH_RUNNABLE
+        tv[0].queuedOn.store(target, order: .seqCst)
+        rqInsertSortedLocked(&rq[0], slot)
+        let _ = rq[0].readyCount.fetchAdd(1, order: .seqCst)
+        rq[0].lock.unlock()
+    }
+
+    // Dekker barrier paired with idle loop's isIdle store (docs/lld/threads.md).
+    atomicFence(.seqCst)
+    platform_hw.archFenceAfterSeqCst()
+
+    let myCpu = percpu.archCpuId()
+    if target != myCpu {
+        // Safety: sets target needsResched flag and sends reschedule IPI.
+        with RawMemory {
+            let rq = Span.raw(rqPtr(target), count: 1)
+            rq[0].needsResched.store(1, order: .release)
+        }
+        // Safety: sends reschedule IPI to target CPU.
+        with Extern { vb_core_send_resched_ipi(target) }
+    } else {
+        let cur = currentThreadSlot()
+        // Safety: compares newly ready thread priority against current thread priority.
+        with RawMemory {
+            let tv = Span.raw(threadPtr(slot), count: 1)
+            let cv = Span.raw(threadPtr(cur), count: 1)
+            let tp = tv[0].priority.load(order: .relaxed)
+            let cp = cv[0].priority.load(order: .relaxed)
+            if cv[0].isIdle || tp < cp {
+                Span.raw(rqPtr(target), count: 1)[0].needsResched.store(1, order: .release)
+            }
+        }
+    }
+}
+
+public func threadSetPriority(_ slot: UInt16, _ newPrio: UInt8) {
+    // Dekker pair: seq_cst store of priority followed by seq_cst load of queuedOn.
+    // Safety: updates Thread[slot].priority atomically and re-sorts if queued.
+    let qcpu: UInt32 = with RawMemory {
+        let tv = Span.raw(threadPtr(slot), count: 1)
+        tv[0].priority.store(newPrio.to[UInt32](), order: .seqCst)
+        platform_hw.archFenceAfterSeqCst()
+        tv[0].queuedOn.load(order: .seqCst)
+    }
+    if qcpu != types.CPU_NONE && qcpu.to[Int]() < types.MAX_CPUS {
+        // Safety: re-sorts `slot` in its run queue under rank-80 lock.
+        with RawMemory {
+            var rq = MutSpan.raw(rqPtr(qcpu), count: 1)
+            rq[0].lock.lock()
+            let tv = Span.raw(threadPtr(slot), count: 1)
+            if tv[0].queuedOn.load(order: .relaxed) == qcpu {
+                rqRemoveLocked(&rq[0], slot)
+                rqInsertSortedLocked(&rq[0], slot)
+                rq[0].needsResched.store(1, order: .release)
+            }
+            rq[0].lock.unlock()
+        }
+        if qcpu != percpu.archCpuId() {
+            // Safety: sends reschedule IPI to notify remote CPU of priority boost.
+            with Extern { vb_core_send_resched_ipi(qcpu) }
+        }
+    }
+}
+
+public func schedRequestResched(_ cpuId: UInt32) {
+    if cpuId.to[Int]() < types.MAX_CPUS {
+        // Safety: sets atomic needsResched flag on CPU `cpuId`.
+        with RawMemory {
+            Span.raw(rqPtr(cpuId), count: 1)[0].needsResched.store(1, order: .release)
+        }
+    }
+}
+
+public func schedNeedsResched(_ cpuId: UInt32) -> Bool {
+    if cpuId.to[Int]() >= types.MAX_CPUS {
+        return false
+    }
+    // Safety: loads atomic needsResched flag on CPU `cpuId`.
+    with RawMemory {
+        Span.raw(rqPtr(cpuId), count: 1)[0].needsResched.load(order: .acquire) != 0
+    }
+}
+
+func pickNextFromRq(myCpu: UInt32, rqCpu: UInt32) -> UInt16 {
+    // Safety: locks `rqCpu`'s run queue and selects next runnable thread whose stack is free.
+    with RawMemory {
+        var rq = MutSpan.raw(rqPtr(rqCpu), count: 1)
+        rq[0].lock.lock()
+        var chosen: UInt16 = THREAD_NONE
+        let randMode = gRandomPreempt.load(order: .relaxed) != 0
+        let skip: Int = if randMode { (nextRand64() & 3).to[Int]() } else { 0 }
+        var seen: Int = 0
+
+        var pos = rq[0].head
+        while pos != THREAD_NONE {
+            let tv = Span.raw(threadPtr(pos), count: 1)
+            let nextPos = tv[0].rqNext
+            let on = tv[0].onCpu.load(order: .acquire)
+            let stackSafe = (on == types.CPU_NONE || on == myCpu)
+            let migSafe = (rqCpu == myCpu) || (tv[0].pinCount == 0 && tv[0].cpuBinding == types.CPU_NONE)
+            if stackSafe && migSafe {
+                chosen = pos
+                if seen >= skip {
+                    break
+                }
+                seen = seen &+ 1
+            }
+            pos = nextPos
+        }
+
+        if chosen != THREAD_NONE {
+            rqRemoveLocked(&rq[0], chosen)
+            let cv = Span.raw(threadPtr(chosen), count: 1)
+            cv[0].queuedOn.store(types.CPU_NONE, order: .seqCst)
+            let _ = rq[0].readyCount.fetchSub(1, order: .seqCst)
+        }
+        rq[0].lock.unlock()
+        chosen
+    }
+}
+
+func wakeJoinersAndReaper(_ deadSlot: UInt16) {
+    var toWake: [16]UInt16 = [THREAD_NONE; 16]
+    var nWake: Int = 0
+
+    gThreadsLock.lock()
+    // Safety: guarded by gThreadsLock (rank 90). Collects joiners + reaper to wake outside lock!
+    with RawMemory {
+        var dv = MutSpan.raw(threadPtr(deadSlot), count: 1)
+        dv[0].exited = true
+
+        var w = dv[0].joinHead
+        dv[0].joinHead = THREAD_NONE
+        while w != THREAD_NONE && nWake < 16 {
+            var wv = MutSpan.raw(threadPtr(w), count: 1)
+            let nxt = wv[0].waitNext
+            wv[0].waitNext = THREAD_NONE
+            let (ok, _) = wv[0].waitState.compareExchange(
+                expected: WAIT_WAITING,
+                desired: WAIT_WOKEN,
+                success: .acqRel,
+                failure: .acquire
+            )
+            if ok {
+                toWake[nWake] = w
+                nWake = nWake &+ 1
+            }
+            w = nxt
+        }
+
+        // Push deadSlot onto gDeadHead list.
+        let oldDead = gDeadHead.ptr().load()
+        dv[0].deadNext = oldDead
+        gDeadHead.ptr().store(deadSlot)
+
+        // Pop reaper waiter if sleeping.
+        var rw = MutSpan.raw(gReaperWait.ptr(), count: 1)
+        if rw[0].head != THREAD_NONE && nWake < 16 {
+            let rSlot = rw[0].head
+            var rv = MutSpan.raw(threadPtr(rSlot), count: 1)
+            rw[0].head = rv[0].waitNext
+            if rw[0].head == THREAD_NONE {
+                rw[0].tail = THREAD_NONE
+            }
+            rv[0].waitNext = THREAD_NONE
+            let (ok, _) = rv[0].waitState.compareExchange(
+                expected: WAIT_WAITING,
+                desired: WAIT_WOKEN,
+                success: .acqRel,
+                failure: .acquire
+            )
+            if ok {
+                toWake[nWake] = rSlot
+                nWake = nWake &+ 1
+            }
+        }
+    }
+    gThreadsLock.unlock()
+
+    // Wake outside gThreadsLock (rank 90 -> rank 80 would invert!).
+    var i: Int = 0
+    while i < nWake {
+        schedMakeReady(toWake[i])
+        i = i &+ 1
+    }
+}
+
+public func schedFinishSwitch(_ prevRaw: UInt64) {
+    if prevRaw == 0 || prevRaw > MAX_THREADS.to[UInt64]() {
+        return
+    }
+    let prev = (prevRaw &- 1).toWrapping[UInt16]()
+    // Safety: clears `prev.onCpu` with `.release` AFTER leaving `prev`'s stack.
+    let isDead: Bool = with RawMemory {
+        let pv = Span.raw(threadPtr(prev), count: 1)
+        pv[0].onCpu.store(types.CPU_NONE, order: .release)
+        pv[0].state == TH_DEAD
+    }
+    if isDead {
+        wakeJoinersAndReaper(prev)
+    }
+}
+
+public func schedReschedule(_ reason: UInt8) {
+    exec_rank.rankAssertNoSpinlocks("schedReschedule")
+    let cid = percpu.archCpuId()
+    let cur = currentThreadSlot()
+
+    // Safety: clears needsResched and checks pinCount/isIdle.
+    let (pinned, curIdle): (Bool, Bool) = with RawMemory {
+        Span.raw(rqPtr(cid), count: 1)[0].needsResched.store(0, order: .relaxed)
+        let cv = Span.raw(threadPtr(cur), count: 1)
+        (cv[0].pinCount > 0, cv[0].isIdle)
+    }
+    if pinned && (reason == SCHED_PREEMPT || reason == SCHED_YIELD) {
+        schedRequestResched(cid)
+        return
+    }
+
+    if !curIdle {
+        if reason == SCHED_PREEMPT || reason == SCHED_YIELD {
+            // Safety: re-enqueues current thread into local run queue (rank 80).
+            with RawMemory {
+                var rq = MutSpan.raw(rqPtr(cid), count: 1)
+                rq[0].lock.lock()
+                var cv = MutSpan.raw(threadPtr(cur), count: 1)
+                cv[0].state = TH_RUNNABLE
+                cv[0].queuedOn.store(cid, order: .seqCst)
+                rqInsertSortedLocked(&rq[0], cur)
+                let _ = rq[0].readyCount.fetchAdd(1, order: .seqCst)
+                rq[0].lock.unlock()
+            }
+        } else if reason == SCHED_BLOCK {
+            // Safety: transitions current thread state to BLOCKED with interrupts masked.
+            with RawMemory {
+                MutSpan.raw(threadPtr(cur), count: 1)[0].state = TH_BLOCKED
+            }
+        } else if reason == SCHED_EXIT {
+            // Safety: transitions current thread state to DEAD with interrupts masked.
+            with RawMemory {
+                MutSpan.raw(threadPtr(cur), count: 1)[0].state = TH_DEAD
+            }
+        }
+    }
+
+    var next = pickNextFromRq(myCpu: cid, rqCpu: cid)
+    if next == THREAD_NONE {
+        // Work-stealing from peer CPUs.
+        // Safety: reads online CPU count from platform.
+        var online = with Extern { vb_core_online_cpus() }
+        if online.to[Int]() > types.MAX_CPUS { online = types.MAX_CPUS.toWrapping[UInt32]() }
+        var k: UInt32 = 1
+        while k < online {
+            let peer = (cid &+ k) % online
+            next = pickNextFromRq(myCpu: cid, rqCpu: peer)
+            if next != THREAD_NONE {
+                break
+            }
+            k = k &+ 1
+        }
+    }
+    if next == THREAD_NONE {
+        // Safety: falls back to current CPU's idle thread slot.
+        next = with RawMemory {
+            let rqv = Span.raw(rqPtr(cid), count: 1)
+            let idSlot = rqv[0].idleSlot
+            idSlot
+        }
+    }
+    if next == THREAD_NONE {
+        debug.corePanic("schedReschedule: no idle thread")
+    }
+
+    if next == cur {
+        // Safety: stays on current thread and marks RUNNING on `cid`.
+        with RawMemory {
+            var cv = MutSpan.raw(threadPtr(cur), count: 1)
+            cv[0].state = TH_RUNNING
+            cv[0].onCpu.store(cid, order: .release)
+        }
+        return
+    }
+
+    // Safety: updates `next` state & PerCpu before switching stacks.
+    let (nextSp, nextStackTop): (UInt64, UInt64) = with RawMemory {
+        var nv = MutSpan.raw(threadPtr(next), count: 1)
+        nv[0].state = TH_RUNNING
+        nv[0].onCpu.store(cid, order: .release)
+        (nv[0].savedSp, nv[0].stackTop)
+    }
+    percpu.archSetCurrentThreadPtr(next.to[UInt64]() &+ 1, stackTop: nextStackTop)
+
+    // Safety: saves current RSP directly into Thread[cur].savedSp and switches to `nextSp`.
+    let leftRaw: UInt64 = with RawMemory {
+        var cv = MutSpan.raw(threadPtr(cur), count: 1)
+        trap.archContextSwitch(&cv[0].savedSp, newSp: nextSp, prev: cur.to[UInt64]() &+ 1)
+    }
+    schedFinishSwitch(leftRaw)
+}
+
+// MARK: - Yield, Pin, Unpin, Tick & Random-Preempt Hook
+
+public func yield() {
+    let saved = console.platformIrqSave()
+    schedReschedule(SCHED_YIELD)
+    console.platformIrqRestore(saved)
+}
+
+@extern("C")
+@symbol("vb_core_pin")
+public func pin() {
+    let cur = currentThreadSlot()
+    // Safety: increments current thread's pinCount (owned exclusively by running thread).
+    with RawMemory {
+        var cv = MutSpan.raw(threadPtr(cur), count: 1)
+        cv[0].pinCount = cv[0].pinCount &+ 1
+    }
+}
+
+@extern("C")
+@symbol("vb_core_unpin")
+public func unpin() {
+    let cur = currentThreadSlot()
+    // Safety: decrements current thread's pinCount.
+    let zeroNow: Bool = with RawMemory {
+        var cv = MutSpan.raw(threadPtr(cur), count: 1)
+        if cv[0].pinCount == 0 {
+            debug.corePanic("unpin underflow")
+        }
+        cv[0].pinCount = cv[0].pinCount &- 1
+        cv[0].pinCount == 0
+    }
+    if zeroNow && schedNeedsResched(percpu.archCpuId()) && exec_rank.rankDepth() == 0 {
+        yield()
+    }
+}
+
+@extern("C")
+@symbol("vb_platform_post_irq_enable")
+public func platformPostIrqEnable() {
+    if !platform_hw.archIrqIsEnabled() || percpu.archCurrentThreadPtr() == 0 || exec_rank.rankDepth() != 0 {
+        return
+    }
+    let cur = currentThreadSlot()
+    // Safety: checks whether current thread is preemptible.
+    let cantPreempt: Bool = with RawMemory {
+        let cv = Span.raw(threadPtr(cur), count: 1)
+        cv[0].isIdle || cv[0].pinCount > 0
+    }
+    if cantPreempt {
+        return
+    }
+    let cid = percpu.archCpuId()
+    var doPreempt = schedNeedsResched(cid)
+    if !doPreempt && gRandomPreempt.load(order: .relaxed) != 0 {
+        // Safety: reads local readyCount atomically.
+        let rcnt = with RawMemory {
+            Span.raw(rqPtr(cid), count: 1)[0].readyCount.load(order: .relaxed)
+        }
+        if (nextRand64() & 7) == 0 && rcnt > 0 {
+            doPreempt = true
+        }
+    }
+    if doPreempt {
+        let saved = console.platformIrqSave()
+        schedReschedule(SCHED_PREEMPT)
+        console.platformIrqRestore(saved)
+    }
+}
+
+public func schedTickIrq() {
+    let cid = percpu.archCpuId()
+    // Safety: checks readyCount atomically inside timer IRQ.
+    with RawMemory {
+        let rq = Span.raw(rqPtr(cid), count: 1)
+        if rq[0].readyCount.load(order: .relaxed) > 0 {
+            rq[0].needsResched.store(1, order: .release)
+        }
+    }
+}
+
+// MARK: - Per-CPU Tickless Timer Min-Heap (rank 70) & Wait Lists
+
+func rearmHwLocked(_ th: CpuTimerHeap) using RawMemory {
+    var quantum = platform_hw.archTicksFreq() / 200
+    if quantum == 0 { quantum = 1000 }
+    if th.count == 0 {
+        platform_hw.archTimerArmOneshot(quantum)
+        return
+    }
+    let now = platform_hw.archTicksNow()
+    let nextDl = Span.raw(threadPtr(th.heap[0]), count: 1)[0].timerDeadline
+    var delta: UInt64 = if nextDl > now { nextDl &- now } else { 1 }
+    if delta > quantum {
+        delta = quantum
+    }
+    platform_hw.archTimerArmOneshot(delta)
+}
+
+func timerSiftUpLocked(_ th: inout CpuTimerHeap, _ startIdx: Int) using RawMemory {
+    var idx = startIdx
+    while idx > 0 {
+        let parent = (idx &- 1) / 2
+        let pDl = Span.raw(threadPtr(th.heap[parent]), count: 1)[0].timerDeadline
+        let cDl = Span.raw(threadPtr(th.heap[idx]), count: 1)[0].timerDeadline
+        if pDl <= cDl {
+            break
+        }
+        let tmp = th.heap[parent]
+        th.heap[parent] = th.heap[idx]
+        th.heap[idx] = tmp
+        idx = parent
+    }
+}
+
+func timerSiftDownLocked(_ th: inout CpuTimerHeap, _ startIdx: Int) using RawMemory {
+    var idx = startIdx
+    let cnt = th.count.to[Int]()
+    while true {
+        let left = idx * 2 &+ 1
+        let right = idx * 2 &+ 2
+        var smallest = idx
+        if left < cnt {
+            let lDl = Span.raw(threadPtr(th.heap[left]), count: 1)[0].timerDeadline
+            let sDl = Span.raw(threadPtr(th.heap[smallest]), count: 1)[0].timerDeadline
+            if lDl < sDl { smallest = left }
+        }
+        if right < cnt {
+            let rDl = Span.raw(threadPtr(th.heap[right]), count: 1)[0].timerDeadline
+            let sDl = Span.raw(threadPtr(th.heap[smallest]), count: 1)[0].timerDeadline
+            if rDl < sDl { smallest = right }
+        }
+        if smallest == idx {
+            break
+        }
+        let tmp = th.heap[idx]
+        th.heap[idx] = th.heap[smallest]
+        th.heap[smallest] = tmp
+        idx = smallest
+    }
+}
+
+public func timerArmThread(_ slot: UInt16, deadline: UInt64) {
+    let cid = percpu.archCpuId()
+    // Safety: locks current CPU's timer heap (rank 70) and inserts `slot`.
+    with RawMemory {
+        var th = MutSpan.raw(timerPtr(cid), count: 1)
+        th[0].lock.lock()
+        let cnt = th[0].count.to[Int]()
+        if cnt >= MAX_CPU_TIMERS {
+            th[0].lock.unlock()
+            debug.corePanic("per-CPU timer heap overflow")
+        }
+        var tv = MutSpan.raw(threadPtr(slot), count: 1)
+        tv[0].timerDeadline = deadline
+        tv[0].timerCpu = cid
+        tv[0].hasTimer = true
+        th[0].heap[cnt] = slot
+        th[0].count = th[0].count &+ 1
+        timerSiftUpLocked(&th[0], cnt)
+        rearmHwLocked(th[0])
+        th[0].lock.unlock()
+    }
+}
+
+public func timerCancelThread(_ slot: UInt16) {
+    // Safety: reads hasTimer and timerCpu before locking that CPU's timer heap.
+    let (hasT, cid): (Bool, UInt32) = with RawMemory {
+        let tv = Span.raw(threadPtr(slot), count: 1)
+        (tv[0].hasTimer, tv[0].timerCpu)
+    }
+    if !hasT || cid.to[Int]() >= types.MAX_CPUS {
+        return
+    }
+    // Safety: removes `slot` from CPU `cid`'s timer heap under rank-70 lock.
+    with RawMemory {
+        var th = MutSpan.raw(timerPtr(cid), count: 1)
+        th[0].lock.lock()
+        var tv = MutSpan.raw(threadPtr(slot), count: 1)
+        if tv[0].hasTimer {
+            let cnt = th[0].count.to[Int]()
+            var i: Int = 0
+            while i < cnt {
+                if th[0].heap[i] == slot {
+                    th[0].count = th[0].count &- 1
+                    let newCnt = th[0].count.to[Int]()
+                    if i < newCnt {
+                        th[0].heap[i] = th[0].heap[newCnt]
+                        timerSiftUpLocked(&th[0], i)
+                        timerSiftDownLocked(&th[0], i)
+                    }
+                    break
+                }
+                i = i &+ 1
+            }
+            tv[0].hasTimer = false
+            if cid == percpu.archCpuId() {
+                rearmHwLocked(th[0])
+            }
+        }
+        th[0].lock.unlock()
+    }
+}
+
+public func timersIrq() {
+    platform_hw.archTimerAck()
+    let cid = percpu.archCpuId()
+    var expired: [64]UInt16 = [THREAD_NONE; 64]
+    var nExp: Int = 0
+    let now = platform_hw.archTicksNow()
+
+    // Safety: pops expired timers under rank-70 lock, then resolves wakeup CAS outside lock.
+    with RawMemory {
+        var th = MutSpan.raw(timerPtr(cid), count: 1)
+        th[0].lock.lock()
+        while th[0].count > 0 {
+            let topSlot = th[0].heap[0]
+            let dl = Span.raw(threadPtr(topSlot), count: 1)[0].timerDeadline
+            if dl > now {
+                break
+            }
+            th[0].count = th[0].count &- 1
+            let newCnt = th[0].count.to[Int]()
+            if newCnt > 0 {
+                th[0].heap[0] = th[0].heap[newCnt]
+                timerSiftDownLocked(&th[0], 0)
+            }
+            MutSpan.raw(threadPtr(topSlot), count: 1)[0].hasTimer = false
+            if nExp < 64 {
+                expired[nExp] = topSlot
+                nExp = nExp &+ 1
+            }
+        }
+        rearmHwLocked(th[0])
+        th[0].lock.unlock()
+    }
+
+    var i: Int = 0
+    while i < nExp {
+        let s = expired[i]
+        // Safety: resolves wakeup vs timeout race with single .acqRel CAS outside timer lock.
+        let won: Bool = with RawMemory {
+            let tv = Span.raw(threadPtr(s), count: 1)
+            let (ok, _) = tv[0].waitState.compareExchange(
+                expected: WAIT_WAITING,
+                desired: WAIT_TIMED_OUT,
+                success: .acqRel,
+                failure: .acquire
+            )
+            ok
+        }
+        if won {
+            schedMakeReady(s)
+        }
+        i = i &+ 1
+    }
+
+    schedTickIrq()
+}
+
+func waitListPushBack(_ wl: inout WaitList, _ slot: UInt16) using RawMemory {
+    MutSpan.raw(threadPtr(slot), count: 1)[0].waitNext = THREAD_NONE
+    if wl.tail != THREAD_NONE {
+        MutSpan.raw(threadPtr(wl.tail), count: 1)[0].waitNext = slot
+    } else {
+        wl.head = slot
+    }
+    wl.tail = slot
+}
+
+func waitListRemove(_ wl: inout WaitList, _ slot: UInt16) using RawMemory {
+    var prev: UInt16 = THREAD_NONE
+    var cur = wl.head
+    while cur != THREAD_NONE {
+        let nxt = Span.raw(threadPtr(cur), count: 1)[0].waitNext
+        if cur == slot {
+            if prev != THREAD_NONE {
+                MutSpan.raw(threadPtr(prev), count: 1)[0].waitNext = nxt
+            } else {
+                wl.head = nxt
+            }
+            if wl.tail == slot {
+                wl.tail = prev
+            }
+            MutSpan.raw(threadPtr(slot), count: 1)[0].waitNext = THREAD_NONE
+            return
+        }
+        prev = cur
+        cur = nxt
+    }
+}
+
+public func waitSleep(
+    _ lock: sync.RawSpinLock,
+    _ wl: inout WaitList,
+    deadlineTicks: UInt64
+) using Sleepable {
+    let cur = currentThreadSlot()
+    // Safety: sets WAIT_WAITING and enqueues `cur` under caller's spinlock.
+    with RawMemory {
+        Span.raw(threadPtr(cur), count: 1)[0].waitState.store(WAIT_WAITING, order: .release)
+        waitListPushBack(&wl, cur)
+    }
+    if deadlineTicks != 0 {
+        timerArmThread(cur, deadline: deadlineTicks)
+    }
+
+    let savedIrq = lock.unlockIrqMasked()
+    schedReschedule(SCHED_BLOCK)
+    console.platformIrqRestore(savedIrq)
+
+    if deadlineTicks != 0 {
+        timerCancelThread(cur)
+    }
+
+    lock.lock()
+    // Safety: cleans up wait-list membership if timeout won the CAS, then resets waitState.
+    with RawMemory {
+        waitListRemove(&wl, cur)
+        Span.raw(threadPtr(cur), count: 1)[0].waitState.store(WAIT_NONE, order: .relaxed)
+    }
+}
+
+public func waitWakeOne(_ wl: inout WaitList) -> Bool {
+    while wl.head != THREAD_NONE {
+        let slot = wl.head
+        // Safety: pops waiter under caller's lock and attempts single .acqRel CAS from WAITING.
+        let won: Bool = with RawMemory {
+            var tv = MutSpan.raw(threadPtr(slot), count: 1)
+            wl.head = tv[0].waitNext
+            if wl.head == THREAD_NONE {
+                wl.tail = THREAD_NONE
+            }
+            tv[0].waitNext = THREAD_NONE
+            let (ok, _) = tv[0].waitState.compareExchange(
+                expected: WAIT_WAITING,
+                desired: WAIT_WOKEN,
+                success: .acqRel,
+                failure: .acquire
+            )
+            ok
+        }
+        if won {
+            schedMakeReady(slot)
+            return true
+        }
+    }
+    false
+}
+
+public func waitWakeAll(_ wl: inout WaitList) {
+    while waitWakeOne(&wl) {}
+}
+
+public func sleepTicks(_ deltaTicks: UInt64) using Sleepable {
+    exec_rank.rankAssertNoSpinlocks("sleepTicks")
+    if deltaTicks == 0 {
+        yield()
+        return
+    }
+    let deadline = platform_hw.archTicksNow() &+ deltaTicks
+    let cur = currentThreadSlot()
+    let saved = console.platformIrqSave()
+    // Safety: marks current thread WAITING before arming per-CPU timer and blocking.
+    with RawMemory {
+        Span.raw(threadPtr(cur), count: 1)[0].waitState.store(WAIT_WAITING, order: .release)
+    }
+    timerArmThread(cur, deadline: deadline)
+    schedReschedule(SCHED_BLOCK)
+    console.platformIrqRestore(saved)
+    timerCancelThread(cur)
+    // Safety: resets waitState after waking.
+    with RawMemory {
+        Span.raw(threadPtr(cur), count: 1)[0].waitState.store(WAIT_NONE, order: .relaxed)
+    }
+}
+
+public func sleepMs(_ ms: UInt64) using Sleepable {
+    let freq = platform_hw.archTicksFreq()
+    var ticks = (freq * ms) / 1000
+    if ms > 0 && ticks == 0 {
+        ticks = 1
+    }
+    sleepTicks(ticks)
+}
+
+// MARK: - Priority-Inheriting Sleep Locks (docs/lld/threads.md)
+
+public struct SleepLockHandle {
+    public let id: UInt16
+}
+
+public func sleepLockCreate(rank: UInt8) throws(errno.Errno) -> SleepLockHandle {
+    let idx = gNextSlockId.fetchAdd(1, order: .acqRel).to[Int]()
+    if idx >= MAX_SLOCKS {
+        throw errno.ENOMEM
+    }
+    // Safety: initializes exclusively allocated sleep lock slot `idx`.
+    with RawMemory {
+        var sv = MutSpan.raw(slockPtr(idx.toWrapping[UInt16]()), count: 1)
+        sv[0].word.store(0, order: .relaxed)
+        sv[0].waitersHead = THREAD_NONE
+        sv[0].ownerNextLock = SLOCK_NONE
+        sv[0].inOwnerList = false
+        sv[0].rank = rank
+    }
+    SleepLockHandle(id: idx.toWrapping[UInt16]())
+}
+
+func wordToOwnerSlot(_ w: UInt64) -> UInt16 {
+    let raw = w >> 1
+    if raw == 0 { THREAD_NONE } else { (raw &- 1).toWrapping[UInt16]() }
+}
+
+func ownerSlotToWord(_ slot: UInt16, contested: Bool) -> UInt64 {
+    let base = (slot.to[UInt64]() &+ 1) << 1
+    if contested { base | SLOCK_CONTESTED } else { base }
+}
+
+func recomputeEffectivePrioLocked(_ slot: UInt16) using RawMemory -> UInt8 {
+    let tv = Span.raw(threadPtr(slot), count: 1)
+    var best = tv[0].basePriority
+    var lkId = tv[0].ownedLocksHead
+    while lkId != SLOCK_NONE {
+        let lv = Span.raw(slockPtr(lkId), count: 1)
+        var w = lv[0].waitersHead
+        while w != THREAD_NONE {
+            let wv = Span.raw(threadPtr(w), count: 1)
+            let wp = wv[0].priority.load(order: .relaxed).toWrapping[UInt8]()
+            if wp < best {
+                best = wp
+            }
+            w = wv[0].lockWaitNext
+        }
+        lkId = lv[0].ownerNextLock
+    }
+    best
+}
+
+func propagateLendingLocked(startOwner: UInt16, donatedPrio: UInt8, waiterSlot: UInt16) using RawMemory {
+    var cur = startOwner
+    var hops: Int = 0
+    while hops < 64 && cur != THREAD_NONE {
+        if cur == waiterSlot {
+            debug.corePanic("sleep-lock priority-inheritance deadlock cycle")
+        }
+        let cv = Span.raw(threadPtr(cur), count: 1)
+        let curP = cv[0].priority.load(order: .relaxed).toWrapping[UInt8]()
+        if donatedPrio < curP {
+            threadSetPriority(cur, donatedPrio)
+        }
+        let nextLk = cv[0].waitingLock
+        if nextLk == SLOCK_NONE {
+            break
+        }
+        let w = Span.raw(slockPtr(nextLk), count: 1)[0].word.load(order: .acquire)
+        cur = wordToOwnerSlot(w)
+        hops = hops &+ 1
+    }
+}
+
+func ownerLocksPush(_ ownerSlot: UInt16, _ lkId: UInt16) using RawMemory {
+    var lv = MutSpan.raw(slockPtr(lkId), count: 1)
+    if lv[0].inOwnerList {
+        return
+    }
+    var ov = MutSpan.raw(threadPtr(ownerSlot), count: 1)
+    lv[0].ownerNextLock = ov[0].ownedLocksHead
+    lv[0].inOwnerList = true
+    ov[0].ownedLocksHead = lkId
+}
+
+func ownerLocksRemove(_ ownerSlot: UInt16, _ lkId: UInt16) using RawMemory {
+    var lv = MutSpan.raw(slockPtr(lkId), count: 1)
+    if !lv[0].inOwnerList {
+        return
+    }
+    var ov = MutSpan.raw(threadPtr(ownerSlot), count: 1)
+    var prev = SLOCK_NONE
+    var cur = ov[0].ownedLocksHead
+    while cur != SLOCK_NONE {
+        let nxt = Span.raw(slockPtr(cur), count: 1)[0].ownerNextLock
+        if cur == lkId {
+            if prev != SLOCK_NONE {
+                MutSpan.raw(slockPtr(prev), count: 1)[0].ownerNextLock = nxt
+            } else {
+                ov[0].ownedLocksHead = nxt
+            }
+            lv[0].ownerNextLock = SLOCK_NONE
+            lv[0].inOwnerList = false
+            return
+        }
+        prev = cur
+        cur = nxt
+    }
+    lv[0].inOwnerList = false
+}
+
+public func sleepLockLock(_ handle: SleepLockHandle) using Sleepable {
+    exec_rank.rankAssertNoSpinlocks("sleepLockLock")
+    let me = currentThreadSlot()
+    let meWord = ownerSlotToWord(me, contested: false)
+    let lkId = handle.id
+
+    // 1. Uncontested fast path: single acquire CAS.
+    // Safety: atomic CAS on SleepLockSlot[lkId].word.
+    let (fastOk, fastActual): (Bool, UInt64) = with RawMemory {
+        Span.raw(slockPtr(lkId), count: 1)[0].word.compareExchange(
+            expected: 0,
+            desired: meWord,
+            success: .acquire,
+            failure: .relaxed
+        )
+    }
+    if fastOk {
+        return
+    }
+    if wordToOwnerSlot(fastActual) == me {
+        debug.corePanic("recursive sleepLockLock acquisition")
+    }
+
+    // 2. Bounded adaptive spin while uncontested bit is clear.
+    var spin: Int = 0
+    while spin < 64 {
+        // Safety: relaxed load + CAS retry on uncontested lock word.
+        let (done, contested): (Bool, Bool) = with RawMemory {
+            let lv = Span.raw(slockPtr(lkId), count: 1)
+            let cur = lv[0].word.load(order: .relaxed)
+            if cur == 0 {
+                let (ok, _) = lv[0].word.compareExchange(
+                    expected: 0,
+                    desired: meWord,
+                    success: .acquire,
+                    failure: .relaxed
+                )
+                (ok, false)
+            } else {
+                (false, (cur & SLOCK_CONTESTED) != 0)
+            }
+        }
+        if done {
+            return
+        }
+        if contested {
+            break
+        }
+        console.platformCpuRelax()
+        spin = spin &+ 1
+    }
+
+    // 3. Contested slow path under global lending spinlock (rank 60).
+    while true {
+        gLendingLock.lock()
+        // Safety: guarded by gLendingLock (rank 60).
+        let action: Int = with RawMemory {
+            var res: Int = 0
+            var lv = MutSpan.raw(slockPtr(lkId), count: 1)
+            let cur = lv[0].word.load(order: .acquire)
+            if cur == 0 {
+                let (ok, _) = lv[0].word.compareExchange(
+                    expected: 0,
+                    desired: meWord,
+                    success: .acquire,
+                    failure: .relaxed
+                )
+                res = if ok { 1 } else { 2 }
+            } else {
+                let owner = wordToOwnerSlot(cur)
+                if owner == me {
+                    gLendingLock.unlock()
+                    debug.corePanic("recursive sleepLockLock (contested)")
+                }
+                var okContested = true
+                if (cur & SLOCK_CONTESTED) == 0 {
+                    let (ok, _) = lv[0].word.compareExchange(
+                        expected: cur,
+                        desired: cur | SLOCK_CONTESTED,
+                        success: .acqRel,
+                        failure: .acquire
+                    )
+                    if !ok {
+                        okContested = false
+                        res = 2
+                    } else {
+                        ownerLocksPush(owner, lkId)
+                    }
+                }
+                if okContested {
+                    // Attach `me` to waiter list & propagate priority donation.
+                    var mv = MutSpan.raw(threadPtr(me), count: 1)
+                    mv[0].waitingLock = lkId
+                    mv[0].lockWaitNext = lv[0].waitersHead
+                    lv[0].waitersHead = me
+                    let myPrio = mv[0].priority.load(order: .relaxed).toWrapping[UInt8]()
+                    propagateLendingLocked(startOwner: owner, donatedPrio: myPrio, waiterSlot: me)
+                    mv[0].waitState.store(WAIT_WAITING, order: .release)
+                    res = 0
+                }
+            }
+            res
+        }
+        if action == 1 {
+            gLendingLock.unlock()
+            return
+        }
+        if action == 2 {
+            gLendingLock.unlock()
+            continue
+        }
+
+        let savedIrq = gLendingLock.unlockIrqMasked()
+        schedReschedule(SCHED_BLOCK)
+        console.platformIrqRestore(savedIrq)
+
+        // Direct handoff: unlock already transferred ownership to `me`!
+        // Safety: acquire load of lock word to confirm direct handoff.
+        let gotIt: Bool = with RawMemory {
+            let w = Span.raw(slockPtr(lkId), count: 1)[0].word.load(order: .acquire)
+            wordToOwnerSlot(w) == me
+        }
+        if gotIt {
+            return
+        }
+    }
+}
+
+public func sleepLockUnlock(_ handle: SleepLockHandle) {
+    let me = currentThreadSlot()
+    let meWord = ownerSlotToWord(me, contested: false)
+    let lkId = handle.id
+
+    // 1. Uncontested fast path: single release CAS.
+    // Safety: atomic release CAS on SleepLockSlot[lkId].word.
+    let fastOk: Bool = with RawMemory {
+        let (ok, _) = Span.raw(slockPtr(lkId), count: 1)[0].word.compareExchange(
+            expected: meWord,
+            desired: 0,
+            success: .release,
+            failure: .relaxed
+        )
+        ok
+    }
+    if fastOk {
+        return
+    }
+
+    // 2. Contested slow path: direct handoff to highest-priority waiter under gLendingLock.
+    gLendingLock.lock()
+    // Safety: guarded by gLendingLock (rank 60).
+    let wakeSlot: UInt16 = with RawMemory {
+        var lv = MutSpan.raw(slockPtr(lkId), count: 1)
+        let cur = lv[0].word.load(order: .acquire)
+        if wordToOwnerSlot(cur) != me {
+            gLendingLock.unlock()
+            debug.corePanic("sleepLockUnlock by non-owner")
+        }
+        ownerLocksRemove(me, lkId)
+
+        // Find highest-priority (lowest numeric) waiter.
+        var best = THREAD_NONE
+        var bestPrio: UInt8 = 255
+        var pos = lv[0].waitersHead
+        while pos != THREAD_NONE {
+            let wv = Span.raw(threadPtr(pos), count: 1)
+            let wp = wv[0].priority.load(order: .relaxed).toWrapping[UInt8]()
+            if best == THREAD_NONE || wp < bestPrio {
+                best = pos
+                bestPrio = wp
+            }
+            pos = wv[0].lockWaitNext
+        }
+
+        if best == THREAD_NONE {
+            lv[0].word.store(0, order: .release)
+        } else {
+            // Unlink `best` from waitersHead.
+            var prev = THREAD_NONE
+            var p = lv[0].waitersHead
+            while p != THREAD_NONE {
+                let nxt = Span.raw(threadPtr(p), count: 1)[0].lockWaitNext
+                if p == best {
+                    if prev != THREAD_NONE {
+                        MutSpan.raw(threadPtr(prev), count: 1)[0].lockWaitNext = nxt
+                    } else {
+                        lv[0].waitersHead = nxt
+                    }
+                    MutSpan.raw(threadPtr(best), count: 1)[0].lockWaitNext = THREAD_NONE
+                    break
+                }
+                prev = p
+                p = nxt
+            }
+            MutSpan.raw(threadPtr(best), count: 1)[0].waitingLock = SLOCK_NONE
+
+            let moreWaiters = lv[0].waitersHead != THREAD_NONE
+            let nextWord = ownerSlotToWord(best, contested: moreWaiters)
+            if moreWaiters {
+                ownerLocksPush(best, lkId)
+            }
+            lv[0].word.store(nextWord, order: .release)
+
+            let newOwnerP = recomputeEffectivePrioLocked(best)
+            threadSetPriority(best, newOwnerP)
+        }
+
+        let myNewP = recomputeEffectivePrioLocked(me)
+        threadSetPriority(me, myNewP)
+
+        if best != THREAD_NONE {
+            Span.raw(threadPtr(best), count: 1)[0].waitState.store(WAIT_WOKEN, order: .release)
+        }
+        best
+    }
+    gLendingLock.unlock()
+
+    if wakeSlot != THREAD_NONE {
+        schedMakeReady(wakeSlot)
+    }
+}
+
+// MARK: - Thread Spawn, Join, Exit, Reaper & Idle Loop
+
+public func threadRelease(_ slot: UInt16) {
+    // Safety: drops one reference on Thread[slot] and recycles the slot on 1 -> 0.
+    let dropLast: Bool = with RawMemory {
+        MutSpan.raw(threadPtr(slot), count: 1)[0].refs.release()
+    }
+    if !dropLast {
+        return
+    }
+    gThreadsLock.lock()
+    // Safety: guarded by gThreadsLock (rank 90).
+    with RawMemory {
+        var tv = MutSpan.raw(threadPtr(slot), count: 1)
+        tv[0].inUse = false
+        tv[0].state = TH_UNUSED
+        tv[0].entry = nil
+    }
+    gThreadsLock.unlock()
+}
+
+public func threadExit() -> Never {
+    let cur = currentThreadSlot()
+    // Safety: verifies idle thread never exits.
+    let idle: Bool = with RawMemory { Span.raw(threadPtr(cur), count: 1)[0].isIdle }
+    if idle {
+        debug.corePanic("idle thread attempted to exit")
+    }
+    platform_hw.archIrqDisable()
+    schedReschedule(SCHED_EXIT)
+    debug.corePanic("threadExit returned from schedReschedule")
+}
+
+public func threadSpawn(
+    name: Str,
+    entry: fn(UInt64) using Sleepable -> Unit,
+    arg: UInt64,
+    priority: UInt8,
+    cpuBinding: UInt32,
+    joinable: Bool
+) throws(errno.Errno) -> UInt16 {
+    let stackTop = try mem_kspace.kstackAlloc()
+
+    gThreadsLock.lock()
+    // Safety: scans fixed 128-slot thread pool under gThreadsLock (rank 90).
+    let slot: UInt16 = with RawMemory {
+        var found = THREAD_NONE
+        // Slots 0..64 are reserved for boot thread + per-CPU idle threads; dynamic slots start at 65.
+        var i: Int = 65
+        while i < MAX_THREADS {
+            if !Span.raw(gThreads.ptr().cast[Thread]().offset(by: i), count: 1)[0].inUse {
+                found = i.toWrapping[UInt16]()
+                var tv = MutSpan.raw(threadPtr(found), count: 1)
+                tv[0].inUse = true
+                tv[0].refs = sync.RefCount.make(if joinable { 2 } else { 1 })
+                tv[0].tid = gNextTid.fetchAdd(1, order: .relaxed)
+                tv[0].stackTop = stackTop
+                tv[0].entry = entry
+                tv[0].entryArg = arg
+                tv[0].isIdle = false
+                tv[0].isReaper = false
+                tv[0].onCpu.store(types.CPU_NONE, order: .relaxed)
+                tv[0].waitState.store(WAIT_NONE, order: .relaxed)
+                tv[0].queuedOn.store(types.CPU_NONE, order: .relaxed)
+                tv[0].priority.store(priority.to[UInt32](), order: .relaxed)
+                tv[0].basePriority = priority
+                tv[0].state = TH_NEW
+                tv[0].exited = false
+                tv[0].hasTimer = false
+                tv[0].pinCount = 0
+                tv[0].cpuBinding = cpuBinding
+                tv[0].rqNext = THREAD_NONE
+                tv[0].rqPrev = THREAD_NONE
+                tv[0].waitNext = THREAD_NONE
+                tv[0].deadNext = THREAD_NONE
+                tv[0].joinHead = THREAD_NONE
+                tv[0].waitingLock = SLOCK_NONE
+                tv[0].lockWaitNext = THREAD_NONE
+                tv[0].ownedLocksHead = SLOCK_NONE
+                break
+            }
+            i = i &+ 1
+        }
+        found
+    }
+    gThreadsLock.unlock()
+
+    if slot == THREAD_NONE {
+        mem_kspace.kstackFree(stackTop)
+        throw errno.ENOMEM
+    }
+
+    setThreadName(slot, name)
+    let initSp = trap.archThreadPrepare(stackTop: stackTop, entryAddr: 0, arg: arg)
+    // Safety: stores initial prepared stack pointer before making thread runnable.
+    with RawMemory {
+        MutSpan.raw(threadPtr(slot), count: 1)[0].savedSp = initSp
+    }
+    schedMakeReady(slot)
+    slot
+}
+
+public func threadJoin(_ targetSlot: UInt16) using Sleepable {
+    exec_rank.rankAssertNoSpinlocks("threadJoin")
+    gThreadsLock.lock()
+    while true {
+        // Safety: checks target.exited under gThreadsLock (rank 90).
+        let done: Bool = with RawMemory {
+            let tv = Span.raw(threadPtr(targetSlot), count: 1)
+            if tv[0].exited {
+                true
+            } else {
+                let cur = currentThreadSlot()
+                var cv = MutSpan.raw(threadPtr(cur), count: 1)
+                cv[0].waitState.store(WAIT_WAITING, order: .release)
+                var tvMut = MutSpan.raw(threadPtr(targetSlot), count: 1)
+                cv[0].waitNext = tvMut[0].joinHead
+                tvMut[0].joinHead = cur
+                false
+            }
+        }
+        if done {
+            break
+        }
+        let savedIrq = gThreadsLock.unlockIrqMasked()
+        schedReschedule(SCHED_BLOCK)
+        console.platformIrqRestore(savedIrq)
+        gThreadsLock.lock()
+    }
+    gThreadsLock.unlock()
+    threadRelease(targetSlot)
+}
+
+public func reaperThreadEntry(_ unusedArg: UInt64) using Sleepable {
+    let _ = unusedArg
+    while true {
+        gThreadsLock.lock()
+        // Safety: pops one dead thread under gThreadsLock or sleeps on gReaperWait.
+        let dead: UInt16 = with RawMemory {
+            let dh = gDeadHead.ptr().load()
+            if dh != THREAD_NONE {
+                let nxt = Span.raw(threadPtr(dh), count: 1)[0].deadNext
+                gDeadHead.ptr().store(nxt)
+                MutSpan.raw(threadPtr(dh), count: 1)[0].deadNext = THREAD_NONE
+                dh
+            } else {
+                THREAD_NONE
+            }
+        }
+        if dead == THREAD_NONE {
+            // Safety: passes gReaperWait into waitSleep while holding gThreadsLock.
+            with RawMemory {
+                var rw = MutSpan.raw(gReaperWait.ptr(), count: 1)
+                waitSleep(gThreadsLock, &rw[0], deadlineTicks: 0)
+            }
+            gThreadsLock.unlock()
+            continue
+        }
+        gThreadsLock.unlock()
+
+        // Wait until exiting CPU finishes switching off dead thread's stack.
+        while true {
+            // Safety: acquire load of dead.onCpu paired with finishSwitch's release store.
+            let on = with RawMemory {
+                Span.raw(threadPtr(dead), count: 1)[0].onCpu.load(order: .acquire)
+            }
+            if on == types.CPU_NONE {
+                break
+            }
+            console.platformCpuRelax()
+        }
+        // Safety: reads and clears dead.stackTop before freeing 32 KiB stack slot.
+        let st: UInt64 = with RawMemory {
+            var dv = MutSpan.raw(threadPtr(dead), count: 1)
+            let s = dv[0].stackTop
+            dv[0].stackTop = 0
+            s
+        }
+        if st != 0 {
+            mem_kspace.kstackFree(st)
+        }
+        threadRelease(dead)
+    }
+}
+
+func cpuHasWork(_ cid: UInt32) -> Bool {
+    // Safety: seq_cst load of local & peer readyCounts paired with Dekker fence in makeReady.
+    let localReady = with RawMemory {
+        Span.raw(rqPtr(cid), count: 1)[0].readyCount.load(order: .seqCst)
+    }
+    if localReady > 0 {
+        return true
+    }
+    // Safety: reads online CPU count from platform.
+    let online = with Extern { vb_core_online_cpus() }
+    var k: UInt32 = 1
+    while k < online {
+        let peer = (cid &+ k) % online
+        // Safety: reads peer CPU's atomic readyCount with seq_cst ordering.
+        let pr = with RawMemory {
+            Span.raw(rqPtr(peer), count: 1)[0].readyCount.load(order: .seqCst)
+        }
+        if pr > 0 {
+            return true
+        }
+        k = k &+ 1
+    }
+    false
+}
+
+public func schedIdleLoop() -> Never {
+    let cid = percpu.archCpuId()
+    while true {
+        platform_hw.archIrqDisable()
+        if cpuHasWork(cid) {
+            schedReschedule(SCHED_YIELD)
+            platform_hw.archIrqEnable()
+            continue
+        }
+        // Safety: Dekker store of isIdle = 1 before re-checking work and halting.
+        with RawMemory {
+            Span.raw(rqPtr(cid), count: 1)[0].isIdle.store(1, order: .seqCst)
+        }
+        platform_hw.archFenceAfterSeqCst()
+        if cpuHasWork(cid) {
+            // Safety: clears isIdle before rescheduling immediately.
+            with RawMemory {
+                Span.raw(rqPtr(cid), count: 1)[0].isIdle.store(0, order: .relaxed)
+            }
+            schedReschedule(SCHED_YIELD)
+            platform_hw.archIrqEnable()
+            continue
+        }
+        platform_hw.archIdleWait()
+        // Safety: clears isIdle upon waking from HLT/WFI.
+        with RawMemory {
+            Span.raw(rqPtr(cid), count: 1)[0].isIdle.store(0, order: .relaxed)
+        }
+    }
+}
+
+// Entry point jumped to by asm_*.vst's thread_trampoline for every newly started thread.
+@extern("C")
+@symbol("vb_core_thread_entry")
+public func coreThreadEntry(_ leftRaw: UInt64, _ arg: UInt64) -> Never {
+    schedFinishSwitch(leftRaw)
+    let me = currentThreadSlot()
+    // Safety: loads thread role (`isIdle`) and entry function pointer.
+    let (isIdle, entryFn): (Bool, (fn(UInt64) using Sleepable -> Unit)?) = with RawMemory {
+        let tv = Span.raw(threadPtr(me), count: 1)
+        (tv[0].isIdle, tv[0].entry)
+    }
+    if isIdle {
+        schedIdleLoop()
+    }
+    platform_hw.archIrqEnable()
+    if let f = entryFn {
+        withSleepable({
+            f(arg)
+        })
+    }
+    threadExit()
+}
+
+// Thread snapshot hook called by `core.debug.crashDumpWrite`.
+@extern("C")
+@symbol("vb_core_ps_snapshot")
+public func corePsSnapshot(_ outPtr: MutPtr[dump_format.DumpThread], _ maxThreads: UInt32) -> UInt32 {
+    var n: UInt32 = 0
+    // Safety: reads active thread slots into crash-dump DumpThread buffer without taking locks.
+    with RawMemory {
+        var i: Int = 0
+        while i < MAX_THREADS && n < maxThreads {
+            let tv = Span.raw(gThreads.ptr().cast[Thread]().offset(by: i), count: 1)
+            if tv[0].inUse {
+                var dt = dump_format.DumpThread.empty()
+                dt.tid = tv[0].tid
+                dt.cpuId = tv[0].onCpu.load(order: .relaxed)
+                dt.state = tv[0].state
+                dt.priority = tv[0].priority.load(order: .relaxed).toWrapping[UInt8]()
+                dt.basePriority = tv[0].basePriority
+                var k: Int = 0
+                while k < 20 {
+                    dt.name[k] = tv[0].name[k]
+                    k = k &+ 1
+                }
+                outPtr.offset(by: n.to[Int]()).store(dt)
+                n = n &+ 1
+            }
+            i = i &+ 1
+        }
+    }
+    n
+}
+

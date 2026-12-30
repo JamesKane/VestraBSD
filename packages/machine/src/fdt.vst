@@ -1,0 +1,989 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Pure zero-unsafe Flattened Devicetree (FDT v17) parser and allocation-free
+// reserved-memory walker (docs/lld/machine-graph.md).
+
+module machine.fdt
+forbid RawMemory, Mmio, Asm, Extern
+
+import foundation.errno
+import machine.graph
+import machine.resolve
+
+const FDT_MAGIC: UInt32 = 0xd00d_feed
+const FDT_BEGIN_NODE: UInt32 = 1
+const FDT_END_NODE: UInt32 = 2
+const FDT_PROP: UInt32 = 3
+const FDT_NOP: UInt32 = 4
+const FDT_END: UInt32 = 9
+const FDT_MAX_TOTAL_SIZE: Int = 2 * 1024 * 1024
+const PARSE_MAX_DEPTH: Int = 16
+
+func readBE32(_ s: Span[UInt8], at off: Int) -> UInt32 {
+    let b0 = (s.get(off) ?? 0).to[UInt32]()
+    let b1 = (s.get(off &+ 1) ?? 0).to[UInt32]()
+    let b2 = (s.get(off &+ 2) ?? 0).to[UInt32]()
+    let b3 = (s.get(off &+ 3) ?? 0).to[UInt32]()
+    (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+}
+
+func readBE64(_ s: Span[UInt8], at off: Int) -> UInt64 {
+    let hi = readBE32(s, at: off).to[UInt64]()
+    let lo = readBE32(s, at: off &+ 4).to[UInt64]()
+    (hi << 32) | lo
+}
+
+func readCells(_ s: Span[UInt8], at off: Int, len: Int, cells: UInt32) -> UInt64? {
+    if cells == 0 || cells > 2 {
+        return nil
+    }
+    let need = (cells.to[Int]()) * 4
+    if off < 0 || need > len {
+        return nil
+    }
+    if cells == 1 {
+        readBE32(s, at: off).to[UInt64]()
+    } else {
+        readBE64(s, at: off)
+    }
+}
+
+struct FdtHdr {
+    var totalSize: Int
+    var offStruct: Int
+    var sizeStruct: Int
+    var offStrings: Int
+    var sizeStrings: Int
+    var offMemrsv: Int
+}
+
+func parseHeader(_ dtb: Span[UInt8]) throws(errno.Errno) -> FdtHdr {
+    if dtb.count < 40 {
+        throw errno.EINVAL
+    }
+    if readBE32(dtb, at: 0) != FDT_MAGIC {
+        throw errno.EINVAL
+    }
+    let totalSize = readBE32(dtb, at: 4).to[Int]()
+    let offStruct = readBE32(dtb, at: 8).to[Int]()
+    let offStrings = readBE32(dtb, at: 12).to[Int]()
+    let offMemrsv = readBE32(dtb, at: 16).to[Int]()
+    let version = readBE32(dtb, at: 20)
+    let lastComp = readBE32(dtb, at: 24)
+    let sizeStrings = readBE32(dtb, at: 32).to[Int]()
+    let sizeStruct = readBE32(dtb, at: 36).to[Int]()
+
+    if totalSize < 40 || totalSize > FDT_MAX_TOTAL_SIZE || totalSize > dtb.count {
+        throw errno.EINVAL
+    }
+    if version < 16 || lastComp > 17 {
+        throw errno.EINVAL
+    }
+    if offStruct > totalSize || sizeStruct > totalSize &- offStruct || (offStruct & 3) != 0 {
+        throw errno.EINVAL
+    }
+    if offStrings > totalSize || sizeStrings > totalSize &- offStrings {
+        throw errno.EINVAL
+    }
+    if offMemrsv > totalSize || (offMemrsv & 7) != 0 {
+        throw errno.EINVAL
+    }
+
+    FdtHdr(
+        totalSize: totalSize,
+        offStruct: offStruct,
+        sizeStruct: sizeStruct,
+        offStrings: offStrings,
+        sizeStrings: sizeStrings,
+        offMemrsv: offMemrsv
+    )
+}
+
+func spanEqualsStr(_ s: Span[UInt8], _ off: Int, _ maxLen: Int, _ target: Str) -> Bool {
+    let tb = target.bytes()
+    if tb.count > maxLen {
+        return false
+    }
+    var i: Int = 0
+    while i < tb.count {
+        let a = s.get(off &+ i) ?? 0
+        let b = tb.get(i) ?? 0
+        if a != b {
+            return false
+        }
+        i = i &+ 1
+    }
+    if tb.count == maxLen {
+        return true
+    }
+    (s.get(off &+ tb.count) ?? 0) == 0
+}
+
+func spanStartsWithStr(_ s: Span[UInt8], _ off: Int, _ maxLen: Int, _ prefix: Str) -> Bool {
+    let pb = prefix.bytes()
+    if pb.count > maxLen {
+        return false
+    }
+    var i: Int = 0
+    while i < pb.count {
+        if (s.get(off &+ i) ?? 0) != (pb.get(i) ?? 0) {
+            return false
+        }
+        i = i &+ 1
+    }
+    true
+}
+
+func compatContains(_ dtb: Span[UInt8], _ off: Int, _ len: Int, _ needle: Str) -> Bool {
+    if len <= 0 {
+        return false
+    }
+    let nb = needle.bytes()
+    var i: Int = 0
+    while i < len {
+        let start = i
+        while i < len && (dtb.get(off &+ i) ?? 0) != 0 {
+            i = i &+ 1
+        }
+        let segLen = i &- start
+        if segLen == nb.count {
+            var matched = true
+            var j: Int = 0
+            while j < segLen {
+                if (dtb.get(off &+ start &+ j) ?? 0) != (nb.get(j) ?? 0) {
+                    matched = false
+                    break
+                }
+                j = j &+ 1
+            }
+            if matched {
+                return true
+            }
+        }
+        i = i &+ 1
+    }
+    false
+}
+
+func fdtStringSpan(_ dtb: Span[UInt8], _ h: FdtHdr, _ nameOff: Int) -> (Int, Int)? {
+    if nameOff < 0 || nameOff >= h.sizeStrings {
+        return nil
+    }
+    let start = h.offStrings &+ nameOff
+    let avail = h.sizeStrings &- nameOff
+    var i: Int = 0
+    while i < avail {
+        if (dtb.get(start &+ i) ?? 0) == 0 {
+            return (start, i)
+        }
+        i = i &+ 1
+    }
+    nil
+}
+
+func fdtNextName(_ dtb: Span[UInt8], _ h: FdtHdr, _ pos: inout Int) -> (Int, Int)? {
+    let end = h.offStruct &+ h.sizeStruct
+    let start = pos
+    if start >= end {
+        return nil
+    }
+    var p = start
+    while p < end && (dtb.get(p) ?? 0) != 0 {
+        p = p &+ 1
+    }
+    if p >= end {
+        return nil
+    }
+    let len = p &- start
+    let nextP = ((p &+ 1) &+ 3) & ~3
+    if nextP > end {
+        return nil
+    }
+    pos = nextP
+    (start, len)
+}
+
+// MARK: - Allocation-free reserved-memory walker (used before direct map exists)
+
+public struct ReservedRegion {
+    public var base: UInt64
+    public var size: UInt64
+    public var noMap: Bool
+}
+
+public func fdtReservedMemory(
+    _ dtb: Span[UInt8],
+    _ onRegion: nonescaping (ReservedRegion) -> Unit
+) throws(errno.Errno) {
+    let h = try parseHeader(dtb)
+
+    // 1. Memory reservation block
+    var rpos = h.offMemrsv
+    while rpos &+ 16 <= h.totalSize {
+        let addr = readBE64(dtb, at: rpos)
+        let sz = readBE64(dtb, at: rpos &+ 8)
+        rpos = rpos &+ 16
+        if addr == 0 && sz == 0 {
+            break
+        }
+        if sz > 0 {
+            onRegion(ReservedRegion(base: addr, size: sz, noMap: true))
+        }
+    }
+
+    // 2. /reserved-memory children
+    var pos = h.offStruct
+    let end = h.offStruct &+ h.sizeStruct
+    var depth: Int = 0
+    var acells: [16]UInt32 = [2; 16]
+    var scells: [16]UInt32 = [2; 16]
+    var inRsvRoot = false
+    var rsvDepth: Int = -1
+    var curNoMap = false
+    var curRegOff: Int = -1
+    var curRegLen: Int = 0
+
+    while pos &+ 4 <= end {
+        let tok = readBE32(dtb, at: pos)
+        pos = pos &+ 4
+        if tok == FDT_NOP {
+            continue
+        }
+        if tok == FDT_END {
+            break
+        }
+        if tok == FDT_BEGIN_NODE {
+            if depth >= PARSE_MAX_DEPTH {
+                throw errno.EINVAL
+            }
+            let (nOff, nLen) = if let pair = fdtNextName(dtb, h, &pos) { pair } else { throw errno.EINVAL }
+            acells[depth] = if depth > 0 { acells[depth &- 1] } else { 2 }
+            scells[depth] = if depth > 0 { scells[depth &- 1] } else { 2 }
+            if depth == 1 && spanEqualsStr(dtb, nOff, nLen, "reserved-memory") {
+                inRsvRoot = true
+                rsvDepth = depth
+            } else if inRsvRoot && depth == rsvDepth &+ 1 {
+                curNoMap = false
+                curRegOff = -1
+                curRegLen = 0
+            }
+            depth = depth &+ 1
+        } else if tok == FDT_END_NODE {
+            if depth <= 0 {
+                throw errno.EINVAL
+            }
+            depth = depth &- 1
+            if inRsvRoot && depth == rsvDepth &+ 1 && curRegOff >= 0 {
+                let ac = acells[rsvDepth]
+                let sc = scells[rsvDepth]
+                let stride = (ac.to[Int]() &+ sc.to[Int]()) * 4
+                if stride > 0 && ac <= 2 && sc <= 2 {
+                    var off: Int = 0
+                    while off &+ stride <= curRegLen {
+                        if let base = readCells(dtb, at: curRegOff &+ off, len: curRegLen &- off, cells: ac) {
+                            let szOff = off &+ (ac.to[Int]() * 4)
+                            if let sz = readCells(dtb, at: curRegOff &+ szOff, len: curRegLen &- szOff, cells: sc) {
+                                if sz > 0 {
+                                    onRegion(ReservedRegion(base: base, size: sz, noMap: curNoMap))
+                                }
+                            }
+                        }
+                        off = off &+ stride
+                    }
+                }
+                curRegOff = -1
+                curRegLen = 0
+            } else if inRsvRoot && depth == rsvDepth {
+                inRsvRoot = false
+                rsvDepth = -1
+            }
+        } else if tok == FDT_PROP {
+            if pos &+ 8 > end || depth <= 0 {
+                throw errno.EINVAL
+            }
+            let plen = readBE32(dtb, at: pos).to[Int]()
+            let nameOff = readBE32(dtb, at: pos &+ 4).to[Int]()
+            pos = pos &+ 8
+            let aligned = (plen &+ 3) & ~3
+            if aligned > end &- pos {
+                throw errno.EINVAL
+            }
+            let valOff = pos
+            pos = pos &+ aligned
+            let (pOff, pLen) = if let pair = fdtStringSpan(dtb, h, nameOff) { pair } else { throw errno.EINVAL }
+            let d = depth &- 1
+            if spanEqualsStr(dtb, pOff, pLen, "#address-cells") && plen == 4 {
+                acells[d] = readBE32(dtb, at: valOff)
+            } else if spanEqualsStr(dtb, pOff, pLen, "#size-cells") && plen == 4 {
+                scells[d] = readBE32(dtb, at: valOff)
+            } else if inRsvRoot && d == rsvDepth &+ 1 {
+                if spanEqualsStr(dtb, pOff, pLen, "no-map") {
+                    curNoMap = true
+                } else if spanEqualsStr(dtb, pOff, pLen, "reg") {
+                    curRegOff = valOff
+                    curRegLen = plen
+                }
+            }
+        } else {
+            throw errno.EINVAL
+        }
+    }
+}
+
+// MARK: - Full FDT -> machine.graph.Graph Parser
+
+struct FdtRangeMap {
+    var childBase: UInt64
+    var parentBase: UInt64
+    var size: UInt64
+
+    comptime static func empty() -> FdtRangeMap {
+        FdtRangeMap(childBase: 0, parentBase: 0, size: 0)
+    }
+}
+
+struct FdtScope {
+    var addrCells: UInt32
+    var sizeCells: UInt32
+    var irqParent: UInt32
+    var isCpus: Bool
+    var isChosen: Bool
+    var isAliases: Bool
+    var rangeCount: UInt8
+    var ranges: [2]FdtRangeMap
+
+    comptime static func empty() -> FdtScope {
+        FdtScope(
+            addrCells: 2,
+            sizeCells: 2,
+            irqParent: 0,
+            isCpus: false,
+            isChosen: false,
+            isAliases: false,
+            rangeCount: 0,
+            ranges: [FdtRangeMap.empty(); 2]
+        )
+    }
+}
+
+struct FdtNodeProps {
+    var name: graph.FixedStr32
+    var compatFirst: graph.FixedStr64
+    var compatOff: Int
+    var compatLen: Int
+    var regOff: Int
+    var regLen: Int
+    var irqsOff: Int
+    var irqsLen: Int
+    var methodOff: Int
+    var methodLen: Int
+    var devtypeOff: Int
+    var devtypeLen: Int
+    var phandle: UInt32
+    var irqParent: UInt32
+    var regShift: UInt32
+    var freqHz: UInt64
+    var disabled: Bool
+    var isIntc: Bool
+
+    static func empty() -> FdtNodeProps {
+        FdtNodeProps(
+            name: graph.FixedStr32.empty(),
+            compatFirst: graph.FixedStr64.empty(),
+            compatOff: -1,
+            compatLen: 0,
+            regOff: -1,
+            regLen: 0,
+            irqsOff: -1,
+            irqsLen: 0,
+            methodOff: -1,
+            methodLen: 0,
+            devtypeOff: -1,
+            devtypeLen: 0,
+            phandle: 0,
+            irqParent: 0,
+            regShift: 0,
+            freqHz: 0,
+            disabled: false,
+            isIntc: false
+        )
+    }
+}
+
+func fixed32FromSlice(_ s: Span[UInt8], _ off: Int, _ len: Int) -> graph.FixedStr32 {
+    var out = graph.FixedStr32.empty()
+    var n: Int = 0
+    while n < len && n < 32 {
+        let b = s.get(off &+ n) ?? 0
+        if b == 0 { break }
+        out.bytes[n] = b
+        n = n &+ 1
+    }
+    out.len = n.toWrapping[UInt8]()
+    out
+}
+
+func fixed64FromSlice(_ s: Span[UInt8], _ off: Int, _ len: Int) -> graph.FixedStr64 {
+    var out = graph.FixedStr64.empty()
+    var n: Int = 0
+    while n < len && n < 64 {
+        let b = s.get(off &+ n) ?? 0
+        if b == 0 { break }
+        out.bytes[n] = b
+        n = n &+ 1
+    }
+    out.len = n.toWrapping[UInt8]()
+    out
+}
+
+func translateAddr(_ scopes: [16]FdtScope, _ parentDepth: Int, _ addr: UInt64) -> UInt64 {
+    var cur = addr
+    var d = parentDepth
+    while d >= 0 {
+        let sc = scopes[d]
+        var r: Int = 0
+        while r < sc.rangeCount.to[Int]() {
+            let m = sc.ranges[r]
+            if cur >= m.childBase && (cur &- m.childBase) < m.size {
+                let off = cur &- m.childBase
+                let (next, ovf) = m.parentBase.addingChecked(off)
+                if !ovf {
+                    cur = next
+                }
+                break
+            }
+            r = r &+ 1
+        }
+        d = d &- 1
+    }
+    cur
+}
+
+func nameMatchesStdout(_ nodeName: graph.FixedStr32, _ stdoutPath: graph.FixedStr64) -> Bool {
+    if stdoutPath.len == 0 {
+        return false
+    }
+    var plen = stdoutPath.len.to[Int]()
+    var i: Int = 0
+    while i < plen {
+        if stdoutPath.bytes[i] == b':' {
+            plen = i
+            break
+        }
+        i = i &+ 1
+    }
+    var lastSlash: Int = 0
+    i = 0
+    while i < plen {
+        if stdoutPath.bytes[i] == b'/' {
+            lastSlash = i &+ 1
+        }
+        i = i &+ 1
+    }
+    let blen = plen &- lastSlash
+    if blen <= 0 || nodeName.len.to[Int]() != blen {
+        return false
+    }
+    i = 0
+    while i < blen {
+        if nodeName.bytes[i] != stdoutPath.bytes[lastSlash &+ i] {
+            return false
+        }
+        i = i &+ 1
+    }
+    true
+}
+
+func fixed32StartsWithCpuAt(_ name: graph.FixedStr32) -> Bool {
+    name.len >= 4
+        && name.bytes[0] == b'c'
+        && name.bytes[1] == b'p'
+        && name.bytes[2] == b'u'
+        && name.bytes[3] == b'@'
+}
+
+func commitFdtNode(
+    _ dtb: Span[UInt8],
+    _ g: inout graph.Graph,
+    _ scopes: [16]FdtScope,
+    _ depth: Int,
+    _ n: FdtNodeProps,
+    _ bootHwCpu: UInt64,
+    _ cpuTimebaseHz: inout UInt64,
+    _ sawRiscvCpu: inout Bool,
+    _ stdoutPath: graph.FixedStr64
+) {
+    let parent = depth &- 1
+    let ac: UInt32 = if parent >= 0 { scopes[parent].addrCells } else { 2 }
+    let sc: UInt32 = if parent >= 0 { scopes[parent].sizeCells } else { 2 }
+    let iparent: UInt32 = if n.irqParent != 0 {
+        n.irqParent
+    } else if parent >= 0 {
+        scopes[parent].irqParent
+    } else {
+        0
+    }
+
+    // CPU node inside /cpus
+    if parent >= 0 && scopes[parent].isCpus
+        && ((n.devtypeOff >= 0 && compatContains(dtb, n.devtypeOff, n.devtypeLen, "cpu"))
+            || fixed32StartsWithCpuAt(n.name))
+    {
+        if n.disabled {
+            return
+        }
+        if n.regOff >= 0 {
+            if let hwId = readCells(dtb, at: n.regOff, len: n.regLen, cells: ac) {
+                if n.compatOff >= 0 && compatContains(dtb, n.compatOff, n.compatLen, "riscv") {
+                    sawRiscvCpu = true
+                }
+                if n.freqHz > 0 && cpuTimebaseHz == 0 {
+                    cpuTimebaseHz = n.freqHz
+                }
+                let _ = graph.graphAddCpu(
+                    &g,
+                    cpu: graph.CpuDesc(
+                        hwId: hwId,
+                        acpiUid: hwId.toWrapping[UInt32](),
+                        clusterId: 0,
+                        capacity: 0,
+                        canStart: true,
+                        isBootCpu: hwId == bootHwCpu
+                    )
+                )
+            }
+        }
+        return
+    }
+
+    var kind = graph.BLK_UNKNOWN
+    var subModel: UInt8 = 0
+
+    if n.compatOff >= 0 && compatContains(dtb, n.compatOff, n.compatLen, "arm,gic-v3") {
+        kind = graph.BLK_INTC
+        subModel = graph.INTC_GICV3_DIST
+    } else if n.compatOff >= 0
+        && (compatContains(dtb, n.compatOff, n.compatLen, "riscv,plic0")
+            || compatContains(dtb, n.compatOff, n.compatLen, "sifive,plic-1.0.0"))
+    {
+        kind = graph.BLK_INTC
+        subModel = graph.INTC_PLIC
+    } else if n.compatOff >= 0 && compatContains(dtb, n.compatOff, n.compatLen, "riscv,cpu-intc") {
+        kind = graph.BLK_INTC
+        subModel = graph.INTC_RISCV_INTC
+    } else if n.compatOff >= 0
+        && (compatContains(dtb, n.compatOff, n.compatLen, "arm,armv8-timer")
+            || compatContains(dtb, n.compatOff, n.compatLen, "arm,armv7-timer"))
+    {
+        kind = graph.BLK_TIMER
+        subModel = graph.TIMER_ARM_GENERIC
+    } else if n.compatOff >= 0 && compatContains(dtb, n.compatOff, n.compatLen, "arm,pl011") {
+        kind = graph.BLK_UART
+        subModel = graph.UART_PL011
+    } else if n.compatOff >= 0 && compatContains(dtb, n.compatOff, n.compatLen, "snps,dw-apb-uart") {
+        kind = graph.BLK_UART
+        subModel = graph.UART_DW_APB
+    } else if n.compatOff >= 0
+        && (compatContains(dtb, n.compatOff, n.compatLen, "ns16550a")
+            || compatContains(dtb, n.compatOff, n.compatLen, "ns16550"))
+    {
+        kind = graph.BLK_UART
+        subModel = graph.UART_16550_MMIO
+    } else if n.compatOff >= 0
+        && (compatContains(dtb, n.compatOff, n.compatLen, "arm,psci-1.0")
+            || compatContains(dtb, n.compatOff, n.compatLen, "arm,psci-0.2")
+            || compatContains(dtb, n.compatOff, n.compatLen, "arm,psci"))
+    {
+        kind = graph.BLK_PEER
+        subModel = if n.methodOff >= 0 && compatContains(dtb, n.methodOff, n.methodLen, "smc") {
+            graph.PEER_PSCI_SMC
+        } else {
+            graph.PEER_PSCI_HVC
+        }
+    } else if n.compatOff >= 0 && compatContains(dtb, n.compatOff, n.compatLen, "pci-host-ecam-generic") {
+        kind = graph.BLK_PCI_HOST
+    } else if n.isIntc {
+        kind = graph.BLK_INTC
+    } else {
+        return
+    }
+
+    let bid = graph.graphAddBlock(&g, kind: kind, subModel: subModel, name: n.name, compat: n.compatFirst.clone())
+    if bid == graph.BLOCK_NONE {
+        return
+    }
+    let bi = bid.to[Int]()
+    g.blocks[bi].phandle = n.phandle
+    g.blocks[bi].freqHz = n.freqHz
+    if n.disabled {
+        g.blocks[bi].state = graph.START_DISABLED
+    }
+
+    // Decode reg tuples
+    if n.regOff >= 0 && ac <= 2 && sc <= 2 && (ac &+ sc) > 0 {
+        let stride = (ac.to[Int]() &+ sc.to[Int]()) * 4
+        var off: Int = 0
+        while off &+ stride <= n.regLen {
+            if let base = readCells(dtb, at: n.regOff &+ off, len: n.regLen &- off, cells: ac) {
+                let szOff = off &+ (ac.to[Int]() * 4)
+                if let sz = readCells(dtb, at: n.regOff &+ szOff, len: n.regLen &- szOff, cells: sc) {
+                    let phys = translateAddr(scopes, parent, base)
+                    let _ = graph.graphAddRange(
+                        &g,
+                        blockId: bid,
+                        range: graph.RegRange(
+                            base: phys,
+                            size: sz,
+                            regShift: n.regShift.toWrapping[UInt8](),
+                            isIoPort: false
+                        )
+                    )
+                }
+            }
+            off = off &+ stride
+        }
+    }
+
+    // Decode interrupts
+    if n.irqsOff >= 0 && n.irqsLen >= 4 {
+        if kind == graph.BLK_TIMER && subModel == graph.TIMER_ARM_GENERIC && n.irqsLen >= 12 {
+            var off: Int = 0
+            while off &+ 12 <= n.irqsLen && g.blocks[bi].irqCount < 4 {
+                let typ = readBE32(dtb, at: n.irqsOff &+ off)
+                let num = readBE32(dtb, at: n.irqsOff &+ off &+ 4)
+                let gicId = if typ == 1 { 16 &+ num } else { 32 &+ num }
+                let idx = g.blocks[bi].irqCount.to[Int]()
+                g.blocks[bi].irqNums[idx] = gicId
+                g.blocks[bi].irqCount = g.blocks[bi].irqCount &+ 1
+                off = off &+ 12
+            }
+        } else if n.irqsLen == 12 && readBE32(dtb, at: n.irqsOff) <= 1 {
+            let typ = readBE32(dtb, at: n.irqsOff)
+            let num = readBE32(dtb, at: n.irqsOff &+ 4)
+            g.blocks[bi].irqNums[0] = if typ == 1 { 16 &+ num } else { 32 &+ num }
+            g.blocks[bi].irqCount = 1
+        } else {
+            g.blocks[bi].irqNums[0] = readBE32(dtb, at: n.irqsOff)
+            g.blocks[bi].irqCount = 1
+        }
+    }
+
+    if iparent != 0 && kind != graph.BLK_PEER {
+        let irqNum: UInt32 = if g.blocks[bi].irqCount > 0 { g.blocks[bi].irqNums[0] } else { 0 }
+        let _ = graph.graphAddEdge(
+            &g,
+            edge: graph.Edge(
+                kind: graph.EDGE_INTERRUPT,
+                fromBlock: bid,
+                toBlock: graph.BLOCK_NONE,
+                targetPhandle: iparent,
+                index: 0,
+                irq: graph.IrqSpec(
+                    number: irqNum,
+                    trigger: graph.IRQ_LEVEL_HIGH,
+                    valid: g.blocks[bi].irqCount > 0
+                ),
+                resolved: false
+            )
+        )
+    }
+
+    if kind == graph.BLK_UART && !n.disabled && nameMatchesStdout(n.name, stdoutPath) {
+        g.consoleBlock = bid
+    }
+}
+
+func aliasMatchesProp(_ dtb: Span[UInt8], _ pOff: Int, _ pLen: Int, _ alias: graph.FixedStr32) -> Bool {
+    if alias.len == 0 || alias.len.to[Int]() != pLen {
+        return false
+    }
+    var i: Int = 0
+    while i < pLen {
+        if (dtb.get(pOff &+ i) ?? 0) != alias.bytes[i] {
+            return false
+        }
+        i = i &+ 1
+    }
+    true
+}
+
+public func graphFromFdt(
+    _ dtb: Span[UInt8],
+    bootHwCpu: UInt64,
+    out: inout graph.Graph
+) throws(errno.Errno) {
+    let h = try parseHeader(dtb)
+    graph.graphReset(&out)
+    out.fromAcpi = false
+    out.bootHwCpuId = bootHwCpu
+
+    // Pass 1: find root compatible and /chosen/stdout-path.
+    var stdoutRaw = graph.FixedStr64.empty()
+    var stdoutResolved = graph.FixedStr64.empty()
+    var aliasKey = graph.FixedStr32.empty()
+
+    var pos = h.offStruct
+    let end = h.offStruct &+ h.sizeStruct
+    var depth: Int = 0
+    var inChosen = false
+
+    while pos &+ 4 <= end {
+        let tok = readBE32(dtb, at: pos)
+        pos = pos &+ 4
+        if tok == FDT_NOP {
+            continue
+        }
+        if tok == FDT_END {
+            break
+        }
+        if tok == FDT_BEGIN_NODE {
+            if depth >= 32 {
+                throw errno.EINVAL
+            }
+            let (nOff, nLen) = if let pair = fdtNextName(dtb, h, &pos) { pair } else { throw errno.EINVAL }
+            if depth == 1 && spanEqualsStr(dtb, nOff, nLen, "chosen") {
+                inChosen = true
+            }
+            depth = depth &+ 1
+        } else if tok == FDT_END_NODE {
+            if depth <= 0 {
+                throw errno.EINVAL
+            }
+            depth = depth &- 1
+            if depth == 1 {
+                inChosen = false
+            }
+        } else if tok == FDT_PROP {
+            if pos &+ 8 > end {
+                throw errno.EINVAL
+            }
+            let plen = readBE32(dtb, at: pos).to[Int]()
+            let nameOff = readBE32(dtb, at: pos &+ 4).to[Int]()
+            pos = pos &+ 8
+            let aligned = (plen &+ 3) & ~3
+            if aligned > end &- pos {
+                throw errno.EINVAL
+            }
+            let valOff = pos
+            pos = pos &+ aligned
+            let (pOff, pLen) = if let pair = fdtStringSpan(dtb, h, nameOff) { pair } else { throw errno.EINVAL }
+            if depth == 1 && spanEqualsStr(dtb, pOff, pLen, "compatible") && plen > 0 {
+                out.machineId = fixed64FromSlice(dtb, valOff, plen)
+            } else if inChosen && depth == 2 && spanEqualsStr(dtb, pOff, pLen, "stdout-path") && plen > 0 {
+                stdoutRaw = fixed64FromSlice(dtb, valOff, plen)
+            }
+        } else {
+            throw errno.EINVAL
+        }
+    }
+
+    if stdoutRaw.len > 0 && stdoutRaw.bytes[0] != b'/' {
+        var alen: Int = 0
+        while alen < stdoutRaw.len.to[Int]() && alen < 32 {
+            let ch = stdoutRaw.bytes[alen]
+            if ch == b':' { break }
+            aliasKey.bytes[alen] = ch
+            alen = alen &+ 1
+        }
+        aliasKey.len = alen.toWrapping[UInt8]()
+    } else {
+        stdoutResolved = stdoutRaw
+    }
+
+    // Pass 2: walk tree, translate ranges, resolve aliases, build blocks/CPUs/edges.
+    var scopes: [16]FdtScope = [FdtScope.empty(); 16]
+    var cur = FdtNodeProps.empty()
+    var curActive = false
+    var cpuTimebaseHz: UInt64 = 0
+    var sawRiscvCpu = false
+
+    pos = h.offStruct
+    depth = 0
+
+    while pos &+ 4 <= end {
+        let tok = readBE32(dtb, at: pos)
+        pos = pos &+ 4
+        if tok == FDT_NOP {
+            continue
+        }
+        if tok == FDT_END {
+            break
+        }
+        if tok == FDT_BEGIN_NODE {
+            if curActive && depth > 0 {
+                commitFdtNode(
+                    dtb,
+                    &out,
+                    scopes,
+                    depth &- 1,
+                    cur,
+                    bootHwCpu,
+                    &cpuTimebaseHz,
+                    &sawRiscvCpu,
+                    stdoutResolved
+                )
+                curActive = false
+            }
+            if depth >= PARSE_MAX_DEPTH {
+                throw errno.EINVAL
+            }
+            let (nOff, nLen) = if let pair = fdtNextName(dtb, h, &pos) { pair } else { throw errno.EINVAL }
+            var sc = FdtScope.empty()
+            sc.irqParent = if depth > 0 { scopes[depth &- 1].irqParent } else { 0 }
+            sc.isCpus = (depth == 1 && spanEqualsStr(dtb, nOff, nLen, "cpus"))
+            sc.isChosen = (depth == 1 && spanEqualsStr(dtb, nOff, nLen, "chosen"))
+            sc.isAliases = (depth == 1 && spanEqualsStr(dtb, nOff, nLen, "aliases"))
+            scopes[depth] = sc
+
+            cur = FdtNodeProps.empty()
+            cur.name = fixed32FromSlice(dtb, nOff, nLen)
+            curActive = (depth > 0)
+            depth = depth &+ 1
+        } else if tok == FDT_END_NODE {
+            if depth <= 0 {
+                throw errno.EINVAL
+            }
+            if curActive {
+                commitFdtNode(
+                    dtb,
+                    &out,
+                    scopes,
+                    depth &- 1,
+                    cur,
+                    bootHwCpu,
+                    &cpuTimebaseHz,
+                    &sawRiscvCpu,
+                    stdoutResolved
+                )
+                curActive = false
+            }
+            depth = depth &- 1
+        } else if tok == FDT_PROP {
+            if pos &+ 8 > end || depth <= 0 {
+                throw errno.EINVAL
+            }
+            let plen = readBE32(dtb, at: pos).to[Int]()
+            let nameOff = readBE32(dtb, at: pos &+ 4).to[Int]()
+            pos = pos &+ 8
+            let aligned = (plen &+ 3) & ~3
+            if aligned > end &- pos {
+                throw errno.EINVAL
+            }
+            let valOff = pos
+            pos = pos &+ aligned
+            let (pOff, pLen) = if let pair = fdtStringSpan(dtb, h, nameOff) { pair } else { throw errno.EINVAL }
+            let d = depth &- 1
+
+            if scopes[d].isAliases && aliasMatchesProp(dtb, pOff, pLen, aliasKey) && plen > 0 {
+                stdoutResolved = fixed64FromSlice(dtb, valOff, plen)
+                continue
+            }
+            if spanEqualsStr(dtb, pOff, pLen, "#address-cells") && plen == 4 {
+                scopes[d].addrCells = readBE32(dtb, at: valOff)
+            } else if spanEqualsStr(dtb, pOff, pLen, "#size-cells") && plen == 4 {
+                scopes[d].sizeCells = readBE32(dtb, at: valOff)
+            } else if spanEqualsStr(dtb, pOff, pLen, "interrupt-parent") && plen == 4 {
+                let ph = readBE32(dtb, at: valOff)
+                scopes[d].irqParent = ph
+                cur.irqParent = ph
+            } else if spanEqualsStr(dtb, pOff, pLen, "ranges") && plen > 0 && d > 0 {
+                let cac = scopes[d].addrCells
+                let pac = scopes[d &- 1].addrCells
+                let csc = scopes[d].sizeCells
+                if cac <= 2 && pac <= 2 && csc <= 2 && (cac &+ pac &+ csc) > 0 {
+                    let stride = (cac.to[Int]() &+ pac.to[Int]() &+ csc.to[Int]()) * 4
+                    var off: Int = 0
+                    while off &+ stride <= plen && scopes[d].rangeCount < 2 {
+                        if let cb = readCells(dtb, at: valOff &+ off, len: plen &- off, cells: cac) {
+                            let p1 = off &+ (cac.to[Int]() * 4)
+                            if let pb = readCells(dtb, at: valOff &+ p1, len: plen &- p1, cells: pac) {
+                                let p2 = p1 &+ (pac.to[Int]() * 4)
+                                if let sz = readCells(dtb, at: valOff &+ p2, len: plen &- p2, cells: csc) {
+                                    let rc = scopes[d].rangeCount.to[Int]()
+                                    scopes[d].ranges[rc] = FdtRangeMap(childBase: cb, parentBase: pb, size: sz)
+                                    scopes[d].rangeCount = scopes[d].rangeCount &+ 1
+                                }
+                            }
+                        }
+                        off = off &+ stride
+                    }
+                }
+            } else if scopes[d].isCpus && spanEqualsStr(dtb, pOff, pLen, "timebase-frequency") {
+                if plen == 4 {
+                    cpuTimebaseHz = readBE32(dtb, at: valOff).to[UInt64]()
+                } else if plen == 8 {
+                    cpuTimebaseHz = readBE64(dtb, at: valOff)
+                }
+            } else if curActive {
+                if spanEqualsStr(dtb, pOff, pLen, "compatible") && plen > 0 {
+                    cur.compatOff = valOff
+                    cur.compatLen = plen
+                    cur.compatFirst = fixed64FromSlice(dtb, valOff, plen)
+                } else if spanEqualsStr(dtb, pOff, pLen, "reg") {
+                    cur.regOff = valOff
+                    cur.regLen = plen
+                } else if spanEqualsStr(dtb, pOff, pLen, "interrupts") {
+                    cur.irqsOff = valOff
+                    cur.irqsLen = plen
+                } else if spanEqualsStr(dtb, pOff, pLen, "method") {
+                    cur.methodOff = valOff
+                    cur.methodLen = plen
+                } else if spanEqualsStr(dtb, pOff, pLen, "device_type") {
+                    cur.devtypeOff = valOff
+                    cur.devtypeLen = plen
+                } else if (spanEqualsStr(dtb, pOff, pLen, "phandle")
+                    || spanEqualsStr(dtb, pOff, pLen, "linux,phandle")) && plen == 4
+                {
+                    cur.phandle = readBE32(dtb, at: valOff)
+                } else if spanEqualsStr(dtb, pOff, pLen, "status") && plen > 0 {
+                    if !compatContains(dtb, valOff, plen, "okay") && !compatContains(dtb, valOff, plen, "ok") {
+                        cur.disabled = true
+                    }
+                } else if spanEqualsStr(dtb, pOff, pLen, "interrupt-controller") {
+                    cur.isIntc = true
+                } else if spanEqualsStr(dtb, pOff, pLen, "reg-shift") && plen == 4 {
+                    cur.regShift = readBE32(dtb, at: valOff)
+                } else if spanEqualsStr(dtb, pOff, pLen, "timebase-frequency")
+                    || spanEqualsStr(dtb, pOff, pLen, "clock-frequency")
+                {
+                    if plen == 4 {
+                        cur.freqHz = readBE32(dtb, at: valOff).to[UInt64]()
+                    } else if plen == 8 {
+                        cur.freqHz = readBE64(dtb, at: valOff)
+                    }
+                }
+            }
+        } else {
+            throw errno.EINVAL
+        }
+    }
+
+    // Synthesize SBI peer & SBI timer on RISC-V DTBs.
+    if sawRiscvCpu {
+        if graph.graphFindFirst(out, kind: graph.BLK_PEER, subModel: graph.PEER_SBI) == graph.BLOCK_NONE {
+            let _ = graph.graphAddBlockStr(
+                &out,
+                kind: graph.BLK_PEER,
+                subModel: graph.PEER_SBI,
+                name: "sbi",
+                compat: "riscv,sbi"
+            )
+        }
+        if graph.graphFindFirst(out, kind: graph.BLK_TIMER, subModel: graph.TIMER_RISCV_SBI) == graph.BLOCK_NONE {
+            let tid = graph.graphAddBlockStr(
+                &out,
+                kind: graph.BLK_TIMER,
+                subModel: graph.TIMER_RISCV_SBI,
+                name: "sbi-timer",
+                compat: "riscv,timer"
+            )
+            if tid != graph.BLOCK_NONE {
+                out.blocks[tid.to[Int]()].freqHz = if cpuTimebaseHz != 0 { cpuTimebaseHz } else { 10_000_000 }
+            }
+        }
+    }
+
+    resolve.applyCorrections(&out)
+    resolve.resolveGraph(&out)
+}

@@ -1,0 +1,364 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// ISA-neutral trap decode, @repr(C) TrapFrame, .fixups fault recovery,
+// context switch wrappers, and linker section symbol getters.
+
+module arch.trap
+
+import arch.console
+import arch.percpu
+import foundation.log
+
+// Trap kinds (ISA-neutral)
+public const TRAP_PAGE_FAULT: UInt8 = 0
+public const TRAP_IRQ: UInt8 = 1
+public const TRAP_BREAKPOINT: UInt8 = 2
+public const TRAP_ILLEGAL: UInt8 = 3
+public const TRAP_ARITHMETIC: UInt8 = 4
+public const TRAP_ALIGNMENT: UInt8 = 5
+public const TRAP_STACK_OVERFLOW: UInt8 = 6
+public const TRAP_DOUBLE_FAULT: UInt8 = 7
+public const TRAP_NMI: UInt8 = 8
+public const TRAP_SYSCALL: UInt8 = 9
+public const TRAP_UNKNOWN: UInt8 = 10
+
+public const TRAP_HANDLED: UInt8 = 0
+public const TRAP_UNHANDLED: UInt8 = 1
+
+@when(cfg.arch == .x86_64)
+@repr(C)
+public struct TrapFrame {
+    public var r15: UInt64
+    public var r14: UInt64
+    public var r13: UInt64
+    public var r12: UInt64
+    public var r11: UInt64
+    public var r10: UInt64
+    public var r9: UInt64
+    public var r8: UInt64
+    public var rdi: UInt64
+    public var rsi: UInt64
+    public var rbp: UInt64
+    public var rbx: UInt64
+    public var rdx: UInt64
+    public var rcx: UInt64
+    public var rax: UInt64
+    public var trapno: UInt64
+    public var err: UInt64
+    public var rip: UInt64
+    public var cs: UInt64
+    public var rflags: UInt64
+    public var rsp: UInt64
+    public var ss: UInt64
+}
+
+@when(cfg.arch == .aarch64)
+@repr(C)
+public struct TrapFrame {
+    public var x: [30]UInt64
+    public var lr: UInt64
+    public var sp: UInt64
+    public var elr: UInt64
+    public var spsr: UInt64
+    public var esr: UInt64
+    public var far: UInt64
+}
+
+@when(cfg.arch == .riscv64)
+@repr(C)
+public struct TrapFrame {
+    public var ra: UInt64
+    public var sp: UInt64
+    public var gp: UInt64
+    public var tp: UInt64
+    public var t: [7]UInt64
+    public var s: [12]UInt64
+    public var a: [8]UInt64
+    public var sepc: UInt64
+    public var sstatus: UInt64
+    public var stval: UInt64
+    public var scause: UInt64
+}
+
+@repr(C)
+public struct TrapInfo {
+    public var kind: UInt8
+    public var isWrite: UInt8
+    public var isExec: UInt8
+    public var fromUser: UInt8
+    public var vector: UInt32
+    public var pc: UInt64
+    public var faultAddr: UInt64
+    public var rawCause: UInt64
+}
+
+// External assembly primitives from `arch.asm_stubs`.
+@extern("C") func vb_sym_kernel_text_start() -> UInt64
+@extern("C") func vb_sym_kernel_data_start() -> UInt64
+@extern("C") func vb_sym_kernel_image_end() -> UInt64
+@extern("C") func vb_sym_fixups_start() -> UInt64
+@extern("C") func vb_sym_fixups_end() -> UInt64
+@extern("C") func vb_arch_probe_read64(_ addr: UInt64, _ outVal: inout UInt64) -> UInt32
+@extern("C") func vb_arch_context_switch(_ saveSp: inout UInt64, _ newSp: UInt64, _ prev: UInt64) -> UInt64
+@extern("C") func vb_arch_thread_prepare(_ stackTop: UInt64, _ entryAddr: UInt64, _ arg: UInt64) -> UInt64
+
+// Core trap callbacks implemented in `core.exec.platform`.
+@extern("C") func vb_core_on_irq(_ vector: UInt32, _ tf: inout TrapFrame)
+@extern("C") func vb_core_on_trap(_ info: inout TrapInfo, _ tf: inout TrapFrame) -> UInt8
+@extern("C") func vb_core_before_return(_ tf: inout TrapFrame)
+
+public func kernelTextStart() -> UInt64 {
+    // Safety: returns linker symbol `vb_kernel_text_start`.
+    with Extern { vb_sym_kernel_text_start() }
+}
+
+public func kernelDataStart() -> UInt64 {
+    // Safety: returns linker symbol `vb_kernel_data_start`.
+    with Extern { vb_sym_kernel_data_start() }
+}
+
+public func kernelImageEnd() -> UInt64 {
+    // Safety: returns linker symbol `vb_kernel_image_end`.
+    with Extern { vb_sym_kernel_image_end() }
+}
+
+public func archProbeRead64(_ addr: UInt64) -> UInt64? {
+    var val: UInt64 = 0
+    // Safety: calls .fixups-protected load stub; faults cleanly return 0.
+    let ok = with Extern {
+        vb_arch_probe_read64(addr, &val)
+    }
+    if ok != 0 { val } else { nil }
+}
+
+public func archContextSwitch(_ saveSp: inout UInt64, newSp: UInt64, prev: UInt64) -> UInt64 {
+    // Safety: switches callee-saved registers & stack pointer between valid kernel stacks.
+    with Extern {
+        vb_arch_context_switch(&saveSp, newSp, prev)
+    }
+}
+
+public func archThreadPrepare(stackTop: UInt64, entryAddr: UInt64, arg: UInt64) -> UInt64 {
+    // Safety: constructs initial callee-saved context frame at top of freshly mapped 16 KiB stack.
+    with Extern {
+        vb_arch_thread_prepare(stackTop, entryAddr, arg)
+    }
+}
+
+// MARK: - TrapFrame accessors
+
+@nopanic public func tfPc(_ tf: TrapFrame) -> UInt64 {
+    comptime if cfg.arch == .x86_64 {
+        tf.rip
+    } else if cfg.arch == .aarch64 {
+        tf.elr
+    } else {
+        tf.sepc
+    }
+}
+
+@nopanic public func tfSp(_ tf: TrapFrame) -> UInt64 {
+    comptime if cfg.arch == .x86_64 {
+        tf.rsp
+    } else if cfg.arch == .aarch64 {
+        tf.sp
+    } else {
+        tf.sp
+    }
+}
+
+@nopanic public func tfFp(_ tf: TrapFrame) -> UInt64 {
+    comptime if cfg.arch == .x86_64 {
+        tf.rbp
+    } else if cfg.arch == .aarch64 {
+        tf.x[29]
+    } else {
+        tf.s[0]
+    }
+}
+
+@nopanic public func tfIrqWasEnabled(_ tf: TrapFrame) -> Bool {
+    comptime if cfg.arch == .x86_64 {
+        (tf.rflags & (1 << 9)) != 0
+    } else if cfg.arch == .aarch64 {
+        (tf.spsr & (1 << 7)) == 0
+    } else {
+        (tf.sstatus & (1 << 5)) != 0
+    }
+}
+
+@nopanic func setTfPc(_ tf: inout TrapFrame, _ pc: UInt64) {
+    comptime if cfg.arch == .x86_64 {
+        tf.rip = pc
+    } else if cfg.arch == .aarch64 {
+        tf.elr = pc
+    } else {
+        tf.sepc = pc
+    }
+}
+
+func lookupFixup(_ pc: UInt64) -> UInt64 {
+    // Safety: iterates linker-defined read-only `.fixups` table of (faultPc, resumePc) pairs.
+    with RawMemory, Extern {
+        var cur = vb_sym_fixups_start()
+        let end = vb_sym_fixups_end()
+        while cur &+ 16 <= end {
+            let fpc = Ptr[UInt64].fromAddress(cur.toWrapping[UInt]()).load()
+            if fpc == pc {
+                return Ptr[UInt64].fromAddress((cur &+ 8).toWrapping[UInt]()).load()
+            }
+            cur = cur &+ 16
+        }
+        0
+    }
+}
+
+func decodeTrap(_ tf: TrapFrame) -> TrapInfo {
+    var info = TrapInfo(
+        kind: TRAP_UNKNOWN,
+        isWrite: 0,
+        isExec: 0,
+        fromUser: 0,
+        vector: 0,
+        pc: tfPc(tf),
+        faultAddr: 0,
+        rawCause: 0
+    )
+
+    comptime if cfg.arch == .x86_64 {
+        info.rawCause = tf.trapno
+        info.fromUser = if (tf.cs & 3) == 3 { 1 } else { 0 }
+        if tf.trapno >= 32 {
+            info.kind = TRAP_IRQ
+            info.vector = tf.trapno.toWrapping[UInt32]()
+        } else if tf.trapno == 14 {
+            info.kind = TRAP_PAGE_FAULT
+            var cr2: UInt64 = 0
+            // Safety: CR2 holds the faulting linear address on x86-64 #PF.
+            with Asm {
+                asm(out: [r: &cr2]) { "mov {r}, cr2" }
+            }
+            info.faultAddr = cr2
+            info.isWrite = if (tf.err & 2) != 0 { 1 } else { 0 }
+            info.isExec = if (tf.err & 16) != 0 { 1 } else { 0 }
+        } else if tf.trapno == 2 {
+            info.kind = TRAP_NMI
+        } else if tf.trapno == 3 {
+            info.kind = TRAP_BREAKPOINT
+        } else if tf.trapno == 6 {
+            info.kind = TRAP_ILLEGAL
+        } else if tf.trapno == 8 {
+            info.kind = TRAP_DOUBLE_FAULT
+        } else if tf.trapno == 0 {
+            info.kind = TRAP_ARITHMETIC
+        }
+    } else if cfg.arch == .aarch64 {
+        info.rawCause = tf.esr
+        info.faultAddr = tf.far
+        info.fromUser = if (tf.spsr & 0xf) == 0 { 1 } else { 0 }
+        if tf.esr == 0xdead_0001 {
+            info.kind = TRAP_IRQ
+            info.vector = 0
+        } else {
+            let ec = ((tf.esr >> 26) & 0x3f).toWrapping[UInt32]()
+            if ec == 0x24 || ec == 0x25 || ec == 0x20 || ec == 0x21 {
+                info.kind = TRAP_PAGE_FAULT
+                info.isWrite = if (tf.esr & (1 << 6)) != 0 { 1 } else { 0 }
+                info.isExec = if ec == 0x20 || ec == 0x21 { 1 } else { 0 }
+            } else if ec == 0x3c {
+                info.kind = TRAP_BREAKPOINT
+            } else if ec == 0x15 {
+                info.kind = TRAP_SYSCALL
+            } else {
+                info.kind = TRAP_ILLEGAL
+            }
+        }
+    } else {
+        info.rawCause = tf.scause
+        info.faultAddr = tf.stval
+        info.fromUser = if (tf.sstatus & (1 << 8)) == 0 { 1 } else { 0 }
+        if (tf.scause >> 63) != 0 {
+            info.kind = TRAP_IRQ
+            info.vector = (tf.scause & 0x7fff_ffff_ffff_ffff).toWrapping[UInt32]()
+        } else {
+            let code = tf.scause
+            if code == 12 || code == 13 || code == 15 {
+                info.kind = TRAP_PAGE_FAULT
+                info.isWrite = if code == 15 { 1 } else { 0 }
+                info.isExec = if code == 12 { 1 } else { 0 }
+            } else if code == 3 {
+                info.kind = TRAP_BREAKPOINT
+            } else if code == 2 {
+                info.kind = TRAP_ILLEGAL
+            } else if code == 8 {
+                info.kind = TRAP_SYSCALL
+            }
+        }
+    }
+
+    if percpu.archOnEmergencyStack() && info.kind != TRAP_NMI && info.kind != TRAP_IRQ {
+        info.kind = TRAP_STACK_OVERFLOW
+    }
+    info
+}
+
+@extern("C")
+@symbol("vb_arch_trap_enter")
+public func archTrapEnter(_ tf: inout TrapFrame) {
+    let info = decodeTrap(tf)
+
+    if info.kind == TRAP_NMI {
+        return
+    }
+
+    if info.kind == TRAP_IRQ {
+        // Safety: invokes L3 primary IRQ handler and pre-return preemption check.
+        with Extern {
+            vb_core_on_irq(info.vector, &tf)
+            if tfIrqWasEnabled(tf) && !percpu.archOnEmergencyStack() {
+                vb_core_before_return(&tf)
+            }
+        }
+        return
+    }
+
+    // Kernel page fault at a .fixups PC redirects cleanly to recovery target.
+    if info.kind == TRAP_PAGE_FAULT && info.fromUser == 0 {
+        let resume = lookupFixup(info.pc)
+        if resume != 0 {
+            setTfPc(&tf, resume)
+            return
+        }
+    }
+
+    var infoCopy = info
+    // Safety: invokes L3 trap handler (breakpoint / fatal trap / crash dump).
+    let disp = with Extern {
+        vb_core_on_trap(&infoCopy, &tf)
+    }
+    if disp == TRAP_HANDLED {
+        if tfIrqWasEnabled(tf) && !percpu.archOnEmergencyStack() {
+            // Safety: checks pending reschedule before returning to interrupted kernel thread.
+            with Extern {
+                vb_core_before_return(&tf)
+            }
+        }
+        return
+    }
+
+    var lb = log.LogBuf.empty()
+    lb.appendStr("UNHANDLED TRAP kind=")
+    lb.appendDec(info.kind.to[UInt64]())
+    lb.appendStr(" cause=")
+    lb.appendHex(info.rawCause)
+    lb.appendStr(" pc=")
+    lb.appendHex(info.pc)
+    lb.appendStr(" addr=")
+    lb.appendHex(info.faultAddr)
+    lb.appendStr(" sp=")
+    lb.appendHex(tfSp(tf))
+    lb.flush()
+    console.earlyPuts("PANIC: unhandled kernel trap\nVB_BOOT_FAIL\n")
+    console.haltForever()
+}

@@ -1,0 +1,370 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Pure zero-unsafe page-table entry encoders & decoders for amd64 (4-level),
+// arm64 (4-level, 48-bit), and riscv64 (Sv39, 3-level). All three compile on
+// every target and on the host (docs/lld/kernel-layout.md).
+
+module mmu
+forbid RawMemory, Mmio, Asm, Extern
+
+import foundation.types
+
+public const PROT_RO: UInt8 = 0
+public const PROT_RW: UInt8 = 1
+public const PROT_RX: UInt8 = 2
+
+public const MEM_NORMAL: UInt8 = 0
+public const MEM_WC: UInt8 = 1
+public const MEM_DEVICE: UInt8 = 2
+
+public const PTE_NONE: UInt8 = 0
+public const PTE_TABLE: UInt8 = 1
+public const PTE_LEAF: UInt8 = 2
+
+public const ISA_AMD64: UInt8 = 0
+public const ISA_ARM64: UInt8 = 1
+public const ISA_RISCV64: UInt8 = 2
+
+public struct PteDecoded {
+    public var kind: UInt8
+    public var pa: types.PhysAddr
+    public var prot: UInt8
+    public var memtype: UInt8
+    public var user: Bool
+    public var global: Bool
+
+    public comptime static func none() -> PteDecoded {
+        PteDecoded(
+            kind: PTE_NONE,
+            pa: types.PhysAddr(raw: 0),
+            prot: PROT_RO,
+            memtype: MEM_NORMAL,
+            user: false,
+            global: false
+        )
+    }
+}
+
+public struct MmuLayout {
+    public var isa: UInt8
+    public var topLevel: UInt8
+    public var allow1gLeaf: Bool
+    public var hasSvpbmt: Bool
+}
+
+public func layoutAmd64(allow1g: Bool) -> MmuLayout {
+    MmuLayout(isa: ISA_AMD64, topLevel: 3, allow1gLeaf: allow1g, hasSvpbmt: false)
+}
+
+public func layoutArm64() -> MmuLayout {
+    MmuLayout(isa: ISA_ARM64, topLevel: 3, allow1gLeaf: true, hasSvpbmt: false)
+}
+
+public func layoutRiscv64(hasSvpbmt: Bool) -> MmuLayout {
+    MmuLayout(isa: ISA_RISCV64, topLevel: 2, allow1gLeaf: true, hasSvpbmt: hasSvpbmt)
+}
+
+func leafPaAligned(_ pa: types.PhysAddr, _ level: UInt8) -> Bool {
+    let shift: UInt64 = 12 &+ 9 * level.to[UInt64]()
+    let mask: UInt64 = (1 << shift) &- 1
+    (pa.raw & mask) == 0
+}
+
+// ---------------- amd64 (4-level, 48-bit) ----------------
+
+const AMD64_PTE_P: UInt64 = 1 << 0
+const AMD64_PTE_W: UInt64 = 1 << 1
+const AMD64_PTE_U: UInt64 = 1 << 2
+const AMD64_PTE_PWT: UInt64 = 1 << 3
+const AMD64_PTE_PCD: UInt64 = 1 << 4
+const AMD64_PTE_A: UInt64 = 1 << 5
+const AMD64_PTE_D: UInt64 = 1 << 6
+const AMD64_PTE_PS: UInt64 = 1 << 7
+const AMD64_PTE_G: UInt64 = 1 << 8
+const AMD64_PTE_NX: UInt64 = 1 << 63
+const AMD64_ADDR_MASK: UInt64 = 0x000f_ffff_ffff_f000
+
+func amd64MakeTable(_ pa: types.PhysAddr) -> UInt64 {
+    (pa.raw & AMD64_ADDR_MASK) | AMD64_PTE_P | AMD64_PTE_W | AMD64_PTE_U
+}
+
+func amd64MakeLeaf(
+    _ pa: types.PhysAddr,
+    _ level: UInt8,
+    _ prot: UInt8,
+    _ memtype: UInt8,
+    _ user: Bool,
+    _ global: Bool,
+    _ allow1g: Bool
+) -> UInt64? {
+    if level > 2 || (level == 2 && !allow1g) || !leafPaAligned(pa, level) {
+        return nil
+    }
+    var pte: UInt64 = (pa.raw & AMD64_ADDR_MASK) | AMD64_PTE_P | AMD64_PTE_A
+    if level > 0 {
+        pte = pte | AMD64_PTE_PS
+    }
+    if prot == PROT_RO {
+        pte = pte | AMD64_PTE_NX
+    } else if prot == PROT_RW {
+        pte = pte | AMD64_PTE_W | AMD64_PTE_D | AMD64_PTE_NX
+    }
+    if user {
+        pte = pte | AMD64_PTE_U
+    } else if global {
+        pte = pte | AMD64_PTE_G
+    }
+    if memtype == MEM_WC {
+        pte = pte | AMD64_PTE_PWT
+    } else if memtype == MEM_DEVICE {
+        pte = pte | AMD64_PTE_PCD | AMD64_PTE_PWT
+    }
+    pte
+}
+
+func amd64Decode(_ pte: UInt64, _ level: UInt8) -> PteDecoded {
+    var d = PteDecoded.none()
+    if (pte & AMD64_PTE_P) == 0 {
+        return d
+    }
+    d.pa = types.PhysAddr(raw: pte & AMD64_ADDR_MASK)
+    if level > 0 && (pte & AMD64_PTE_PS) == 0 {
+        d.kind = PTE_TABLE
+        return d
+    }
+    d.kind = PTE_LEAF
+    if (pte & AMD64_PTE_W) != 0 {
+        d.prot = PROT_RW
+    } else if (pte & AMD64_PTE_NX) == 0 {
+        d.prot = PROT_RX
+    } else {
+        d.prot = PROT_RO
+    }
+    d.user = (pte & AMD64_PTE_U) != 0
+    d.global = (pte & AMD64_PTE_G) != 0
+    if (pte & AMD64_PTE_PCD) != 0 {
+        d.memtype = MEM_DEVICE
+    } else if (pte & AMD64_PTE_PWT) != 0 {
+        d.memtype = MEM_WC
+    } else {
+        d.memtype = MEM_NORMAL
+    }
+    d
+}
+
+// ---------------- arm64 (4-level, 48-bit) ----------------
+
+const ARM64_PTE_VALID: UInt64 = 1 << 0
+const ARM64_PTE_TABLE: UInt64 = 1 << 1
+const ARM64_PTE_AF: UInt64 = 1 << 10
+const ARM64_PTE_SH_INNER: UInt64 = 3 << 8
+const ARM64_PTE_NG: UInt64 = 1 << 11
+const ARM64_PTE_AP_USER: UInt64 = 1 << 6
+const ARM64_PTE_AP_RO: UInt64 = 1 << 7
+const ARM64_PTE_PXN: UInt64 = 1 << 53
+const ARM64_PTE_UXN: UInt64 = 1 << 54
+const ARM64_ADDR_MASK: UInt64 = 0x0000_ffff_ffff_f000
+const ARM64_MAIR_NORMAL: UInt64 = 0
+const ARM64_MAIR_DEVICE: UInt64 = 1
+const ARM64_MAIR_WC: UInt64 = 2
+
+func arm64MakeTable(_ pa: types.PhysAddr) -> UInt64 {
+    (pa.raw & ARM64_ADDR_MASK) | ARM64_PTE_VALID | ARM64_PTE_TABLE
+}
+
+func arm64MakeLeaf(
+    _ pa: types.PhysAddr,
+    _ level: UInt8,
+    _ prot: UInt8,
+    _ memtype: UInt8,
+    _ user: Bool,
+    _ global: Bool
+) -> UInt64? {
+    if level > 2 || !leafPaAligned(pa, level) {
+        return nil
+    }
+    var pte: UInt64 = (pa.raw & ARM64_ADDR_MASK) | ARM64_PTE_VALID | ARM64_PTE_AF
+    if level == 0 {
+        pte = pte | ARM64_PTE_TABLE
+    }
+    if memtype == MEM_NORMAL {
+        pte = pte | (ARM64_MAIR_NORMAL << 2) | ARM64_PTE_SH_INNER
+    } else if memtype == MEM_WC {
+        pte = pte | (ARM64_MAIR_WC << 2) | ARM64_PTE_SH_INNER
+    } else {
+        pte = pte | (ARM64_MAIR_DEVICE << 2)
+    }
+    if prot == PROT_RO {
+        pte = pte | ARM64_PTE_AP_RO | ARM64_PTE_PXN | ARM64_PTE_UXN
+    } else if prot == PROT_RW {
+        pte = pte | ARM64_PTE_PXN | ARM64_PTE_UXN
+    } else {
+        pte = pte | ARM64_PTE_AP_RO | (if user { ARM64_PTE_PXN } else { ARM64_PTE_UXN })
+    }
+    if user {
+        pte = pte | ARM64_PTE_AP_USER | ARM64_PTE_NG
+    } else if !global {
+        pte = pte | ARM64_PTE_NG
+    }
+    pte
+}
+
+func arm64Decode(_ pte: UInt64, _ level: UInt8) -> PteDecoded {
+    var d = PteDecoded.none()
+    if (pte & ARM64_PTE_VALID) == 0 {
+        return d
+    }
+    d.pa = types.PhysAddr(raw: pte & ARM64_ADDR_MASK)
+    if level > 0 && (pte & ARM64_PTE_TABLE) != 0 {
+        d.kind = PTE_TABLE
+        return d
+    }
+    d.kind = PTE_LEAF
+    d.user = (pte & ARM64_PTE_AP_USER) != 0
+    d.global = (pte & ARM64_PTE_NG) == 0
+    let ro = (pte & ARM64_PTE_AP_RO) != 0
+    let exec = if d.user { (pte & ARM64_PTE_UXN) == 0 } else { (pte & ARM64_PTE_PXN) == 0 }
+    if !ro {
+        d.prot = PROT_RW
+    } else if exec {
+        d.prot = PROT_RX
+    } else {
+        d.prot = PROT_RO
+    }
+    let attr = (pte >> 2) & 7
+    if attr == ARM64_MAIR_DEVICE {
+        d.memtype = MEM_DEVICE
+    } else if attr == ARM64_MAIR_WC {
+        d.memtype = MEM_WC
+    } else {
+        d.memtype = MEM_NORMAL
+    }
+    d
+}
+
+// ---------------- riscv64 (Sv39, 3-level) ----------------
+
+const RV_PTE_V: UInt64 = 1 << 0
+const RV_PTE_R: UInt64 = 1 << 1
+const RV_PTE_W: UInt64 = 1 << 2
+const RV_PTE_X: UInt64 = 1 << 3
+const RV_PTE_U: UInt64 = 1 << 4
+const RV_PTE_G: UInt64 = 1 << 5
+const RV_PTE_A: UInt64 = 1 << 6
+const RV_PTE_D: UInt64 = 1 << 7
+const RV_PBMT_NC: UInt64 = 1 << 61
+const RV_PBMT_IO: UInt64 = 2 << 61
+const RV_PPN_MASK: UInt64 = 0x003f_ffff_ffff_fc00
+
+func rvMakeTable(_ pa: types.PhysAddr) -> UInt64 {
+    ((pa.raw >> 12) << 10) | RV_PTE_V
+}
+
+func rvMakeLeaf(
+    _ pa: types.PhysAddr,
+    _ level: UInt8,
+    _ prot: UInt8,
+    _ memtype: UInt8,
+    _ user: Bool,
+    _ global: Bool,
+    _ hasSvpbmt: Bool
+) -> UInt64? {
+    if level > 2 || !leafPaAligned(pa, level) {
+        return nil
+    }
+    if !hasSvpbmt && memtype == MEM_WC {
+        return nil
+    }
+    var pte: UInt64 = ((pa.raw >> 12) << 10) | RV_PTE_V | RV_PTE_R | RV_PTE_A
+    if prot == PROT_RW {
+        pte = pte | RV_PTE_W | RV_PTE_D
+    } else if prot == PROT_RX {
+        pte = pte | RV_PTE_X
+    }
+    if user {
+        pte = pte | RV_PTE_U
+    } else if global {
+        pte = pte | RV_PTE_G
+    }
+    if hasSvpbmt {
+        if memtype == MEM_WC {
+            pte = pte | RV_PBMT_NC
+        } else if memtype == MEM_DEVICE {
+            pte = pte | RV_PBMT_IO
+        }
+    }
+    pte
+}
+
+func rvDecode(_ pte: UInt64) -> PteDecoded {
+    var d = PteDecoded.none()
+    if (pte & RV_PTE_V) == 0 {
+        return d
+    }
+    d.pa = types.PhysAddr(raw: ((pte & RV_PPN_MASK) >> 10) << 12)
+    if (pte & (RV_PTE_R | RV_PTE_W | RV_PTE_X)) == 0 {
+        d.kind = PTE_TABLE
+        return d
+    }
+    d.kind = PTE_LEAF
+    if (pte & RV_PTE_W) != 0 {
+        d.prot = PROT_RW
+    } else if (pte & RV_PTE_X) != 0 {
+        d.prot = PROT_RX
+    } else {
+        d.prot = PROT_RO
+    }
+    d.user = (pte & RV_PTE_U) != 0
+    d.global = (pte & RV_PTE_G) != 0
+    let pbmt = (pte >> 61) & 3
+    if pbmt == 2 {
+        d.memtype = MEM_DEVICE
+    } else if pbmt == 1 {
+        d.memtype = MEM_WC
+    } else {
+        d.memtype = MEM_NORMAL
+    }
+    d
+}
+
+// ---------------- Unified dispatch ----------------
+
+extension MmuLayout {
+    public func makeTable(_ pa: types.PhysAddr) -> UInt64 {
+        if self.isa == ISA_AMD64 {
+            amd64MakeTable(pa)
+        } else if self.isa == ISA_ARM64 {
+            arm64MakeTable(pa)
+        } else {
+            rvMakeTable(pa)
+        }
+    }
+
+    public func makeLeaf(
+        pa: types.PhysAddr,
+        level: UInt8,
+        prot: UInt8,
+        memtype: UInt8,
+        user: Bool,
+        global: Bool
+    ) -> UInt64? {
+        if self.isa == ISA_AMD64 {
+            amd64MakeLeaf(pa, level, prot, memtype, user, global, self.allow1gLeaf)
+        } else if self.isa == ISA_ARM64 {
+            arm64MakeLeaf(pa, level, prot, memtype, user, global)
+        } else {
+            rvMakeLeaf(pa, level, prot, memtype, user, global, self.hasSvpbmt)
+        }
+    }
+
+    public func decode(_ pte: UInt64, level: UInt8) -> PteDecoded {
+        if self.isa == ISA_AMD64 {
+            amd64Decode(pte, level)
+        } else if self.isa == ISA_ARM64 {
+            arm64Decode(pte, level)
+        } else {
+            rvDecode(pte)
+        }
+    }
+}

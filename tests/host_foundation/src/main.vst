@@ -29,6 +29,22 @@ public func hostIrqRestore(_ saved: UInt64) {
 public func hostCpuRelax() {}
 
 @extern("C")
+@symbol("vb_platform_lock_check_acquire")
+public func hostLockAcquire(_ rank: UInt8) {
+    let _ = rank
+}
+
+@extern("C")
+@symbol("vb_platform_lock_check_release")
+public func hostLockRelease(_ rank: UInt8) {
+    let _ = rank
+}
+
+@extern("C")
+@symbol("vb_platform_post_irq_enable")
+public func hostPostIrqEnable() {}
+
+@extern("C")
 @symbol("vb_platform_log_write")
 public func hostLogWrite(_ buf: Ptr[UInt8], _ len: UInt) {
     // Safety: `buf` points to `len` valid bytes from `foundation.log.LogBuf`.

@@ -1,0 +1,234 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Zero-unsafe generic page-table walker (`ptMap`, `ptUnmap`, `ptLookup`) over
+// `lib.mmu.MmuLayout` and `protocol PtOps` (docs/lld/kernel-memory.md).
+
+module memlib.walker
+forbid RawMemory, Mmio, Asm, Extern
+
+import foundation.errno
+import foundation.types
+import mmu
+
+public protocol PtOps {
+    func readPte(_ tablePa: types.PhysAddr, index: Int) -> UInt64
+    inout func writePte(_ tablePa: types.PhysAddr, index: Int, value: UInt64)
+    inout func allocZeroedTable() -> types.PhysAddr?
+}
+
+func levelShift(_ level: UInt8) -> UInt64 {
+    12 &+ 9 * level.to[UInt64]()
+}
+
+func levelSize(_ level: UInt8) -> UInt64 {
+    1 << levelShift(level)
+}
+
+func levelIndex(_ va: UInt64, _ level: UInt8) -> Int {
+    ((va >> levelShift(level)) & 0x1ff).to[Int]()
+}
+
+func chooseLeafLevel(
+    _ lay: mmu.MmuLayout,
+    _ va: UInt64,
+    _ pa: UInt64,
+    _ rem: UInt64
+) -> UInt8 {
+    let sz1g: UInt64 = 1 << 30
+    let sz2m: UInt64 = 1 << 21
+    if lay.allow1gLeaf && rem >= sz1g && (va & (sz1g &- 1)) == 0 && (pa & (sz1g &- 1)) == 0 {
+        return 2
+    }
+    if rem >= sz2m && (va & (sz2m &- 1)) == 0 && (pa & (sz2m &- 1)) == 0 {
+        return 1
+    }
+    0
+}
+
+public func ptMap[O: PtOps](
+    _ lay: mmu.MmuLayout,
+    _ ops: inout O,
+    rootPa: types.PhysAddr,
+    va: types.KernVAddr,
+    pa: types.PhysAddr,
+    size: UInt64,
+    prot: UInt8,
+    memtype: UInt8,
+    user: Bool,
+    global: Bool
+) throws(errno.Errno) {
+    if size == 0 || (va.raw & 4095) != 0 || (pa.raw & 4095) != 0 || (size & 4095) != 0 {
+        throw errno.EINVAL
+    }
+
+    var curVa = va.raw
+    var curPa = pa.raw
+    var rem = size
+
+    while rem > 0 {
+        let leafLvl = chooseLeafLevel(lay, curVa, curPa, rem)
+        let leafPte = if let p = lay.makeLeaf(
+            pa: types.PhysAddr(raw: curPa),
+            level: leafLvl,
+            prot: prot,
+            memtype: memtype,
+            user: user,
+            global: global
+        ) {
+            p
+        } else {
+            throw errno.EINVAL
+        }
+
+        var tblPa = rootPa
+        var lvl = lay.topLevel
+        while lvl > leafLvl {
+            let idx = levelIndex(curVa, lvl)
+            let pte = ops.readPte(tblPa, index: idx)
+            let dec = lay.decode(pte, level: lvl)
+            if dec.kind == mmu.PTE_TABLE {
+                tblPa = dec.pa
+            } else if dec.kind == mmu.PTE_NONE {
+                let childPa = if let c = ops.allocZeroedTable() { c } else { throw errno.ENOMEM }
+                ops.writePte(tblPa, index: idx, value: lay.makeTable(childPa))
+                tblPa = childPa
+            } else {
+                // Split existing large leaf if mapping smaller region inside it.
+                let childPa = if let c = ops.allocZeroedTable() { c } else { throw errno.ENOMEM }
+                let subLvl = lvl &- 1
+                let subSize = levelSize(subLvl)
+                var s: Int = 0
+                while s < 512 {
+                    let subPa = types.PhysAddr(raw: dec.pa.raw &+ s.to[UInt64]() * subSize)
+                    if let subPte = lay.makeLeaf(
+                        pa: subPa,
+                        level: subLvl,
+                        prot: dec.prot,
+                        memtype: dec.memtype,
+                        user: dec.user,
+                        global: dec.global
+                    ) {
+                        ops.writePte(childPa, index: s, value: subPte)
+                    }
+                    s = s &+ 1
+                }
+                ops.writePte(tblPa, index: idx, value: lay.makeTable(childPa))
+                tblPa = childPa
+            }
+            lvl = lvl &- 1
+        }
+
+        let leafIdx = levelIndex(curVa, leafLvl)
+        ops.writePte(tblPa, index: leafIdx, value: leafPte)
+
+        let step = levelSize(leafLvl)
+        curVa = curVa &+ step
+        curPa = curPa &+ step
+        rem = rem &- step
+    }
+}
+
+public func ptUnmap[O: PtOps](
+    _ lay: mmu.MmuLayout,
+    _ ops: inout O,
+    rootPa: types.PhysAddr,
+    va: types.KernVAddr,
+    size: UInt64
+) {
+    var curVa = va.raw & ~4095
+    let endVa = (va.raw &+ size &+ 4095) & ~4095
+
+    while curVa < endVa {
+        var tblPa = rootPa
+        var lvl = lay.topLevel
+        var done = false
+        while !done {
+            let idx = levelIndex(curVa, lvl)
+            let pte = ops.readPte(tblPa, index: idx)
+            let dec = lay.decode(pte, level: lvl)
+            if dec.kind == mmu.PTE_NONE {
+                curVa = (curVa &+ levelSize(lvl)) & ~(levelSize(lvl) &- 1)
+                done = true
+            } else if dec.kind == mmu.PTE_LEAF {
+                let sz = levelSize(lvl)
+                if (curVa & (sz &- 1)) == 0 && curVa &+ sz <= endVa {
+                    ops.writePte(tblPa, index: idx, value: 0)
+                    curVa = curVa &+ sz
+                    done = true
+                } else if lvl > 0 {
+                    // Split large leaf to unmap sub-range cleanly.
+                    if let childPa = ops.allocZeroedTable() {
+                        let subLvl = lvl &- 1
+                        let subSize = levelSize(subLvl)
+                        var s: Int = 0
+                        while s < 512 {
+                            let subPa = types.PhysAddr(raw: dec.pa.raw &+ s.to[UInt64]() * subSize)
+                            if let subPte = lay.makeLeaf(
+                                pa: subPa,
+                                level: subLvl,
+                                prot: dec.prot,
+                                memtype: dec.memtype,
+                                user: dec.user,
+                                global: dec.global
+                            ) {
+                                ops.writePte(childPa, index: s, value: subPte)
+                            }
+                            s = s &+ 1
+                        }
+                        ops.writePte(tblPa, index: idx, value: lay.makeTable(childPa))
+                        tblPa = childPa
+                        lvl = subLvl
+                    } else {
+                        curVa = curVa &+ 4096
+                        done = true
+                    }
+                } else {
+                    ops.writePte(tblPa, index: idx, value: 0)
+                    curVa = curVa &+ 4096
+                    done = true
+                }
+            } else {
+                // PTE_TABLE
+                if lvl == 0 {
+                    curVa = curVa &+ 4096
+                    done = true
+                } else {
+                    tblPa = dec.pa
+                    lvl = lvl &- 1
+                }
+            }
+        }
+    }
+}
+
+public struct LookupResult {
+    public var decoded: mmu.PteDecoded
+    public var level: UInt8
+}
+
+public func ptLookup[O: PtOps](
+    _ lay: mmu.MmuLayout,
+    _ ops: O,
+    rootPa: types.PhysAddr,
+    va: types.KernVAddr
+) -> LookupResult? {
+    var tblPa = rootPa
+    var lvl = lay.topLevel
+    while true {
+        let idx = levelIndex(va.raw, lvl)
+        let pte = ops.readPte(tblPa, index: idx)
+        let dec = lay.decode(pte, level: lvl)
+        if dec.kind == mmu.PTE_NONE {
+            return nil
+        }
+        if dec.kind == mmu.PTE_LEAF {
+            return LookupResult(decoded: dec, level: lvl)
+        }
+        if lvl == 0 {
+            return nil
+        }
+        tblPa = dec.pa
+        lvl = lvl &- 1
+    }
+}

@@ -1,0 +1,98 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Kernel virtual address map constants per ISA (docs/lld/kernel-layout.md).
+
+module arch.address_map
+forbid RawMemory, Mmio, Asm, Extern
+
+import foundation.types
+
+public const PAGE_SIZE: UInt64 = 4096
+public const PAGE_SHIFT: UInt64 = 12
+public const STACK_SLOT_SIZE: UInt64 = 32768
+public const STACK_SIZE: UInt64 = 16384
+
+@nopanic public func userMinVa() -> UInt64 {
+    0x0000_0000_0001_0000
+}
+
+@nopanic public func userMaxVa() -> UInt64 {
+    comptime if cfg.arch == .x86_64 {
+        0x0000_7fff_fffe_0000
+    } else if cfg.arch == .aarch64 {
+        0x0000_ffff_fffe_0000
+    } else {
+        0x0000_003f_ffff_f000
+    }
+}
+
+@nopanic public func directMapBase() -> UInt64 {
+    comptime if cfg.arch == .x86_64 {
+        0xffff_8000_0000_0000
+    } else if cfg.arch == .aarch64 {
+        0xffff_8000_0000_0000
+    } else {
+        0xffff_ffd0_0000_0000
+    }
+}
+
+@nopanic public func directMapSize() -> UInt64 {
+    comptime if cfg.arch == .x86_64 {
+        0x0000_4000_0000_0000
+    } else if cfg.arch == .aarch64 {
+        0x0000_4000_0000_0000
+    } else {
+        0x0000_0020_0000_0000
+    }
+}
+
+@nopanic public func frameRecordsBase() -> UInt64 {
+    comptime if cfg.arch == .x86_64 {
+        0xffff_e000_0000_0000
+    } else if cfg.arch == .aarch64 {
+        0xffff_e000_0000_0000
+    } else {
+        0xffff_ffc8_0000_0000
+    }
+}
+
+@nopanic public func dynamicBase() -> UInt64 {
+    comptime if cfg.arch == .x86_64 {
+        0xffff_f000_0000_0000
+    } else if cfg.arch == .aarch64 {
+        0xffff_f000_0000_0000
+    } else {
+        0xffff_ffc1_0000_0000
+    }
+}
+
+@nopanic public func imageBase() -> UInt64 {
+    comptime if cfg.arch == .x86_64 {
+        0xffff_ffff_8020_0000
+    } else if cfg.arch == .aarch64 {
+        0xffff_0000_0000_0000
+    } else {
+        0xffff_ffc0_0000_0000
+    }
+}
+
+static gDirectMapPhysBase: Atomic[UInt64] = Atomic(0)
+
+@nopanic public func setDirectMapPhysBase(_ pa: UInt64) {
+    gDirectMapPhysBase.store(pa, order: .release)
+}
+
+@nopanic public func getDirectMapPhysBase() -> UInt64 {
+    gDirectMapPhysBase.load(order: .acquire)
+}
+
+@nopanic public func physToDirect(_ pa: types.PhysAddr) -> types.KernVAddr {
+    let base = gDirectMapPhysBase.load(order: .acquire)
+    types.KernVAddr(raw: directMapBase() &+ (pa.raw &- base))
+}
+
+@nopanic public func directToPhys(_ va: types.KernVAddr) -> types.PhysAddr {
+    let base = gDirectMapPhysBase.load(order: .acquire)
+    types.PhysAddr(raw: (va.raw &- directMapBase()) &+ base)
+}

@@ -1,0 +1,337 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Layer 3 Debugging stack: serialized log ring, .fixups-safe backtrace,
+// structured crash dump writer (VBDMP001, Charter D8), serial debugger (db>),
+// and panic handler helper.
+
+module core.debug
+
+import arch.console
+import arch.percpu
+import arch.platform_hw
+import arch.trap
+import foundation.dump_format
+import foundation.log
+import foundation.sync
+import foundation.types
+import platform
+
+const LOG_RING_SIZE: Int = 8192
+const DUMP_BUF_BYTES: Int = 16384
+
+static gLogHead: Atomic[UInt32] = Atomic(0)
+static gLogUsed: Atomic[UInt32] = Atomic(0)
+static gLogRing: sync.StaticCell[[8192]UInt8] = sync.StaticCell[[8192]UInt8].make([0; 8192])
+
+@repr(align(4096))
+static gDumpBuf: sync.StaticCell[[16384]UInt8] = sync.StaticCell[[16384]UInt8].make([0; 16384])
+
+static gPanicking: Atomic[UInt32] = Atomic(0)
+static gOnlineCpus: Atomic[UInt32] = Atomic(1)
+static gDumpPhysBase: Atomic[UInt64] = Atomic(0)
+
+// Optional hooks implemented in `core.exec_sched` / `core.exec_platform`.
+@extern("C") func vb_core_ps_snapshot(_ outPtr: MutPtr[dump_format.DumpThread], _ maxThreads: UInt32) -> UInt32
+@extern("C") func vb_core_stop_other_cpus()
+
+public func debugInit(imgVaBase: UInt64, imgPaBase: UInt64) {
+    // Safety: computes physical address of the static 16 KiB crash-dump buffer.
+    let va: UInt64 = with RawMemory { gDumpBuf.ptr().address.to[UInt64]() }
+    if va >= imgVaBase {
+        gDumpPhysBase.store(imgPaBase &+ (va &- imgVaBase), order: .release)
+    } else {
+        gDumpPhysBase.store(va, order: .release)
+    }
+}
+
+public func debugSetOnlineCpus(_ count: UInt32) {
+    gOnlineCpus.store(count, order: .release)
+}
+
+public func crashDumpPhysAddr() -> types.PhysAddr {
+    types.PhysAddr(raw: gDumpPhysBase.load(order: .acquire))
+}
+
+public func crashDumpVaAddr() -> UInt64 {
+    // Safety: returns virtual address of the static crash-dump buffer for self-test validation.
+    with RawMemory { gDumpBuf.ptr().address.to[UInt64]() }
+}
+
+// Mirror every log byte into the ring buffer without acquiring any spinlock (safe in panic/IRQ).
+@extern("C")
+@symbol("vb_debug_log_append")
+@nopanic
+public func debugLogAppend(_ buf: Ptr[UInt8], _ len: UInt) {
+    if gPanicking.load(order: .relaxed) != 0 {
+        return
+    }
+    let count = len.toWrapping[Int]()
+    // Safety: appends `len` bytes from `buf` into the ring buffer using atomic head index.
+    with RawMemory {
+        let ring = gLogRing.ptr().cast[UInt8]()
+        var i: Int = 0
+        while i < count {
+            let b = buf.byteOffset(by: i).load()
+            let pos = gLogHead.fetchAdd(1, order: .relaxed) & 8191
+            ring.byteOffset(by: pos.toWrapping[Int]()).store(b)
+            let curUsed = gLogUsed.load(order: .relaxed)
+            if curUsed < 8192 {
+                let _ = gLogUsed.fetchAdd(1, order: .relaxed)
+            }
+            i = i &+ 1
+        }
+    }
+}
+
+public func backtraceCapture(fp: UInt64, pc: UInt64, out: inout [16]UInt64) -> Int {
+    var n: Int = 0
+    if pc != 0 && n < 16 {
+        out[n] = pc
+        n = n &+ 1
+    }
+    var cur = fp
+    while cur != 0 && (cur & 7) == 0 && n < 16 {
+        var nextFp: UInt64 = 0
+        var retPc: UInt64 = 0
+        comptime if cfg.arch == .riscv64 {
+            if cur < 16 { break }
+            if let nf = trap.archProbeRead64(cur &- 16) {
+                nextFp = nf
+            } else {
+                break
+            }
+            if let rp = trap.archProbeRead64(cur &- 8) {
+                retPc = rp
+            } else {
+                break
+            }
+        } else {
+            if let nf = trap.archProbeRead64(cur) {
+                nextFp = nf
+            } else {
+                break
+            }
+            if let rp = trap.archProbeRead64(cur &+ 8) {
+                retPc = rp
+            } else {
+                break
+            }
+        }
+        if retPc == 0 {
+            break
+        }
+        out[n] = retPc
+        n = n &+ 1
+        if nextFp <= cur {
+            break
+        }
+        cur = nextFp
+    }
+    n
+}
+
+public func backtracePrint(fp: UInt64, pc: UInt64) {
+    var addrs: [16]UInt64 = [0; 16]
+    let n = backtraceCapture(fp: fp, pc: pc, out: &addrs)
+    var lb = log.LogBuf.empty()
+    lb.appendStr("  backtrace (")
+    lb.appendDec(n.to[UInt64]())
+    lb.appendStr(" frames):")
+    lb.flush()
+    var i: Int = 0
+    while i < n {
+        lb.appendStr("    #")
+        lb.appendDec(i.to[UInt64]())
+        lb.appendStr(" ")
+        lb.appendHex(addrs[i])
+        lb.flush()
+        i = i &+ 1
+    }
+}
+
+func currentFramePointer() -> UInt64 {
+    var fp: UInt64 = 0
+    comptime if cfg.arch == .x86_64 {
+        // Safety: reads current x86-64 frame pointer register RBP for backtrace capture.
+        with Asm { asm(out: [r: &fp]) { "mov {r}, rbp" } }
+    } else if cfg.arch == .aarch64 {
+        // Safety: reads current ARM64 frame pointer register X29 for backtrace capture.
+        with Asm { asm(out: [r: &fp]) { "mov {r}, x29" } }
+    } else {
+        // Safety: reads current RISC-V frame pointer register s0/fp for backtrace capture.
+        with Asm { asm(out: [r: &fp]) { "mv {r}, fp" } }
+    }
+    fp
+}
+
+public func crashDumpWrite(reason: Str, pc: UInt64, sp: UInt64, fp: UInt64) -> UInt32 {
+    var hdr = dump_format.DumpHeader.empty()
+    let isaStr = platform.isaName()
+    var ii: Int = 0
+    for b in isaStr.bytes() {
+        if ii >= 15 { break }
+        hdr.isa[ii] = b
+        ii = ii &+ 1
+    }
+    var ri: Int = 0
+    for b in reason.bytes() {
+        if ri >= 127 { break }
+        hdr.reason[ri] = b
+        ri = ri &+ 1
+    }
+
+    hdr.panicCpu = percpu.archCpuId()
+    hdr.onlineCpus = gOnlineCpus.load(order: .acquire)
+    hdr.ticks = platform_hw.archTicksNow()
+    let useFp = if fp != 0 { fp } else { currentFramePointer() }
+    hdr.pc = pc
+    hdr.sp = sp
+    hdr.fp = useFp
+
+    var bt: [16]UInt64 = [0; 16]
+    let btCount = backtraceCapture(fp: useFp, pc: pc, out: &bt)
+    hdr.btCount = btCount.toWrapping[UInt32]()
+    var bi: Int = 0
+    while bi < btCount {
+        hdr.bt[bi] = bt[bi]
+        bi = bi &+ 1
+    }
+
+    let hdrSize = Type.of(dump_format.DumpHeader).size
+    let logOff = (hdrSize &+ 63) & ~63
+    let logCap = DUMP_BUF_BYTES &- logOff
+
+    // Safety: writes DumpHeader + thread snapshot + log ring tail into static 16 KiB dump buffer.
+    let totalSize: UInt32 = with RawMemory, Extern {
+        let base = gDumpBuf.ptr().cast[UInt8]()
+        var z: Int = 0
+        while z < DUMP_BUF_BYTES {
+            base.byteOffset(by: z).store(0)
+            z = z &+ 1
+        }
+        let hdrPtr = base.cast[dump_format.DumpHeader]()
+        hdrPtr.store(hdr)
+
+        // Populate thread table directly inside the written DumpHeader (offset of threads = 344).
+        let thPtr = base.byteOffset(by: 344).cast[dump_format.DumpThread]()
+        let thCount = vb_core_ps_snapshot(thPtr, 32)
+        // Store threadCount at offset 24 inside DumpHeader.
+        base.byteOffset(by: 24).cast[UInt32]().store(thCount)
+
+        // Copy log ring tail into dump buffer at `logOff`.
+        let head = (gLogHead.load(order: .relaxed) & 8191).to[Int]()
+        var used = gLogUsed.load(order: .relaxed).to[Int]()
+        if used > LOG_RING_SIZE { used = LOG_RING_SIZE }
+        var start = (head &+ LOG_RING_SIZE &- used) & 8191
+        if used > logCap {
+            start = (start &+ (used &- logCap)) & 8191
+            used = logCap
+        }
+        let ring = gLogRing.ptr().cast[UInt8]()
+        var li: Int = 0
+        while li < used {
+            let b = ring.byteOffset(by: (start &+ li) & 8191).load()
+            base.byteOffset(by: logOff &+ li).store(b)
+            li = li &+ 1
+        }
+        // Write logOffset (+28) and logLen (+32) into DumpHeader.
+        base.byteOffset(by: 28).cast[UInt32]().store(logOff.toWrapping[UInt32]())
+        base.byteOffset(by: 32).cast[UInt32]().store(used.toWrapping[UInt32]())
+        (logOff &+ used).toWrapping[UInt32]()
+    }
+
+    atomicFence(.seqCst)
+    var lb = log.LogBuf.empty()
+    lb.appendStr("VB_DUMP_ADDR=")
+    lb.appendHex(gDumpPhysBase.load(order: .acquire))
+    lb.appendStr(" SIZE=")
+    lb.appendDec(totalSize.to[UInt64]())
+    lb.flush()
+    totalSize
+}
+
+public func debuggerEnter(reason: Str, pc: UInt64, sp: UInt64, fp: UInt64) {
+    let saved = console.platformIrqSave()
+    var lb = log.LogBuf.empty()
+    lb.appendStr("\n[db] entered: ")
+    lb.appendStr(reason)
+    lb.appendStr(" (cpu=")
+    lb.appendDec(percpu.archCpuId().to[UInt64]())
+    lb.appendStr(")")
+    lb.flush()
+
+    var line: [64]UInt8 = [0; 64]
+    while true {
+        console.earlyPuts("db> ")
+        var pos: Int = 0
+        while true {
+            let ch = console.consoleGetcNonblock()
+            if ch < 0 {
+                console.platformCpuRelax()
+                continue
+            }
+            if ch == 13 || ch == 10 {
+                console.earlyPuts("\n")
+                break
+            }
+            if (ch == 8 || ch == 127) && pos > 0 {
+                pos = pos &- 1
+                console.earlyPutc(8)
+                console.earlyPutc(32)
+                console.earlyPutc(8)
+                continue
+            }
+            if ch >= 32 && ch < 127 && pos < 63 {
+                line[pos] = ch.toWrapping[UInt8]()
+                pos = pos &+ 1
+                console.earlyPutc(ch.toWrapping[UInt8]())
+            }
+        }
+        if pos == 1 && line[0] == b'c' {
+            break
+        } else if pos == 4 && line[0] == b'c' && line[1] == b'o' && line[2] == b'n' && line[3] == b't' {
+            break
+        } else if pos == 4 && line[0] == b'h' && line[1] == b'a' && line[2] == b'l' && line[3] == b't' {
+            console.haltForever()
+        } else if pos == 2 && line[0] == b'b' && line[1] == b't' {
+            backtracePrint(fp: fp, pc: pc)
+        } else if pos == 4 && line[0] == b'r' && line[1] == b'e' && line[2] == b'g' && line[3] == b's' {
+            lb.appendStr("  cpu=")
+            lb.appendDec(percpu.archCpuId().to[UInt64]())
+            lb.appendStr(" pc=")
+            lb.appendHex(pc)
+            lb.appendStr(" sp=")
+            lb.appendHex(sp)
+            lb.appendStr(" fp=")
+            lb.appendHex(fp)
+            lb.flush()
+        } else if pos == 4 && line[0] == b'd' && line[1] == b'u' && line[2] == b'm' && line[3] == b'p' {
+            let _ = crashDumpWrite(reason: reason, pc: pc, sp: sp, fp: fp)
+        } else if pos > 0 {
+            console.earlyPuts("commands: regs bt dump cont halt\n")
+        }
+    }
+    console.platformIrqRestore(saved)
+}
+
+public func corePanic(_ msg: Str) -> Never {
+    platform_hw.archIrqDisable()
+    if gPanicking.exchange(1, order: .acqRel) != 0 {
+        console.haltForever()
+    }
+    // Safety: stops sibling CPUs via IPI so crash dump captures consistent state.
+    with Extern {
+        vb_core_stop_other_cpus()
+    }
+    console.earlyPuts("\nPANIC (cpu ")
+    console.earlyPutDec(percpu.archCpuId().to[UInt64]())
+    console.earlyPuts("): ")
+    console.earlyPuts(msg)
+    console.earlyPuts("\n")
+    let fp = currentFramePointer()
+    backtracePrint(fp: fp, pc: 0)
+    let _ = crashDumpWrite(reason: msg, pc: 0, sp: 0, fp: fp)
+    console.earlyPuts("VB_BOOT_FAIL\n")
+    console.haltForever()
+}

@@ -1,0 +1,427 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Platform bridge: maps hardware controllers from Layer 2 machine graph in
+// topological startOrder[], wires trap/IRQ/IPI handlers, initializes CPU 0,
+// and starts all secondary CPUs (docs/lld/machine-graph.md, docs/lld/threads.md).
+
+module core.exec_platform
+
+import arch.console
+import arch.mmu_ops
+import arch.percpu
+import arch.platform_hw
+import arch.trap
+import core.debug
+import core.exec_rank
+import core.exec_sched
+import core.mem_kspace
+import core.mem_shootdown
+import foundation.errno
+import foundation.log
+import foundation.sync
+import foundation.types
+import machine.graph
+import mmu
+
+static gCpuHwIds: sync.StaticCell[[64]UInt32] = sync.StaticCell[[64]UInt32].make([0; 64])
+static gApEstacks: sync.StaticCell[[64]UInt64] = sync.StaticCell[[64]UInt64].make([0; 64])
+static gCpuOnline: sync.StaticCell[[64]Atomic[UInt32]] = sync.StaticCell[[64]Atomic[UInt32]].make([Atomic(0); 64])
+static gOnlineCount: Atomic[UInt32] = Atomic(1)
+static gPeerModel: Atomic[UInt32] = Atomic(0)
+
+// Thread slot assignments:
+//   0      = boot thread
+//   1..64  = idle threads for CPUs 0..63 (idleSlot(cid) = cid + 1)
+func idleSlotFor(_ cpuId: UInt32) -> UInt16 {
+    (cpuId &+ 1).toWrapping[UInt16]()
+}
+
+@extern("C")
+@symbol("vb_core_online_cpus")
+public func onlineCpuCount() -> UInt32 {
+    gOnlineCount.load(order: .acquire)
+}
+
+public func sendIpiTo(targetCpu: UInt32, kind: UInt8) {
+    let online = onlineCpuCount()
+    if targetCpu >= online || targetCpu.to[Int]() >= types.MAX_CPUS {
+        return
+    }
+    // Safety: gCpuHwIds is populated during execInit before SMP bringup.
+    let hwId: UInt32 = with RawMemory {
+        gCpuHwIds.ptr().cast[UInt32]().offset(by: targetCpu.to[Int]()).load()
+    }
+    platform_hw.archIpiSend(targetCpu: targetCpu, targetHwId: hwId, kind: kind)
+}
+
+@extern("C")
+@symbol("vb_core_send_resched_ipi")
+public func sendReschedIpi(_ targetCpu: UInt32) {
+    sendIpiTo(targetCpu: targetCpu, kind: platform_hw.IPI_RESCHED)
+}
+
+@extern("C")
+@symbol("vb_core_shootdown_send_ipi")
+public func sendShootdownIpi(_ targetCpu: UInt32) {
+    sendIpiTo(targetCpu: targetCpu, kind: platform_hw.IPI_SHOOTDOWN)
+}
+
+@extern("C")
+@symbol("vb_core_stop_other_cpus")
+public func stopOtherCpus() {
+    let me = percpu.archCpuId()
+    let online = onlineCpuCount()
+    var c: UInt32 = 0
+    while c < online {
+        if c != me {
+            sendIpiTo(targetCpu: c, kind: platform_hw.IPI_STOP)
+        }
+        c = c &+ 1
+    }
+}
+
+// MARK: - L1 -> L3 Trap & IRQ Dispatch Hooks
+
+@extern("C")
+@symbol("vb_core_on_irq")
+public func coreOnIrq(_ vector: UInt32, _ tf: inout trap.TrapFrame) {
+    let _ = trap.tfPc(tf)
+    let tok = platform_hw.archIntcAck(vector)
+    if tok == platform_hw.IRQ_SPURIOUS {
+        return
+    }
+    if tok == platform_hw.IRQ_TIMER {
+        platform_hw.archIntcEoi(tok)
+        exec_sched.timersIrq()
+        return
+    }
+    if tok == platform_hw.IRQ_IPI_STOP {
+        platform_hw.archIntcEoi(tok)
+        console.haltForever()
+    }
+    if tok == platform_hw.IRQ_IPI_SHOOTDOWN {
+        platform_hw.archIntcEoi(tok)
+        mem_shootdown.tlbShootdownIpi()
+        return
+    }
+    if tok == platform_hw.IRQ_IPI_RESCHED {
+        platform_hw.archIntcEoi(tok)
+        let cid = percpu.archCpuId()
+        let bits = platform_hw.archIpiTakePending(cid)
+        if (bits & (1 << platform_hw.IPI_STOP.to[UInt32]())) != 0 {
+            console.haltForever()
+        }
+        if (bits & (1 << platform_hw.IPI_SHOOTDOWN.to[UInt32]())) != 0 {
+            mem_shootdown.tlbShootdownIpi()
+        }
+        exec_sched.schedRequestResched(cid)
+        return
+    }
+    platform_hw.archIntcEoi(tok)
+}
+
+@extern("C")
+@symbol("vb_core_on_trap")
+public func coreOnTrap(_ info: inout trap.TrapInfo, _ tf: inout trap.TrapFrame) -> UInt8 {
+    if info.kind == trap.TRAP_BREAKPOINT && info.fromUser == 0 {
+        debug.debuggerEnter(
+            reason: "breakpoint",
+            pc: trap.tfPc(tf),
+            sp: trap.tfSp(tf),
+            fp: trap.tfFp(tf)
+        )
+        return trap.TRAP_HANDLED
+    }
+
+    var lb = log.LogBuf.empty()
+    lb.appendStr("FATAL TRAP kind=")
+    lb.appendDec(info.kind.to[UInt64]())
+    lb.appendStr(" cpu=")
+    lb.appendDec(percpu.archCpuId().to[UInt64]())
+    lb.appendStr(" cause=")
+    lb.appendHex(info.rawCause)
+    lb.appendStr(" pc=")
+    lb.appendHex(info.pc)
+    lb.appendStr(" addr=")
+    lb.appendHex(info.faultAddr)
+    lb.appendStr(" sp=")
+    lb.appendHex(trap.tfSp(tf))
+    lb.flush()
+    debug.backtracePrint(fp: trap.tfFp(tf), pc: trap.tfPc(tf))
+    let _ = debug.crashDumpWrite(
+        reason: "fatal kernel trap",
+        pc: trap.tfPc(tf),
+        sp: trap.tfSp(tf),
+        fp: trap.tfFp(tf)
+    )
+    trap.TRAP_UNHANDLED
+}
+
+@extern("C")
+@symbol("vb_core_before_return")
+public func coreBeforeReturn(_ tf: inout trap.TrapFrame) {
+    let _ = trap.tfPc(tf)
+    if percpu.archCurrentThreadPtr() == 0 || exec_rank.rankDepth() != 0 {
+        return
+    }
+    let cid = percpu.archCpuId()
+    if exec_sched.schedNeedsResched(cid) {
+        exec_sched.schedReschedule(exec_sched.SCHED_PREEMPT)
+    }
+}
+
+// MARK: - Secondary CPU Entry (jumped to by asm_*.vst AP trampolines)
+
+@extern("C")
+@symbol("vb_core_ap_entry")
+public func coreApEntry(_ cpuId: UInt32) -> Never {
+    // Safety: reads pre-populated hwId and emergency stack top for this AP.
+    let (hwId, estack): (UInt32, UInt64) = with RawMemory {
+        let h = gCpuHwIds.ptr().cast[UInt32]().offset(by: cpuId.to[Int]()).load()
+        let e = gApEstacks.ptr().cast[UInt64]().offset(by: cpuId.to[Int]()).load()
+        (h, e)
+    }
+    percpu.archCpuApInit(cpuId: cpuId, hwId: hwId, estackTop: estack)
+    platform_hw.archIntcInitAp(cpuId)
+    platform_hw.archTimerInitAp()
+
+    exec_sched.schedStartApIdle(cpuId: cpuId, idleSlot: idleSlotFor(cpuId))
+    mmu_ops.archTlbInvlAllLocal()
+
+    var quantum = platform_hw.archTicksFreq() / 200
+    if quantum == 0 { quantum = 1000 }
+    platform_hw.archTimerArmOneshot(quantum)
+
+    // Safety: publishes this AP's online flag with release ordering.
+    with RawMemory {
+        Span.raw(gCpuOnline.ptr().cast[Atomic[UInt32]]().offset(by: cpuId.to[Int]()), count: 1)[0]
+            .store(1, order: .release)
+    }
+    platform_hw.archFenceAfterSeqCst()
+    exec_sched.schedIdleLoop()
+}
+
+// MARK: - Platform Initialization & SMP Bringup
+
+func tryKmapDevice(_ pa: UInt64, _ size: UInt64) -> UInt64 {
+    do {
+        let va = try mem_kspace.kmapDevice(pa: types.PhysAddr(raw: pa), size: size, memtype: mmu.MEM_DEVICE)
+        va.raw
+    } catch _ {
+        0
+    }
+}
+
+public func execInit(_ g: graph.Graph) throws(errno.Errno) {
+    var icfg = platform_hw.IntcCfg.empty()
+    icfg.bspHwId = g.bootHwCpuId.toWrapping[UInt32]()
+    icfg.hasLegacy8259 = g.hasLegacy8259
+    var tcfg = platform_hw.TimerCfg.empty()
+
+    // Walk machine graph in topological startOrder[] to map hardware controllers.
+    var s: Int = 0
+    let sc = g.startCount.to[Int]()
+    while s < sc {
+        let bid = g.startOrder[s]
+        let bi = bid.to[Int]()
+        if bi < g.blockCount.to[Int]() {
+            let kind = g.blocks[bi].kind
+            let model = g.blocks[bi].subModel
+            if kind == graph.BLK_PEER {
+                gPeerModel.store(model.to[UInt32](), order: .release)
+            } else if kind == graph.BLK_INTC {
+                if let r0 = graph.graphBlockRange(g, blockId: bid, idx: 0) {
+                    if model == graph.INTC_LAPIC {
+                        let va = tryKmapDevice(r0.base, r0.size)
+                        if va != 0 { icfg.lapicVa = va }
+                    } else if model == graph.INTC_IOAPIC {
+                        let va = tryKmapDevice(r0.base, r0.size)
+                        if va != 0 { icfg.ioapicVa = va }
+                    } else if model == graph.INTC_PLIC {
+                        let mapSz: UInt64 = if r0.size > 0x40_0000 { 0x40_0000 } else { r0.size }
+                        let va = tryKmapDevice(r0.base, mapSz)
+                        if va != 0 { icfg.plicVa = va }
+                    } else if model == graph.INTC_GICV3_DIST {
+                        let va = tryKmapDevice(r0.base, r0.size)
+                        if va != 0 { icfg.gicdVa = va }
+                        if let r1 = graph.graphBlockRange(g, blockId: bid, idx: 1) {
+                            if icfg.gicrVa == 0 {
+                                let mapSz: UInt64 = if r1.size > 0x40_0000 { 0x40_0000 } else { r1.size }
+                                let rva = tryKmapDevice(r1.base, mapSz)
+                                if rva != 0 {
+                                    icfg.gicrVa = rva
+                                    icfg.gicrSize = mapSz
+                                }
+                            }
+                        }
+                    } else if model == graph.INTC_GICV3_REDIST && icfg.gicrVa == 0 {
+                        let mapSz: UInt64 = if r0.size > 0x40_0000 { 0x40_0000 } else { r0.size }
+                        let rva = tryKmapDevice(r0.base, mapSz)
+                        if rva != 0 {
+                            icfg.gicrVa = rva
+                            icfg.gicrSize = mapSz
+                        }
+                    }
+                }
+            } else if kind == graph.BLK_TIMER {
+                if model == graph.TIMER_HPET {
+                    if let r0 = graph.graphBlockRange(g, blockId: bid, idx: 0) {
+                        let va = tryKmapDevice(r0.base, r0.size)
+                        if va != 0 { tcfg.hpetVa = va }
+                    }
+                } else if model == graph.TIMER_ARM_GENERIC {
+                    if g.blocks[bi].irqCount >= 2 && g.blocks[bi].irqNums[1] != 0 {
+                        icfg.timerIrq = g.blocks[bi].irqNums[1]
+                    }
+                } else if model == graph.TIMER_RISCV_SBI {
+                    tcfg.freqHz = g.blocks[bi].freqHz
+                }
+            } else if kind == graph.BLK_UART && bid == g.consoleBlock {
+                if let r0 = graph.graphBlockRange(g, blockId: bid, idx: 0) {
+                    if !r0.isIoPort {
+                        let sz: UInt64 = if r0.size < 4096 { 4096 } else { r0.size }
+                        let va = tryKmapDevice(r0.base, sz)
+                        if va != 0 { console.consoleSetMmio(va, model: model) }
+                    }
+                }
+            }
+        }
+        s = s &+ 1
+    }
+
+    // Record CPU hardware IDs (slot 0 = boot CPU).
+    let bootHw = g.bootHwCpuId.toWrapping[UInt32]()
+    // Safety: initializes CPU hwId & online tables during single-CPU boot.
+    with RawMemory {
+        let hwArr = gCpuHwIds.ptr().cast[UInt32]()
+        let onArr = gCpuOnline.ptr().cast[Atomic[UInt32]]()
+        var i: Int = 0
+        while i < types.MAX_CPUS {
+            Span.raw(onArr.offset(by: i), count: 1)[0].store(0, order: .relaxed)
+            i = i &+ 1
+        }
+        hwArr.offset(by: 0).store(bootHw)
+        var nextCid: Int = 1
+        var ci: Int = 0
+        let cn = g.cpuCount.to[Int]()
+        while ci < cn && nextCid < types.MAX_CPUS {
+            let h = g.cpus[ci].hwId.toWrapping[UInt32]()
+            if h != bootHw {
+                hwArr.offset(by: nextCid).store(h)
+                nextCid = nextCid &+ 1
+            }
+            ci = ci &+ 1
+        }
+    }
+
+    // Initialize scheduler, CPU 0 idle & boot threads, INTC, timer, WITNESS, and reaper.
+    exec_sched.schedGlobalInit()
+    let idle0Stack = try mem_kspace.kstackAlloc()
+    exec_sched.schedInitCpu(cpuId: 0, idleSlot: idleSlotFor(0), idleStackTop: idle0Stack)
+    exec_sched.schedPrepareIdleContext(idleSlot: idleSlotFor(0), idleStackTop: idle0Stack)
+    exec_sched.schedAdoptBootThread(0)
+
+    platform_hw.archIntcInitBsp(icfg)
+    platform_hw.archTimerInitBsp(tcfg)
+
+    // Safety: publishes CPU 0 online.
+    with RawMemory {
+        Span.raw(gCpuOnline.ptr().cast[Atomic[UInt32]]().offset(by: 0), count: 1)[0]
+            .store(1, order: .release)
+    }
+    exec_rank.rankEnable()
+
+    let _ = try exec_sched.threadSpawn(
+        name: "reaper",
+        entry: exec_sched.reaperThreadEntry,
+        arg: 0,
+        priority: exec_sched.PRIO_HIGH,
+        cpuBinding: types.CPU_NONE,
+        joinable: false
+    )
+
+    var quantum = platform_hw.archTicksFreq() / 200
+    if quantum == 0 { quantum = 1000 }
+    platform_hw.archTimerArmOneshot(quantum)
+    platform_hw.archIrqEnable()
+
+    var lb = log.LogBuf.empty()
+    lb.appendStr("  platform: intc+timer+witness OK (freq=")
+    lb.appendDec(platform_hw.archTicksFreq())
+    lb.appendStr(" Hz)")
+    lb.flush()
+}
+
+public func smpStartAll(_ g: graph.Graph) throws(errno.Errno) {
+    var total = g.cpuCount.to[UInt32]()
+    if total.to[Int]() > types.MAX_CPUS {
+        total = types.MAX_CPUS.toWrapping[UInt32]()
+    }
+    if total <= 1 {
+        return
+    }
+
+    let rootPa = mem_kspace.memKernelRoot().raw
+    let peerModel = gPeerModel.load(order: .acquire).toWrapping[UInt8]()
+    var started: UInt32 = 1
+
+    var cid: UInt32 = 1
+    while cid < total {
+        let stackTop = try mem_kspace.kstackAlloc()
+        let estackTop = try mem_kspace.kstackAlloc()
+        // Safety: stores AP emergency stack top before waking AP.
+        let hwId: UInt32 = with RawMemory {
+            gApEstacks.ptr().cast[UInt64]().offset(by: cid.to[Int]()).store(estackTop &- 16)
+            gCpuHwIds.ptr().cast[UInt32]().offset(by: cid.to[Int]()).load()
+        }
+        exec_sched.schedInitCpu(cpuId: cid, idleSlot: idleSlotFor(cid), idleStackTop: stackTop)
+
+        try platform_hw.archSmpStartCpu(
+            cpuId: cid,
+            hwId: hwId.to[UInt64](),
+            stackTop: stackTop,
+            kernelRootPa: rootPa,
+            entryVa: 0,
+            peerModel: peerModel
+        )
+
+        // Wait up to 2 seconds for AP to publish online flag.
+        let t0 = platform_hw.archTicksNow()
+        let limit = platform_hw.archTicksFreq() * 2
+        while true {
+            // Safety: acquire load of AP's online flag.
+            let on = with RawMemory {
+                Span.raw(gCpuOnline.ptr().cast[Atomic[UInt32]]().offset(by: cid.to[Int]()), count: 1)[0]
+                    .load(order: .acquire)
+            }
+            if on != 0 {
+                break
+            }
+            if (platform_hw.archTicksNow() &- t0) > limit {
+                var lb = log.LogBuf.empty()
+                lb.appendStr("  smp: TIMEOUT waiting for cpu ")
+                lb.appendDec(cid.to[UInt64]())
+                lb.appendStr(" hw=")
+                lb.appendDec(hwId.to[UInt64]())
+                lb.flush()
+                throw errno.ETIMEDOUT
+            }
+            console.platformCpuRelax()
+        }
+
+        started = started &+ 1
+        gOnlineCount.store(started, order: .release)
+        mem_shootdown.tlbShootdownSetCpus(started)
+        debug.debugSetOnlineCpus(started)
+        cid = cid &+ 1
+    }
+
+    var lb = log.LogBuf.empty()
+    lb.appendStr("  smp: ")
+    lb.appendDec(started.to[UInt64]())
+    lb.appendStr("/")
+    lb.appendDec(total.to[UInt64]())
+    lb.appendStr(" CPUs online")
+    lb.flush()
+}

@@ -6,6 +6,9 @@
 module foundation.types
 forbid RawMemory, Mmio, Asm, Extern
 
+public const MAX_CPUS: Int = 64
+public const CPU_NONE: UInt32 = 0xffff_ffff
+
 public struct PhysAddr {
     public let raw: UInt64
 }

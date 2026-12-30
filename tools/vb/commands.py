@@ -15,6 +15,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 from abi import run_abi
 from build_kernel import build_kernel_isa
+from dump import run_dump
 from env import (
     ALL_ISAS,
     ToolInfo,
@@ -30,6 +31,8 @@ from qemu_harness import boot_one_isa, run_oracle_one
 
 # Zero-unsafe layers that MUST declare `forbid` on all four unsafe capabilities.
 ZERO_UNSAFE_LAYERS = (
+    "packages/platform",
+    "packages/contract/abi",
     "packages/lib",
     "packages/machine",
     "packages/drivers",
@@ -37,6 +40,7 @@ ZERO_UNSAFE_LAYERS = (
     "packages/contract/syscall",
     "packages/contract/sysctl",
     "packages/contract/devfs",
+    "check",
 )
 ALL_FOUR_UNSAFE = ("RawMemory", "Mmio", "Asm", "Extern")
 
@@ -505,7 +509,11 @@ def cmd_check(ws: WorkspaceEnv, args: Sequence[str]) -> int:
     errors.extend(_check_markdown_links(ws.root))
 
     packages = _find_packages(ws.root)
-    errors.extend(_check_forbid_ceilings(ws.root, packages))
+    forbid_targets = list(packages)
+    check_pkg = ws.root / "check"
+    if (check_pkg / "Vestra.toml").is_file():
+        forbid_targets.append(check_pkg)
+    errors.extend(_check_forbid_ceilings(ws.root, forbid_targets))
 
     if errors:
         for e in errors:
@@ -730,8 +738,8 @@ def cmd_measure(ws: WorkspaceEnv, args: Sequence[str]) -> int:
     return 0
 
 
-def cmd_dump(_ws: WorkspaceEnv, _args: Sequence[str]) -> int:
-    return _not_yet_implemented("dump", "M1 (structured crash dump reader)")
+def cmd_dump(_ws: WorkspaceEnv, args: Sequence[str]) -> int:
+    return run_dump(args)
 
 
 def cmd_test(ws: WorkspaceEnv, _args: Sequence[str]) -> int:
@@ -742,10 +750,21 @@ def cmd_test(ws: WorkspaceEnv, _args: Sequence[str]) -> int:
     if cmd_probe(ws, []) != 0:
         return 1
     env = child_env(ws)
-    host_test = ws.root / "tests" / "host_foundation"
-    if host_test.is_dir() and ws.vestrac.found:
-        print("==> running native Vestra host test (tests/host_foundation)")
-        rc = _run_stream([str(ws.vestrac.path), "run", "--package", str(host_test)], cwd=ws.root, env=env)
+    for label, pkg_rel in (
+        ("native Vestra host test (tests/host_foundation)", Path("tests/host_foundation")),
+        ("native Vestra M1 unit tests (tests/host_m1)", Path("tests/host_m1")),
+        ("zero-unsafe stateless model checker (check/)", Path("check")),
+    ):
+        pkg_dir = ws.root / pkg_rel
+        if pkg_dir.is_dir() and ws.vestrac.found:
+            print(f"==> running {label}")
+            rc = _run_stream([str(ws.vestrac.path), "run", "--package", str(pkg_dir)], cwd=ws.root, env=env)
+            if rc != 0:
+                return rc
+    dump_test = ws.root / "tests" / "test_dump.py"
+    if dump_test.is_file():
+        print("==> running crash dump reader test (tests/test_dump.py)")
+        rc = _run_stream([sys.executable, str(dump_test)], cwd=ws.root, env=env)
         if rc != 0:
             return rc
     neg_checks = ws.root / "tests" / "test_build_checks.py"

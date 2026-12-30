@@ -1,0 +1,729 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Kernel address space bootstrap, W^X final page table switch, direct map,
+// dynamic 32 KiB slot mappings, guarded 16 KiB kernel stacks, and checked
+// DirectFwReader for Layer 2 ACPI/FDT parsing (docs/lld/kernel-memory.md).
+
+module core.mem_kspace
+
+import arch.address_map
+import arch.boot_info
+import arch.console
+import arch.mmu_ops
+import arch.percpu
+import arch.platform_hw
+import arch.trap
+import core.debug
+import core.mem_frames
+import core.mem_shootdown
+import core.mem_zone
+import foundation.errno
+import foundation.log
+import foundation.sync
+import foundation.types
+import machine.fdt
+import machine.graph
+import memlib.boot_memory
+import memlib.buddy
+import memlib.walker
+import mmu
+
+const BOOT_PT_POOL_PAGES: Int = 256
+const DYN_SLOT_COUNT: Int = 8192 // 8192 * 32 KiB = 256 MiB dynamic VA
+const PCPU_STACK_CACHE_CAP: Int = 8
+
+@repr(align(4096))
+static gBootPtPool: sync.StaticCell[[1048576]UInt8] = sync.StaticCell[[1048576]UInt8].make([0; 1048576])
+static gBootPtUsed: Atomic[UInt32] = Atomic(0)
+
+static gBootMem: sync.StaticCell[boot_memory.BootMem] = sync.StaticCell[boot_memory.BootMem].make(boot_memory.BootMem.empty())
+static gLayout: sync.StaticCell[mmu.MmuLayout] = sync.StaticCell[mmu.MmuLayout].make(mmu.MmuLayout(isa: 0, topLevel: 3, allow1gLeaf: false, hasSvpbmt: false))
+static gKernelRootPa: Atomic[UInt64] = Atomic(0)
+static gImageVaBase: Atomic[UInt64] = Atomic(0)
+static gImagePaBase: Atomic[UInt64] = Atomic(0)
+static gDirectMapActive: Atomic[UInt32] = Atomic(0)
+
+static gKspaceLock: sync.RawSpinLock = sync.RawSpinLock.make(rank: sync.RANK_KSPACE)
+static gDynBuddy: sync.StaticCell[buddy.BuddyState] = sync.StaticCell[buddy.BuddyState].make(buddy.BuddyState.empty())
+static gDynNodes: sync.StaticCell[[8192]buddy.BuddyNode] = sync.StaticCell[[8192]buddy.BuddyNode].make([buddy.BuddyNode.empty(); 8192])
+
+struct PcpuStackCache {
+    var count: UInt32
+    var tops: [8]UInt64
+
+    comptime static func empty() -> PcpuStackCache {
+        PcpuStackCache(count: 0, tops: [0; 8])
+    }
+}
+
+static gStackCache: sync.StaticCell[[64]PcpuStackCache] = sync.StaticCell[[64]PcpuStackCache].make([PcpuStackCache.empty(); 64])
+
+func alignUp4k(_ v: UInt64) -> UInt64 {
+    (v &+ 4095) & ~4095
+}
+
+func zeroPageVa(_ va: UInt64) using RawMemory {
+    let p = MutPtr[UInt64].fromAddress(va.toWrapping[UInt]())
+    var i: Int = 0
+    while i < 512 {
+        p.offset(by: i).store(0)
+        i = i &+ 1
+    }
+}
+
+func tablePaToVa(_ pa: types.PhysAddr) -> UInt64 {
+    if gDirectMapActive.load(order: .acquire) != 0 {
+        return address_map.physToDirect(pa).raw
+    }
+    let imgVa = gImageVaBase.load(order: .acquire)
+    let imgPa = gImagePaBase.load(order: .acquire)
+    imgVa &+ (pa.raw &- imgPa)
+}
+
+public struct KernelPtOps {}
+
+extension KernelPtOps: walker.PtOps {
+    public func readPte(_ tablePa: types.PhysAddr, index: Int) -> UInt64 {
+        let va = tablePaToVa(tablePa)
+        // Safety: reads 64-bit PTE entry from mapped kernel page table page.
+        with RawMemory {
+            Ptr[UInt64].fromAddress((va &+ (index * 8).to[UInt64]()).toWrapping[UInt]()).load()
+        }
+    }
+
+    public inout func writePte(_ tablePa: types.PhysAddr, index: Int, value: UInt64) {
+        let va = tablePaToVa(tablePa)
+        // Safety: writes 64-bit PTE entry into mapped kernel page table page.
+        with RawMemory {
+            MutPtr[UInt64].fromAddress((va &+ (index * 8).to[UInt64]()).toWrapping[UInt]()).store(value)
+        }
+    }
+
+    public inout func allocZeroedTable() -> types.PhysAddr? {
+        if gDirectMapActive.load(order: .acquire) == 0 {
+            let idx = gBootPtUsed.fetchAdd(1, order: .acqRel).to[Int]()
+            if idx >= BOOT_PT_POOL_PAGES {
+                return nil
+            }
+            // Safety: carves one 4 KiB bootstrap page table from static aligned .bss pool.
+            let va: UInt64 = with RawMemory {
+                let addr = gBootPtPool.ptr().address.to[UInt64]() &+ (idx * 4096).to[UInt64]()
+                zeroPageVa(addr)
+                addr
+            }
+            let imgVa = gImageVaBase.load(order: .acquire)
+            let imgPa = gImagePaBase.load(order: .acquire)
+            return types.PhysAddr(raw: imgPa &+ (va &- imgVa))
+        }
+        if let pa = mem_frames.frameAlloc(use: mem_frames.USE_PAGETABLE) {
+            let va = address_map.physToDirect(pa).raw
+            // Safety: zeroes freshly allocated page-table frame via direct map.
+            with RawMemory { zeroPageVa(va) }
+            return pa
+        }
+        nil
+    }
+}
+
+// MARK: - DirectFwReader (checked physical RAM reader for Layer 2 ACPI/EFI)
+
+public struct DirectFwReader {}
+
+extension DirectFwReader: graph.FwReader {
+    public func readInto(_ pa: types.PhysAddr, _ dst: inout MutSpan[UInt8], len: Int) -> Bool {
+        if gDirectMapActive.load(order: .acquire) == 0 || len <= 0 || len > dst.count {
+            return false
+        }
+        let (end, ovf) = pa.raw.addingChecked(len.to[UInt64]())
+        if ovf {
+            return false
+        }
+        // Safety: verifies [pa, pa + len) lies inside a mapped RAM run before reading via direct map.
+        with RawMemory {
+            let bm = Span.raw(gBootMem.ptr(), count: 1)
+            var covered = false
+            var i: Int = 0
+            while i < bm[0].ramCount {
+                let r0 = bm[0].ramRuns[i].base
+                let r1 = r0 &+ bm[0].ramRuns[i].len
+                if pa.raw >= r0 && end <= r1 {
+                    covered = true
+                    break
+                }
+                i = i &+ 1
+            }
+            if !covered {
+                return false
+            }
+            let srcVa = address_map.physToDirect(pa).raw
+            let src = Ptr[UInt8].fromAddress(srcVa.toWrapping[UInt]())
+            var k: Int = 0
+            while k < len {
+                dst[k] = src.byteOffset(by: k).load()
+                k = k &+ 1
+            }
+            true
+        }
+    }
+}
+
+public func memKernelRoot() -> types.PhysAddr {
+    types.PhysAddr(raw: gKernelRootPa.load(order: .acquire))
+}
+
+public func memDtbSpan(_ info: boot_info.BootInfo) -> (UInt64, Int)? {
+    if !info.hasDtb || info.dtbAddr == 0 {
+        return nil
+    }
+    // Safety: reads big-endian FDT totalsize from mapped DTB header bytes 4..7.
+    let sz: Int = with RawMemory {
+        let p = Ptr[UInt8].fromAddress(info.dtbAddr.toWrapping[UInt]())
+        let b0 = p.byteOffset(by: 4).load().to[UInt32]()
+        let b1 = p.byteOffset(by: 5).load().to[UInt32]()
+        let b2 = p.byteOffset(by: 6).load().to[UInt32]()
+        let b3 = p.byteOffset(by: 7).load().to[UInt32]()
+        ((b0 << 24) | (b1 << 16) | (b2 << 8) | b3).to[Int]()
+    }
+    if sz < 40 || sz > 2 * 1024 * 1024 {
+        return nil
+    }
+    (info.dtbAddr, sz)
+}
+
+public func memInit(_ info: boot_info.BootInfo) throws(errno.Errno) {
+    if !info.hasEfiMap || info.efiMapAddr == 0 {
+        throw errno.EINVAL
+    }
+
+    let lay = mmu_ops.archMmuActiveLayout()
+    let imgVa: UInt64 = if info.kernelAddr.raw != 0 { info.kernelAddr.raw } else { address_map.imageBase() }
+    let imgPa = info.physBase.raw
+
+    gImageVaBase.store(imgVa, order: .release)
+    gImagePaBase.store(imgPa, order: .release)
+    platform_hw.archSetImageBases(vaBase: imgVa, paBase: imgPa)
+    debug.debugInit(imgVaBase: imgVa, imgPaBase: imgPa)
+
+    var bm = boot_memory.BootMem.empty()
+    // Safety: stores active MMU layout and parses mapped EFI memory map descriptors.
+    with RawMemory {
+        gLayout.ptr().store(lay)
+        let efiBytes = (info.efiDescCount.to[UInt64]() * info.efiDescSize).to[Int]()
+        let efiSpan = Span.raw(Ptr[UInt8].fromAddress(info.efiMapAddr.toWrapping[UInt]()), count: efiBytes)
+        let _ = do {
+            try boot_memory.bootMemFromEfi(
+                efiSpan,
+                descCount: info.efiDescCount,
+                descSize: info.efiDescSize,
+                out: &bm
+            )
+            true
+        } catch _ {
+            false
+        }
+    }
+    if bm.ramCount == 0 || bm.usableCount == 0 {
+        throw errno.ENOMEM
+    }
+
+    // Subtract kernel image + loader metadata range from usable RAM.
+    let endVaInit = alignUp4k(info.kernend.raw)
+    let kernSpan = endVaInit &- imgVa
+    boot_memory.bootMemSubtractUsable(&bm, base: imgPa, len: kernSpan)
+
+    // Keep 0..1 MiB reserved on amd64 for AP real-mode SIPI trampoline.
+    comptime if cfg.arch == .x86_64 {
+        boot_memory.bootMemSubtractUsable(&bm, base: 0, len: 1024 * 1024)
+    }
+
+    // Subtract FDT reserved-memory regions before carving frame table.
+    if let (dtbVa, dtbSz) = memDtbSpan(info) {
+        // Safety: passes bounded read-only Span over loader-mapped DTB to zero-unsafe FDT walker.
+        with RawMemory {
+            let dtbSpan = Span.raw(Ptr[UInt8].fromAddress(dtbVa.toWrapping[UInt]()), count: dtbSz)
+            let _ = do {
+                try fdt.fdtReservedMemory(dtbSpan, { rsv =>
+                    boot_memory.bootMemSubtractUsable(&bm, base: rsv.base, len: rsv.size)
+                })
+                true
+            } catch _ {
+                false
+            }
+        }
+    }
+    boot_memory.bootMemFinalize(&bm)
+    address_map.setDirectMapPhysBase(bm.directMapPhysBase)
+
+    // Carve physical memory for the 48-byte Frame array covering minRam..maxRam.
+    let frameCount = (bm.maxRam &- bm.minRam) / 4096
+    let frameBytes = alignUp4k(frameCount * 48)
+    let frameTablePa = if let pa = boot_memory.bootMemCarve(&bm, bytes: frameBytes, align: 4096) {
+        pa
+    } else {
+        throw errno.ENOMEM
+    }
+
+    // Save finalized BootMem snapshot after all fields are read below.
+    let totalRamBytes = bm.totalRamBytes
+    let directBase = bm.directMapPhysBase
+    let minRam = bm.minRam
+    let ramCount = bm.ramCount
+
+    // Allocate final kernel root page table from static .bss boot pool.
+    gBootPtUsed.store(0, order: .release)
+    gDirectMapActive.store(0, order: .release)
+    var ops = KernelPtOps()
+    let rootPa = if let r = ops.allocZeroedTable() { r } else { throw errno.ENOMEM }
+    gKernelRootPa.store(rootPa.raw, order: .release)
+
+    // 1. Map kernel image + loader metadata with strict W^X permissions.
+    let roStart = imgVa
+    let textStart = trap.kernelTextStart()
+    let dataStart = trap.kernelDataStart()
+    var endVa = endVaInit
+    let imgEnd = alignUp4k(trap.kernelImageEnd())
+    if endVa < imgEnd {
+        endVa = imgEnd
+    }
+
+    try walker.ptMap(
+        lay, &ops, rootPa: rootPa,
+        va: types.KernVAddr(raw: roStart),
+        pa: types.PhysAddr(raw: imgPa),
+        size: textStart &- roStart,
+        prot: mmu.PROT_RO, memtype: mmu.MEM_NORMAL, user: false, global: true
+    )
+    try walker.ptMap(
+        lay, &ops, rootPa: rootPa,
+        va: types.KernVAddr(raw: textStart),
+        pa: types.PhysAddr(raw: imgPa &+ (textStart &- roStart)),
+        size: dataStart &- textStart,
+        prot: mmu.PROT_RX, memtype: mmu.MEM_NORMAL, user: false, global: true
+    )
+    try walker.ptMap(
+        lay, &ops, rootPa: rootPa,
+        va: types.KernVAddr(raw: dataStart),
+        pa: types.PhysAddr(raw: imgPa &+ (dataStart &- roStart)),
+        size: endVa &- dataStart,
+        prot: mmu.PROT_RW, memtype: mmu.MEM_NORMAL, user: false, global: true
+    )
+
+    // 2. Map direct map for all RAM runs (RW, NX, Normal, Global).
+    let dmapMax = address_map.directMapSize()
+    var ri: Int = 0
+    while ri < ramCount {
+        let rbase = bm.ramRuns[ri].base
+        let rlen = bm.ramRuns[ri].len
+        if (rbase &- directBase) &+ rlen <= dmapMax {
+            let dva = address_map.physToDirect(types.PhysAddr(raw: rbase))
+            try walker.ptMap(
+                lay, &ops, rootPa: rootPa,
+                va: dva, pa: types.PhysAddr(raw: rbase), size: rlen,
+                prot: mmu.PROT_RW, memtype: mmu.MEM_NORMAL, user: false, global: true
+            )
+        }
+        ri = ri &+ 1
+    }
+
+    // 3. Map the 48-byte Frame array at FRAME_RECORDS_BASE.
+    try walker.ptMap(
+        lay, &ops, rootPa: rootPa,
+        va: types.KernVAddr(raw: address_map.frameRecordsBase()),
+        pa: types.PhysAddr(raw: frameTablePa),
+        size: frameBytes,
+        prot: mmu.PROT_RW, memtype: mmu.MEM_NORMAL, user: false, global: true
+    )
+
+    // 4. Map early MMIO console (arm64 PL011) at slot 0 (DYNAMIC_BASE) before switching tables.
+    let earlyUartPa = console.earlyConsolePhys()
+    if earlyUartPa != 0 {
+        try walker.ptMap(
+            lay, &ops, rootPa: rootPa,
+            va: types.KernVAddr(raw: address_map.dynamicBase()),
+            pa: types.PhysAddr(raw: earlyUartPa),
+            size: 4096,
+            prot: mmu.PROT_RW, memtype: mmu.MEM_DEVICE, user: false, global: true
+        )
+    }
+
+    // 5. Switch to the final W^X kernel page tables!
+    mmu_ops.archTableSwitch(rootPa.raw)
+    if earlyUartPa != 0 {
+        console.earlyConsoleSetVa(address_map.dynamicBase())
+    }
+    gDirectMapActive.store(1, order: .release)
+
+    // 6. Initialize frame records & hand remaining usable RAM to physical buddy allocator.
+    mem_frames.framesBootstrap(
+        tableVa: address_map.frameRecordsBase(),
+        minRam: minRam,
+        frameCount: frameCount,
+        bm: bm
+    )
+    // Safety: single-CPU boot publication of finalized BootMem into gBootMem.
+    with RawMemory { gBootMem.ptr().store(bm) }
+
+    // 7. Initialize dynamic 32 KiB slot buddy (slot 0 reserved for early console).
+    gKspaceLock.lock()
+    // Safety: initializes dynamic VA slot buddy and per-CPU stack cache under gKspaceLock.
+    with RawMemory {
+        var bView = MutSpan.raw(gDynBuddy.ptr(), count: 1)
+        var nView = MutSpan.raw(gDynNodes.ptr().cast[buddy.BuddyNode](), count: DYN_SLOT_COUNT)
+        buddy.buddyInit(&bView[0], &nView, capacity: DYN_SLOT_COUNT.toWrapping[UInt32]())
+        buddy.buddyAddRange(&bView[0], &nView, startIdx: 1, count: (DYN_SLOT_COUNT &- 1).toWrapping[UInt32]())
+
+        let sc = gStackCache.ptr().cast[PcpuStackCache]()
+        var c: Int = 0
+        while c < types.MAX_CPUS {
+            sc.offset(by: c).store(PcpuStackCache.empty())
+            c = c &+ 1
+        }
+    }
+    gKspaceLock.unlock()
+
+    // 8. Initialize the 20 standard kernel slab zones.
+    mem_zone.zonesBootstrap()
+
+    var lb = log.LogBuf.empty()
+    lb.appendStr("  memory: ram=")
+    lb.appendDec(totalRamBytes / (1024 * 1024))
+    lb.appendStr(" MiB usable=")
+    lb.appendDec((mem_frames.frameFreeCount() * 4096) / (1024 * 1024))
+    lb.appendStr(" MiB frames=")
+    lb.appendDec(frameCount)
+    lb.appendStr(" boot_pts=")
+    lb.appendDec(gBootPtUsed.load(order: .acquire).to[UInt64]())
+    lb.flush()
+}
+
+// MARK: - Dynamic Kernel Mappings & Guarded 16 KiB Stacks
+
+func pagesToSlotOrder(_ pages: UInt64) -> UInt32 {
+    let totalBytes = (pages &+ 1) * 4096
+    let slots = (totalBytes &+ address_map.STACK_SLOT_SIZE &- 1) / address_map.STACK_SLOT_SIZE
+    var ord: UInt32 = 0
+    while (1 << ord.to[UInt64]()) < slots {
+        ord = ord &+ 1
+    }
+    ord
+}
+
+func activeLayout() -> mmu.MmuLayout {
+    // Safety: gLayout is written once during memInit before SMP.
+    with RawMemory { gLayout.ptr().load() }
+}
+
+func dynAllocSlots(_ order: UInt32) -> UInt32? {
+    gKspaceLock.lock()
+    defer { gKspaceLock.unlock() }
+    // Safety: guarded by gKspaceLock (rank 10).
+    with RawMemory {
+        var bView = MutSpan.raw(gDynBuddy.ptr(), count: 1)
+        var nView = MutSpan.raw(gDynNodes.ptr().cast[buddy.BuddyNode](), count: DYN_SLOT_COUNT)
+        buddy.buddyAlloc(&bView[0], &nView, order: order)
+    }
+}
+
+func dynFreeSlots(_ slot: UInt32, _ order: UInt32) {
+    gKspaceLock.lock()
+    defer { gKspaceLock.unlock() }
+    // Safety: guarded by gKspaceLock (rank 10).
+    with RawMemory {
+        var bView = MutSpan.raw(gDynBuddy.ptr(), count: 1)
+        var nView = MutSpan.raw(gDynNodes.ptr().cast[buddy.BuddyNode](), count: DYN_SLOT_COUNT)
+        buddy.buddyFree(&bView[0], &nView, idx: slot, order: order)
+    }
+}
+
+public func kmapMemory(pages: UInt64, prot: UInt8) throws(errno.Errno) -> types.KernVAddr {
+    if pages == 0 {
+        throw errno.EINVAL
+    }
+    let order = pagesToSlotOrder(pages)
+    if order > buddy.BUDDY_MAX_ORDER {
+        throw errno.ENOMEM
+    }
+    let slot = if let s = dynAllocSlots(order) { s } else { throw errno.ENOMEM }
+    let baseVa = address_map.dynamicBase() &+ slot.to[UInt64]() * address_map.STACK_SLOT_SIZE
+    let lay = activeLayout()
+    let rootPa = memKernelRoot()
+    var ops = KernelPtOps()
+
+    var mapped: UInt64 = 0
+    while mapped < pages {
+        if let pa = mem_frames.frameAlloc(use: mem_frames.USE_KMAP) {
+            let dva = address_map.physToDirect(pa).raw
+            // Safety: zeroes freshly allocated frame via direct map.
+            with RawMemory { zeroPageVa(dva) }
+            gKspaceLock.lock()
+            let ok = do {
+                try walker.ptMap(
+                    lay, &ops, rootPa: rootPa,
+                    va: types.KernVAddr(raw: baseVa &+ mapped * 4096),
+                    pa: pa, size: 4096,
+                    prot: prot, memtype: mmu.MEM_NORMAL, user: false, global: true
+                )
+                true
+            } catch _ {
+                false
+            }
+            gKspaceLock.unlock()
+            if !ok {
+                mem_frames.frameFree(pa, expectedUse: mem_frames.USE_KMAP)
+                if mapped > 0 {
+                    kmapEnd(types.KernVAddr(raw: baseVa), pages: mapped, freeFrames: true)
+                } else {
+                    dynFreeSlots(slot, order)
+                }
+                throw errno.ENOMEM
+            }
+            mapped = mapped &+ 1
+        } else {
+            if mapped > 0 {
+                kmapEnd(types.KernVAddr(raw: baseVa), pages: mapped, freeFrames: true)
+            } else {
+                dynFreeSlots(slot, order)
+            }
+            throw errno.ENOMEM
+        }
+    }
+    mmu_ops.archMmuPublish(types.KernVAddr(raw: baseVa), pages: pages)
+    types.KernVAddr(raw: baseVa)
+}
+
+public func kmapDevice(pa: types.PhysAddr, size: UInt64, memtype: UInt8) throws(errno.Errno) -> types.KernVAddr {
+    if size == 0 {
+        throw errno.EINVAL
+    }
+    let pageOff = pa.raw & 4095
+    let paAligned = pa.raw & ~4095
+    let span = alignUp4k(pageOff &+ size)
+
+    // Refuse device mappings overlapping physical RAM (docs/lld/kernel-memory.md).
+    // Safety: gBootMem is immutable after memInit.
+    let overlaps = with RawMemory {
+        let bm = Span.raw(gBootMem.ptr(), count: 1)
+        boot_memory.bootMemOverlapsRam(bm[0], base: paAligned, len: span)
+    }
+    if overlaps {
+        throw errno.EINVAL
+    }
+
+    let pages = span / 4096
+    let order = pagesToSlotOrder(pages)
+    if order > buddy.BUDDY_MAX_ORDER {
+        throw errno.ENOMEM
+    }
+    let slot = if let s = dynAllocSlots(order) { s } else { throw errno.ENOMEM }
+    let baseVa = address_map.dynamicBase() &+ slot.to[UInt64]() * address_map.STACK_SLOT_SIZE
+    let lay = activeLayout()
+    let rootPa = memKernelRoot()
+    var ops = KernelPtOps()
+
+    gKspaceLock.lock()
+    let ok = do {
+        try walker.ptMap(
+            lay, &ops, rootPa: rootPa,
+            va: types.KernVAddr(raw: baseVa),
+            pa: types.PhysAddr(raw: paAligned),
+            size: span,
+            prot: mmu.PROT_RW, memtype: memtype, user: false, global: true
+        )
+        true
+    } catch _ {
+        false
+    }
+    gKspaceLock.unlock()
+
+    if !ok {
+        dynFreeSlots(slot, order)
+        throw errno.ENOMEM
+    }
+    mmu_ops.archMmuPublish(types.KernVAddr(raw: baseVa), pages: pages)
+    types.KernVAddr(raw: baseVa &+ pageOff)
+}
+
+public func kmapEnd(_ va: types.KernVAddr, pages: UInt64, freeFrames: Bool) {
+    let dynBase = address_map.dynamicBase()
+    if pages == 0 || va.raw < dynBase {
+        return
+    }
+    let baseVa = va.raw & ~4095
+    let slot = ((baseVa &- dynBase) / address_map.STACK_SLOT_SIZE).toWrapping[UInt32]()
+    let order = pagesToSlotOrder(pages)
+    let lay = activeLayout()
+    let rootPa = memKernelRoot()
+    var ops = KernelPtOps()
+
+    var toFree: [64]UInt64 = [0; 64]
+    var nFree: Int = 0
+
+    gKspaceLock.lock()
+    if freeFrames {
+        var i: UInt64 = 0
+        while i < pages {
+            if let res = walker.ptLookup(lay, ops, rootPa: rootPa, va: types.KernVAddr(raw: baseVa &+ i * 4096)) {
+                if res.decoded.kind == mmu.PTE_LEAF && nFree < 64 {
+                    toFree[nFree] = res.decoded.pa.raw
+                    nFree = nFree &+ 1
+                }
+            }
+            i = i &+ 1
+        }
+    }
+    walker.ptUnmap(lay, &ops, rootPa: rootPa, va: types.KernVAddr(raw: baseVa), size: pages * 4096)
+    gKspaceLock.unlock()
+
+    mem_shootdown.tlbShootdown(types.KernVAddr(raw: baseVa), pages: pages)
+
+    var fi: Int = 0
+    while fi < nFree {
+        mem_frames.frameFree(types.PhysAddr(raw: toFree[fi]), expectedUse: mem_frames.USE_KMAP)
+        fi = fi &+ 1
+    }
+    dynFreeSlots(slot, order)
+}
+
+public func kstackAlloc() throws(errno.Errno) -> UInt64 {
+    if mem_frames.allocShouldFail() {
+        throw errno.ENOMEM
+    }
+
+    // Fast path: IRQ-masked per-CPU 8-stack cache.
+    let saved = console.platformIrqSave()
+    let cid = percpu.archCpuId().to[Int]()
+    var cachedTop: UInt64 = 0
+    if cid < types.MAX_CPUS {
+        // Safety: interrupts masked gives CPU `cid` exclusive access to its stack cache.
+        with RawMemory {
+            let sp = gStackCache.ptr().cast[PcpuStackCache]().offset(by: cid)
+            var view = MutSpan.raw(sp, count: 1)
+            if view[0].count > 0 {
+                view[0].count = view[0].count &- 1
+                cachedTop = view[0].tops[view[0].count.to[Int]()]
+            }
+        }
+    }
+    console.platformIrqRestore(saved)
+    if cachedTop != 0 {
+        return cachedTop
+    }
+
+    // Allocate one 32 KiB slot: lower 16 KiB unmapped guard, upper 16 KiB mapped RW (bit 14 == 1).
+    let slot = if let s = dynAllocSlots(0) { s } else { throw errno.ENOMEM }
+    let slotVa = address_map.dynamicBase() &+ slot.to[UInt64]() * address_map.STACK_SLOT_SIZE
+    let stackVa = slotVa &+ address_map.STACK_SIZE
+    let lay = activeLayout()
+    let rootPa = memKernelRoot()
+    var ops = KernelPtOps()
+
+    var pages: [4]UInt64 = [0; 4]
+    var got: Int = 0
+    while got < 4 {
+        if let pa = mem_frames.frameAlloc(use: mem_frames.USE_STACK) {
+            pages[got] = pa.raw
+            let dva = address_map.physToDirect(pa).raw
+            // Safety: zeroes freshly allocated stack page via direct map.
+            with RawMemory { zeroPageVa(dva) }
+            gKspaceLock.lock()
+            let ok = do {
+                try walker.ptMap(
+                    lay, &ops, rootPa: rootPa,
+                    va: types.KernVAddr(raw: stackVa &+ got.to[UInt64]() * 4096),
+                    pa: pa, size: 4096,
+                    prot: mmu.PROT_RW, memtype: mmu.MEM_NORMAL, user: false, global: true
+                )
+                true
+            } catch _ {
+                false
+            }
+            gKspaceLock.unlock()
+            if !ok {
+                mem_frames.frameFree(pa, expectedUse: mem_frames.USE_STACK)
+                break
+            }
+            got = got &+ 1
+        } else {
+            break
+        }
+    }
+
+    if got < 4 {
+        if got > 0 {
+            gKspaceLock.lock()
+            walker.ptUnmap(lay, &ops, rootPa: rootPa, va: types.KernVAddr(raw: stackVa), size: got.to[UInt64]() * 4096)
+            gKspaceLock.unlock()
+            mem_shootdown.tlbShootdown(types.KernVAddr(raw: stackVa), pages: got.to[UInt64]())
+            var i: Int = 0
+            while i < got {
+                mem_frames.frameFree(types.PhysAddr(raw: pages[i]), expectedUse: mem_frames.USE_STACK)
+                i = i &+ 1
+            }
+        }
+        dynFreeSlots(slot, 0)
+        throw errno.ENOMEM
+    }
+
+    mmu_ops.archMmuPublish(types.KernVAddr(raw: stackVa), pages: 4)
+    slotVa &+ address_map.STACK_SLOT_SIZE
+}
+
+public func kstackFree(_ stackTop: UInt64) {
+    let dynBase = address_map.dynamicBase()
+    if stackTop <= dynBase || (stackTop & (address_map.STACK_SLOT_SIZE &- 1)) != 0 {
+        debug.corePanic("kstackFree: misaligned stackTop")
+    }
+
+    let saved = console.platformIrqSave()
+    let cid = percpu.archCpuId().to[Int]()
+    var cached = false
+    if cid < types.MAX_CPUS {
+        // Safety: interrupts masked gives CPU `cid` exclusive access to its stack cache.
+        with RawMemory {
+            let sp = gStackCache.ptr().cast[PcpuStackCache]().offset(by: cid)
+            var view = MutSpan.raw(sp, count: 1)
+            if view[0].count.to[Int]() < PCPU_STACK_CACHE_CAP {
+                let pos = view[0].count.to[Int]()
+                view[0].tops[pos] = stackTop
+                view[0].count = view[0].count &+ 1
+                cached = true
+            }
+        }
+    }
+    console.platformIrqRestore(saved)
+    if cached {
+        return
+    }
+
+    let slotVa = stackTop &- address_map.STACK_SLOT_SIZE
+    let stackVa = slotVa &+ address_map.STACK_SIZE
+    let slot = ((slotVa &- dynBase) / address_map.STACK_SLOT_SIZE).toWrapping[UInt32]()
+    let lay = activeLayout()
+    let rootPa = memKernelRoot()
+    var ops = KernelPtOps()
+
+    var pages: [4]UInt64 = [0; 4]
+    var nFree: Int = 0
+    gKspaceLock.lock()
+    var i: Int = 0
+    while i < 4 {
+        if let res = walker.ptLookup(lay, ops, rootPa: rootPa, va: types.KernVAddr(raw: stackVa &+ i.to[UInt64]() * 4096)) {
+            if res.decoded.kind == mmu.PTE_LEAF {
+                pages[nFree] = res.decoded.pa.raw
+                nFree = nFree &+ 1
+            }
+        }
+        i = i &+ 1
+    }
+    walker.ptUnmap(lay, &ops, rootPa: rootPa, va: types.KernVAddr(raw: stackVa), size: address_map.STACK_SIZE)
+    gKspaceLock.unlock()
+
+    mem_shootdown.tlbShootdown(types.KernVAddr(raw: stackVa), pages: 4)
+    i = 0
+    while i < nFree {
+        mem_frames.frameFree(types.PhysAddr(raw: pages[i]), expectedUse: mem_frames.USE_STACK)
+        i = i &+ 1
+    }
+    dynFreeSlots(slot, 0)
+}

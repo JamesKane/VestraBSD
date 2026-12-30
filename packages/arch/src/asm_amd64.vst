@@ -1,0 +1,377 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Why module-level asm: x86-64 IDT vector stubs, trapframe save/restore,
+// GDT/TSS/IDT reload, callee-saved context switch, CR3 switch, 16->32->64-bit
+// real-mode AP SIPI trampoline, and .fixups fault-recovering memory probe must
+// execute exact privileged instructions and exact PCs without compiler prologues.
+
+@when(cfg.arch == .x86_64)
+module arch.asm_stubs
+
+// Safety: L1 amd64 privileged trap stubs, context switch, SIPI trampoline, and .fixups probe.
+asm {
+    """
+    .att_syntax prefix
+
+    .set VB_PERCPU_SCRATCH0,   24
+    .set VB_PERCPU_KSTACK_TOP, 48
+
+    .section .text.trap, "ax", @progbits
+
+    .macro TRAP_NOERR num
+    .balign 16
+    trap_stub_\\num:
+        pushq $0
+        pushq $\\num
+        jmp amd64_trap_common
+    .endm
+
+    .macro TRAP_ERR num
+    .balign 16
+    trap_stub_\\num:
+        pushq $\\num
+        jmp amd64_trap_common
+    .endm
+
+    TRAP_NOERR 0
+    TRAP_NOERR 1
+    TRAP_NOERR 2
+    TRAP_NOERR 3
+    TRAP_NOERR 4
+    TRAP_NOERR 5
+    TRAP_NOERR 6
+    TRAP_NOERR 7
+    TRAP_ERR   8
+    TRAP_NOERR 9
+    TRAP_ERR   10
+    TRAP_ERR   11
+    TRAP_ERR   12
+    TRAP_ERR   13
+    TRAP_ERR   14
+    TRAP_NOERR 15
+    TRAP_NOERR 16
+    TRAP_ERR   17
+    TRAP_NOERR 18
+    TRAP_NOERR 19
+    TRAP_NOERR 20
+    TRAP_ERR   21
+    .irp v,22,23,24,25,26,27,28,29,30,31
+    TRAP_NOERR \\v
+    .endr
+
+    .altmacro
+    .macro GEN_IRQ_STUB n
+    TRAP_NOERR \\n
+    .endm
+
+    .set irq_n, 32
+    .rept 224
+    GEN_IRQ_STUB %irq_n
+    .set irq_n, irq_n + 1
+    .endr
+
+    .balign 16
+    amd64_trap_common:
+        testb $3, 24(%rsp)
+        jz 3f
+        swapgs
+    3:
+        pushq %rax
+        pushq %rcx
+        pushq %rdx
+        pushq %rbx
+        pushq %rbp
+        pushq %rsi
+        pushq %rdi
+        pushq %r8
+        pushq %r9
+        pushq %r10
+        pushq %r11
+        pushq %r12
+        pushq %r13
+        pushq %r14
+        pushq %r15
+        cld
+        movq %rsp, %rdi
+        call vb_arch_trap_enter
+    amd64_trap_return:
+        popq %r15
+        popq %r14
+        popq %r13
+        popq %r12
+        popq %r11
+        popq %r10
+        popq %r9
+        popq %r8
+        popq %rdi
+        popq %rsi
+        popq %rbp
+        popq %rbx
+        popq %rdx
+        popq %rcx
+        popq %rax
+        addq $16, %rsp
+        testb $3, 8(%rsp)
+        jz 2f
+        swapgs
+    2:
+        iretq
+
+    .section .rodata.trap_stubs, "a", @progbits
+    .balign 8
+    .globl amd64_trap_stub_table
+    amd64_trap_stub_table:
+    .macro EMIT_STUB_PTR n
+        .quad trap_stub_\\n
+    .endm
+    .set tbl_n, 0
+    .rept 256
+    EMIT_STUB_PTR %tbl_n
+    .set tbl_n, tbl_n + 1
+    .endr
+
+    .section .text.trap, "ax", @progbits
+    .globl vb_amd64_load_cpu_tables
+    .type vb_amd64_load_cpu_tables, @function
+    vb_amd64_load_cpu_tables:
+        lgdt (%rdi)
+        pushq $0x08
+        leaq 3f(%rip), %rax
+        pushq %rax
+        lretq
+    3:
+        movl $0x10, %eax
+        movw %ax, %ds
+        movw %ax, %es
+        movw %ax, %ss
+        xorl %eax, %eax
+        movw %ax, %fs
+        movw %ax, %gs
+        ltr %si
+        movq %rdx, %rax
+        shrq $32, %rdx
+        movl $0xc0000101, %ecx
+        wrmsr
+        movl $0xc0000102, %ecx
+        xorl %eax, %eax
+        xorl %edx, %edx
+        wrmsr
+        ret
+    .size vb_amd64_load_cpu_tables, . - vb_amd64_load_cpu_tables
+
+    .globl vb_amd64_lidt
+    .type vb_amd64_lidt, @function
+    vb_amd64_lidt:
+        lidt (%rdi)
+        ret
+    .size vb_amd64_lidt, . - vb_amd64_lidt
+
+    /* ---------------- Context switch & CR3 switch ---------------- */
+    .section .text.switch, "ax", @progbits
+    .globl vb_arch_context_switch
+    .type vb_arch_context_switch, @function
+    vb_arch_context_switch:
+        pushq %rbp
+        pushq %rbx
+        pushq %r12
+        pushq %r13
+        pushq %r14
+        pushq %r15
+        movq %rsp, (%rdi)
+        movq %rsi, %rsp
+        popq %r15
+        popq %r14
+        popq %r13
+        popq %r12
+        popq %rbx
+        popq %rbp
+        movq %rdx, %rax
+        ret
+    .size vb_arch_context_switch, . - vb_arch_context_switch
+
+    .type amd64_thread_trampoline, @function
+    amd64_thread_trampoline:
+        movq %rax, %rdi
+        movq %r13, %rsi
+        xorl %ebp, %ebp
+        call vb_core_thread_entry
+    3:
+        cli
+        hlt
+        jmp 3b
+    .size amd64_thread_trampoline, . - amd64_thread_trampoline
+
+    .globl vb_arch_thread_prepare
+    .type vb_arch_thread_prepare, @function
+    vb_arch_thread_prepare:
+        andq $-16, %rdi
+        subq $64, %rdi
+        leaq amd64_thread_trampoline(%rip), %rax
+        movq %rax, 48(%rdi)
+        movq $0, 40(%rdi)
+        movq $0, 32(%rdi)
+        movq %rsi, 24(%rdi)
+        movq %rdx, 16(%rdi)
+        movq $0, 8(%rdi)
+        movq $0, 0(%rdi)
+        movq %rdi, %rax
+        ret
+    .size vb_arch_thread_prepare, . - vb_arch_thread_prepare
+
+    .globl vb_arch_table_switch
+    .type vb_arch_table_switch, @function
+    vb_arch_table_switch:
+        movq %rdi, %cr3
+        ret
+    .size vb_arch_table_switch, . - vb_arch_table_switch
+
+    /* ---------------- Fault-recovering .fixups probe ---------------- */
+    .section .text.probe, "ax", @progbits
+    .globl vb_arch_probe_read64
+    .type vb_arch_probe_read64, @function
+    vb_arch_probe_read64:
+    .Lprobe_load:
+        movq (%rdi), %rax
+        movq %rax, (%rsi)
+        movl $1, %eax
+        ret
+    .Lprobe_fail:
+        xorl %eax, %eax
+        ret
+    .size vb_arch_probe_read64, . - vb_arch_probe_read64
+
+    .section .fixups, "a", @progbits
+    .balign 8
+        .quad .Lprobe_load
+        .quad .Lprobe_fail
+
+    /* ---------------- Secondary CPU real-mode SIPI trampoline ---------------- */
+    .section .rodata.ap_trampoline, "a", @progbits
+    .balign 16
+    .globl amd64_ap_trampoline_start
+    .globl amd64_ap_trampoline_end
+
+    .set TRAMP_BASE, 0x8000
+    .set MAILBOX,    0x8100
+
+    amd64_ap_trampoline_start:
+    .code16
+        cli
+        cld
+        xorw %ax, %ax
+        movw %ax, %ds
+        movw %ax, %es
+        movw %ax, %ss
+        lgdt (TRAMP_BASE + (tramp_gdtr - amd64_ap_trampoline_start))
+        movl %cr0, %eax
+        orl $1, %eax
+        movl %eax, %cr0
+        ljmpl $0x08, $(TRAMP_BASE + (tramp_pm32 - amd64_ap_trampoline_start))
+
+    .code32
+    .balign 8
+    tramp_pm32:
+        movw $0x10, %ax
+        movw %ax, %ds
+        movw %ax, %es
+        movw %ax, %ss
+        movl %cr4, %eax
+        orl $(1 << 5), %eax
+        movl %eax, %cr4
+        movl (MAILBOX + 0), %eax
+        movl %eax, %cr3
+        movl $0xc0000080, %ecx
+        rdmsr
+        orl $((1 << 8) | (1 << 11)), %eax
+        wrmsr
+        movl %cr0, %eax
+        orl $((1 << 31) | (1 << 16)), %eax
+        movl %eax, %cr0
+        ljmpl $0x18, $(TRAMP_BASE + (tramp_lm64 - amd64_ap_trampoline_start))
+
+    .code64
+    .balign 8
+    tramp_lm64:
+        movw $0x20, %ax
+        movw %ax, %ds
+        movw %ax, %es
+        movw %ax, %ss
+        xorl %eax, %eax
+        movw %ax, %fs
+        movw %ax, %gs
+        movl (MAILBOX + 4), %edi
+        movq (MAILBOX + 8), %rcx
+        movq (MAILBOX + 16), %rsp
+        movq (MAILBOX + 24), %rax
+        andq $-16, %rsp
+        xorl %ebp, %ebp
+        movq (MAILBOX + 32), %rdx
+        jmp *%rdx
+
+    .balign 8
+    tramp_gdt:
+        .quad 0x0000000000000000
+        .quad 0x00cf9a000000ffff
+        .quad 0x00cf92000000ffff
+        .quad 0x00af9a000000ffff
+        .quad 0x00cf92000000ffff
+    tramp_gdtr:
+        .word (5 * 8 - 1)
+        .long (TRAMP_BASE + (tramp_gdt - amd64_ap_trampoline_start))
+
+    amd64_ap_trampoline_end:
+
+    .section .text.boot, "ax", @progbits
+    .globl amd64_ap_high
+    .type amd64_ap_high, @function
+    amd64_ap_high:
+        movq %rcx, %cr3
+        call vb_core_ap_entry
+    3:
+        cli
+        hlt
+        jmp 3b
+    .size amd64_ap_high, . - amd64_ap_high
+
+    /* ---------------- Linker/symbol address getters ---------------- */
+    .section .text, "ax", @progbits
+    .globl vb_sym_kernel_text_start
+    vb_sym_kernel_text_start:
+        leaq vb_kernel_text_start(%rip), %rax
+        ret
+    .globl vb_sym_kernel_data_start
+    vb_sym_kernel_data_start:
+        leaq vb_kernel_data_start(%rip), %rax
+        ret
+    .globl vb_sym_kernel_image_end
+    vb_sym_kernel_image_end:
+        leaq vb_kernel_image_end(%rip), %rax
+        ret
+    .globl vb_sym_fixups_start
+    vb_sym_fixups_start:
+        leaq vb_fixups_start(%rip), %rax
+        ret
+    .globl vb_sym_fixups_end
+    vb_sym_fixups_end:
+        leaq vb_fixups_end(%rip), %rax
+        ret
+    .globl vb_sym_amd64_trap_stub_table
+    vb_sym_amd64_trap_stub_table:
+        leaq amd64_trap_stub_table(%rip), %rax
+        ret
+    .globl vb_sym_amd64_ap_tramp_start
+    vb_sym_amd64_ap_tramp_start:
+        leaq amd64_ap_trampoline_start(%rip), %rax
+        ret
+    .globl vb_sym_amd64_ap_tramp_end
+    vb_sym_amd64_ap_tramp_end:
+        leaq amd64_ap_trampoline_end(%rip), %rax
+        ret
+    .globl vb_sym_amd64_ap_high
+    vb_sym_amd64_ap_high:
+        leaq amd64_ap_high(%rip), %rax
+        ret
+    .intel_syntax noprefix
+    """
+}

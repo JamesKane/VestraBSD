@@ -1,0 +1,164 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Zero-unsafe generic order 0..12 buddy allocator over a caller-supplied node
+// array (docs/lld/kernel-memory.md).
+
+module memlib.buddy
+forbid RawMemory, Mmio, Asm, Extern
+
+public const BUDDY_MAX_ORDER: UInt32 = 12
+public const BUDDY_NONE: UInt32 = 0xffff_ffff
+
+public struct BuddyNode {
+    public var next: UInt32
+    public var prev: UInt32
+    public var order: UInt8
+    public var isFree: UInt8
+
+    public comptime static func empty() -> BuddyNode {
+        BuddyNode(next: BUDDY_NONE, prev: BUDDY_NONE, order: 0, isFree: 0)
+    }
+}
+
+public struct BuddyState {
+    public var heads: [13]UInt32
+    public var capacity: UInt32
+    public var freeUnits: UInt32
+    public var totalUnits: UInt32
+
+    public comptime static func empty() -> BuddyState {
+        BuddyState(
+            heads: [BUDDY_NONE; 13],
+            capacity: 0,
+            freeUnits: 0,
+            totalUnits: 0
+        )
+    }
+}
+
+public func buddyInit(_ b: inout BuddyState, _ nodes: inout MutSpan[BuddyNode], capacity: UInt32) {
+    var o: Int = 0
+    while o <= 12 {
+        b.heads[o] = BUDDY_NONE
+        o = o &+ 1
+    }
+    b.capacity = capacity
+    b.freeUnits = 0
+    b.totalUnits = 0
+    let cap = capacity.to[Int]()
+    var i: Int = 0
+    while i < cap && i < nodes.count {
+        nodes[i] = BuddyNode.empty()
+        i = i &+ 1
+    }
+}
+
+func listPush(_ b: inout BuddyState, _ nodes: inout MutSpan[BuddyNode], _ idx: UInt32, _ order: UInt32) {
+    let o = order.to[Int]()
+    let ii = idx.to[Int]()
+    let oldHead = b.heads[o]
+    nodes[ii].prev = BUDDY_NONE
+    nodes[ii].next = oldHead
+    nodes[ii].order = order.toWrapping[UInt8]()
+    nodes[ii].isFree = 1
+    if oldHead != BUDDY_NONE {
+        nodes[oldHead.to[Int]()].prev = idx
+    }
+    b.heads[o] = idx
+}
+
+func listRemove(_ b: inout BuddyState, _ nodes: inout MutSpan[BuddyNode], _ idx: UInt32, _ order: UInt32) {
+    let o = order.to[Int]()
+    let ii = idx.to[Int]()
+    let p = nodes[ii].prev
+    let n = nodes[ii].next
+    if p != BUDDY_NONE {
+        nodes[p.to[Int]()].next = n
+    } else {
+        b.heads[o] = n
+    }
+    if n != BUDDY_NONE {
+        nodes[n.to[Int]()].prev = p
+    }
+    nodes[ii].next = BUDDY_NONE
+    nodes[ii].prev = BUDDY_NONE
+    nodes[ii].isFree = 0
+}
+
+public func buddyFree(_ b: inout BuddyState, _ nodes: inout MutSpan[BuddyNode], idx: UInt32, order: UInt32) {
+    if order > BUDDY_MAX_ORDER || idx >= b.capacity {
+        return
+    }
+    var cur = idx
+    var ord = order
+    let units: UInt32 = 1 << order
+    b.freeUnits = b.freeUnits &+ units
+
+    while ord < BUDDY_MAX_ORDER {
+        let mate = cur ^ (1 << ord)
+        if mate >= b.capacity {
+            break
+        }
+        let mi = mate.to[Int]()
+        if nodes[mi].isFree == 0 || nodes[mi].order.to[UInt32]() != ord {
+            break
+        }
+        listRemove(&b, &nodes, mate, ord)
+        if mate < cur {
+            cur = mate
+        }
+        ord = ord &+ 1
+    }
+    listPush(&b, &nodes, cur, ord)
+}
+
+public func buddyAddRange(
+    _ b: inout BuddyState,
+    _ nodes: inout MutSpan[BuddyNode],
+    startIdx: UInt32,
+    count: UInt32
+) {
+    var pos = startIdx
+    let end = startIdx &+ count
+    if end > b.capacity {
+        return
+    }
+    while pos < end {
+        var ord: UInt32 = BUDDY_MAX_ORDER
+        while ord > 0 {
+            let sz: UInt32 = 1 << ord
+            if (pos & (sz &- 1)) == 0 && pos &+ sz <= end {
+                break
+            }
+            ord = ord &- 1
+        }
+        let sz: UInt32 = 1 << ord
+        b.totalUnits = b.totalUnits &+ sz
+        buddyFree(&b, &nodes, idx: pos, order: ord)
+        pos = pos &+ sz
+    }
+}
+
+public func buddyAlloc(_ b: inout BuddyState, _ nodes: inout MutSpan[BuddyNode], order: UInt32) -> UInt32? {
+    if order > BUDDY_MAX_ORDER {
+        return nil
+    }
+    var curOrd = order
+    while curOrd <= BUDDY_MAX_ORDER && b.heads[curOrd.to[Int]()] == BUDDY_NONE {
+        curOrd = curOrd &+ 1
+    }
+    if curOrd > BUDDY_MAX_ORDER {
+        return nil
+    }
+    let idx = b.heads[curOrd.to[Int]()]
+    listRemove(&b, &nodes, idx, curOrd)
+    while curOrd > order {
+        curOrd = curOrd &- 1
+        let upper = idx &+ (1 << curOrd)
+        listPush(&b, &nodes, upper, curOrd)
+    }
+    let units: UInt32 = 1 << order
+    b.freeUnits = b.freeUnits &- units
+    idx
+}

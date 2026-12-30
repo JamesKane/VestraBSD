@@ -1,0 +1,299 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Zero-unsafe EFI boot memory map cleaner, merger, reservation subtractor, and
+// early physical range carver (docs/lld/kernel-memory.md).
+
+module memlib.boot_memory
+forbid RawMemory, Mmio, Asm, Extern
+
+import foundation.errno
+
+public const MAX_MEM_RUNS: Int = 64
+
+public struct PhysRun {
+    public var base: UInt64
+    public var len: UInt64
+
+    public comptime static func empty() -> PhysRun {
+        PhysRun(base: 0, len: 0)
+    }
+}
+
+public struct BootMem {
+    public var ramRuns: [64]PhysRun
+    public var ramCount: Int
+    public var usableRuns: [64]PhysRun
+    public var usableCount: Int
+    public var minRam: UInt64
+    public var maxRam: UInt64
+    public var directMapPhysBase: UInt64
+    public var totalRamBytes: UInt64
+    public var totalUsableBytes: UInt64
+
+    public comptime static func empty() -> BootMem {
+        BootMem(
+            ramRuns: [PhysRun.empty(); 64],
+            ramCount: 0,
+            usableRuns: [PhysRun.empty(); 64],
+            usableCount: 0,
+            minRam: 0,
+            maxRam: 0,
+            directMapPhysBase: 0,
+            totalRamBytes: 0,
+            totalUsableBytes: 0
+        )
+    }
+}
+
+func alignUp4k(_ v: UInt64) -> UInt64 {
+    (v &+ 4095) & ~4095
+}
+
+func alignDown4k(_ v: UInt64) -> UInt64 {
+    v & ~4095
+}
+
+func alignUp(_ v: UInt64, _ a: UInt64) -> UInt64 {
+    if a <= 1 { return v }
+    (v &+ (a &- 1)) & ~(a &- 1)
+}
+
+func sortAndMerge(_ runs: inout [64]PhysRun, _ count: inout Int) {
+    // Insertion sort by base
+    var i: Int = 1
+    while i < count {
+        let key = runs[i]
+        var j = i
+        while j > 0 && runs[j &- 1].base > key.base {
+            runs[j] = runs[j &- 1]
+            j = j &- 1
+        }
+        runs[j] = key
+        i = i &+ 1
+    }
+
+    // Merge adjacent/overlapping runs
+    var out: Int = 0
+    i = 0
+    while i < count {
+        let r = runs[i]
+        if r.len > 0 {
+            if out == 0 {
+                runs[0] = r
+                out = 1
+            } else {
+                let prev = runs[out &- 1]
+                let prevEnd = prev.base &+ prev.len
+                let curEnd = r.base &+ r.len
+                if r.base <= prevEnd {
+                    if curEnd > prevEnd {
+                        runs[out &- 1].len = curEnd &- prev.base
+                    }
+                } else {
+                    runs[out] = r
+                    out = out &+ 1
+                }
+            }
+        }
+        i = i &+ 1
+    }
+    count = out
+}
+
+public func bootMemAddRam(_ bm: inout BootMem, base: UInt64, len: UInt64) {
+    let b = alignDown4k(base)
+    let e = alignUp4k(base &+ len)
+    if e <= b {
+        return
+    }
+    if bm.ramCount >= MAX_MEM_RUNS {
+        sortAndMerge(&bm.ramRuns, &bm.ramCount)
+        if bm.ramCount >= MAX_MEM_RUNS {
+            return
+        }
+    }
+    bm.ramRuns[bm.ramCount] = PhysRun(base: b, len: e &- b)
+    bm.ramCount = bm.ramCount &+ 1
+}
+
+public func bootMemAddUsable(_ bm: inout BootMem, base: UInt64, len: UInt64) {
+    let b = alignUp4k(base)
+    let e = alignDown4k(base &+ len)
+    if e <= b {
+        return
+    }
+    if bm.usableCount >= MAX_MEM_RUNS {
+        sortAndMerge(&bm.usableRuns, &bm.usableCount)
+        if bm.usableCount >= MAX_MEM_RUNS {
+            return
+        }
+    }
+    bm.usableRuns[bm.usableCount] = PhysRun(base: b, len: e &- b)
+    bm.usableCount = bm.usableCount &+ 1
+}
+
+public func bootMemSubtractUsable(_ bm: inout BootMem, base: UInt64, len: UInt64) {
+    if len == 0 {
+        return
+    }
+    let s0 = alignDown4k(base)
+    let (s1Raw, ovf) = base.addingChecked(len)
+    let s1 = if ovf { UInt64.max & ~4095 } else { alignUp4k(s1Raw) }
+    if s1 <= s0 {
+        return
+    }
+
+    var next: [64]PhysRun = [PhysRun.empty(); 64]
+    var nc: Int = 0
+    var i: Int = 0
+    while i < bm.usableCount {
+        let r0 = bm.usableRuns[i].base
+        let r1 = r0 &+ bm.usableRuns[i].len
+        if s1 <= r0 || s0 >= r1 {
+            if nc < MAX_MEM_RUNS {
+                next[nc] = PhysRun(base: r0, len: r1 &- r0)
+                nc = nc &+ 1
+            }
+        } else {
+            if s0 > r0 && nc < MAX_MEM_RUNS {
+                next[nc] = PhysRun(base: r0, len: s0 &- r0)
+                nc = nc &+ 1
+            }
+            if s1 < r1 && nc < MAX_MEM_RUNS {
+                next[nc] = PhysRun(base: s1, len: r1 &- s1)
+                nc = nc &+ 1
+            }
+        }
+        i = i &+ 1
+    }
+    i = 0
+    while i < nc {
+        bm.usableRuns[i] = next[i]
+        i = i &+ 1
+    }
+    bm.usableCount = nc
+}
+
+public func bootMemFinalize(_ bm: inout BootMem) {
+    sortAndMerge(&bm.ramRuns, &bm.ramCount)
+    sortAndMerge(&bm.usableRuns, &bm.usableCount)
+
+    bm.totalRamBytes = 0
+    bm.totalUsableBytes = 0
+    bm.minRam = 0
+    bm.maxRam = 0
+
+    var i: Int = 0
+    while i < bm.ramCount {
+        let r = bm.ramRuns[i]
+        if i == 0 {
+            bm.minRam = r.base
+        }
+        bm.maxRam = r.base &+ r.len
+        bm.totalRamBytes = bm.totalRamBytes &+ r.len
+        i = i &+ 1
+    }
+    i = 0
+    while i < bm.usableCount {
+        bm.totalUsableBytes = bm.totalUsableBytes &+ bm.usableRuns[i].len
+        i = i &+ 1
+    }
+    let gib: UInt64 = 1024 * 1024 * 1024
+    bm.directMapPhysBase = bm.minRam & ~(gib &- 1)
+}
+
+public func bootMemCarve(_ bm: inout BootMem, bytes: UInt64, align: UInt64) -> UInt64? {
+    let need = alignUp4k(bytes)
+    let a: UInt64 = if align < 4096 { 4096 } else { align }
+    var i: Int = 0
+    while i < bm.usableCount {
+        let r0 = bm.usableRuns[i].base
+        let r1 = r0 &+ bm.usableRuns[i].len
+        let cand = alignUp(r0, a)
+        if cand >= r0 && cand &+ need <= r1 {
+            bootMemSubtractUsable(&bm, base: cand, len: need)
+            bootMemFinalize(&bm)
+            return cand
+        }
+        i = i &+ 1
+    }
+    nil
+}
+
+public func bootMemOverlapsRam(_ bm: BootMem, base: UInt64, len: UInt64) -> Bool {
+    if len == 0 {
+        return false
+    }
+    let (end, ovf) = base.addingChecked(len)
+    if ovf {
+        return true
+    }
+    var i: Int = 0
+    while i < bm.ramCount {
+        let r0 = bm.ramRuns[i].base
+        let r1 = r0 &+ bm.ramRuns[i].len
+        if base < r1 && r0 < end {
+            return true
+        }
+        i = i &+ 1
+    }
+    false
+}
+
+func readU32LE(_ s: Span[UInt8], at off: Int) -> UInt32 {
+    let b0 = (s.get(off) ?? 0).to[UInt32]()
+    let b1 = (s.get(off &+ 1) ?? 0).to[UInt32]()
+    let b2 = (s.get(off &+ 2) ?? 0).to[UInt32]()
+    let b3 = (s.get(off &+ 3) ?? 0).to[UInt32]()
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+func readU64LE(_ s: Span[UInt8], at off: Int) -> UInt64 {
+    let lo = readU32LE(s, at: off).to[UInt64]()
+    let hi = readU32LE(s, at: off &+ 4).to[UInt64]()
+    lo | (hi << 32)
+}
+
+// EFI memory descriptor types:
+// 1=LoaderCode, 2=LoaderData, 3=BootServicesCode, 4=BootServicesData,
+// 5=RuntimeServicesCode, 6=RuntimeServicesData, 7=ConventionalMemory,
+// 9=ACPIReclaimMemory, 10=ACPIMemoryNVS
+public func bootMemFromEfi(
+    _ rawDescs: Span[UInt8],
+    descCount: UInt32,
+    descSize: UInt64,
+    out: inout BootMem
+) throws(errno.Errno) {
+    if descCount == 0 || descSize < 40 {
+        throw errno.EINVAL
+    }
+    out = BootMem.empty()
+    let stride = descSize.to[Int]()
+    let n = descCount.to[Int]()
+    var i: Int = 0
+    while i < n {
+        let off = i * stride
+        if off &+ 32 > rawDescs.count {
+            break
+        }
+        let typ = readU32LE(rawDescs, at: off)
+        let physStart = readU64LE(rawDescs, at: off &+ 8)
+        let numPages = readU64LE(rawDescs, at: off &+ 24)
+        let byteLen = numPages * 4096
+
+        let isRam = (typ >= 1 && typ <= 7) || typ == 9 || typ == 10
+        let isUsable = typ == 7
+        if isRam && byteLen > 0 {
+            bootMemAddRam(&out, base: physStart, len: byteLen)
+        }
+        if isUsable && byteLen > 0 {
+            bootMemAddUsable(&out, base: physStart, len: byteLen)
+        }
+        i = i &+ 1
+    }
+    bootMemFinalize(&out)
+    if out.ramCount == 0 || out.usableCount == 0 {
+        throw errno.ENOMEM
+    }
+}
