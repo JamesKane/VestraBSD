@@ -37,6 +37,42 @@ public struct BootInfo {
     public var dtbAddr: UInt64
     public var hasBootHartId: Bool
     public var bootHartId: UInt64
+    public var hasMfsRoot: Bool
+    public var mfsRootAddr: UInt64
+    public var mfsRootSize: UInt64
+
+    public comptime static func empty() -> BootInfo {
+        BootInfo(
+            physBase: types.PhysAddr(raw: 0),
+            kernend: types.KernVAddr(raw: 0),
+            kernelAddr: types.KernVAddr(raw: 0),
+            kernelSize: 0,
+            envp: types.KernVAddr(raw: 0),
+            boothowto: 0,
+            recordCount: 0,
+            moduleCount: 0,
+            hasFwHandle: false,
+            fwHandle: 0,
+            hasEfiMap: false,
+            efiMapAddr: 0,
+            efiDescCount: 0,
+            efiDescSize: 0,
+            efiDescVersion: 0,
+            hasEfiFb: false,
+            fbAddr: 0,
+            fbSize: 0,
+            fbWidth: 0,
+            fbHeight: 0,
+            fbStride: 0,
+            hasDtb: false,
+            dtbAddr: 0,
+            hasBootHartId: false,
+            bootHartId: 0,
+            hasMfsRoot: false,
+            mfsRootAddr: 0,
+            mfsRootSize: 0
+        )
+    }
 }
 
 func align8(_ n: Int) -> Int {
@@ -99,7 +135,10 @@ public func parseBootInfo(
         hasDtb: false,
         dtbAddr: 0,
         hasBootHartId: false,
-        bootHartId: 0
+        bootHartId: 0,
+        hasMfsRoot: false,
+        mfsRootAddr: 0,
+        mfsRootSize: 0
     )
 
     if metadataVa == 0 || (metadataVa & 7) != 0 {
@@ -114,6 +153,7 @@ public func parseBootInfo(
         let basePtr = Ptr[UInt8].fromAddress(metadataVa.toWrapping[UInt]())
         var consumed: Int = 0
         var inKernel = false
+        var inMfsRoot = false
         var rec: UInt32 = 0
 
         while rec < maxRecords {
@@ -137,15 +177,42 @@ public func parseBootInfo(
             if recType == loader.MODINFO_NAME {
                 info.moduleCount = info.moduleCount &+ 1
                 inKernel = (info.moduleCount == 1)
+                inMfsRoot = false
+            } else if recType == loader.MODINFO_TYPE {
+                // Match "mfs_root" or "md_image"
+                let isMfs = lenInt >= 8
+                    && (payload.get(0) ?? 0) == b'm'
+                    && (payload.get(1) ?? 0) == b'f'
+                    && (payload.get(2) ?? 0) == b's'
+                    && (payload.get(3) ?? 0) == b'_'
+                    && (payload.get(4) ?? 0) == b'r'
+                    && (payload.get(5) ?? 0) == b'o'
+                    && (payload.get(6) ?? 0) == b'o'
+                    && (payload.get(7) ?? 0) == b't'
+                let isMd = lenInt >= 8
+                    && (payload.get(0) ?? 0) == b'm'
+                    && (payload.get(1) ?? 0) == b'd'
+                    && (payload.get(2) ?? 0) == b'_'
+                    && (payload.get(3) ?? 0) == b'i'
+                    && (payload.get(4) ?? 0) == b'm'
+                    && (payload.get(5) ?? 0) == b'a'
+                    && (payload.get(6) ?? 0) == b'g'
+                    && (payload.get(7) ?? 0) == b'e'
+                inMfsRoot = isMfs || isMd
             } else if recType == loader.MODINFO_ADDR && lenInt == 8 {
                 let a = normalizeLoaderVa(readU64LE(payload, at: 0))
                 if inKernel {
                     info.kernelAddr = types.KernVAddr(raw: a)
+                } else if inMfsRoot {
+                    info.hasMfsRoot = true
+                    info.mfsRootAddr = a
                 }
             } else if recType == loader.MODINFO_SIZE && lenInt == 8 {
                 let sz = readU64LE(payload, at: 0)
                 if inKernel {
                     info.kernelSize = sz
+                } else if inMfsRoot {
+                    info.mfsRootSize = sz
                 }
             } else if (recType & loader.MODINFO_METADATA) != 0 {
                 let md = recType & ~loader.MODINFO_METADATA
@@ -203,7 +270,7 @@ public func parseBootInfo(
 
 @nopanic public func printBootInfo(_ info: BootInfo) {
     var lb = log.LogBuf.empty()
-    lb.appendStr("VestraBSD M1 booting on ")
+    lb.appendStr("VestraBSD M2 booting on ")
     lb.appendStr(platform.isaName())
     lb.flush()
 
@@ -259,5 +326,63 @@ public func parseBootInfo(
         lb.appendStr("  boot_hartid: ")
         lb.appendDec(info.bootHartId)
         lb.flush()
+    }
+    if info.hasMfsRoot {
+        lb.appendStr("  mfs_root: addr=")
+        lb.appendHex(info.mfsRootAddr)
+        lb.appendStr(" size=")
+        lb.appendHex(info.mfsRootSize)
+        lb.flush()
+    }
+}
+
+// Lookup a key in FreeBSD loader.efi's NUL-separated `key=val\0...\0\0` kenv block.
+public func bootEnvGet(_ envp: types.KernVAddr, key: Str, out: inout MutSpan[UInt8]) -> Int? {
+    if envp.raw == 0 || out.count == 0 {
+        return nil
+    }
+    let kb = key.bytes()
+    // Safety: `envp` is loader.efi's high-half mapped environment block (bounded to 64 KiB).
+    with RawMemory {
+        let base = Ptr[UInt8].fromAddress(envp.raw.toWrapping[UInt]())
+        var pos: Int = 0
+        while pos < 65536 {
+            let first = base.byteOffset(by: pos).load()
+            if first == 0 {
+                return nil
+            }
+            var end = pos
+            while end < 65536 && base.byteOffset(by: end).load() != 0 {
+                end = end &+ 1
+            }
+            let entryLen = end &- pos
+            if entryLen > kb.count && base.byteOffset(by: pos &+ kb.count).load() == b'=' {
+                var matched = true
+                var i: Int = 0
+                while i < kb.count {
+                    if base.byteOffset(by: pos &+ i).load() != (kb.get(i) ?? 0) {
+                        matched = false
+                        break
+                    }
+                    i = i &+ 1
+                }
+                if matched {
+                    let vStart = pos &+ kb.count &+ 1
+                    let vLen = end &- vStart
+                    let copyLen = if vLen < out.count { vLen } else { out.count &- 1 }
+                    var k: Int = 0
+                    while k < copyLen {
+                        out[k] = base.byteOffset(by: vStart &+ k).load()
+                        k = k &+ 1
+                    }
+                    if copyLen < out.count {
+                        out[copyLen] = 0
+                    }
+                    return copyLen
+                }
+            }
+            pos = end &+ 1
+        }
+        nil
     }
 }

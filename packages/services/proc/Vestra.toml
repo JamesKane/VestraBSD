@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: BSD-2-Clause
+# Copyright (c) 2026, James R Kane
+#
+# Layer 5 Process Lifecycle, transactional fork/vfork, static + PT_INTERP execve,
+# signals, _exit, and wait4/wait6 (docs/lld/process-lifecycle.md). Strictly zero-unsafe!
+
+[package]
+name = "proc"
+targets = ["vestrabsd-amd64", "vestrabsd-arm64", "vestrabsd-riscv64"]
+forbid = ["RawMemory", "Mmio", "Asm", "Extern"]
+
+[dependencies]
+platform   = { path = "../../platform" }
+foundation = { path = "../../foundation" }
+maps       = { path = "../../lib/maps" }
+elf        = { path = "../../lib/elf" }
+signals    = { path = "../../lib/signals" }
+arch       = { path = "../../arch" }
+core       = { path = "../../core" }
+vfs        = { path = "../vfs" }
+
+[modules]
+"proc.table" = ["src/table.vst"]
+"proc.exec"  = ["src/exec.vst"]
+
+[build]
+nofp = true

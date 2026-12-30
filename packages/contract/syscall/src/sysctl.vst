@@ -1,0 +1,441 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Zero-unsafe Layer 6 sysctl (__sysctl / __sysctlbyname) and kenv projections
+// matching FreeBSD 16.0-CURRENT across amd64, arm64, and riscv64.
+
+module contract_syscall.sysctl
+forbid RawMemory, Mmio, Asm, Extern
+
+import arch.address_map
+import arch.boot_info
+import arch.uaccess
+import core.exec_platform
+import foundation.errno
+import foundation.sync
+import foundation.types
+
+// Top-level FreeBSD CTL_* OIDs
+const CTL_SYSCTL: Int32 = 0
+const CTL_KERN: Int32 = 1
+const CTL_VM: Int32 = 2
+const CTL_HW: Int32 = 6
+const CTL_USER: Int32 = 8
+
+// CTL_SYSCTL sub-OIDs
+const CTL_SYSCTL_NAME2OID: Int32 = 3
+
+// CTL_KERN sub-OIDs
+const KERN_OSTYPE: Int32 = 1
+const KERN_OSRELEASE: Int32 = 2
+const KERN_OSREV: Int32 = 3
+const KERN_VERSION: Int32 = 4
+const KERN_MAXPROC: Int32 = 6
+const KERN_MAXFILES: Int32 = 7
+const KERN_ARGMAX: Int32 = 8
+const KERN_HOSTNAME: Int32 = 10
+const KERN_HOSTID: Int32 = 11
+const KERN_NGROUPS: Int32 = 18
+const KERN_OSRELDATE: Int32 = 24
+const KERN_PS_STRINGS: Int32 = 32
+const KERN_USRSTACK: Int32 = 33
+const KERN_IOV_MAX: Int32 = 35
+const KERN_ARND: Int32 = 37
+const KERN_PROC: Int32 = 14
+const KERN_PROC_PATHNAME: Int32 = 12
+
+// CTL_HW sub-OIDs
+const HW_MACHINE: Int32 = 1
+const HW_MODEL: Int32 = 2
+const HW_NCPU: Int32 = 3
+const HW_PHYSMEM: Int32 = 5
+const HW_USERMEM: Int32 = 6
+const HW_PAGESIZE: Int32 = 7
+const HW_MACHINE_ARCH: Int32 = 11
+
+// CTL_VM sub-OIDs
+const VM_OVERCOMMIT: Int32 = 12
+
+struct SysctlState {
+    var hostname: [64]UInt8
+    var hostnameLen: Int
+    var bootEnvp: UInt64
+    var prng: UInt64
+
+    comptime static func initial() -> SysctlState {
+        SysctlState(
+            hostname: [0; 64],
+            hostnameLen: 0,
+            bootEnvp: 0,
+            prng: 0x243f_6a88_85a3_08d3
+        )
+    }
+}
+
+static gSysctl: sync.SpinLock[SysctlState] = sync.SpinLock[SysctlState].make(SysctlState.initial())
+
+public func sysctlInit(envp: types.KernVAddr) {
+    gSysctl.withLock({ st =>
+        st.bootEnvp = envp.raw
+        let defHost = "vestrabsd"
+        var n: Int = 0
+        for b in defHost.bytes() {
+            st.hostname[n] = b
+            n = n &+ 1
+        }
+        st.hostname[n] = 0
+        st.hostnameLen = n
+    })
+}
+
+public func fillRandomBytes(_ dst: inout MutSpan[UInt8], len: Int) {
+    gSysctl.withLock({ st =>
+        var i: Int = 0
+        while i < len && i < dst.count {
+            var x = st.prng
+            x = x ^ (x << 13)
+            x = x ^ (x >> 7)
+            x = x ^ (x << 17)
+            st.prng = x
+            dst[i] = (x & 0xff).toWrapping[UInt8]()
+            i = i &+ 1
+        }
+    })
+}
+
+func freebsdMachineStr() -> Str {
+    comptime if cfg.arch == .x86_64 {
+        "amd64"
+    } else if cfg.arch == .aarch64 {
+        "arm64"
+    } else {
+        "riscv"
+    }
+}
+
+func freebsdMachineArchStr() -> Str {
+    comptime if cfg.arch == .x86_64 {
+        "amd64"
+    } else if cfg.arch == .aarch64 {
+        "aarch64"
+    } else {
+        "riscv64"
+    }
+}
+
+func writeOutBytes(oldp: UInt64, oldlenp: UInt64, data: Span[UInt8], dataLen: Int) throws(errno.Errno) {
+    if oldlenp == 0 {
+        return
+    }
+    let avail = if let v = uaccess.archCopyInU64(oldlenp) { v } else { throw errno.EFAULT }
+    if !uaccess.archCopyOutU64(oldlenp, dataLen.to[UInt64]()) {
+        throw errno.EFAULT
+    }
+    if oldp == 0 {
+        return
+    }
+    let toCopy: Int = if avail < dataLen.to[UInt64]() { avail.to[Int]() } else { dataLen }
+    if toCopy > 0 && !uaccess.archCopyOut(oldp, src: data, len: toCopy) {
+        throw errno.EFAULT
+    }
+    if avail < dataLen.to[UInt64]() {
+        throw errno.ENOMEM
+    }
+}
+
+func writeOutStr(oldp: UInt64, oldlenp: UInt64, s: Str) throws(errno.Errno) {
+    var buf: [128]UInt8 = [0; 128]
+    var n: Int = 0
+    for b in s.bytes() {
+        if n < 127 {
+            buf[n] = b
+            n = n &+ 1
+        }
+    }
+    buf[n] = 0
+    try writeOutBytes(oldp: oldp, oldlenp: oldlenp, data: buf.span(), dataLen: n &+ 1)
+}
+
+func writeOutU32(oldp: UInt64, oldlenp: UInt64, val: UInt32) throws(errno.Errno) {
+    var buf: [4]UInt8 = [0; 4]
+    buf[0] = (val & 0xff).toWrapping[UInt8]()
+    buf[1] = ((val >> 8) & 0xff).toWrapping[UInt8]()
+    buf[2] = ((val >> 16) & 0xff).toWrapping[UInt8]()
+    buf[3] = ((val >> 24) & 0xff).toWrapping[UInt8]()
+    try writeOutBytes(oldp: oldp, oldlenp: oldlenp, data: buf.span(), dataLen: 4)
+}
+
+func writeOutU64(oldp: UInt64, oldlenp: UInt64, val: UInt64) throws(errno.Errno) {
+    var buf: [8]UInt8 = [0; 8]
+    var i: Int = 0
+    while i < 8 {
+        buf[i] = ((val >> (i * 8).to[UInt64]()) & 0xff).toWrapping[UInt8]()
+        i = i &+ 1
+    }
+    try writeOutBytes(oldp: oldp, oldlenp: oldlenp, data: buf.span(), dataLen: 8)
+}
+
+func nameEquals(_ buf: Span[UInt8], _ len: Int, _ target: Str) -> Bool {
+    let tb = target.bytes()
+    if len != tb.count { return false }
+    var i: Int = 0
+    while i < len {
+        if (buf.get(i) ?? 0) != (tb.get(i) ?? 0) {
+            return false
+        }
+        i = i &+ 1
+    }
+    true
+}
+
+func nameToOid(_ name: Span[UInt8], _ len: Int, out: inout [4]Int32) -> Int {
+    if nameEquals(name, len, "kern.ostype") { out[0] = CTL_KERN; out[1] = KERN_OSTYPE; return 2 }
+    if nameEquals(name, len, "kern.osrelease") { out[0] = CTL_KERN; out[1] = KERN_OSRELEASE; return 2 }
+    if nameEquals(name, len, "kern.osrevision") { out[0] = CTL_KERN; out[1] = KERN_OSREV; return 2 }
+    if nameEquals(name, len, "kern.version") { out[0] = CTL_KERN; out[1] = KERN_VERSION; return 2 }
+    if nameEquals(name, len, "kern.hostname") { out[0] = CTL_KERN; out[1] = KERN_HOSTNAME; return 2 }
+    if nameEquals(name, len, "kern.osreldate") { out[0] = CTL_KERN; out[1] = KERN_OSRELDATE; return 2 }
+    if nameEquals(name, len, "kern.argmax") { out[0] = CTL_KERN; out[1] = KERN_ARGMAX; return 2 }
+    if nameEquals(name, len, "kern.ngroups") { out[0] = CTL_KERN; out[1] = KERN_NGROUPS; return 2 }
+    if nameEquals(name, len, "kern.usrstack") { out[0] = CTL_KERN; out[1] = KERN_USRSTACK; return 2 }
+    if nameEquals(name, len, "kern.ps_strings") { out[0] = CTL_KERN; out[1] = KERN_PS_STRINGS; return 2 }
+    if nameEquals(name, len, "kern.arandom") { out[0] = CTL_KERN; out[1] = KERN_ARND; return 2 }
+    if nameEquals(name, len, "kern.iov_max") { out[0] = CTL_KERN; out[1] = KERN_IOV_MAX; return 2 }
+    if nameEquals(name, len, "hw.machine") { out[0] = CTL_HW; out[1] = HW_MACHINE; return 2 }
+    if nameEquals(name, len, "hw.model") { out[0] = CTL_HW; out[1] = HW_MODEL; return 2 }
+    if nameEquals(name, len, "hw.ncpu") { out[0] = CTL_HW; out[1] = HW_NCPU; return 2 }
+    if nameEquals(name, len, "hw.pagesize") { out[0] = CTL_HW; out[1] = HW_PAGESIZE; return 2 }
+    if nameEquals(name, len, "hw.machine_arch") { out[0] = CTL_HW; out[1] = HW_MACHINE_ARCH; return 2 }
+    if nameEquals(name, len, "hw.physmem") { out[0] = CTL_HW; out[1] = HW_PHYSMEM; return 2 }
+    if nameEquals(name, len, "hw.usermem") { out[0] = CTL_HW; out[1] = HW_USERMEM; return 2 }
+    if nameEquals(name, len, "vm.overcommit") { out[0] = CTL_VM; out[1] = VM_OVERCOMMIT; return 2 }
+    0
+}
+
+func dispatchMib(
+    mib: [8]Int32,
+    namelen: Int,
+    oldp: UInt64,
+    oldlenp: UInt64,
+    newp: UInt64,
+    newlen: UInt64
+) throws(errno.Errno) {
+    if namelen < 2 {
+        throw errno.ENOENT
+    }
+    let top = mib[0]
+    let sub = mib[1]
+
+    if top == CTL_SYSCTL && sub == CTL_SYSCTL_NAME2OID {
+        if newp == 0 || newlen == 0 || newlen > 127 {
+            throw errno.EINVAL
+        }
+        var nbuf: [128]UInt8 = [0; 128]
+        var nSpan = nbuf.mutSpan()
+        if !uaccess.archCopyIn(newp, dst: &nSpan, len: newlen.to[Int]()) {
+            throw errno.EFAULT
+        }
+        var nlen = newlen.to[Int]()
+        while nlen > 0 && nbuf[nlen &- 1] == 0 { nlen = nlen &- 1 }
+        var oid: [4]Int32 = [0; 4]
+        let cnt = nameToOid(nbuf.span(), nlen, out: &oid)
+        if cnt == 0 {
+            throw errno.ENOENT
+        }
+        var outBytes: [16]UInt8 = [0; 16]
+        var i: Int = 0
+        while i < cnt {
+            let v = oid[i].toWrapping[UInt32]()
+            outBytes[i * 4] = (v & 0xff).toWrapping[UInt8]()
+            outBytes[i * 4 &+ 1] = ((v >> 8) & 0xff).toWrapping[UInt8]()
+            outBytes[i * 4 &+ 2] = ((v >> 16) & 0xff).toWrapping[UInt8]()
+            outBytes[i * 4 &+ 3] = ((v >> 24) & 0xff).toWrapping[UInt8]()
+            i = i &+ 1
+        }
+        try writeOutBytes(oldp: oldp, oldlenp: oldlenp, data: outBytes.span(), dataLen: cnt * 4)
+        return
+    }
+
+    if top == CTL_KERN {
+        if sub == KERN_OSTYPE { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "FreeBSD"); return }
+        if sub == KERN_OSRELEASE { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "16.0-CURRENT"); return }
+        if sub == KERN_OSREV { try writeOutU32(oldp: oldp, oldlenp: oldlenp, val: 199506); return }
+        if sub == KERN_VERSION { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "FreeBSD 16.0-CURRENT VestraBSD M2"); return }
+        if sub == KERN_OSRELDATE { try writeOutU32(oldp: oldp, oldlenp: oldlenp, val: 1600000); return }
+        if sub == KERN_ARGMAX { try writeOutU32(oldp: oldp, oldlenp: oldlenp, val: 65536); return }
+        if sub == KERN_NGROUPS { try writeOutU32(oldp: oldp, oldlenp: oldlenp, val: 64); return }
+        if sub == KERN_MAXPROC { try writeOutU32(oldp: oldp, oldlenp: oldlenp, val: 64); return }
+        if sub == KERN_MAXFILES { try writeOutU32(oldp: oldp, oldlenp: oldlenp, val: 256); return }
+        if sub == KERN_IOV_MAX { try writeOutU32(oldp: oldp, oldlenp: oldlenp, val: 1024); return }
+        if sub == KERN_USRSTACK { try writeOutU64(oldp: oldp, oldlenp: oldlenp, val: address_map.userStackTop()); return }
+        if sub == KERN_PS_STRINGS { try writeOutU64(oldp: oldp, oldlenp: oldlenp, val: address_map.userStackTop() &- 32); return }
+        if sub == KERN_HOSTID { try writeOutU64(oldp: oldp, oldlenp: oldlenp, val: 0); return }
+        if sub == KERN_HOSTNAME {
+            if newp != 0 && newlen > 0 && newlen < 64 {
+                var hbuf: [64]UInt8 = [0; 64]
+                var hSpan = hbuf.mutSpan()
+                if !uaccess.archCopyIn(newp, dst: &hSpan, len: newlen.to[Int]()) {
+                    throw errno.EFAULT
+                }
+                gSysctl.withLock({ st =>
+                    var k: Int = 0
+                    while k < newlen.to[Int]() && k < 63 {
+                        st.hostname[k] = hbuf[k]
+                        k = k &+ 1
+                    }
+                    st.hostname[k] = 0
+                    st.hostnameLen = k
+                })
+            }
+            var outH: [64]UInt8 = [0; 64]
+            let hlen: Int = gSysctl.withLock({ st =>
+                var k: Int = 0
+                while k <= st.hostnameLen && k < 64 {
+                    outH[k] = st.hostname[k]
+                    k = k &+ 1
+                }
+                st.hostnameLen
+            })
+            try writeOutBytes(oldp: oldp, oldlenp: oldlenp, data: outH.span(), dataLen: hlen &+ 1)
+            return
+        }
+        if sub == KERN_ARND {
+            let want: Int = if oldlenp != 0 {
+                let req = uaccess.archCopyInU64(oldlenp) ?? 0
+                if req > 256 { 256 } else { req.to[Int]() }
+            } else { 0 }
+            var rbuf: [256]UInt8 = [0; 256]
+            var rSpan = rbuf.mutSpan()
+            fillRandomBytes(&rSpan, len: want)
+            try writeOutBytes(oldp: oldp, oldlenp: oldlenp, data: rbuf.span(), dataLen: want)
+            return
+        }
+        if sub == KERN_PROC && namelen >= 3 && mib[2] == KERN_PROC_PATHNAME {
+            try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "/rescue/sh")
+            return
+        }
+    } else if top == CTL_HW {
+        if sub == HW_MACHINE { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: freebsdMachineStr()); return }
+        if sub == HW_MACHINE_ARCH { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: freebsdMachineArchStr()); return }
+        if sub == HW_MODEL { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "VestraBSD QEMU"); return }
+        if sub == HW_NCPU { try writeOutU32(oldp: oldp, oldlenp: oldlenp, val: exec_platform.onlineCpuCount()); return }
+        if sub == HW_PAGESIZE { try writeOutU32(oldp: oldp, oldlenp: oldlenp, val: 4096); return }
+        if sub == HW_PHYSMEM || sub == HW_USERMEM { try writeOutU64(oldp: oldp, oldlenp: oldlenp, val: 2 * 1024 * 1024 * 1024); return }
+    } else if top == CTL_VM {
+        if sub == VM_OVERCOMMIT { try writeOutU32(oldp: oldp, oldlenp: oldlenp, val: 0); return }
+    } else if top == CTL_USER {
+        // user.cs_path (1)
+        if sub == 1 { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "/rescue:/usr/bin:/bin:/usr/sbin:/sbin"); return }
+    }
+    throw errno.ENOENT
+}
+
+public func sysSysctl(
+    namePtr: UInt64,
+    namelenU: UInt64,
+    oldp: UInt64,
+    oldlenp: UInt64,
+    newp: UInt64,
+    newlen: UInt64
+) throws(errno.Errno) {
+    let nlen = namelenU.to[Int]()
+    if nlen <= 0 || nlen > 8 || namePtr == 0 {
+        throw errno.EINVAL
+    }
+    var mib: [8]Int32 = [0; 8]
+    var i: Int = 0
+    while i < nlen {
+        let v = if let x = uaccess.archCopyInU32(namePtr &+ (i * 4).to[UInt64]()) { x } else { throw errno.EFAULT }
+        mib[i] = v.toWrapping[Int32]()
+        i = i &+ 1
+    }
+    try dispatchMib(mib: mib, namelen: nlen, oldp: oldp, oldlenp: oldlenp, newp: newp, newlen: newlen)
+}
+
+public func sysSysctlByName(
+    namePtr: UInt64,
+    namelenU: UInt64,
+    oldp: UInt64,
+    oldlenp: UInt64,
+    newp: UInt64,
+    newlen: UInt64
+) throws(errno.Errno) {
+    let nlen = namelenU.to[Int]()
+    if nlen <= 0 || nlen > 127 || namePtr == 0 {
+        throw errno.EINVAL
+    }
+    var nbuf: [128]UInt8 = [0; 128]
+    var nSpan = nbuf.mutSpan()
+    if !uaccess.archCopyIn(namePtr, dst: &nSpan, len: nlen) {
+        throw errno.EFAULT
+    }
+    var cleanLen = nlen
+    while cleanLen > 0 && nbuf[cleanLen &- 1] == 0 { cleanLen = cleanLen &- 1 }
+
+    // Direct string OIDs queried by FreeBSD init / libc / sh
+    if nameEquals(nbuf.span(), cleanLen, "kern.consmute") {
+        try writeOutU32(oldp: oldp, oldlenp: oldlenp, val: 0)
+        return
+    }
+    if nameEquals(nbuf.span(), cleanLen, "vm.overcommit") {
+        try writeOutU32(oldp: oldp, oldlenp: oldlenp, val: 0)
+        return
+    }
+
+    var oid: [4]Int32 = [0; 4]
+    let cnt = nameToOid(nbuf.span(), cleanLen, out: &oid)
+    if cnt == 0 {
+        throw errno.ENOENT
+    }
+    var mib: [8]Int32 = [0; 8]
+    var i: Int = 0
+    while i < cnt {
+        mib[i] = oid[i]
+        i = i &+ 1
+    }
+    try dispatchMib(mib: mib, namelen: cnt, oldp: oldp, oldlenp: oldlenp, newp: newp, newlen: newlen)
+}
+
+// FreeBSD kenv(2): KENV_GET=0, KENV_SET=1, KENV_UNSET=2, KENV_DUMP=3
+public func sysKenv(what: Int, namePtr: UInt64, valPtr: UInt64, valLen: Int) throws(errno.Errno) -> UInt64 {
+    if what != 0 {
+        throw errno.ENOENT
+    }
+    if namePtr == 0 || valPtr == 0 || valLen <= 0 {
+        throw errno.EINVAL
+    }
+    var kbuf: [128]UInt8 = [0; 128]
+    var kSpan = kbuf.mutSpan()
+    let klen = try uaccess.archCopyInStr(namePtr, dst: &kSpan, maxLen: 128)
+    let envp = gSysctl.withLock({ st => st.bootEnvp })
+    if envp == 0 {
+        throw errno.ENOENT
+    }
+
+    // Match common loader.conf keys queried by FreeBSD /rescue/init
+    var vbuf: [128]UInt8 = [0; 128]
+    var vSpan = vbuf.mutSpan()
+    let foundLen: Int? = if nameEquals(kbuf.span(), klen, "init_script") {
+        boot_info.bootEnvGet(types.KernVAddr(raw: envp), key: "init_script", out: &vSpan)
+    } else if nameEquals(kbuf.span(), klen, "init_shell") {
+        boot_info.bootEnvGet(types.KernVAddr(raw: envp), key: "init_shell", out: &vSpan)
+    } else if nameEquals(kbuf.span(), klen, "init_chroot") {
+        boot_info.bootEnvGet(types.KernVAddr(raw: envp), key: "init_chroot", out: &vSpan)
+    } else if nameEquals(kbuf.span(), klen, "init_path") {
+        boot_info.bootEnvGet(types.KernVAddr(raw: envp), key: "init_path", out: &vSpan)
+    } else {
+        nil
+    }
+
+    if let got = foundLen {
+        let outN = got &+ 1
+        if outN > valLen {
+            throw errno.EINVAL
+        }
+        if !uaccess.archCopyOut(valPtr, src: vbuf.span(), len: outN) {
+            throw errno.EFAULT
+        }
+        return outN.to[UInt64]()
+    }
+    throw errno.ENOENT
+}

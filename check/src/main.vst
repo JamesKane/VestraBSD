@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause
 // Copyright (c) 2026, James R Kane
 //
-// Stateless model checker runner: asserts 6/6 clean M1 protocols pass and
-// 9/9 planted-bug mutations are caught (100% detection rate).
+// Stateless model checker runner: asserts 9/9 clean M1+M2 protocols pass and
+// 12/12 planted-bug mutations are caught (100% detection rate).
 
 module check.main
 forbid RawMemory, Mmio, Asm, Extern
@@ -59,6 +59,18 @@ public func main() -> Int32 {
     if !checkClean("slock-handoff", models.SleepLockHandoffModel(bugUnconditionalStore: false), weak: false) { return 14 }
     if !checkBug("slock-handoff/unconditional-store", models.SleepLockHandoffModel(bugUnconditionalStore: true), weak: false) { return 15 }
 
-    io.print("VB_CHECK_OK (6/6 clean models passed, 9/9 planted bugs caught)")
+    // Model 7 (M2): VM Object page-slot state machine (clean + 1 planted bug)
+    if !checkClean("vmobj-slot", models.VmObjSlotModel(bugTruncateClobbersClaimed: false), weak: false) { return 16 }
+    if !checkBug("vmobj-slot/truncate-claimed", models.VmObjSlotModel(bugTruncateClobbersClaimed: true), weak: false) { return 17 }
+
+    // Model 8 (M2): Vnode lifecycle ACTIVE <-> CACHED <-> RECLAIMING -> DEAD (clean + 1 planted bug)
+    if !checkClean("vnode-lifecycle", models.VnodeLifecycleModel(bugReclaimWithoutCas: false), weak: false) { return 18 }
+    if !checkBug("vnode-lifecycle/reclaim-no-cas", models.VnodeLifecycleModel(bugReclaimWithoutCas: true), weak: false) { return 19 }
+
+    // Model 9 (M2): Process _exit / reparent / wait4 Dekker weak-memory race (clean + 1 planted bug)
+    if !checkClean("exit-wait4", models.ExitWaitModel(bugRelaxed: false), weak: true) { return 20 }
+    if !checkBug("exit-wait4/relaxed", models.ExitWaitModel(bugRelaxed: true), weak: true) { return 21 }
+
+    io.print("VB_CHECK_OK (9/9 clean models passed, 12/12 planted bugs caught)")
     0
 }

@@ -1,0 +1,294 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Zero-unsafe POSIX/FreeBSD pipes (16 KiB ring buffers backed by L3 VmObjects)
+// (docs/lld/vnode-layer.md).
+
+module vfs.pipe
+forbid RawMemory, Mmio, Asm, Extern
+
+import core.exec_sched
+import core.mem_vmobj
+import foundation.errno
+import foundation.sync
+
+public const PIPE_NONE: UInt32 = 0
+public const MAX_PIPES: Int = 64
+const PIPE_CAP: UInt64 = 16384
+const WCHAN_PIPE_BASE: UInt64 = 0x5049_5045_0000_0000 // "PIPE...."
+
+struct PipeSlot {
+    var inUse: Bool
+    var vmObjId: UInt32
+    var readPos: UInt64
+    var writePos: UInt64
+    var count: UInt64
+    var readers: UInt32
+    var writers: UInt32
+
+    comptime static func empty() -> PipeSlot {
+        PipeSlot(
+            inUse: false,
+            vmObjId: mem_vmobj.VM_OBJ_NONE,
+            readPos: 0,
+            writePos: 0,
+            count: 0,
+            readers: 0,
+            writers: 0
+        )
+    }
+}
+
+struct PipeTable {
+    var slots: [64]PipeSlot
+
+    comptime static func empty() -> PipeTable {
+        PipeTable(slots: [PipeSlot.empty(); 64])
+    }
+}
+
+static gPipes: sync.SpinLock[PipeTable] = sync.SpinLock[PipeTable].make(PipeTable.empty())
+
+func validPipe(_ id: UInt32) -> Bool {
+    id >= 1 && id.to[Int]() <= MAX_PIPES
+}
+
+public func pipeCreate() throws(errno.Errno) -> UInt32 {
+    let obj = mem_vmobj.vmObjCreate(initialBytes: PIPE_CAP, backing: mem_vmobj.VM_OBJ_NONE)
+    if obj == mem_vmobj.VM_OBJ_NONE {
+        throw errno.ENOMEM
+    }
+    let id: UInt32 = gPipes.withLock({ tbl =>
+        var i: Int = 0
+        while i < MAX_PIPES {
+            if !tbl.slots[i].inUse {
+                tbl.slots[i] = PipeSlot(
+                    inUse: true,
+                    vmObjId: obj,
+                    readPos: 0,
+                    writePos: 0,
+                    count: 0,
+                    readers: 1,
+                    writers: 1
+                )
+                return (i &+ 1).toWrapping[UInt32]()
+            }
+            i = i &+ 1
+        }
+        PIPE_NONE
+    })
+    if id == PIPE_NONE {
+        mem_vmobj.vmObjRelease(obj)
+        throw errno.ENFILE
+    }
+    id
+}
+
+public func pipeRetain(_ id: UInt32, isWriter: Bool) {
+    if !validPipe(id) { return }
+    let idx = (id &- 1).to[Int]()
+    gPipes.withLock({ tbl =>
+        if tbl.slots[idx].inUse {
+            if isWriter {
+                tbl.slots[idx].writers = tbl.slots[idx].writers &+ 1
+            } else {
+                tbl.slots[idx].readers = tbl.slots[idx].readers &+ 1
+            }
+        }
+    })
+}
+
+public func pipeRelease(_ id: UInt32, isWriter: Bool) {
+    if !validPipe(id) { return }
+    let idx = (id &- 1).to[Int]()
+    let objToFree: UInt32 = gPipes.withLock({ tbl =>
+        if !tbl.slots[idx].inUse {
+            return mem_vmobj.VM_OBJ_NONE
+        }
+        if isWriter && tbl.slots[idx].writers > 0 {
+            tbl.slots[idx].writers = tbl.slots[idx].writers &- 1
+        } else if !isWriter && tbl.slots[idx].readers > 0 {
+            tbl.slots[idx].readers = tbl.slots[idx].readers &- 1
+        }
+        if tbl.slots[idx].readers == 0 && tbl.slots[idx].writers == 0 {
+            let oid = tbl.slots[idx].vmObjId
+            tbl.slots[idx] = PipeSlot.empty()
+            return oid
+        }
+        mem_vmobj.VM_OBJ_NONE
+    })
+    if objToFree != mem_vmobj.VM_OBJ_NONE {
+        mem_vmobj.vmObjRelease(objToFree)
+    }
+    exec_sched.wchanWakeAll(key: WCHAN_PIPE_BASE | id.to[UInt64]())
+}
+
+// Returns bytes read (0 = EOF).
+public func pipeRead(
+    _ id: UInt32,
+    dst: inout MutSpan[UInt8],
+    len: Int,
+    nonblock: Bool,
+    hasPendingSig: fn() -> Bool
+) using exec_sched.Sleepable throws(errno.Errno) -> Int {
+    if !validPipe(id) || len < 0 || len > dst.count {
+        throw errno.EBADF
+    }
+    if len == 0 {
+        return 0
+    }
+    let idx = (id &- 1).to[Int]()
+
+    while true {
+        let (status, nread): (Int, Int) = gPipes.withLock({ tbl =>
+            if !tbl.slots[idx].inUse {
+                return (-1, 0) // EBADF
+            }
+            if tbl.slots[idx].count == 0 {
+                if tbl.slots[idx].writers == 0 {
+                    return (0, 0) // EOF
+                }
+                if nonblock {
+                    return (-2, 0) // EAGAIN
+                }
+                return (1, 0) // SLEEP
+            }
+            let avail = tbl.slots[idx].count
+            let want: Int = if avail < len.to[UInt64]() { avail.to[Int]() } else { len }
+            let oid = tbl.slots[idx].vmObjId
+            var done: Int = 0
+            while done < want {
+                let rpos = tbl.slots[idx].readPos
+                let contig = (PIPE_CAP &- rpos).to[Int]()
+                let rem = want &- done
+                let chunk = if contig < rem { contig } else { rem }
+                var tmp: [512]UInt8 = [0; 512]
+                let step = if chunk < 512 { chunk } else { 512 }
+                var tSpan = tmp.mutSpan()
+                let got = mem_vmobj.vmObjRead(oid, offset: rpos, dst: &tSpan, len: step)
+                var k: Int = 0
+                while k < got {
+                    dst[done &+ k] = tmp[k]
+                    k = k &+ 1
+                }
+                tbl.slots[idx].readPos = (rpos &+ got.to[UInt64]()) % PIPE_CAP
+                tbl.slots[idx].count = tbl.slots[idx].count &- got.to[UInt64]()
+                done = done &+ got
+                if got == 0 { break }
+            }
+            (2, done)
+        })
+
+        if status == -1 { throw errno.EBADF }
+        if status == -2 { throw errno.EAGAIN }
+        if status == 0 { return 0 }
+        if status == 2 {
+            exec_sched.wchanWakeAll(key: WCHAN_PIPE_BASE | id.to[UInt64]())
+            return nread
+        }
+        if hasPendingSig() {
+            throw errno.EINTR
+        }
+        exec_sched.wchanSleep(key: WCHAN_PIPE_BASE | id.to[UInt64](), timeoutMs: 20)
+    }
+}
+
+// Returns bytes written; throws EPIPE when readers == 0 (caller posts SIGPIPE).
+public func pipeWrite(
+    _ id: UInt32,
+    src: Span[UInt8],
+    len: Int,
+    nonblock: Bool,
+    hasPendingSig: fn() -> Bool
+) using exec_sched.Sleepable throws(errno.Errno) -> Int {
+    if !validPipe(id) || len < 0 || len > src.count {
+        throw errno.EBADF
+    }
+    if len == 0 {
+        return 0
+    }
+    let idx = (id &- 1).to[Int]()
+    var totalWritten: Int = 0
+
+    while totalWritten < len {
+        let (status, nw): (Int, Int) = gPipes.withLock({ tbl =>
+            if !tbl.slots[idx].inUse {
+                return (-1, 0) // EBADF
+            }
+            if tbl.slots[idx].readers == 0 {
+                return (-3, 0) // EPIPE
+            }
+            let freeSpace = PIPE_CAP &- tbl.slots[idx].count
+            if freeSpace == 0 {
+                if nonblock {
+                    return (-2, 0) // EAGAIN
+                }
+                return (1, 0) // SLEEP
+            }
+            let remTotal = len &- totalWritten
+            let want: Int = if freeSpace < remTotal.to[UInt64]() { freeSpace.to[Int]() } else { remTotal }
+            let oid = tbl.slots[idx].vmObjId
+            var done: Int = 0
+            while done < want {
+                let wpos = tbl.slots[idx].writePos
+                let contig = (PIPE_CAP &- wpos).to[Int]()
+                let rem = want &- done
+                let chunk = if contig < rem { contig } else { rem }
+                let sub = src.slice(from: totalWritten &+ done, to: totalWritten &+ done &+ chunk) ?? src
+                let put = mem_vmobj.vmObjWrite(oid, offset: wpos, src: sub, len: chunk)
+                tbl.slots[idx].writePos = (wpos &+ put.to[UInt64]()) % PIPE_CAP
+                tbl.slots[idx].count = tbl.slots[idx].count &+ put.to[UInt64]()
+                done = done &+ put
+                if put == 0 { break }
+            }
+            (2, done)
+        })
+
+        if status == -1 { throw errno.EBADF }
+        if status == -3 { throw errno.EPIPE }
+        if status == -2 {
+            if totalWritten > 0 { return totalWritten }
+            throw errno.EAGAIN
+        }
+        if status == 2 {
+            totalWritten = totalWritten &+ nw
+            exec_sched.wchanWakeAll(key: WCHAN_PIPE_BASE | id.to[UInt64]())
+            if totalWritten >= len || nonblock {
+                return totalWritten
+            }
+            continue
+        }
+        if hasPendingSig() {
+            if totalWritten > 0 { return totalWritten }
+            throw errno.EINTR
+        }
+        exec_sched.wchanSleep(key: WCHAN_PIPE_BASE | id.to[UInt64](), timeoutMs: 20)
+    }
+    totalWritten
+}
+
+// Poll readiness flags: 1 = POLLIN, 4 = POLLOUT, 16 = POLLHUP
+public func pipePollFlags(_ id: UInt32, isWriter: Bool) -> UInt16 {
+    if !validPipe(id) { return 0x20 }
+    let idx = (id &- 1).to[Int]()
+    gPipes.withLock({ tbl =>
+        let errFl: UInt16 = 0x20
+        if !tbl.slots[idx].inUse { return errFl }
+        var fl: UInt16 = 0
+        if isWriter {
+            if tbl.slots[idx].readers == 0 {
+                fl = fl | 0x10
+            } else if tbl.slots[idx].count < PIPE_CAP {
+                fl = fl | 0x04
+            }
+        } else {
+            if tbl.slots[idx].count > 0 {
+                fl = fl | 0x01
+            }
+            if tbl.slots[idx].writers == 0 {
+                fl = fl | 0x10
+            }
+        }
+        fl
+    })
+}

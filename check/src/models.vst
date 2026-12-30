@@ -468,3 +468,217 @@ extension SleepLockHandoffModel: engine.Model {
         true
     }
 }
+
+// =========================================================================
+// Model 7 (M2): VM Object Page-Slot State Machine (Fault vs Truncate)
+// =========================================================================
+
+public struct VmObjSlotModel {
+    public let bugTruncateClobbersClaimed: Bool
+}
+
+// Words:
+//   0: slotState (0=EMPTY, 1=CLAIMED, 2=RESIDENT, 3=LEAVING)
+//   1: readerInstalled (1 while fault reader actively filling CLAIMED slot)
+//   2: truncatorFreed  (1 if truncator freed/clobbered slot)
+extension VmObjSlotModel: engine.Model {
+    public func initWorld(_ w: inout engine.WorldState) {
+        w.actorCount = 2
+        w.actors[0].cpu = 0 // page fault reader
+        w.actors[1].cpu = 1 // truncator / evictor
+        let _ = engine.wordAlloc(&w, initial: 0) // 0: slotState = EMPTY
+        let _ = engine.wordAlloc(&w, initial: 0) // 1: readerActive
+        let _ = engine.wordAlloc(&w, initial: 0) // 2: freedWhileClaimed
+    }
+
+    public func stepActor(_ w: inout engine.WorldState, actorId: Int) -> UInt8 {
+        let pc = w.actors[actorId].pc
+        let cpu = w.actors[actorId].cpu
+        if actorId == 0 {
+            if pc == 0 {
+                // Claim EMPTY -> CLAIMED via CAS
+                if !engine.wordCas(&w, cpu: cpu, 0, expected: 0, desired: 1, mo: engine.MO_ACQ_REL) {
+                    return engine.STEP_DONE
+                }
+                engine.wordStore(&w, cpu: cpu, 1, value: 1, mo: engine.MO_SEQ_CST)
+                w.actors[0].pc = 1
+                return engine.STEP_CONT
+            } else {
+                // Publish CLAIMED -> RESIDENT
+                engine.wordStore(&w, cpu: cpu, 1, value: 0, mo: engine.MO_SEQ_CST)
+                let _ = engine.wordCas(&w, cpu: cpu, 0, expected: 1, desired: 2, mo: engine.MO_RELEASE)
+                engine.unblockAll(&w)
+                return engine.STEP_DONE
+            }
+        } else {
+            if self.bugTruncateClobbersClaimed {
+                // Bug: blindly overwrites slot to EMPTY without checking CLAIMED
+                let st = engine.wordLoad(&w, cpu: cpu, 0, mo: engine.MO_ACQUIRE)
+                if st != 0 {
+                    if engine.wordLoad(&w, cpu: cpu, 1, mo: engine.MO_SEQ_CST) != 0 {
+                        engine.wordStore(&w, cpu: cpu, 2, value: 1, mo: engine.MO_SEQ_CST)
+                    }
+                    engine.wordStore(&w, cpu: cpu, 0, value: 0, mo: engine.MO_RELEASE)
+                }
+                return engine.STEP_DONE
+            } else {
+                if pc == 0 {
+                    // Only transition RESIDENT (2) -> LEAVING (3); block if CLAIMED (1)
+                    let st = engine.wordLoad(&w, cpu: cpu, 0, mo: engine.MO_ACQUIRE)
+                    if st == 0 { return engine.STEP_DONE }
+                    if st == 1 { return engine.STEP_BLOCKED }
+                    if !engine.wordCas(&w, cpu: cpu, 0, expected: 2, desired: 3, mo: engine.MO_ACQ_REL) {
+                        return engine.STEP_BLOCKED
+                    }
+                    w.actors[1].pc = 1
+                    return engine.STEP_CONT
+                } else {
+                    if engine.wordLoad(&w, cpu: cpu, 1, mo: engine.MO_SEQ_CST) != 0 {
+                        engine.wordStore(&w, cpu: cpu, 2, value: 1, mo: engine.MO_SEQ_CST)
+                    }
+                    engine.wordStore(&w, cpu: cpu, 0, value: 0, mo: engine.MO_RELEASE)
+                    return engine.STEP_DONE
+                }
+            }
+        }
+    }
+
+    public func checkInvariant(_ w: engine.WorldState, atEnd: Bool) -> Bool {
+        let _ = atEnd
+        engine.wordPeek(w, 2) == 0
+    }
+}
+
+// =========================================================================
+// Model 8 (M2): Vnode Lifecycle (ACTIVE <-> CACHED <-> RECLAIMING -> DEAD)
+// =========================================================================
+
+public struct VnodeLifecycleModel {
+    public let bugReclaimWithoutCas: Bool
+}
+
+// Words:
+//   0: vnState (1=ACTIVE, 2=CACHED, 3=RECLAIMING, 4=DEAD)
+//   1: useCount (starts 0, CACHED)
+//   2: lookupGotDead (violation flag)
+extension VnodeLifecycleModel: engine.Model {
+    public func initWorld(_ w: inout engine.WorldState) {
+        w.actorCount = 2
+        w.actors[0].cpu = 0 // path lookup trying to retain cached vnode
+        w.actors[1].cpu = 1 // reclaimer trying to reclaim cached vnode
+        let _ = engine.wordAlloc(&w, initial: 2) // 0: vnState = CACHED
+        let _ = engine.wordAlloc(&w, initial: 0) // 1: useCount = 0
+        let _ = engine.wordAlloc(&w, initial: 0) // 2: violation
+    }
+
+    public func stepActor(_ w: inout engine.WorldState, actorId: Int) -> UInt8 {
+        let pc = w.actors[actorId].pc
+        let cpu = w.actors[actorId].cpu
+        if actorId == 0 {
+            if pc == 0 {
+                // Atomically transition CACHED (2) -> ACTIVE (1) before bumping useCount
+                if engine.wordCas(&w, cpu: cpu, 0, expected: 2, desired: 1, mo: engine.MO_ACQ_REL) {
+                    let _ = engine.wordFetchAdd(&w, cpu: cpu, 1, delta: 1)
+                    w.actors[0].pc = 1
+                    return engine.STEP_CONT
+                }
+                return engine.STEP_DONE
+            } else {
+                // While holding useCount > 0, vnode must never be RECLAIMING/DEAD
+                let st = engine.wordLoad(&w, cpu: cpu, 0, mo: engine.MO_ACQUIRE)
+                if st >= 3 {
+                    engine.wordStore(&w, cpu: cpu, 2, value: 1, mo: engine.MO_SEQ_CST)
+                }
+                return engine.STEP_DONE
+            }
+        } else {
+            if self.bugReclaimWithoutCas {
+                if pc == 0 {
+                    let u = engine.wordLoad(&w, cpu: cpu, 1, mo: engine.MO_ACQUIRE)
+                    if u != 0 { return engine.STEP_DONE }
+                    w.actors[1].pc = 1
+                    return engine.STEP_CONT
+                } else {
+                    engine.wordStore(&w, cpu: cpu, 0, value: 4, mo: engine.MO_RELEASE)
+                    return engine.STEP_DONE
+                }
+            } else {
+                if pc == 0 {
+                    if !engine.wordCas(&w, cpu: cpu, 0, expected: 2, desired: 3, mo: engine.MO_ACQ_REL) {
+                        return engine.STEP_DONE
+                    }
+                    w.actors[1].pc = 1
+                    return engine.STEP_CONT
+                } else {
+                    engine.wordStore(&w, cpu: cpu, 0, value: 4, mo: engine.MO_RELEASE)
+                    return engine.STEP_DONE
+                }
+            }
+        }
+    }
+
+    public func checkInvariant(_ w: engine.WorldState, atEnd: Bool) -> Bool {
+        let _ = atEnd
+        if engine.wordPeek(w, 2) != 0 { return false }
+        !(engine.wordPeek(w, 1) > 0 && engine.wordPeek(w, 0) >= 3)
+    }
+}
+
+// =========================================================================
+// Model 9 (M2): Process Exit / Reparent / Wait4 Lost-Wakeup Race (Weak Memory)
+// =========================================================================
+
+public struct ExitWaitModel {
+    public let bugRelaxed: Bool
+}
+
+// Words:
+//   0: childZombie (0=ALIVE, 1=ZOMBIE)
+//   1: parentWaiting (0=NO, 1=SLEEPING)
+//   2: parentReaped (0=NO, 1=YES)
+extension ExitWaitModel: engine.Model {
+    public func initWorld(_ w: inout engine.WorldState) {
+        w.actorCount = 2
+        w.actors[0].cpu = 0 // exiting child
+        w.actors[1].cpu = 1 // parent in wait4
+        let _ = engine.wordAlloc(&w, initial: 0) // 0: childZombie
+        let _ = engine.wordAlloc(&w, initial: 0) // 1: parentWaiting
+        let _ = engine.wordAlloc(&w, initial: 0) // 2: parentReaped
+    }
+
+    public func stepActor(_ w: inout engine.WorldState, actorId: Int) -> UInt8 {
+        let pc = w.actors[actorId].pc
+        let cpu = w.actors[actorId].cpu
+        let mo = if self.bugRelaxed { engine.MO_RELAXED } else { engine.MO_SEQ_CST }
+        if actorId == 0 {
+            if pc == 0 {
+                engine.wordStore(&w, cpu: cpu, 0, value: 1, mo: mo)
+                w.actors[0].pc = 1
+                return engine.STEP_CONT
+            } else {
+                // If parent is sleeping, wake it so it reaps us
+                if engine.wordLoad(&w, cpu: cpu, 1, mo: mo) == 1 {
+                    engine.wordStore(&w, cpu: cpu, 2, value: 1, mo: engine.MO_SEQ_CST)
+                }
+                return engine.STEP_DONE
+            }
+        } else {
+            if pc == 0 {
+                // Publish parentWaiting before re-checking childZombie (Dekker pair)
+                engine.wordStore(&w, cpu: cpu, 1, value: 1, mo: mo)
+                w.actors[1].pc = 1
+                return engine.STEP_CONT
+            } else {
+                if engine.wordLoad(&w, cpu: cpu, 0, mo: mo) == 1 {
+                    engine.wordStore(&w, cpu: cpu, 2, value: 1, mo: engine.MO_SEQ_CST)
+                }
+                return engine.STEP_DONE
+            }
+        }
+    }
+
+    public func checkInvariant(_ w: engine.WorldState, atEnd: Bool) -> Bool {
+        if !atEnd { return true }
+        engine.wordPeek(w, 2) == 1
+    }
+}

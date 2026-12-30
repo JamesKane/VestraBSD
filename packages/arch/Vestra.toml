@@ -23,6 +23,7 @@ mmu        = { path = "../lib/mmu" }
 "arch.boot"        = ["src/boot.vst"]
 "arch.percpu"      = ["src/percpu.vst"]
 "arch.trap"        = ["src/trap.vst"]
+"arch.uaccess"     = ["src/uaccess.vst"]
 "arch.mmu_ops"     = ["src/mmu_ops.vst"]
 "arch.platform_hw" = ["src/platform_hw.vst"]
 

@@ -27,6 +27,18 @@ public const STACK_SIZE: UInt64 = 16384
     }
 }
 
+@nopanic public func userSharedPageVa() -> UInt64 {
+    userMaxVa() &- PAGE_SIZE
+}
+
+@nopanic public func userSigcodeVa() -> UInt64 {
+    userSharedPageVa() &+ 0x200
+}
+
+@nopanic public func userStackTop() -> UInt64 {
+    userSharedPageVa() &- PAGE_SIZE
+}
+
 @nopanic public func directMapBase() -> UInt64 {
     comptime if cfg.arch == .x86_64 {
         0xffff_8000_0000_0000

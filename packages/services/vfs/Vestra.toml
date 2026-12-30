@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: BSD-2-Clause
+# Copyright (c) 2026, James R Kane
+#
+# Layer 5 VFS, tmpfs, devfs, pipes, Capsicum FdTable, and console TTY
+# (docs/lld/vnode-layer.md). Strictly zero-unsafe!
+
+[package]
+name = "vfs"
+targets = ["vestrabsd-amd64", "vestrabsd-arm64", "vestrabsd-riscv64"]
+forbid = ["RawMemory", "Mmio", "Asm", "Extern"]
+
+[dependencies]
+platform   = { path = "../../platform" }
+foundation = { path = "../../foundation" }
+archive    = { path = "../../lib/archive" }
+arch       = { path = "../../arch" }
+core       = { path = "../../core" }
+
+[modules]
+"vfs.vnode" = ["src/vnode.vst"]
+"vfs.pipe"  = ["src/pipe.vst"]
+"vfs.tty"   = ["src/tty.vst"]
+"vfs.fd"    = ["src/fd.vst"]
+
+[build]
+nofp = true

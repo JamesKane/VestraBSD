@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: BSD-2-Clause
+# Copyright (c) 2026, James R Kane
+#
+# Zero-unsafe POSIX/FreeBSD signal state machine (docs/lld/process-lifecycle.md).
+
+[package]
+name = "signals"
+targets = ["vestrabsd-amd64", "vestrabsd-arm64", "vestrabsd-riscv64"]
+forbid = ["RawMemory", "Mmio", "Asm", "Extern"]
+
+[dependencies]
+platform = { path = "../../platform" }
+foundation = { path = "../../foundation" }
+
+[modules]
+"signals" = ["src/signals.vst"]
+
+[build]
+nofp = true

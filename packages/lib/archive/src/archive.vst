@@ -1,0 +1,402 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Zero-unsafe streaming POSIX ustar / PAX / GNU-longlink tar parser
+// (docs/lld/vnode-layer.md). Supports regular files, directories, symlinks,
+// and hardlinks (used for FreeBSD /rescue/*).
+
+module archive
+forbid RawMemory, Mmio, Asm, Extern
+
+import foundation.errno
+
+public const TAR_TYPE_REG: UInt8 = 0
+public const TAR_TYPE_HARDLINK: UInt8 = 1
+public const TAR_TYPE_SYMLINK: UInt8 = 2
+public const TAR_TYPE_DIR: UInt8 = 5
+
+public protocol TarReader {
+    func totalSize() -> UInt64
+    func readAt(_ off: UInt64, _ dst: inout MutSpan[UInt8], len: Int) -> Bool
+}
+
+public struct TarEntry {
+    public var kind: UInt8
+    public var mode: UInt32
+    public var uid: UInt32
+    public var gid: UInt32
+    public var size: UInt64
+    public var dataOffset: UInt64
+    public var path: [256]UInt8
+    public var pathLen: Int
+    public var link: [256]UInt8
+    public var linkLen: Int
+
+    public comptime static func empty() -> TarEntry {
+        TarEntry(
+            kind: TAR_TYPE_REG,
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            size: 0,
+            dataOffset: 0,
+            path: [0; 256],
+            pathLen: 0,
+            link: [0; 256],
+            linkLen: 0
+        )
+    }
+}
+
+public struct TarCursor {
+    public var offset: UInt64
+    public var done: Bool
+    var paxPath: [256]UInt8
+    var paxPathLen: Int
+    var paxLink: [256]UInt8
+    var paxLinkLen: Int
+    var paxHasSize: Bool
+    var paxSize: UInt64
+
+    public comptime static func start() -> TarCursor {
+        TarCursor(
+            offset: 0,
+            done: false,
+            paxPath: [0; 256],
+            paxPathLen: 0,
+            paxLink: [0; 256],
+            paxLinkLen: 0,
+            paxHasSize: false,
+            paxSize: 0
+        )
+    }
+}
+
+func isZeroBlock(_ blk: Span[UInt8]) -> Bool {
+    var i: Int = 0
+    while i < 512 {
+        if (blk.get(i) ?? 1) != 0 {
+            return false
+        }
+        i = i &+ 1
+    }
+    true
+}
+
+func parseOctal(_ blk: Span[UInt8], off: Int, len: Int) -> UInt64? {
+    // Handle GNU base-256 positive integer encoding (high bit set on first byte).
+    let first = blk.get(off) ?? 0
+    if (first & 0x80) != 0 {
+        var acc: UInt64 = (first & 0x7f).to[UInt64]()
+        var i: Int = 1
+        while i < len {
+            acc = (acc << 8) | (blk.get(off &+ i) ?? 0).to[UInt64]()
+            i = i &+ 1
+        }
+        return acc
+    }
+    var i: Int = 0
+    while i < len {
+        let ch = blk.get(off &+ i) ?? 0
+        if ch != b' ' && ch != 0 { break }
+        i = i &+ 1
+    }
+    var val: UInt64 = 0
+    while i < len {
+        let ch = blk.get(off &+ i) ?? 0
+        if ch == 0 || ch == b' ' { break }
+        if ch < b'0' || ch > b'7' {
+            return nil
+        }
+        val = (val << 3) | (ch &- b'0').to[UInt64]()
+        i = i &+ 1
+    }
+    val
+}
+
+func verifyChecksum(_ blk: Span[UInt8]) -> Bool {
+    let expected = if let v = parseOctal(blk, off: 148, len: 8) { v } else { return false }
+    var unsignedSum: UInt64 = 0
+    var signedSum: Int64 = 0
+    var i: Int = 0
+    while i < 512 {
+        let b: UInt8 = if i >= 148 && i < 156 { b' ' } else { blk.get(i) ?? 0 }
+        unsignedSum = unsignedSum &+ b.to[UInt64]()
+        let sb: Int64 = if b >= 128 { b.to[Int64]() &- 256 } else { b.to[Int64]() }
+        signedSum = signedSum &+ sb
+        i = i &+ 1
+    }
+    unsignedSum == expected || (signedSum >= 0 && signedSum.to[UInt64]() == expected)
+}
+
+func copyCstr(_ blk: Span[UInt8], off: Int, maxLen: Int, dst: inout [256]UInt8, startPos: Int) -> Int {
+    var pos = startPos
+    var i: Int = 0
+    while i < maxLen && pos < 255 {
+        let ch = blk.get(off &+ i) ?? 0
+        if ch == 0 { break }
+        dst[pos] = ch
+        pos = pos &+ 1
+        i = i &+ 1
+    }
+    dst[pos] = 0
+    pos
+}
+
+func stripTrailingSlashes(_ buf: inout [256]UInt8, _ len: Int) -> Int {
+    var n = len
+    while n > 1 && buf[n &- 1] == b'/' {
+        n = n &- 1
+        buf[n] = 0
+    }
+    n
+}
+
+func parsePaxRecords(_ data: Span[UInt8], len: Int, cur: inout TarCursor) {
+    var pos: Int = 0
+    while pos < len {
+        // Format: "<decimal_len> <key>=<value>\n"
+        var recLen: Int = 0
+        var digits: Int = 0
+        let start = pos
+        while pos < len {
+            let ch = data.get(pos) ?? 0
+            if ch == b' ' {
+                pos = pos &+ 1
+                break
+            }
+            if ch < b'0' || ch > b'9' { return }
+            recLen = recLen * 10 &+ (ch &- b'0').to[Int]()
+            digits = digits &+ 1
+            pos = pos &+ 1
+        }
+        if digits == 0 || recLen <= 0 || start &+ recLen > len {
+            return
+        }
+        let recEnd = start &+ recLen
+        // Split key=value
+        var eq = pos
+        while eq < recEnd && (data.get(eq) ?? 0) != b'=' {
+            eq = eq &+ 1
+        }
+        if eq >= recEnd {
+            pos = recEnd
+            continue
+        }
+        let kLen = eq &- pos
+        let vStart = eq &+ 1
+        var vEnd = recEnd
+        if vEnd > vStart && (data.get(vEnd &- 1) ?? 0) == b'\n' {
+            vEnd = vEnd &- 1
+        }
+        let vLen = vEnd &- vStart
+
+        if kLen == 4
+            && (data.get(pos) ?? 0) == b'p'
+            && (data.get(pos &+ 1) ?? 0) == b'a'
+            && (data.get(pos &+ 2) ?? 0) == b't'
+            && (data.get(pos &+ 3) ?? 0) == b'h'
+        {
+            var n: Int = 0
+            while n < vLen && n < 255 {
+                cur.paxPath[n] = data.get(vStart &+ n) ?? 0
+                n = n &+ 1
+            }
+            cur.paxPath[n] = 0
+            cur.paxPathLen = n
+        } else if kLen == 8
+            && (data.get(pos) ?? 0) == b'l'
+            && (data.get(pos &+ 1) ?? 0) == b'i'
+            && (data.get(pos &+ 2) ?? 0) == b'n'
+            && (data.get(pos &+ 3) ?? 0) == b'k'
+            && (data.get(pos &+ 4) ?? 0) == b'p'
+            && (data.get(pos &+ 5) ?? 0) == b'a'
+            && (data.get(pos &+ 6) ?? 0) == b't'
+            && (data.get(pos &+ 7) ?? 0) == b'h'
+        {
+            var n: Int = 0
+            while n < vLen && n < 255 {
+                cur.paxLink[n] = data.get(vStart &+ n) ?? 0
+                n = n &+ 1
+            }
+            cur.paxLink[n] = 0
+            cur.paxLinkLen = n
+        } else if kLen == 4
+            && (data.get(pos) ?? 0) == b's'
+            && (data.get(pos &+ 1) ?? 0) == b'i'
+            && (data.get(pos &+ 2) ?? 0) == b'z'
+            && (data.get(pos &+ 3) ?? 0) == b'e'
+        {
+            var sz: UInt64 = 0
+            var k: Int = 0
+            var ok = vLen > 0
+            while k < vLen {
+                let ch = data.get(vStart &+ k) ?? 0
+                if ch < b'0' || ch > b'9' {
+                    ok = false
+                    break
+                }
+                sz = sz * 10 &+ (ch &- b'0').to[UInt64]()
+                k = k &+ 1
+            }
+            if ok {
+                cur.paxHasSize = true
+                cur.paxSize = sz
+            }
+        }
+        pos = recEnd
+    }
+}
+
+func readPaxHeader[R: TarReader](_ reader: R, dataOff: UInt64, effSize: UInt64, cur: inout TarCursor) {
+    if effSize > 1024 { return }
+    var paxBuf: [1024]UInt8 = [0; 1024]
+    var pSpan = paxBuf.mutSpan()
+    if reader.readAt(dataOff, &pSpan, len: effSize.to[Int]()) {
+        parsePaxRecords(paxBuf.span(), len: effSize.to[Int](), cur: &cur)
+    }
+}
+
+func readGnuLongHeader[R: TarReader](_ reader: R, typeflag: UInt8, dataOff: UInt64, effSize: UInt64, cur: inout TarCursor) {
+    var tmp: [256]UInt8 = [0; 256]
+    let rlen: Int = if effSize < 255 { effSize.to[Int]() } else { 255 }
+    var tSpan = tmp.mutSpan()
+    if rlen > 0 && reader.readAt(dataOff, &tSpan, len: rlen) {
+        var n = rlen
+        while n > 0 && tmp[n &- 1] == 0 { n = n &- 1 }
+        if typeflag == b'L' {
+            var i: Int = 0
+            while i < n { cur.paxPath[i] = tmp[i]; i = i &+ 1 }
+            cur.paxPath[n] = 0
+            cur.paxPathLen = n
+        } else {
+            var i: Int = 0
+            while i < n { cur.paxLink[i] = tmp[i]; i = i &+ 1 }
+            cur.paxLink[n] = 0
+            cur.paxLinkLen = n
+        }
+    }
+}
+
+public func tarNext[R: TarReader](
+    _ reader: R,
+    _ cur: inout TarCursor,
+    out: inout TarEntry
+) throws(errno.Errno) -> Bool {
+    let total = reader.totalSize()
+    var blk: [512]UInt8 = [0; 512]
+
+    while !cur.done {
+        if cur.offset &+ 512 > total {
+            if cur.offset == total {
+                cur.done = true
+                return false
+            }
+            throw errno.EINVAL
+        }
+        var blkSpan = blk.mutSpan()
+        if !reader.readAt(cur.offset, &blkSpan, len: 512) {
+            throw errno.EIO
+        }
+        let ro = blk.span()
+        if isZeroBlock(ro) {
+            cur.done = true
+            return false
+        }
+        if !verifyChecksum(ro) {
+            throw errno.EINVAL
+        }
+
+        let hdrSize = if let s = parseOctal(ro, off: 124, len: 12) { s } else { throw errno.EINVAL }
+        let mode = if let m = parseOctal(ro, off: 100, len: 8) { m.toWrapping[UInt32]() } else { 0o644 }
+        let uid = if let u = parseOctal(ro, off: 108, len: 8) { u.toWrapping[UInt32]() } else { 0 }
+        let gid = if let g = parseOctal(ro, off: 116, len: 8) { g.toWrapping[UInt32]() } else { 0 }
+        let typeflag = ro.get(156) ?? 0
+
+        let effSize: UInt64 = if cur.paxHasSize { cur.paxSize } else { hdrSize }
+        let dataOff = cur.offset &+ 512
+        let blocks = (effSize &+ 511) / 512
+        let (nextOff, ovf) = dataOff.addingChecked(blocks * 512)
+        if ovf || dataOff &+ effSize > total {
+            throw errno.EINVAL
+        }
+        cur.offset = nextOff
+
+        // Handle PAX extended header ('x') or GNU longname ('L') / longlink ('K')
+        if typeflag == b'x' || typeflag == b'g' {
+            if typeflag == b'x' {
+                readPaxHeader(reader, dataOff: dataOff, effSize: effSize, cur: &cur)
+            }
+            continue
+        }
+        if typeflag == b'L' || typeflag == b'K' {
+            readGnuLongHeader(reader, typeflag: typeflag, dataOff: dataOff, effSize: effSize, cur: &cur)
+            continue
+        }
+
+        out = TarEntry.empty()
+        out.mode = mode & 0o7777
+        out.uid = uid
+        out.gid = gid
+        out.size = effSize
+        out.dataOffset = dataOff
+
+        // Build path: PAX override > ustar prefix/name
+        if cur.paxPathLen > 0 {
+            var i: Int = 0
+            while i < cur.paxPathLen { out.path[i] = cur.paxPath[i]; i = i &+ 1 }
+            out.path[cur.paxPathLen] = 0
+            out.pathLen = cur.paxPathLen
+        } else {
+            var pos: Int = 0
+            // Check ustar magic ("ustar") at offset 257
+            let hasUstar = (ro.get(257) ?? 0) == b'u' && (ro.get(258) ?? 0) == b's'
+            if hasUstar && (ro.get(345) ?? 0) != 0 {
+                pos = copyCstr(ro, off: 345, maxLen: 155, dst: &out.path, startPos: 0)
+                if pos > 0 && out.path[pos &- 1] != b'/' && pos < 255 {
+                    out.path[pos] = b'/'
+                    pos = pos &+ 1
+                }
+            }
+            pos = copyCstr(ro, off: 0, maxLen: 100, dst: &out.path, startPos: pos)
+            out.pathLen = pos
+        }
+
+        if cur.paxLinkLen > 0 {
+            var i: Int = 0
+            while i < cur.paxLinkLen { out.link[i] = cur.paxLink[i]; i = i &+ 1 }
+            out.link[cur.paxLinkLen] = 0
+            out.linkLen = cur.paxLinkLen
+        } else {
+            out.linkLen = copyCstr(ro, off: 157, maxLen: 100, dst: &out.link, startPos: 0)
+        }
+
+        // Clear single-entry PAX overrides
+        cur.paxPathLen = 0
+        cur.paxLinkLen = 0
+        cur.paxHasSize = false
+        cur.paxSize = 0
+
+        let rawEndsSlash = out.pathLen > 0 && out.path[out.pathLen &- 1] == b'/'
+        out.pathLen = stripTrailingSlashes(&out.path, out.pathLen)
+
+        if typeflag == b'5' || rawEndsSlash {
+            out.kind = TAR_TYPE_DIR
+            out.size = 0
+            return true
+        } else if typeflag == b'1' {
+            out.kind = TAR_TYPE_HARDLINK
+            out.size = 0
+            return true
+        } else if typeflag == b'2' {
+            out.kind = TAR_TYPE_SYMLINK
+            out.size = 0
+            return true
+        } else if typeflag == 0 || typeflag == b'0' {
+            out.kind = TAR_TYPE_REG
+            return true
+        }
+        // Skip unsupported special entries (char/block/fifo) cleanly
+    }
+    false
+}

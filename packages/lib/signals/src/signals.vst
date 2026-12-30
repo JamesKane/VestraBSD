@@ -1,0 +1,306 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Zero-unsafe FreeBSD signal delivery state machine (docs/lld/process-lifecycle.md).
+
+module signals
+forbid RawMemory, Mmio, Asm, Extern
+
+import foundation.errno
+
+public const SIGHUP: Int = 1
+public const SIGINT: Int = 2
+public const SIGQUIT: Int = 3
+public const SIGILL: Int = 4
+public const SIGTRAP: Int = 5
+public const SIGABRT: Int = 6
+public const SIGEMT: Int = 7
+public const SIGFPE: Int = 8
+public const SIGKILL: Int = 9
+public const SIGBUS: Int = 10
+public const SIGSEGV: Int = 11
+public const SIGSYS: Int = 12
+public const SIGPIPE: Int = 13
+public const SIGALRM: Int = 14
+public const SIGTERM: Int = 15
+public const SIGURG: Int = 16
+public const SIGSTOP: Int = 17
+public const SIGTSTP: Int = 18
+public const SIGCONT: Int = 19
+public const SIGCHLD: Int = 20
+public const SIGTTIN: Int = 21
+public const SIGTTOU: Int = 22
+public const SIGIO: Int = 23
+public const SIGXCPU: Int = 24
+public const SIGXFSZ: Int = 25
+public const SIGVTALRM: Int = 26
+public const SIGPROF: Int = 27
+public const SIGWINCH: Int = 28
+public const SIGINFO: Int = 29
+public const SIGUSR1: Int = 30
+public const SIGUSR2: Int = 31
+public const MAX_SIG: Int = 64
+
+public const SIG_DFL: UInt64 = 0
+public const SIG_IGN: UInt64 = 1
+
+public const SIG_BLOCK: Int = 1
+public const SIG_UNBLOCK: Int = 2
+public const SIG_SETMASK: Int = 3
+
+// FreeBSD SA_* flags (sys/signal.h)
+public const SA_ONSTACK: UInt32 = 0x0001
+public const SA_RESTART: UInt32 = 0x0002
+public const SA_RESETHAND: UInt32 = 0x0004
+public const SA_NOCLDSTOP: UInt32 = 0x0008
+public const SA_NODEFER: UInt32 = 0x0010
+public const SA_NOCLDWAIT: UInt32 = 0x0020
+public const SA_SIGINFO: UInt32 = 0x0040
+
+public const DEF_TERM: UInt8 = 0
+public const DEF_IGN: UInt8 = 1
+public const DEF_STOP: UInt8 = 2
+public const DEF_CONT: UInt8 = 3
+
+public const DELIVER_TERM: UInt8 = 1
+public const DELIVER_STOP: UInt8 = 2
+public const DELIVER_CONT: UInt8 = 3
+public const DELIVER_CATCH: UInt8 = 4
+
+// Exact 16-byte FreeBSD `sigset_t` wire layout (`uint32_t __bits[4]`).
+@repr(C)
+public struct SigSet {
+    public var bits: [4]UInt32
+
+    public comptime static func empty() -> SigSet {
+        SigSet(bits: [0; 4])
+    }
+
+    public func isValid(_ sig: Int) -> Bool {
+        sig >= 1 && sig <= MAX_SIG
+    }
+
+    public func contains(_ sig: Int) -> Bool {
+        if sig < 1 || sig > MAX_SIG { return false }
+        let idx = (sig &- 1) / 32
+        let bit = ((sig &- 1) & 31).toWrapping[UInt32]()
+        (self.bits[idx] & (1 << bit)) != 0
+    }
+
+    public inout func add(_ sig: Int) {
+        if sig < 1 || sig > MAX_SIG { return }
+        let idx = (sig &- 1) / 32
+        let bit = ((sig &- 1) & 31).toWrapping[UInt32]()
+        self.bits[idx] = self.bits[idx] | (1 << bit)
+    }
+
+    public inout func remove(_ sig: Int) {
+        if sig < 1 || sig > MAX_SIG { return }
+        let idx = (sig &- 1) / 32
+        let bit = ((sig &- 1) & 31).toWrapping[UInt32]()
+        self.bits[idx] = self.bits[idx] & ~(1 << bit)
+    }
+
+    public inout func orWith(_ other: SigSet) {
+        var i: Int = 0
+        while i < 4 {
+            self.bits[i] = self.bits[i] | other.bits[i]
+            i = i &+ 1
+        }
+    }
+
+    public inout func andNot(_ other: SigSet) {
+        var i: Int = 0
+        while i < 4 {
+            self.bits[i] = self.bits[i] & ~other.bits[i]
+            i = i &+ 1
+        }
+    }
+
+    public inout func stripUncatchable() {
+        self.remove(SIGKILL)
+        self.remove(SIGSTOP)
+    }
+}
+
+public struct SigAction {
+    public var handler: UInt64
+    public var flags: UInt32
+    public var mask: SigSet
+
+    public comptime static func dflt() -> SigAction {
+        SigAction(handler: SIG_DFL, flags: 0, mask: SigSet.empty())
+    }
+}
+
+public struct SigState {
+    public var actions: [64]SigAction
+    public var pending: SigSet
+    public var mask: SigSet
+
+    public comptime static func empty() -> SigState {
+        SigState(
+            actions: [SigAction.dflt(); 64],
+            pending: SigSet.empty(),
+            mask: SigSet.empty()
+        )
+    }
+}
+
+public struct SigDelivery {
+    public var kind: UInt8
+    public var sig: Int
+    public var handler: UInt64
+    public var flags: UInt32
+    public var oldMask: SigSet
+}
+
+public func sigDefaultKind(_ sig: Int) -> UInt8 {
+    if sig == SIGCHLD || sig == SIGURG || sig == SIGWINCH || sig == SIGINFO {
+        return DEF_IGN
+    }
+    if sig == SIGSTOP || sig == SIGTSTP || sig == SIGTTIN || sig == SIGTTOU {
+        return DEF_STOP
+    }
+    if sig == SIGCONT {
+        return DEF_CONT
+    }
+    DEF_TERM
+}
+
+public func sigSetMask(
+    _ st: inout SigState,
+    how: Int,
+    newSet: SigSet,
+    applyNew: Bool
+) throws(errno.Errno) -> SigSet {
+    let old = st.mask
+    if !applyNew {
+        return old
+    }
+    if how == SIG_BLOCK {
+        st.mask.orWith(newSet)
+    } else if how == SIG_UNBLOCK {
+        st.mask.andNot(newSet)
+    } else if how == SIG_SETMASK {
+        st.mask = newSet
+    } else {
+        throw errno.EINVAL
+    }
+    st.mask.stripUncatchable()
+    old
+}
+
+public func sigSetAction(
+    _ st: inout SigState,
+    sig: Int,
+    act: SigAction,
+    applyNew: Bool
+) throws(errno.Errno) -> SigAction {
+    if sig < 1 || sig > MAX_SIG {
+        throw errno.EINVAL
+    }
+    if applyNew && (sig == SIGKILL || sig == SIGSTOP) {
+        throw errno.EINVAL
+    }
+    let old = st.actions[sig &- 1]
+    if applyNew {
+        var clean = act
+        clean.mask.stripUncatchable()
+        st.actions[sig &- 1] = clean
+        // Per POSIX/FreeBSD: setting SIG_IGN (or SIG_DFL for default-ignored signals) discards pending.
+        if clean.handler == SIG_IGN || (clean.handler == SIG_DFL && sigDefaultKind(sig) == DEF_IGN) {
+            st.pending.remove(sig)
+        }
+    }
+    old
+}
+
+public func sigPost(_ st: inout SigState, sig: Int) {
+    if sig < 1 || sig > MAX_SIG {
+        return
+    }
+    if sig == SIGCONT {
+        st.pending.remove(SIGSTOP)
+        st.pending.remove(SIGTSTP)
+        st.pending.remove(SIGTTIN)
+        st.pending.remove(SIGTTOU)
+    }
+    let act = st.actions[sig &- 1]
+    if sig != SIGKILL && sig != SIGSTOP {
+        if act.handler == SIG_IGN || (act.handler == SIG_DFL && sigDefaultKind(sig) == DEF_IGN) {
+            return
+        }
+    }
+    st.pending.add(sig)
+}
+
+public func sigHasDeliverable(_ st: SigState) -> Bool {
+    var i: Int = 0
+    while i < 4 {
+        let ready = st.pending.bits[i] & ~st.mask.bits[i]
+        if ready != 0 {
+            return true
+        }
+        i = i &+ 1
+    }
+    false
+}
+
+public func sigDequeue(_ st: inout SigState) -> SigDelivery? {
+    var sig: Int = 1
+    while sig <= MAX_SIG {
+        if st.pending.contains(sig) && (!st.mask.contains(sig) || sig == SIGKILL || sig == SIGSTOP) {
+            st.pending.remove(sig)
+            let act = st.actions[sig &- 1]
+            if sig == SIGKILL {
+                return SigDelivery(kind: DELIVER_TERM, sig: sig, handler: 0, flags: 0, oldMask: st.mask)
+            }
+            if sig == SIGSTOP {
+                return SigDelivery(kind: DELIVER_STOP, sig: sig, handler: 0, flags: 0, oldMask: st.mask)
+            }
+            if act.handler == SIG_IGN {
+                sig = sig &+ 1
+                continue
+            }
+            if act.handler == SIG_DFL {
+                let def = sigDefaultKind(sig)
+                if def == DEF_IGN {
+                    sig = sig &+ 1
+                    continue
+                }
+                if def == DEF_STOP {
+                    return SigDelivery(kind: DELIVER_STOP, sig: sig, handler: 0, flags: 0, oldMask: st.mask)
+                }
+                if def == DEF_CONT {
+                    return SigDelivery(kind: DELIVER_CONT, sig: sig, handler: 0, flags: 0, oldMask: st.mask)
+                }
+                return SigDelivery(kind: DELIVER_TERM, sig: sig, handler: 0, flags: 0, oldMask: st.mask)
+            }
+            // Caught signal handler
+            let savedMask = st.mask
+            st.mask.orWith(act.mask)
+            if (act.flags & SA_NODEFER) == 0 {
+                st.mask.add(sig)
+            }
+            st.mask.stripUncatchable()
+            if (act.flags & SA_RESETHAND) != 0 {
+                st.actions[sig &- 1].handler = SIG_DFL
+                st.actions[sig &- 1].flags = st.actions[sig &- 1].flags & ~SA_RESETHAND
+            }
+            return SigDelivery(kind: DELIVER_CATCH, sig: sig, handler: act.handler, flags: act.flags, oldMask: savedMask)
+        }
+        sig = sig &+ 1
+    }
+    nil
+}
+
+public func sigResetOnExec(_ st: inout SigState) {
+    var i: Int = 0
+    while i < MAX_SIG {
+        if st.actions[i].handler != SIG_IGN {
+            st.actions[i] = SigAction.dflt()
+        }
+        i = i &+ 1
+    }
+}

@@ -1,0 +1,284 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Zero-unsafe ELF64 header/PHDR parser (ET_EXEC & ET_DYN + PT_INTERP) and
+// `#! interpreter [arg]` script parser (docs/lld/process-lifecycle.md).
+
+module elf
+forbid RawMemory, Mmio, Asm, Extern
+
+import foundation.errno
+
+public const EM_X86_64: UInt16 = 62
+public const EM_AARCH64: UInt16 = 183
+public const EM_RISCV: UInt16 = 243
+
+public const ET_EXEC: UInt16 = 2
+public const ET_DYN: UInt16 = 3
+
+public const PT_LOAD: UInt32 = 1
+public const PT_INTERP: UInt32 = 3
+public const PT_PHDR: UInt32 = 6
+public const PT_TLS: UInt32 = 7
+
+public const PF_X: UInt32 = 1
+public const PF_W: UInt32 = 2
+public const PF_R: UInt32 = 4
+
+public const ELF_MAX_LOADS: Int = 16
+
+public struct ElfLoadSeg {
+    public var vaddr: UInt64
+    public var memsz: UInt64
+    public var filesz: UInt64
+    public var offset: UInt64
+    public var align: UInt64
+    public var flags: UInt32
+
+    public comptime static func empty() -> ElfLoadSeg {
+        ElfLoadSeg(vaddr: 0, memsz: 0, filesz: 0, offset: 0, align: 4096, flags: 0)
+    }
+}
+
+public struct ElfInfo {
+    public var isDyn: Bool
+    public var entry: UInt64
+    public var phdrOff: UInt64
+    public var phdrVaddr: UInt64
+    public var hasPhdrVaddr: Bool
+    public var phentSize: UInt16
+    public var phnum: UInt16
+    public var machine: UInt16
+    public var loadCount: Int
+    public var loads: [16]ElfLoadSeg
+    public var hasInterp: Bool
+    public var interpOff: UInt64
+    public var interpLen: UInt64
+    public var hasTls: Bool
+    public var tlsVaddr: UInt64
+    public var tlsFilesz: UInt64
+    public var tlsMemsz: UInt64
+    public var tlsAlign: UInt64
+
+    public comptime static func empty() -> ElfInfo {
+        ElfInfo(
+            isDyn: false,
+            entry: 0,
+            phdrOff: 0,
+            phdrVaddr: 0,
+            hasPhdrVaddr: false,
+            phentSize: 0,
+            phnum: 0,
+            machine: 0,
+            loadCount: 0,
+            loads: [ElfLoadSeg.empty(); 16],
+            hasInterp: false,
+            interpOff: 0,
+            interpLen: 0,
+            hasTls: false,
+            tlsVaddr: 0,
+            tlsFilesz: 0,
+            tlsMemsz: 0,
+            tlsAlign: 1
+        )
+    }
+}
+
+func rdLE16(_ s: Span[UInt8], _ off: Int) -> UInt16 {
+    let b0 = (s.get(off) ?? 0).to[UInt16]()
+    let b1 = (s.get(off &+ 1) ?? 0).to[UInt16]()
+    b0 | (b1 << 8)
+}
+
+func rdLE32(_ s: Span[UInt8], _ off: Int) -> UInt32 {
+    let b0 = (s.get(off) ?? 0).to[UInt32]()
+    let b1 = (s.get(off &+ 1) ?? 0).to[UInt32]()
+    let b2 = (s.get(off &+ 2) ?? 0).to[UInt32]()
+    let b3 = (s.get(off &+ 3) ?? 0).to[UInt32]()
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+func rdLE64(_ s: Span[UInt8], _ off: Int) -> UInt64 {
+    let lo = rdLE32(s, off).to[UInt64]()
+    let hi = rdLE32(s, off &+ 4).to[UInt64]()
+    lo | (hi << 32)
+}
+
+public func parseElf64(
+    _ hdrBytes: Span[UInt8],
+    fileSize: UInt64,
+    expectedMachine: UInt16,
+    out: inout ElfInfo
+) throws(errno.Errno) {
+    out = ElfInfo.empty()
+    if hdrBytes.count < 64 || fileSize < 64 {
+        throw errno.ENOEXEC
+    }
+    if (hdrBytes.get(0) ?? 0) != 0x7f
+        || (hdrBytes.get(1) ?? 0) != b'E'
+        || (hdrBytes.get(2) ?? 0) != b'L'
+        || (hdrBytes.get(3) ?? 0) != b'F'
+    {
+        throw errno.ENOEXEC
+    }
+    // 64-bit little-endian ELF v1
+    if (hdrBytes.get(4) ?? 0) != 2 || (hdrBytes.get(5) ?? 0) != 1 || (hdrBytes.get(6) ?? 0) != 1 {
+        throw errno.ENOEXEC
+    }
+
+    let etype = rdLE16(hdrBytes, 16)
+    let emach = rdLE16(hdrBytes, 18)
+    let entry = rdLE64(hdrBytes, 24)
+    let phoff = rdLE64(hdrBytes, 32)
+    let phentsize = rdLE16(hdrBytes, 54)
+    let phnum = rdLE16(hdrBytes, 56)
+
+    if etype != ET_EXEC && etype != ET_DYN {
+        throw errno.ENOEXEC
+    }
+    if emach != expectedMachine {
+        throw errno.ENOEXEC
+    }
+    if phentsize < 56 || phnum == 0 || phnum > 64 {
+        throw errno.ENOEXEC
+    }
+
+    let phTotal = phnum.to[UInt64]() * phentsize.to[UInt64]()
+    let (phEnd, ovf) = phoff.addingChecked(phTotal)
+    if ovf || phEnd > fileSize || phEnd > hdrBytes.count.to[UInt64]() {
+        throw errno.ENOEXEC
+    }
+
+    out.isDyn = (etype == ET_DYN)
+    out.entry = entry
+    out.phdrOff = phoff
+    out.phentSize = phentsize
+    out.phnum = phnum
+    out.machine = emach
+
+    var i: Int = 0
+    while i < phnum.to[Int]() {
+        let off = (phoff &+ (i.to[UInt64]() * phentsize.to[UInt64]())).to[Int]()
+        let ptype = rdLE32(hdrBytes, off)
+        let pflags = rdLE32(hdrBytes, off &+ 4)
+        let poff = rdLE64(hdrBytes, off &+ 8)
+        let pvaddr = rdLE64(hdrBytes, off &+ 16)
+        let pfilesz = rdLE64(hdrBytes, off &+ 32)
+        let pmemsz = rdLE64(hdrBytes, off &+ 40)
+        let palign = rdLE64(hdrBytes, off &+ 48)
+
+        if ptype == PT_LOAD {
+            if pfilesz > pmemsz {
+                throw errno.ENOEXEC
+            }
+            let (fEnd, fOvf) = poff.addingChecked(pfilesz)
+            let (_, vOvf) = pvaddr.addingChecked(pmemsz)
+            if fOvf || vOvf || fEnd > fileSize {
+                throw errno.ENOEXEC
+            }
+            if pmemsz > 0 {
+                if out.loadCount >= ELF_MAX_LOADS {
+                    throw errno.ENOEXEC
+                }
+                out.loads[out.loadCount] = ElfLoadSeg(
+                    vaddr: pvaddr,
+                    memsz: pmemsz,
+                    filesz: pfilesz,
+                    offset: poff,
+                    align: palign,
+                    flags: pflags
+                )
+                out.loadCount = out.loadCount &+ 1
+            }
+        } else if ptype == PT_INTERP {
+            let (iEnd, iOvf) = poff.addingChecked(pfilesz)
+            if iOvf || pfilesz == 0 || pfilesz > 256 || iEnd > fileSize {
+                throw errno.ENOEXEC
+            }
+            out.hasInterp = true
+            out.interpOff = poff
+            out.interpLen = pfilesz
+        } else if ptype == PT_PHDR {
+            out.hasPhdrVaddr = true
+            out.phdrVaddr = pvaddr
+        } else if ptype == PT_TLS {
+            out.hasTls = true
+            out.tlsVaddr = pvaddr
+            out.tlsFilesz = pfilesz
+            out.tlsMemsz = pmemsz
+            out.tlsAlign = palign
+        }
+        i = i &+ 1
+    }
+
+    if out.loadCount == 0 {
+        throw errno.ENOEXEC
+    }
+}
+
+public struct ShebangInfo {
+    public var interp: [128]UInt8
+    public var interpLen: Int
+    public var hasArg: Bool
+    public var arg: [128]UInt8
+    public var argLen: Int
+
+    public comptime static func empty() -> ShebangInfo {
+        ShebangInfo(interp: [0; 128], interpLen: 0, hasArg: false, arg: [0; 128], argLen: 0)
+    }
+}
+
+public func parseShebang(_ data: Span[UInt8], out: inout ShebangInfo) -> Bool {
+    out = ShebangInfo.empty()
+    if data.count < 3 || (data.get(0) ?? 0) != b'#' || (data.get(1) ?? 0) != b'!' {
+        return false
+    }
+    var i: Int = 2
+    let limit = if data.count < 256 { data.count } else { 256 }
+
+    while i < limit {
+        let ch = data.get(i) ?? 0
+        if ch != b' ' && ch != b'\t' { break }
+        i = i &+ 1
+    }
+    while i < limit && out.interpLen < 127 {
+        let ch = data.get(i) ?? 0
+        if ch == 0 || ch == b'\n' || ch == b'\r' || ch == b' ' || ch == b'\t' {
+            break
+        }
+        out.interp[out.interpLen] = ch
+        out.interpLen = out.interpLen &+ 1
+        i = i &+ 1
+    }
+    if out.interpLen == 0 {
+        return false
+    }
+
+    while i < limit {
+        let ch = data.get(i) ?? 0
+        if ch != b' ' && ch != b'\t' { break }
+        i = i &+ 1
+    }
+    if i < limit {
+        let ch0 = data.get(i) ?? 0
+        if ch0 != 0 && ch0 != b'\n' && ch0 != b'\r' {
+            while i < limit && out.argLen < 127 {
+                let ch = data.get(i) ?? 0
+                if ch == 0 || ch == b'\n' || ch == b'\r' {
+                    break
+                }
+                out.arg[out.argLen] = ch
+                out.argLen = out.argLen &+ 1
+                i = i &+ 1
+            }
+            // Trim trailing spaces/tabs on optional arg
+            while out.argLen > 0 {
+                let last = out.arg[out.argLen &- 1]
+                if last != b' ' && last != b'\t' { break }
+                out.argLen = out.argLen &- 1
+            }
+            out.hasArg = out.argLen > 0
+        }
+    }
+    true
+}

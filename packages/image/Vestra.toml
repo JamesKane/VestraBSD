@@ -8,14 +8,15 @@ name = "image"
 targets = ["vestrabsd-amd64", "vestrabsd-arm64", "vestrabsd-riscv64"]
 
 [dependencies]
-platform   = { path = "../platform" }
-foundation = { path = "../foundation" }
-abi        = { path = "../contract/abi" }
-mmu        = { path = "../lib/mmu" }
-memlib     = { path = "../lib/mem" }
-machine    = { path = "../machine" }
-arch       = { path = "../arch" }
-core       = { path = "../core" }
+platform         = { path = "../platform" }
+foundation       = { path = "../foundation" }
+abi              = { path = "../contract/abi" }
+mmu              = { path = "../lib/mmu" }
+memlib           = { path = "../lib/mem" }
+machine          = { path = "../machine" }
+arch             = { path = "../arch" }
+core             = { path = "../core" }
+contract_syscall = { path = "../contract/syscall" }
 
 [modules]
 "image" = ["src/main.vst"]

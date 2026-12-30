@@ -6,6 +6,7 @@
 
 module arch.trap
 
+import arch.address_map
 import arch.console
 import arch.percpu
 import foundation.log
@@ -106,6 +107,8 @@ public struct TrapInfo {
 // Core trap callbacks implemented in `core.exec.platform`.
 @extern("C") func vb_core_on_irq(_ vector: UInt32, _ tf: inout TrapFrame)
 @extern("C") func vb_core_on_trap(_ info: inout TrapInfo, _ tf: inout TrapFrame) -> UInt8
+@extern("C") func vb_core_on_syscall(_ tf: inout TrapFrame)
+@extern("C") func vb_core_on_user_fault(_ info: inout TrapInfo, _ tf: inout TrapFrame) -> UInt8
 @extern("C") func vb_core_before_return(_ tf: inout TrapFrame)
 
 public func kernelTextStart() -> UInt64 {
@@ -198,6 +201,156 @@ public func archThreadPrepare(stackTop: UInt64, entryAddr: UInt64, arg: UInt64) 
     }
 }
 
+public comptime func tfEmpty() -> TrapFrame {
+    comptime if cfg.arch == .x86_64 {
+        TrapFrame(
+            r15: 0, r14: 0, r13: 0, r12: 0, r11: 0, r10: 0, r9: 0, r8: 0,
+            rdi: 0, rsi: 0, rbp: 0, rbx: 0, rdx: 0, rcx: 0, rax: 0,
+            trapno: 0, err: 0, rip: 0, cs: 0x23, rflags: 0x202, rsp: 0, ss: 0x1b
+        )
+    } else if cfg.arch == .aarch64 {
+        TrapFrame(x: [0; 30], lr: 0, sp: 0, elr: 0, spsr: 0, esr: 0, far: 0)
+    } else {
+        TrapFrame(
+            ra: 0, sp: 0, gp: 0, tp: 0, t: [0; 7], s: [0; 12], a: [0; 8],
+            sepc: 0, sstatus: 0x6020, stval: 0, scause: 0
+        )
+    }
+}
+
+public func tfInitUser(entryPc: UInt64, userSp: UInt64, arg0: UInt64) -> TrapFrame {
+    var tf = tfEmpty()
+    comptime if cfg.arch == .x86_64 {
+        tf.rip = entryPc
+        // FreeBSD amd64 _start begins with `push %rbp; mov %rsp, %rbp; call`, so RSP must be
+        // 8 mod 16 on entry while RDI points to 16-byte-aligned &argc.
+        tf.rsp = (userSp & ~15) &- 8
+        tf.rdi = arg0
+        tf.cs = 0x23
+        tf.ss = 0x1b
+        tf.rflags = 0x202
+    } else if cfg.arch == .aarch64 {
+        tf.elr = entryPc
+        tf.sp = userSp
+        tf.x[0] = arg0
+        tf.spsr = 0
+    } else {
+        tf.sepc = entryPc
+        tf.sp = userSp
+        tf.a[0] = arg0
+        tf.sstatus = 0x6020
+    }
+    tf
+}
+
+@nopanic public func tfFromUser(_ tf: TrapFrame) -> Bool {
+    comptime if cfg.arch == .x86_64 {
+        (tf.cs & 3) == 3
+    } else if cfg.arch == .aarch64 {
+        (tf.spsr & 0xf) == 0
+    } else {
+        (tf.sstatus & (1 << 8)) == 0
+    }
+}
+
+public func tfSyscallNumber(_ tf: TrapFrame) -> UInt32 {
+    comptime if cfg.arch == .x86_64 {
+        tf.rax.toWrapping[UInt32]()
+    } else if cfg.arch == .aarch64 {
+        tf.x[8].toWrapping[UInt32]()
+    } else {
+        tf.t[0].toWrapping[UInt32]()
+    }
+}
+
+public func tfSyscallArg(_ tf: TrapFrame, _ idx: Int) -> UInt64 {
+    comptime if cfg.arch == .x86_64 {
+        if idx == 0 { return tf.rdi }
+        if idx == 1 { return tf.rsi }
+        if idx == 2 { return tf.rdx }
+        if idx == 3 { return tf.r10 }
+        if idx == 4 { return tf.r8 }
+        if idx == 5 { return tf.r9 }
+        0
+    } else if cfg.arch == .aarch64 {
+        if idx >= 0 && idx < 8 { tf.x[idx] } else { 0 }
+    } else {
+        if idx >= 0 && idx < 8 { tf.a[idx] } else { 0 }
+    }
+}
+
+public func tfSetSyscallVal(_ tf: inout TrapFrame, _ val: UInt64) {
+    comptime if cfg.arch == .x86_64 {
+        tf.rax = val
+        tf.rflags = tf.rflags & ~1
+    } else if cfg.arch == .aarch64 {
+        tf.x[0] = val
+        tf.spsr = tf.spsr & ~(1 << 29)
+    } else {
+        tf.a[0] = val
+        tf.t[0] = 0
+    }
+}
+
+public func tfSetSyscallPair(_ tf: inout TrapFrame, _ r0: UInt64, _ r1: UInt64) {
+    comptime if cfg.arch == .x86_64 {
+        tf.rax = r0
+        tf.rdx = r1
+        tf.rflags = tf.rflags & ~1
+    } else if cfg.arch == .aarch64 {
+        tf.x[0] = r0
+        tf.x[1] = r1
+        tf.spsr = tf.spsr & ~(1 << 29)
+    } else {
+        tf.a[0] = r0
+        tf.a[1] = r1
+        tf.t[0] = 0
+    }
+}
+
+public func tfSetSyscallErr(_ tf: inout TrapFrame, _ code: UInt64) {
+    comptime if cfg.arch == .x86_64 {
+        tf.rax = code
+        tf.rflags = tf.rflags | 1
+    } else if cfg.arch == .aarch64 {
+        tf.x[0] = code
+        tf.spsr = tf.spsr | (1 << 29)
+    } else {
+        tf.a[0] = code
+        tf.t[0] = 1
+    }
+}
+
+public func tfSetForkChild(_ tf: inout TrapFrame) {
+    tfSetSyscallPair(&tf, 0, 1)
+}
+
+public func tfRewindSyscall(_ tf: inout TrapFrame) {
+    comptime if cfg.arch == .x86_64 {
+        tf.rip = tf.rip &- 2
+    } else if cfg.arch == .aarch64 {
+        tf.elr = tf.elr &- 4
+    } else {
+        tf.sepc = tf.sepc &- 4
+    }
+}
+
+public func tfSetTlsReg(_ tf: inout TrapFrame, _ base: UInt64) {
+    comptime if cfg.arch == .riscv64 {
+        tf.tp = base
+    } else {
+        let _ = base
+    }
+}
+
+public func tfGetTlsReg(_ tf: TrapFrame) -> UInt64 {
+    comptime if cfg.arch == .riscv64 {
+        tf.tp
+    } else {
+        0
+    }
+}
+
 func lookupFixup(_ pc: UInt64) -> UInt64 {
     // Safety: iterates linker-defined read-only `.fixups` table of (faultPc, resumePc) pairs.
     with RawMemory, Extern {
@@ -229,7 +382,10 @@ func decodeTrap(_ tf: TrapFrame) -> TrapInfo {
     comptime if cfg.arch == .x86_64 {
         info.rawCause = tf.trapno
         info.fromUser = if (tf.cs & 3) == 3 { 1 } else { 0 }
-        if tf.trapno >= 32 {
+        if tf.trapno == 0x100 {
+            info.kind = TRAP_SYSCALL
+            info.fromUser = 1
+        } else if tf.trapno >= 32 {
             info.kind = TRAP_IRQ
             info.vector = tf.trapno.toWrapping[UInt32]()
         } else if tf.trapno == 14 {
@@ -323,11 +479,56 @@ public func archTrapEnter(_ tf: inout TrapFrame) {
         return
     }
 
-    // Kernel page fault at a .fixups PC redirects cleanly to recovery target.
+    // User system call (amd64 `syscall`, arm64 `svc #0`, riscv64 `ecall`).
+    if info.kind == TRAP_SYSCALL && info.fromUser != 0 {
+        comptime if cfg.arch == .riscv64 {
+            // RISC-V `sepc` points to `ecall`; advance past the 4-byte instruction.
+            tf.sepc = tf.sepc &+ 4
+        }
+        // Enable interrupts while running sleepable syscall handler.
+        console.platformIrqRestore(0x200)
+        // Safety: invokes L3/L6 syscall dispatcher with full user TrapFrame.
+        with Extern {
+            vb_core_on_syscall(&tf)
+            vb_core_before_return(&tf)
+        }
+        return
+    }
+
+    // Kernel page fault at a .fixups PC: first try demand-faulting valid user addresses, else redirect to fixup.
     if info.kind == TRAP_PAGE_FAULT && info.fromUser == 0 {
         let resume = lookupFixup(info.pc)
         if resume != 0 {
+            if info.faultAddr < address_map.userMaxVa() {
+                var uInfo = info
+                uInfo.fromUser = 1
+                console.platformIrqRestore(0x200)
+                // Safety: resolves demand-zero / COW user page accessed by copyIn/copyOut.
+                let disp = with Extern {
+                    vb_core_on_user_fault(&uInfo, &tf)
+                }
+                if disp == TRAP_HANDLED {
+                    return
+                }
+            }
             setTfPc(&tf, resume)
+            return
+        }
+    }
+
+    // User page fault / illegal instruction / arithmetic fault.
+    if info.fromUser != 0 {
+        var uInfo = info
+        console.platformIrqRestore(0x200)
+        // Safety: invokes L3/L5 user fault handler (demand paging, COW, or SIGSEGV/SIGILL).
+        let disp = with Extern {
+            vb_core_on_user_fault(&uInfo, &tf)
+        }
+        if disp == TRAP_HANDLED {
+            // Safety: deliver pending signals or preempt before returning to user mode.
+            with Extern {
+                vb_core_before_return(&tf)
+            }
             return
         }
     }

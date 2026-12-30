@@ -14,6 +14,7 @@ foundation = { path = "../foundation" }
 abi        = { path = "../contract/abi" }
 mmu        = { path = "../lib/mmu" }
 memlib     = { path = "../lib/mem" }
+maps       = { path = "../lib/maps" }
 machine    = { path = "../machine" }
 arch       = { path = "../arch" }
 
@@ -23,6 +24,8 @@ arch       = { path = "../arch" }
 "core.mem_shootdown" = ["src/mem_shootdown.vst"]
 "core.mem_zone"      = ["src/mem_zone.vst"]
 "core.mem_kspace"    = ["src/mem_kspace.vst"]
+"core.mem_vmobj"     = ["src/mem_vmobj.vst"]
+"core.mem_vmspace"   = ["src/mem_vmspace.vst"]
 "core.exec_rank"     = ["src/exec_rank.vst"]
 "core.exec_sched"    = ["src/exec_sched.vst"]
 "core.exec_platform" = ["src/exec_platform.vst"]

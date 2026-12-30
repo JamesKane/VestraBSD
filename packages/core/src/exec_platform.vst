@@ -30,6 +30,27 @@ static gCpuOnline: sync.StaticCell[[64]Atomic[UInt32]] = sync.StaticCell[[64]Ato
 static gOnlineCount: Atomic[UInt32] = Atomic(1)
 static gPeerModel: Atomic[UInt32] = Atomic(0)
 
+// Registered L5/L6 user-mode & console RX callbacks (set once at boot before PID 1 starts).
+static gSyscallHandler: sync.StaticCell[(fn(inout trap.TrapFrame) using exec_sched.Sleepable -> Unit)?] = sync.StaticCell.make(nil)
+static gUserFaultHandler: sync.StaticCell[(fn(inout trap.TrapInfo, inout trap.TrapFrame) using exec_sched.Sleepable -> UInt8)?] = sync.StaticCell.make(nil)
+static gUserReturnHandler: sync.StaticCell[(fn(inout trap.TrapFrame) using exec_sched.Sleepable -> Unit)?] = sync.StaticCell.make(nil)
+static gConsoleRxHandler: sync.StaticCell[(fn() -> Unit)?] = sync.StaticCell.make(nil)
+
+public func registerUserHandlers(
+    onSyscall: fn(inout trap.TrapFrame) using exec_sched.Sleepable -> Unit,
+    onUserFault: fn(inout trap.TrapInfo, inout trap.TrapFrame) using exec_sched.Sleepable -> UInt8,
+    onUserReturn: fn(inout trap.TrapFrame) using exec_sched.Sleepable -> Unit,
+    onConsoleRx: fn() -> Unit
+) {
+    // Safety: written once during boot before PID 1 enters user mode.
+    with RawMemory {
+        gSyscallHandler.ptr().store(onSyscall)
+        gUserFaultHandler.ptr().store(onUserFault)
+        gUserReturnHandler.ptr().store(onUserReturn)
+        gConsoleRxHandler.ptr().store(onConsoleRx)
+    }
+}
+
 // Thread slot assignments:
 //   0      = boot thread
 //   1..64  = idle threads for CPUs 0..63 (idleSlot(cid) = cid + 1)
@@ -93,6 +114,14 @@ public func coreOnIrq(_ vector: UInt32, _ tf: inout trap.TrapFrame) {
     }
     if tok == platform_hw.IRQ_TIMER {
         platform_hw.archIntcEoi(tok)
+        // Poll console UART RX on CPU 0 timer ticks so interactive TTY input wakes promptly.
+        if percpu.archCpuId() == 0 {
+            // Safety: reads registered console RX callback pointer (immutable after boot).
+            let rxFn = with RawMemory { gConsoleRxHandler.ptr().load() }
+            if let f = rxFn {
+                f()
+            }
+        }
         exec_sched.timersIrq()
         return
     }
@@ -159,15 +188,48 @@ public func coreOnTrap(_ info: inout trap.TrapInfo, _ tf: inout trap.TrapFrame) 
 }
 
 @extern("C")
+@symbol("vb_core_on_syscall")
+public func coreOnSyscall(_ tf: inout trap.TrapFrame) {
+    // Safety: reads registered L6 syscall dispatcher (immutable after boot).
+    let handler = with RawMemory { gSyscallHandler.ptr().load() }
+    if let f = handler {
+        exec_sched.withSleepable({
+            f(&tf)
+        })
+    }
+}
+
+@extern("C")
+@symbol("vb_core_on_user_fault")
+public func coreOnUserFault(_ info: inout trap.TrapInfo, _ tf: inout trap.TrapFrame) -> UInt8 {
+    // Safety: reads registered L5/L3 user fault handler (immutable after boot).
+    let handler = with RawMemory { gUserFaultHandler.ptr().load() }
+    if let f = handler {
+        return exec_sched.withSleepable({
+            f(&info, &tf)
+        })
+    }
+    trap.TRAP_UNHANDLED
+}
+
+@extern("C")
 @symbol("vb_core_before_return")
 public func coreBeforeReturn(_ tf: inout trap.TrapFrame) {
-    let _ = trap.tfPc(tf)
     if percpu.archCurrentThreadPtr() == 0 || exec_rank.rankDepth() != 0 {
         return
     }
     let cid = percpu.archCpuId()
     if exec_sched.schedNeedsResched(cid) {
         exec_sched.schedReschedule(exec_sched.SCHED_PREEMPT)
+    }
+    if trap.tfFromUser(tf) {
+        // Safety: reads registered L5 user-return signal delivery callback (immutable after boot).
+        let handler = with RawMemory { gUserReturnHandler.ptr().load() }
+        if let f = handler {
+            exec_sched.withSleepable({
+                f(&tf)
+            })
+        }
     }
 }
 

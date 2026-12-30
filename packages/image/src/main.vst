@@ -11,8 +11,10 @@ import arch.boot
 import arch.boot_info
 import arch.console
 import arch.percpu
+import contract_syscall.dispatch
 import core.debug
 import core.exec_platform
+import core.exec_sched
 import core.mem_kspace
 import core.m1_selftest
 import foundation.errno
@@ -26,6 +28,8 @@ import machine.graph
 
 // Kept in static .bss (not on the 16 KiB boot stack).
 static gMachineGraph: sync.StaticCell[graph.Graph] = sync.StaticCell[graph.Graph].make(graph.Graph.empty())
+static gBootInfo: sync.StaticCell[boot_info.BootInfo] = sync.StaticCell[boot_info.BootInfo].make(boot_info.BootInfo.empty())
+static gPostSmpStage: sync.StaticCell[(fn() -> Bool)?] = sync.StaticCell.make(nil)
 
 @panic_handler
 @nopanic
@@ -113,6 +117,13 @@ func buildMachineGraph(_ info: boot_info.BootInfo, _ g: inout graph.Graph) -> Bo
     false
 }
 
+func logStepErr(_ msg: Str, _ e: errno.Errno) {
+    var lb = log.LogBuf.empty()
+    lb.appendStr(msg)
+    lb.appendStr(errno.errnoName(e))
+    lb.flush()
+}
+
 func runEarlyBoot(
     metadataVa: UInt64,
     kernendVa: UInt64,
@@ -125,10 +136,7 @@ func runEarlyBoot(
             physBase: physBase
         )
     } catch let e {
-        var lb = log.LogBuf.empty()
-        lb.appendStr("ERROR: parseBootInfo failed: ")
-        lb.appendStr(errno.errnoName(e))
-        lb.flush()
+        logStepErr("ERROR: parseBootInfo failed: ", e)
         nil
     }
     let info = if let i = sink infoOpt { i } else { return false }
@@ -159,10 +167,7 @@ func runEarlyBoot(
         try mem_kspace.memInit(info)
         true
     } catch let e {
-        var lb = log.LogBuf.empty()
-        lb.appendStr("ERROR: memInit failed: ")
-        lb.appendStr(errno.errnoName(e))
-        lb.flush()
+        logStepErr("ERROR: memInit failed: ", e)
         false
     }
     if !memOk {
@@ -192,10 +197,7 @@ func runEarlyBoot(
             try exec_platform.execInit(gv[0])
             true
         } catch let e {
-            var lb = log.LogBuf.empty()
-            lb.appendStr("ERROR: execInit failed: ")
-            lb.appendStr(errno.errnoName(e))
-            lb.flush()
+            logStepErr("ERROR: execInit failed: ", e)
             false
         }
         if !initOk {
@@ -205,27 +207,69 @@ func runEarlyBoot(
             try exec_platform.smpStartAll(gv[0])
             true
         } catch let e {
-            var lb = log.LogBuf.empty()
-            lb.appendStr("ERROR: smpStartAll failed: ")
-            lb.appendStr(errno.errnoName(e))
-            lb.flush()
+            logStepErr("ERROR: smpStartAll failed: ", e)
             false
         }
         if !apOk {
             return false
         }
-        m1_selftest.runM1SelfTests(gv[0])
+        // Safety: single-CPU boot stores immutable BootInfo and selects the post-SMP
+        // stage indirectly so LLVM does not inline runM2Boot/runM1Boot into vb_kernel_main
+        // while runEarlyBoot's stack frame is live on CPU 0's 16 KiB boot stack.
+        let hasMfs = info.hasMfsRoot && info.mfsRootAddr != 0 && info.mfsRootSize > 0
+        var bi = MutSpan.raw(gBootInfo.ptr(), count: 1)
+        bi[0] = info
+        if hasMfs {
+            gPostSmpStage.ptr().store(runM2Boot)
+        } else {
+            gPostSmpStage.ptr().store(runM1Boot)
+        }
+        true
     }
 
     smpOk
 }
 
+func runM2Boot() -> Bool {
+    // Safety: gBootInfo is immutable read-only state after runEarlyBoot.
+    with RawMemory {
+        let bi = Span.raw(gBootInfo.ptr(), count: 1)
+        let uOk: Bool = do {
+            try dispatch.bootstrapUserland(bi[0])
+            true
+        } catch let e {
+            logStepErr("ERROR: bootstrapUserland failed: ", e)
+            false
+        }
+        if !uOk {
+            return false
+        }
+    }
+    // Park CPU 0 boot thread permanently; PID 1 (/rescue/init) runs across all 4 CPUs!
+    exec_sched.schedBootEnterIdle()
+}
+
+func runM1Boot() -> Bool {
+    // Safety: gMachineGraph is immutable read-only state after runEarlyBoot.
+    with RawMemory {
+        let gv = Span.raw(gMachineGraph.ptr(), count: 1)
+        m1_selftest.runM1SelfTests(gv[0])
+    }
+}
+
 @extern("C")
 @symbol("vb_kernel_main")
 public func kernelMain(_ metadataVa: UInt64, _ kernendVa: UInt64, _ physBase: UInt64) -> Never {
-    let passed = boot.withBootPhase({
+    let earlyOk = boot.withBootPhase({
         runEarlyBoot(metadataVa: metadataVa, kernendVa: kernendVa, physBase: physBase)
     })
+    let passed: Bool = if earlyOk {
+        // Safety: gPostSmpStage was stored once by runEarlyBoot on CPU 0.
+        let stage = with RawMemory { gPostSmpStage.ptr().load() }
+        if let f = stage { f() } else { false }
+    } else {
+        false
+    }
     if passed {
         log.logLine("VB_BOOT_OK")
     } else {

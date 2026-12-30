@@ -12,9 +12,11 @@ import arch.console
 import arch.percpu
 import arch.platform_hw
 import arch.trap
+import arch.uaccess
 import core.debug
 import core.exec_rank
 import core.mem_kspace
+import core.mem_vmspace
 import foundation.dump_format
 import foundation.errno
 import foundation.log
@@ -110,6 +112,12 @@ public struct Thread {
     public var lockWaitNext: UInt16
     public var ownedLocksHead: UInt16
 
+    // M2 User process / address space / wait-channel fields.
+    public var procId: UInt32
+    public var vmSpaceId: UInt32
+    public var tlsBase: UInt64
+    public var wchanKey: UInt64
+
     comptime static func empty() -> Thread {
         Thread(
             inUse: false,
@@ -141,7 +149,11 @@ public struct Thread {
             joinHead: THREAD_NONE,
             waitingLock: SLOCK_NONE,
             lockWaitNext: THREAD_NONE,
-            ownedLocksHead: SLOCK_NONE
+            ownedLocksHead: SLOCK_NONE,
+            procId: 0,
+            vmSpaceId: 0,
+            tlsBase: 0,
+            wchanKey: 0
         )
     }
 }
@@ -814,12 +826,23 @@ public func schedReschedule(_ reason: UInt8) {
         return
     }
 
-    // Safety: updates `next` state & PerCpu before switching stacks.
-    let (nextSp, nextStackTop): (UInt64, UInt64) = with RawMemory {
+    // Safety: updates `next` state, switches user VM space & TLS base, and updates PerCpu before switching stacks.
+    let (nextSp, nextStackTop, curVm, nextVm, nextTls): (UInt64, UInt64, UInt32, UInt32, UInt64) = with RawMemory {
+        var cv = MutSpan.raw(threadPtr(cur), count: 1)
+        let cvm = cv[0].vmSpaceId
+        if cvm != 0 {
+            cv[0].tlsBase = uaccess.archGetTlsBase()
+        }
         var nv = MutSpan.raw(threadPtr(next), count: 1)
         nv[0].state = TH_RUNNING
         nv[0].onCpu.store(cid, order: .release)
-        (nv[0].savedSp, nv[0].stackTop)
+        (nv[0].savedSp, nv[0].stackTop, cvm, nv[0].vmSpaceId, nv[0].tlsBase)
+    }
+    if nextVm != curVm {
+        mem_vmspace.vmSpaceActivate(nextVm)
+    }
+    if curVm != 0 || nextVm != 0 {
+        uaccess.archSetTlsBase(nextTls)
     }
     percpu.archSetCurrentThreadPtr(next.to[UInt64]() &+ 1, stackTop: nextStackTop)
 
@@ -1645,12 +1668,189 @@ public func threadSpawn(
 
     setThreadName(slot, name)
     let initSp = trap.archThreadPrepare(stackTop: stackTop, entryAddr: 0, arg: arg)
-    // Safety: stores initial prepared stack pointer before making thread runnable.
+    // Safety: initializes user/process fields and saves initial stack pointer.
     with RawMemory {
-        MutSpan.raw(threadPtr(slot), count: 1)[0].savedSp = initSp
+        var tv = MutSpan.raw(threadPtr(slot), count: 1)
+        tv[0].savedSp = initSp
+        tv[0].procId = 0
+        tv[0].vmSpaceId = 0
+        tv[0].tlsBase = 0
+        tv[0].wchanKey = 0
     }
     schedMakeReady(slot)
     slot
+}
+
+// MARK: - M2 User Thread & Generic Wait-Channel Helpers (zero-unsafe API for L5/L6)
+
+static gWchanLock: sync.RawSpinLock = sync.RawSpinLock.make(rank: sync.RANK_WCHAN)
+
+public func threadCurrentProcId() -> UInt32 {
+    let cur = currentThreadSlot()
+    // Safety: current thread reads its own procId.
+    with RawMemory {
+        Span.raw(threadPtr(cur), count: 1)[0].procId
+    }
+}
+
+public func threadSetCurrentProcId(_ procId: UInt32) {
+    let cur = currentThreadSlot()
+    // Safety: current thread updates its own procId.
+    with RawMemory {
+        MutSpan.raw(threadPtr(cur), count: 1)[0].procId = procId
+    }
+}
+
+public func threadCurrentVmSpace() -> UInt32 {
+    let cur = currentThreadSlot()
+    // Safety: current thread reads its own vmSpaceId.
+    with RawMemory {
+        Span.raw(threadPtr(cur), count: 1)[0].vmSpaceId
+    }
+}
+
+public func threadSetCurrentVmSpace(_ vmSpaceId: UInt32) {
+    let cur = currentThreadSlot()
+    let saved = console.platformIrqSave()
+    // Safety: interrupts masked while updating active thread's vmSpaceId and hardware page table root.
+    with RawMemory {
+        MutSpan.raw(threadPtr(cur), count: 1)[0].vmSpaceId = vmSpaceId
+    }
+    mem_vmspace.vmSpaceActivate(vmSpaceId)
+    console.platformIrqRestore(saved)
+}
+
+public func threadCurrentStackTop() -> UInt64 {
+    let cur = currentThreadSlot()
+    // Safety: current thread reads its own kernel stack top.
+    with RawMemory {
+        Span.raw(threadPtr(cur), count: 1)[0].stackTop
+    }
+}
+
+public func threadSetCurrentTls(_ base: UInt64) {
+    let cur = currentThreadSlot()
+    let saved = console.platformIrqSave()
+    // Safety: updates current thread's TLS base and hardware FS_BASE / TPIDR_EL0.
+    with RawMemory {
+        MutSpan.raw(threadPtr(cur), count: 1)[0].tlsBase = base
+    }
+    uaccess.archSetTlsBase(base)
+    console.platformIrqRestore(saved)
+}
+
+public func threadSpawnUser(
+    name: Str,
+    procId: UInt32,
+    vmSpaceId: UInt32,
+    tlsBase: UInt64,
+    entry: fn(UInt64) using Sleepable -> Unit,
+    arg: UInt64
+) throws(errno.Errno) -> UInt16 {
+    let slot = try threadSpawn(
+        name: name,
+        entry: entry,
+        arg: arg,
+        priority: PRIO_NORMAL,
+        cpuBinding: types.CPU_NONE,
+        joinable: false
+    )
+    // Note: entry won't enter user mode until it calls threadSetCurrentVmSpace/procId if raced;
+    // set them immediately as well for debug snapshots.
+    // Safety: publishes procId/vmSpaceId/tlsBase on freshly spawned user thread slot.
+    with RawMemory {
+        var tv = MutSpan.raw(threadPtr(slot), count: 1)
+        tv[0].procId = procId
+        tv[0].vmSpaceId = vmSpaceId
+        tv[0].tlsBase = tlsBase
+    }
+    slot
+}
+
+public func wchanSleep(key: UInt64, timeoutMs: UInt64) using Sleepable {
+    exec_rank.rankAssertNoSpinlocks("wchanSleep")
+    if key == 0 {
+        yield()
+        return
+    }
+    let cur = currentThreadSlot()
+    var deadline: UInt64 = 0
+    if timeoutMs > 0 {
+        let freq = platform_hw.archTicksFreq()
+        var dt = (freq * timeoutMs) / 1000
+        if dt == 0 { dt = 1 }
+        deadline = platform_hw.archTicksNow() &+ dt
+    }
+
+    gWchanLock.lock()
+    // Safety: registers current thread on `key` under gWchanLock (rank 65).
+    with RawMemory {
+        var tv = MutSpan.raw(threadPtr(cur), count: 1)
+        tv[0].wchanKey = key
+        tv[0].waitState.store(WAIT_WAITING, order: .release)
+    }
+    let savedIrq = gWchanLock.unlockIrqMasked()
+    if deadline != 0 {
+        timerArmThread(cur, deadline: deadline)
+    }
+    schedReschedule(SCHED_BLOCK)
+    console.platformIrqRestore(savedIrq)
+
+    if deadline != 0 {
+        timerCancelThread(cur)
+    }
+    gWchanLock.lock()
+    // Safety: clears wchanKey and waitState after wakeup.
+    with RawMemory {
+        var tv = MutSpan.raw(threadPtr(cur), count: 1)
+        tv[0].wchanKey = 0
+        tv[0].waitState.store(WAIT_NONE, order: .relaxed)
+    }
+    gWchanLock.unlock()
+}
+
+public func wchanWakeAll(key: UInt64) {
+    if key == 0 { return }
+    var toWake: [32]UInt16 = [THREAD_NONE; 32]
+    var nWake: Int = 0
+
+    gWchanLock.lock()
+    // Safety: scans active thread slots for matching `wchanKey` under gWchanLock.
+    with RawMemory {
+        var i: Int = 0
+        while i < MAX_THREADS && nWake < 32 {
+            var tv = MutSpan.raw(gThreads.ptr().cast[Thread]().offset(by: i), count: 1)
+            if tv[0].inUse && tv[0].wchanKey == key {
+                let (ok, _) = tv[0].waitState.compareExchange(
+                    expected: WAIT_WAITING,
+                    desired: WAIT_WOKEN,
+                    success: .acqRel,
+                    failure: .acquire
+                )
+                if ok {
+                    tv[0].wchanKey = 0
+                    toWake[nWake] = i.toWrapping[UInt16]()
+                    nWake = nWake &+ 1
+                }
+            }
+            i = i &+ 1
+        }
+    }
+    gWchanLock.unlock()
+
+    var k: Int = 0
+    while k < nWake {
+        schedMakeReady(toWake[k])
+        k = k &+ 1
+    }
+}
+
+public func ticksNow() -> UInt64 {
+    platform_hw.archTicksNow()
+}
+
+public func ticksFreq() -> UInt64 {
+    platform_hw.archTicksFreq()
 }
 
 public func threadJoin(_ targetSlot: UInt16) using Sleepable {
@@ -1759,6 +1959,16 @@ func cpuHasWork(_ cid: UInt32) -> Bool {
         k = k &+ 1
     }
     false
+}
+
+public func schedBootEnterIdle() -> Never {
+    // Park CPU 0's boot thread permanently off all run queues so CPU 0 hands off
+    // cleanly to runnable user/kernel threads and its real idleSlot(0).
+    platform_hw.archIrqDisable()
+    while true {
+        schedReschedule(SCHED_BLOCK)
+        platform_hw.archIdleWait()
+    }
 }
 
 public func schedIdleLoop() -> Never {

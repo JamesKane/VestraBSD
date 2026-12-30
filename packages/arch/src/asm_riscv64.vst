@@ -156,6 +156,25 @@ asm {
         addi sp, sp, 288
         sret
 
+    .globl vb_arch_enter_user
+    .type vb_arch_enter_user, @function
+    vb_arch_enter_user:
+        csrci sstatus, 2
+        andi a1, a1, -16
+        addi a1, a1, -288
+        mv t0, a1
+        li t1, 36
+    3:
+        ld t2, 0(a0)
+        sd t2, 0(t0)
+        addi a0, a0, 8
+        addi t0, t0, 8
+        addi t1, t1, -1
+        bnez t1, 3b
+        mv sp, a1
+        j riscv_trap_return
+    .size vb_arch_enter_user, . - vb_arch_enter_user
+
     99:
         csrci sstatus, 2
         wfi
@@ -267,6 +286,42 @@ asm {
     .balign 8
         .quad .Lprobe_load
         .quad .Lprobe_fail
+
+    .section .text.probe, "ax", @progbits
+    .globl vb_arch_copy_user
+    .type vb_arch_copy_user, @function
+    vb_arch_copy_user:
+        beqz a2, .Lcopy_ok_nosum
+        li t2, 1
+        slli t2, t2, 18
+        csrs sstatus, t2
+    .Lcopy_loop:
+    .Lcopy_ld:
+        lbu t0, 0(a1)
+    .Lcopy_st:
+        sb t0, 0(a0)
+        addi a1, a1, 1
+        addi a0, a0, 1
+        addi a2, a2, -1
+        bnez a2, .Lcopy_loop
+        csrc sstatus, t2
+    .Lcopy_ok_nosum:
+        li a0, 0
+        ret
+    .Lcopy_fail:
+        li t2, 1
+        slli t2, t2, 18
+        csrc sstatus, t2
+        li a0, 1
+        ret
+    .size vb_arch_copy_user, . - vb_arch_copy_user
+
+    .section .fixups, "a", @progbits
+    .balign 8
+        .quad .Lcopy_ld
+        .quad .Lcopy_fail
+        .quad .Lcopy_st
+        .quad .Lcopy_fail
 
     /* ---------------- SBI HSM secondary hart entry (in .text.boot) ---------------- */
     .section .text.boot, "ax", @progbits

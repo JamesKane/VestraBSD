@@ -2,7 +2,7 @@
 
 *Draft of 2026-12-30.* What is built, in what order, which low-level designs (LLDs) are written just-in-time before coding, and when each **Milestone Retrospective** is delivered to the Vestra language team. This is the single source of truth for milestone state.
 
-**Now: M2 (First program). M1 (Core kernel) completed on 2026-12-30:** 100% pure-Vestra 4-CPU SMP core kernel (16,722 LOC across 9 kernel packages + `check/` + `tests/host_m1`, zero `.S` assembly files, zero unsafe in all 5,327 LOC of `platform`/`abi`/`lib/mmu`/`lib/mem`/`machine`/`check`) boots 4/4 CPUs online on `amd64`, `arm64`, and `riscv64` in QEMU under unmodified FreeBSD 16.0-CURRENT `loader.efi`, switching to final W^X page tables, direct map, frame/buddy/zone allocators, ACPI 2.0 / FDT v17 machine graph, LAPIC/GICv3/PLIC + hardware timers, WITNESS lock-rank checker, priority-inheriting `SleepLock` + `capability struct Sleepable` scheduler, structured `VBDMP001` crash dumps (`./vb dump`), passing both `normal` and `random-preempt+fail-inject` 4-CPU SMP stress suites (`VB_FOUNDATION_OK`, `VB_M1_OK`, `VB_BOOT_OK`); `./vb test` passes `vestrac check --all-targets`, `unsafe-audit.tsv`, `./vb abi --check`, 12/12 probes, `tests/host_foundation`, `tests/host_m1`, `check/` stateless model checker (6/6 clean models, 9/9 planted bugs caught), `tests/test_dump.py`, and 9/9 negative build-check gates; `./vb oracle tests/oracle/shell.sh` passes on 3 ISAs; and [M1 Retrospective](retrospectives/m1-core-kernel.md) is published (Charter D17). VestraBSD mirrors [ModernBSD's](../../ModernBSD/docs/roadmap.md) milestone sequence (M0–M11 and Tracks C, G, H, K, Z).
+**Now: M3 (Disks and files). M2 (First program) completed on 2026-12-30:** 100% pure-Vestra Unix kernel (27,483 LOC across 16 kernel packages + `check/` + `tests/host_{foundation,m1,m2}`, zero `.S` assembly files, zero unsafe across all 12,960 LOC of `platform`/`abi`/`lib/{mmu,mem,maps,elf,archive,signals}`/`machine`/`services/{vfs,proc}`/`contract/syscall`/`check`) boots unmodified FreeBSD 16.0-CURRENT `/rescue/init`, `/rescue/sh`, and dynamically linked `/usr/bin/{uname,grep}` via `/libexec/ld-elf.so.1` + `libc.so.7` + `libsys.so.7` on `amd64`, `arm64`, and `riscv64` in 4-CPU SMP QEMU under stock `loader.efi`, passing `./vb compare tests/oracle/shell.sh` (exact match, 11 lines, 3 ISAs), `./vb compare tests/oracle/diff_calls.sh` (exact match, 24 lines, 3 ISAs: VFS errnos, hardlinks/symlinks/realpath, `#!` script, `trap USR1` + per-ISA `sigcode` + `sigreturn`, COW `fork` + 4-CPU jobs, pipelines), `./vb interactive` (typed `/rescue/init -s` -> `/rescue/sh` prompt, echo, backspace, `Ctrl-C` `SIGINT`, 3 ISAs), `./vb boot` (M1 4-CPU SMP self-tests, 3 ISAs), and `./vb test` (`unsafe-audit.tsv` locked, `./vb abi --check`, 12/12 probes, `host_foundation`, `host_m1`, `host_m2`, `check/` 9/9 clean models & 12/12 planted bugs caught, `test_dump.py`, 9/9 negative build gates); and [M2 Retrospective](retrospectives/m2-first-program.md) is published (Charter D17). VestraBSD mirrors [ModernBSD's](../../ModernBSD/docs/roadmap.md) milestone sequence (M0–M11 and Tracks C, G, H, K, Z).
 
 ## How to read this
 
@@ -122,20 +122,20 @@ D1–D5, D6 (first half: UFS2 first), D7 (native Vestra AML), D8–D12, D16 (out
 
 **Exit test.** *Passed on 2026-12-30:* `./vb test`, `./vb check`, `./vb build`, `./vb boot` (4/4 CPUs online on `amd64`, `arm64`, and `riscv64`, passing `normal` and `random-preempt+fail-inject` SMP stress passes with `VB_FOUNDATION_OK`, `VB_M1_OK`, and `VB_BOOT_OK`), `./vb oracle tests/oracle/shell.sh` (3 ISAs), `unsafe-audit.tsv` locked (0 unsafe in zero-unsafe layers, 0 `.S` files), and [`docs/retrospectives/m1-core-kernel.md`](retrospectives/m1-core-kernel.md) published.
 
-## M2: First program
+## M2: First program *(Complete — 2026-12-30)*
 
-**Goal.** Run unmodified FreeBSD static binaries (`/rescue/init`, `/rescue/sh`).
+**Goal.** Run unmodified FreeBSD static binaries (`/rescue/init`, `/rescue/sh`) and dynamic ELF binaries (`ld-elf.so.1`).
 
-| Work | LLD first? |
-|---|---|
-| Syscall decode/authorize/encode path and tracing hooks | ✎ **`syscall-path`** (I) |
-| Address spaces: `lib.maps`, VM objects, shadow chains, COW, `mmap`, faults | ✎ **`address-spaces`** (C, P) |
-| Process tree, `fork`, `execve`, `exit`, `wait6`, basic signals & console TTY | ✎ **`process-lifecycle`** (C) |
-| Vnode layer, path lookup, descriptors, mounts | ✎ **`vnode-layer`** (I, C) |
-| `lib.elf`, `lib.archive` (tar), `lib.signals`, `tmpfs`, `devfs`, shared page (`sigcode` + `vdso_timekeep`), `kenv`, basic `sysctl`, dynamic `PT_INTERP` (`ld-elf.so.1`) | — |
-| M2 Retrospective (`docs/retrospectives/m2-first-program.md`) | — |
+| Work | LLD first? | Status |
+|---|---|---|
+| Syscall decode/authorize/encode path (`packages/contract/syscall`, zero-unsafe), `uaccess` `.fixups` copyIn/Out, zero-silent-stub `ENOSYS` logging | ✎ [**`syscall-path`**](lld/syscall-path.md) (I) | **Done (2026-12-30)** |
+| Address spaces: zero-unsafe `packages/lib/maps`, frame-backed `VmObject` radix trees, COW shadow chains + sole-owner reclamation, `VmSpace`, `mmap`/`munmap`/`mprotect`, demand/COW faults | ✎ [**`address-spaces`**](lld/address-spaces.md) (C, P) | **Done (2026-12-30)** |
+| Zero-unsafe process tree (`packages/services/proc`): `ProcStage`, COW `fork`/`vfork`, static + dynamic `PT_INTERP` + `#!` `execve`, `_exit`, `wait4`/`wait6`, per-ISA `sigcode` & signal delivery/`sigreturn`, console TTY | ✎ [**`process-lifecycle`**](lld/process-lifecycle.md) (C) | **Done (2026-12-30)** |
+| Zero-unsafe Vnode layer (`packages/services/vfs`): `tmpfs` populated from `mfs_root` tar, `devfs`, pipes, Capsicum `FdTable`, path lookup + symlinks/hardlinks | ✎ [**`vnode-layer`**](lld/vnode-layer.md) (I, C) | **Done (2026-12-30)** |
+| Zero-unsafe `packages/lib/{elf,archive,signals}`, shared page (`sigcode` + `vdso_timekeep`), `kenv`, `sysctl`, dynamic `PT_INTERP` (`/libexec/ld-elf.so.1`), `tests/host_m2`, 3 M2 `check/` models (9/9 clean, 12/12 planted bugs caught) | — | **Done (2026-12-30)** |
+| M2 Retrospective ([`docs/retrospectives/m2-first-program.md`](retrospectives/m2-first-program.md)) | — [Retrospectives](retrospectives/README.md) | **Done (2026-12-30)** |
 
-**Exit test.** `./vb compare` exact match on `shell.sh` and `diff_calls.sh` + automated interactive typed `/rescue/sh` TTY session on all 3 ISAs + M2 retrospective published.
+**Exit test.** *Passed on 2026-12-30:* `./vb test`, `./vb check`, `./vb boot` (3 ISAs), `./vb compare tests/oracle/shell.sh` (exact match, 11 lines, 3 ISAs), `./vb compare tests/oracle/diff_calls.sh` (exact match, 24 lines, 3 ISAs), `./vb interactive` (automated typed `/rescue/init -s` -> `/rescue/sh` TTY session on all 3 ISAs), `unsafe-audit.tsv` locked (0 unsafe across all 12,960 LOC of zero-unsafe layers, 0 `.S` files), and [`docs/retrospectives/m2-first-program.md`](retrospectives/m2-first-program.md) published.
 
 ## M3: Disks and files
 

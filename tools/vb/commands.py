@@ -27,7 +27,7 @@ from env import (
     run_capture,
     save_env_file,
 )
-from qemu_harness import boot_one_isa, run_oracle_one
+from qemu_harness import boot_one_isa, compare_one_isa, interactive_one_isa, run_oracle_one
 
 # Zero-unsafe layers that MUST declare `forbid` on all four unsafe capabilities.
 ZERO_UNSAFE_LAYERS = (
@@ -717,7 +717,27 @@ def cmd_compare(ws: WorkspaceEnv, args: Sequence[str]) -> int:
     if not script.is_file():
         print(f"error: script '{script}' not found", file=sys.stderr)
         return 1
-    return _not_yet_implemented("compare", "M2 (first userland /rescue/sh program)")
+    isas = _parse_isas(args[1:]) if len(args) > 1 else list(ALL_ISAS)
+    if isas is None:
+        return 1
+    if cmd_check(ws, []) != 0:
+        return 1
+    for isa in isas:
+        if compare_one_isa(ws, isa, script) != 0:
+            return 1
+    return 0
+
+
+def cmd_interactive(ws: WorkspaceEnv, args: Sequence[str]) -> int:
+    isas = _parse_isas(args)
+    if isas is None:
+        return 1
+    if cmd_check(ws, []) != 0:
+        return 1
+    for isa in isas:
+        if interactive_one_isa(ws, isa) != 0:
+            return 1
+    return 0
 
 
 def cmd_measure(ws: WorkspaceEnv, args: Sequence[str]) -> int:
@@ -753,6 +773,7 @@ def cmd_test(ws: WorkspaceEnv, _args: Sequence[str]) -> int:
     for label, pkg_rel in (
         ("native Vestra host test (tests/host_foundation)", Path("tests/host_foundation")),
         ("native Vestra M1 unit tests (tests/host_m1)", Path("tests/host_m1")),
+        ("native Vestra M2 unit tests (tests/host_m2)", Path("tests/host_m2")),
         ("zero-unsafe stateless model checker (check/)", Path("check")),
     ):
         pkg_dir = ws.root / pkg_rel

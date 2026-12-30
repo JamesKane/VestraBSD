@@ -1,0 +1,549 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Layer 3 VM Objects: handle-indexed reference-counted backing stores with
+// 2-level frame-backed 512-way radix page index (up to 1 GiB per object),
+// per-slot concurrency state bits, shadow COW chains, and zero-unsafe handle
+// APIs for L5 (tmpfs, execve) (docs/lld/address-spaces.md).
+
+module core.mem_vmobj
+
+import arch.address_map
+import core.mem_frames
+import foundation.sync
+import foundation.types
+
+public const VM_OBJ_NONE: UInt32 = 0
+public const MAX_VM_OBJS: Int = 512
+public const MAX_OBJ_PAGES: UInt64 = 512 * 512 // 262,144 pages = 1 GiB
+
+// 64-bit radix slot word encoding:
+//   bits [1:0]  = slot state (0=EMPTY, 1=CLAIMED, 2=RESIDENT, 3=LEAVING)
+//   bits [11:2] = reader count
+//   bits [51:12]= physical page address (4 KiB aligned)
+public const SLOT_EMPTY: UInt64 = 0
+public const SLOT_CLAIMED: UInt64 = 1
+public const SLOT_RESIDENT: UInt64 = 2
+public const SLOT_LEAVING: UInt64 = 3
+const SLOT_PA_MASK: UInt64 = 0x000f_ffff_ffff_f000
+
+struct VmObject {
+    var inUse: Bool
+    var soleView: Bool
+    var refs: UInt32
+    var backing: UInt32
+    var sizeBytes: UInt64
+    var l1DirPa: UInt64
+
+    comptime static func empty() -> VmObject {
+        VmObject(
+            inUse: false,
+            soleView: true,
+            refs: 0,
+            backing: VM_OBJ_NONE,
+            sizeBytes: 0,
+            l1DirPa: 0
+        )
+    }
+}
+
+static gVmObjLock: sync.RawSpinLock = sync.RawSpinLock.make(rank: sync.RANK_VMOBJ)
+static gVmObjs: sync.StaticCell[[512]VmObject] = sync.StaticCell[[512]VmObject].make([VmObject.empty(); 512])
+
+func zeroDirectPage(_ pa: UInt64) using RawMemory {
+    let va = address_map.physToDirect(types.PhysAddr(raw: pa)).raw
+    let p = MutPtr[UInt64].fromAddress(va.toWrapping[UInt]())
+    var i: Int = 0
+    while i < 512 {
+        p.offset(by: i).store(0)
+        i = i &+ 1
+    }
+}
+
+func copyDirectPage(dstPa: UInt64, srcPa: UInt64) using RawMemory {
+    let dVa = address_map.physToDirect(types.PhysAddr(raw: dstPa)).raw
+    let sVa = address_map.physToDirect(types.PhysAddr(raw: srcPa)).raw
+    let dp = MutPtr[UInt64].fromAddress(dVa.toWrapping[UInt]())
+    let sp = Ptr[UInt64].fromAddress(sVa.toWrapping[UInt]())
+    var i: Int = 0
+    while i < 512 {
+        dp.offset(by: i).store(sp.offset(by: i).load())
+        i = i &+ 1
+    }
+}
+
+func allocZeroFrame(_ use: UInt8) -> UInt64 {
+    if let pa = mem_frames.frameAlloc(use: use) {
+        // Safety: zeroes freshly allocated physical frame via direct map.
+        with RawMemory { zeroDirectPage(pa.raw) }
+        return pa.raw
+    }
+    0
+}
+
+func radixGetSlot(_ l1Pa: UInt64, _ pageIdx: UInt64) using RawMemory -> UInt64 {
+    if l1Pa == 0 || pageIdx >= MAX_OBJ_PAGES {
+        return 0
+    }
+    let i1 = (pageIdx >> 9).to[Int]()
+    let i2 = (pageIdx & 511).to[Int]()
+    let l1Va = address_map.physToDirect(types.PhysAddr(raw: l1Pa)).raw
+    let l2Pa = Ptr[UInt64].fromAddress((l1Va &+ (i1 * 8).to[UInt64]()).toWrapping[UInt]()).load()
+    if l2Pa == 0 {
+        return 0
+    }
+    let l2Va = address_map.physToDirect(types.PhysAddr(raw: l2Pa)).raw
+    Ptr[UInt64].fromAddress((l2Va &+ (i2 * 8).to[UInt64]()).toWrapping[UInt]()).load()
+}
+
+func radixSetSlot(_ l1PaRef: inout UInt64, _ pageIdx: UInt64, _ slotWord: UInt64) using RawMemory -> Bool {
+    if pageIdx >= MAX_OBJ_PAGES {
+        return false
+    }
+    if l1PaRef == 0 {
+        let p1 = allocZeroFrame(mem_frames.USE_PAGETABLE)
+        if p1 == 0 { return false }
+        l1PaRef = p1
+    }
+    let i1 = (pageIdx >> 9).to[Int]()
+    let i2 = (pageIdx & 511).to[Int]()
+    let l1Va = address_map.physToDirect(types.PhysAddr(raw: l1PaRef)).raw
+    let l1EntryPtr = MutPtr[UInt64].fromAddress((l1Va &+ (i1 * 8).to[UInt64]()).toWrapping[UInt]())
+    var l2Pa = l1EntryPtr.load()
+    if l2Pa == 0 {
+        l2Pa = allocZeroFrame(mem_frames.USE_PAGETABLE)
+        if l2Pa == 0 { return false }
+        l1EntryPtr.store(l2Pa)
+    }
+    let l2Va = address_map.physToDirect(types.PhysAddr(raw: l2Pa)).raw
+    MutPtr[UInt64].fromAddress((l2Va &+ (i2 * 8).to[UInt64]()).toWrapping[UInt]()).store(slotWord)
+    true
+}
+
+func freeRadixTree(_ l1Pa: UInt64) using RawMemory {
+    if l1Pa == 0 {
+        return
+    }
+    let l1Va = address_map.physToDirect(types.PhysAddr(raw: l1Pa)).raw
+    let l1p = Ptr[UInt64].fromAddress(l1Va.toWrapping[UInt]())
+    var i1: Int = 0
+    while i1 < 512 {
+        let l2Pa = l1p.offset(by: i1).load()
+        if l2Pa != 0 {
+            let l2Va = address_map.physToDirect(types.PhysAddr(raw: l2Pa)).raw
+            let l2p = Ptr[UInt64].fromAddress(l2Va.toWrapping[UInt]())
+            var i2: Int = 0
+            while i2 < 512 {
+                let slot = l2p.offset(by: i2).load()
+                if (slot & 3) == SLOT_RESIDENT {
+                    let pa = slot & SLOT_PA_MASK
+                    if pa != 0 {
+                        mem_frames.frameFree(types.PhysAddr(raw: pa), expectedUse: mem_frames.USE_USER)
+                    }
+                }
+                i2 = i2 &+ 1
+            }
+            mem_frames.frameFree(types.PhysAddr(raw: l2Pa), expectedUse: mem_frames.USE_PAGETABLE)
+        }
+        i1 = i1 &+ 1
+    }
+    mem_frames.frameFree(types.PhysAddr(raw: l1Pa), expectedUse: mem_frames.USE_PAGETABLE)
+}
+
+func validId(_ id: UInt32) -> Bool {
+    id >= 1 && id.to[Int]() <= MAX_VM_OBJS
+}
+
+public func vmObjCreate(initialBytes: UInt64, backing: UInt32) -> UInt32 {
+    gVmObjLock.lock()
+    var allocated: UInt32 = VM_OBJ_NONE
+    // Safety: gVmObjLock serializes access to gVmObjs.
+    with RawMemory {
+        let base = gVmObjs.ptr().cast[VmObject]()
+        var i: Int = 0
+        while i < MAX_VM_OBJS {
+            var v = MutSpan.raw(base.offset(by: i), count: 1)
+            if !v[0].inUse {
+                v[0].inUse = true
+                v[0].soleView = (backing == VM_OBJ_NONE)
+                v[0].refs = 1
+                v[0].backing = backing
+                v[0].sizeBytes = initialBytes
+                v[0].l1DirPa = 0
+                if validId(backing) {
+                    var bv = MutSpan.raw(base.offset(by: (backing &- 1).to[Int]()), count: 1)
+                    if bv[0].inUse {
+                        bv[0].refs = bv[0].refs &+ 1
+                        bv[0].soleView = false
+                    }
+                }
+                allocated = (i &+ 1).toWrapping[UInt32]()
+                break
+            }
+            i = i &+ 1
+        }
+    }
+    gVmObjLock.unlock()
+    allocated
+}
+
+public func vmObjRetain(_ id: UInt32) {
+    if !validId(id) { return }
+    gVmObjLock.lock()
+    // Safety: gVmObjLock serializes access to gVmObjs.
+    with RawMemory {
+        var v = MutSpan.raw(gVmObjs.ptr().cast[VmObject]().offset(by: (id &- 1).to[Int]()), count: 1)
+        if v[0].inUse {
+            v[0].refs = v[0].refs &+ 1
+        }
+    }
+    gVmObjLock.unlock()
+}
+
+public func vmObjMarkShared(_ id: UInt32) {
+    if !validId(id) { return }
+    gVmObjLock.lock()
+    // Safety: gVmObjLock serializes access to gVmObjs.
+    with RawMemory {
+        var v = MutSpan.raw(gVmObjs.ptr().cast[VmObject]().offset(by: (id &- 1).to[Int]()), count: 1)
+        if v[0].inUse {
+            v[0].soleView = false
+        }
+    }
+    gVmObjLock.unlock()
+}
+
+// If `id` has refs == 1, reclaims sole ownership in place so sequential fork+exit
+// never grows unbounded shadow chains!
+public func vmObjTryClaimSole(_ id: UInt32) -> Bool {
+    if !validId(id) { return false }
+    gVmObjLock.lock()
+    // Safety: gVmObjLock serializes refcount inspection and soleView update.
+    let sole: Bool = with RawMemory {
+        var v = MutSpan.raw(gVmObjs.ptr().cast[VmObject]().offset(by: (id &- 1).to[Int]()), count: 1)
+        if v[0].inUse && v[0].refs == 1 {
+            v[0].soleView = true
+            true
+        } else {
+            false
+        }
+    }
+    gVmObjLock.unlock()
+    sole
+}
+
+public func vmObjRelease(_ id: UInt32) {
+    var cur = id
+    while validId(cur) {
+        var l1ToFree: UInt64 = 0
+        var nextBacking: UInt32 = VM_OBJ_NONE
+        gVmObjLock.lock()
+        // Safety: gVmObjLock serializes refcount decrement & teardown.
+        with RawMemory {
+            var v = MutSpan.raw(gVmObjs.ptr().cast[VmObject]().offset(by: (cur &- 1).to[Int]()), count: 1)
+            if v[0].inUse && v[0].refs > 0 {
+                v[0].refs = v[0].refs &- 1
+                if v[0].refs == 0 {
+                    l1ToFree = v[0].l1DirPa
+                    nextBacking = v[0].backing
+                    v[0] = VmObject.empty()
+                }
+            }
+        }
+        gVmObjLock.unlock()
+
+        if l1ToFree != 0 {
+            // Safety: object has zero refs and is detached from gVmObjs.
+            with RawMemory { freeRadixTree(l1ToFree) }
+        }
+        cur = nextBacking
+    }
+}
+
+public func vmObjGetSize(_ id: UInt32) -> UInt64 {
+    if !validId(id) { return 0 }
+    gVmObjLock.lock()
+    // Safety: guarded by gVmObjLock.
+    let sz: UInt64 = with RawMemory {
+        let v = Span.raw(gVmObjs.ptr().cast[VmObject]().offset(by: (id &- 1).to[Int]()), count: 1)
+        if v[0].inUse { v[0].sizeBytes } else { 0 }
+    }
+    gVmObjLock.unlock()
+    sz
+}
+
+public func vmObjSetSize(_ id: UInt32, _ newSize: UInt64) {
+    if !validId(id) { return }
+    gVmObjLock.lock()
+    // Safety: guarded by gVmObjLock; frees truncated tail pages when shrinking.
+    with RawMemory {
+        var v = MutSpan.raw(gVmObjs.ptr().cast[VmObject]().offset(by: (id &- 1).to[Int]()), count: 1)
+        if !v[0].inUse {
+            return
+        }
+        let oldSize = v[0].sizeBytes
+        v[0].sizeBytes = newSize
+        if newSize < oldSize && v[0].l1DirPa != 0 {
+            let keepPages = (newSize &+ 4095) / 4096
+            let oldPages = (oldSize &+ 4095) / 4096
+            var pg = keepPages
+            while pg < oldPages && pg < MAX_OBJ_PAGES {
+                let slot = radixGetSlot(v[0].l1DirPa, pg)
+                if (slot & 3) == SLOT_RESIDENT {
+                    let pa = slot & SLOT_PA_MASK
+                    var l1 = v[0].l1DirPa
+                    let _ = radixSetSlot(&l1, pg, SLOT_EMPTY)
+                    if pa != 0 {
+                        mem_frames.frameFree(types.PhysAddr(raw: pa), expectedUse: mem_frames.USE_USER)
+                    }
+                }
+                pg = pg &+ 1
+            }
+            // Zero partial tail bytes on the last kept page if newSize is mid-page.
+            let tailOff = (newSize & 4095).to[Int]()
+            if tailOff != 0 && keepPages > 0 {
+                let slot = radixGetSlot(v[0].l1DirPa, keepPages &- 1)
+                if (slot & 3) == SLOT_RESIDENT {
+                    let pa = slot & SLOT_PA_MASK
+                    let va = address_map.physToDirect(types.PhysAddr(raw: pa)).raw
+                    let p = MutPtr[UInt8].fromAddress(va.toWrapping[UInt]())
+                    var k = tailOff
+                    while k < 4096 {
+                        p.byteOffset(by: k).store(0)
+                        k = k &+ 1
+                    }
+                }
+            }
+        }
+    }
+    gVmObjLock.unlock()
+}
+
+// Resolves a page for read/exec fault: walks shadow chain, allocating a zero frame in top object if absent.
+// Returns (pa, canMapWritable).
+public func vmObjResolveForRead(_ id: UInt32, pageIdx: UInt64) -> (UInt64, Bool) {
+    if !validId(id) || pageIdx >= MAX_OBJ_PAGES {
+        return (0, false)
+    }
+    gVmObjLock.lock()
+    defer { gVmObjLock.unlock() }
+    // Safety: gVmObjLock guards radix tree & shadow chain traversal.
+    with RawMemory {
+        let base = gVmObjs.ptr().cast[VmObject]()
+        var top = MutSpan.raw(base.offset(by: (id &- 1).to[Int]()), count: 1)
+        if !top[0].inUse {
+            return (0, false)
+        }
+        let topWritable = top[0].soleView && top[0].refs == 1
+
+        var cur = id
+        var depth: Int = 0
+        while validId(cur) && depth < 512 {
+            let v = Span.raw(base.offset(by: (cur &- 1).to[Int]()), count: 1)
+            if !v[0].inUse { break }
+            let slot = radixGetSlot(v[0].l1DirPa, pageIdx)
+            if (slot & 3) == SLOT_RESIDENT {
+                let pa = slot & SLOT_PA_MASK
+                return (pa, cur == id && topWritable)
+            }
+            cur = v[0].backing
+            depth = depth &+ 1
+        }
+
+        // Absent in entire shadow chain: allocate zeroed frame in top object.
+        let newPa = allocZeroFrame(mem_frames.USE_USER)
+        if newPa == 0 {
+            return (0, false)
+        }
+        var l1 = top[0].l1DirPa
+        if !radixSetSlot(&l1, pageIdx, newPa | SLOT_RESIDENT) {
+            mem_frames.frameFree(types.PhysAddr(raw: newPa), expectedUse: mem_frames.USE_USER)
+            return (0, false)
+        }
+        top[0].l1DirPa = l1
+        (newPa, topWritable)
+    }
+}
+
+// Resolves a page for write fault (COW): guarantees a resident frame in the top object.
+public func vmObjResolveForWrite(_ id: UInt32, pageIdx: UInt64) -> UInt64 {
+    if !validId(id) || pageIdx >= MAX_OBJ_PAGES {
+        return 0
+    }
+    gVmObjLock.lock()
+    defer { gVmObjLock.unlock() }
+    // Safety: gVmObjLock guards radix tree, shadow lookup, and COW frame installation.
+    with RawMemory {
+        let base = gVmObjs.ptr().cast[VmObject]()
+        var top = MutSpan.raw(base.offset(by: (id &- 1).to[Int]()), count: 1)
+        if !top[0].inUse {
+            return 0
+        }
+
+        // Already resident in top object?
+        let topSlot = radixGetSlot(top[0].l1DirPa, pageIdx)
+        if (topSlot & 3) == SLOT_RESIDENT {
+            return topSlot & SLOT_PA_MASK
+        }
+
+        // Search backing chain for COW source page.
+        var srcPa: UInt64 = 0
+        var cur = top[0].backing
+        var depth: Int = 0
+        while validId(cur) && depth < 512 {
+            let v = Span.raw(base.offset(by: (cur &- 1).to[Int]()), count: 1)
+            if !v[0].inUse { break }
+            let slot = radixGetSlot(v[0].l1DirPa, pageIdx)
+            if (slot & 3) == SLOT_RESIDENT {
+                srcPa = slot & SLOT_PA_MASK
+                break
+            }
+            cur = v[0].backing
+            depth = depth &+ 1
+        }
+
+        let newPa = allocZeroFrame(mem_frames.USE_USER)
+        if newPa == 0 {
+            return 0
+        }
+        if srcPa != 0 {
+            copyDirectPage(dstPa: newPa, srcPa: srcPa)
+        }
+        var l1 = top[0].l1DirPa
+        if !radixSetSlot(&l1, pageIdx, newPa | SLOT_RESIDENT) {
+            mem_frames.frameFree(types.PhysAddr(raw: newPa), expectedUse: mem_frames.USE_USER)
+            return 0
+        }
+        top[0].l1DirPa = l1
+        newPa
+    }
+}
+
+// MARK: - Zero-unsafe kernel byte I/O on VmObjects (for tmpfs & ELF loading)
+
+public func vmObjRead(_ id: UInt32, offset: UInt64, dst: inout MutSpan[UInt8], len: Int) -> Int {
+    if !validId(id) || len <= 0 || len > dst.count {
+        return 0
+    }
+    let sz = vmObjGetSize(id)
+    if offset >= sz {
+        return 0
+    }
+    let avail = sz &- offset
+    let toRead: Int = if avail < len.to[UInt64]() { avail.to[Int]() } else { len }
+
+    var done: Int = 0
+    while done < toRead {
+        let curOff = offset &+ done.to[UInt64]()
+        let pgIdx = curOff >> 12
+        let pgOff = (curOff & 4095).to[Int]()
+        let rem = toRead &- done
+        let chunk = if 4096 &- pgOff < rem { 4096 &- pgOff } else { rem }
+
+        // Look up without allocating for empty holes (zero-fill holes cleanly!).
+        gVmObjLock.lock()
+        // Safety: reads resident PA from radix tree under gVmObjLock.
+        let pa: UInt64 = with RawMemory {
+            let base = gVmObjs.ptr().cast[VmObject]()
+            var cur = id
+            var foundPa: UInt64 = 0
+            var depth: Int = 0
+            while validId(cur) && depth < 512 {
+                let v = Span.raw(base.offset(by: (cur &- 1).to[Int]()), count: 1)
+                if !v[0].inUse { break }
+                let slot = radixGetSlot(v[0].l1DirPa, pgIdx)
+                if (slot & 3) == SLOT_RESIDENT {
+                    foundPa = slot & SLOT_PA_MASK
+                    break
+                }
+                cur = v[0].backing
+                depth = depth &+ 1
+            }
+            foundPa
+        }
+        gVmObjLock.unlock()
+
+        if pa == 0 {
+            var k: Int = 0
+            while k < chunk {
+                dst[done &+ k] = 0
+                k = k &+ 1
+            }
+        } else {
+            // Safety: reads `chunk` bytes from resident direct-mapped frame `pa`.
+            with RawMemory {
+                let srcVa = address_map.physToDirect(types.PhysAddr(raw: pa)).raw &+ pgOff.to[UInt64]()
+                let sp = Ptr[UInt8].fromAddress(srcVa.toWrapping[UInt]())
+                var k: Int = 0
+                while k < chunk {
+                    dst[done &+ k] = sp.byteOffset(by: k).load()
+                    k = k &+ 1
+                }
+            }
+        }
+        done = done &+ chunk
+    }
+    done
+}
+
+public func vmObjWrite(_ id: UInt32, offset: UInt64, src: Span[UInt8], len: Int) -> Int {
+    if !validId(id) || len <= 0 || len > src.count {
+        return 0
+    }
+    var done: Int = 0
+    while done < len {
+        let curOff = offset &+ done.to[UInt64]()
+        let pgIdx = curOff >> 12
+        let pgOff = (curOff & 4095).to[Int]()
+        let rem = len &- done
+        let chunk = if 4096 &- pgOff < rem { 4096 &- pgOff } else { rem }
+
+        let pa = vmObjResolveForWrite(id, pageIdx: pgIdx)
+        if pa == 0 {
+            break
+        }
+        // Safety: writes `chunk` bytes into direct-mapped resident frame `pa`.
+        with RawMemory {
+            let dstVa = address_map.physToDirect(types.PhysAddr(raw: pa)).raw &+ pgOff.to[UInt64]()
+            let dp = MutPtr[UInt8].fromAddress(dstVa.toWrapping[UInt]())
+            var k: Int = 0
+            while k < chunk {
+                dp.byteOffset(by: k).store(src.get(done &+ k) ?? 0)
+                k = k &+ 1
+            }
+        }
+        done = done &+ chunk
+    }
+    if done > 0 {
+        let endOff = offset &+ done.to[UInt64]()
+        let curSz = vmObjGetSize(id)
+        if endOff > curSz {
+            vmObjSetSize(id, endOff)
+        }
+    }
+    done
+}
+
+// Audited L3 helper allowing zero-unsafe L5 tmpfs to stream loader.efi's preloaded mfs_root buffer.
+public func vmReadPreload(baseAddr: UInt64, totalSize: UInt64, offset: UInt64, dst: inout MutSpan[UInt8], len: Int) -> Bool {
+    if baseAddr == 0 || len < 0 || len > dst.count {
+        return false
+    }
+    if len == 0 {
+        return true
+    }
+    let (end, ovf) = offset.addingChecked(len.to[UInt64]())
+    if ovf || end > totalSize {
+        return false
+    }
+    // Safety: loader.efi preloaded mfs_root lies inside the mapped kernel/preload region.
+    with RawMemory {
+        let src = Ptr[UInt8].fromAddress((baseAddr &+ offset).toWrapping[UInt]())
+        var i: Int = 0
+        while i < len {
+            dst[i] = src.byteOffset(by: i).load()
+            i = i &+ 1
+        }
+    }
+    true
+}

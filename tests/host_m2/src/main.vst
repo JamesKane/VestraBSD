@@ -1,0 +1,424 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Native host unit tests for M2 zero-unsafe libraries:
+//   - packages/lib/maps (insert, overlap, split remove, 3-way protect + maxProt, findSpace, COW fork clone)
+//   - packages/lib/elf (ET_EXEC, ET_DYN + PT_INTERP across 3 ISAs, malformed rejection, #! shebang)
+//   - packages/lib/archive (ustar + PAX path/size, dirs, reg, hardlink, symlink, bad-checksum rejection)
+//   - packages/lib/signals (SigSet, SIGKILL/SIGSTOP immutability, sigprocmask, SA_RESETHAND/SA_NODEFER, exec reset)
+
+module host_m2
+
+import archive
+import elf
+import foundation.errno
+import maps
+import signals
+import std.io
+
+// Platform stubs required by foundation.log / foundation.sync on host.
+@extern("C") @symbol("vb_platform_irq_save") public func hostIrqSave() -> UInt64 { 0x200 }
+@extern("C") @symbol("vb_platform_irq_restore") public func hostIrqRestore(_ s: UInt64) { let _ = s }
+@extern("C") @symbol("vb_platform_cpu_relax") public func hostCpuRelax() {}
+@extern("C") @symbol("vb_platform_lock_check_acquire") public func hostLockAcq(_ r: UInt8) { let _ = r }
+@extern("C") @symbol("vb_platform_lock_check_release") public func hostLockRel(_ r: UInt8) { let _ = r }
+@extern("C") @symbol("vb_platform_post_irq_enable") public func hostPostIrq() {}
+@extern("C") @symbol("vb_platform_log_write") public func hostLogWrite(_ buf: Ptr[UInt8], _ len: UInt) {
+    let _ = buf
+    let _ = len
+}
+
+func fail(_ msg: Str) -> Bool {
+    io.printError("FAIL: ")
+    io.printError(msg)
+    false
+}
+
+// =========================================================================
+// 1. packages/lib/maps
+// =========================================================================
+
+func testMaps() -> Bool {
+    var m = maps.RangeMap.empty()
+    maps.mapInit(&m, minVa: 0x10000, maxVa: 0x1000_0000)
+
+    // Insert [0x100000, 0x105000) RW
+    var e1 = maps.MapEntry.empty()
+    e1.start = 0x100000
+    e1.end = 0x105000
+    e1.objId = 7
+    e1.offset = 0x2000
+    e1.prot = maps.PROT_READ | maps.PROT_WRITE
+    e1.maxProt = maps.PROT_READ | maps.PROT_WRITE
+    let ok1: Bool = do { try maps.mapInsert(&m, e1); true } catch _ { false }
+    if !ok1 || m.count != 1 { return fail("maps: initial insert") }
+
+    // Reject overlapping insert with EEXIST
+    var overlap = e1
+    overlap.start = 0x104000
+    overlap.end = 0x106000
+    let ovErr: errno.Errno = do { try maps.mapInsert(&m, overlap); errno.OK } catch let e { e }
+    if ovErr != errno.EEXIST { return fail("maps: overlap should throw EEXIST") }
+
+    // 3-way mprotect split: middle [0x101000, 0x103000) -> PROT_READ
+    let pOk: Bool = do { try maps.mapProtectRange(&m, start: 0x101000, end: 0x103000, prot: maps.PROT_READ); true } catch _ { false }
+    if !pOk || m.count != 3 { return fail("maps: 3-way protect split count") }
+    if m.entries[0].end != 0x101000 || m.entries[0].prot != (maps.PROT_READ | maps.PROT_WRITE) {
+        return fail("maps: protect left piece")
+    }
+    if m.entries[1].start != 0x101000 || m.entries[1].end != 0x103000 || m.entries[1].offset != 0x3000 || m.entries[1].prot != maps.PROT_READ {
+        return fail("maps: protect middle piece")
+    }
+    if m.entries[2].start != 0x103000 || m.entries[2].end != 0x105000 || m.entries[2].offset != 0x5000 {
+        return fail("maps: protect right piece")
+    }
+
+    // Reject escalating beyond maxProt with EACCES
+    let escErr: errno.Errno = do {
+        try maps.mapProtectRange(&m, start: 0x101000, end: 0x102000, prot: maps.PROT_READ | maps.PROT_EXEC)
+        errno.OK
+    } catch let e { e }
+    if escErr != errno.EACCES { return fail("maps: maxProt check should throw EACCES") }
+
+    // Punch hole [0x102000, 0x104000) -> trims middle and right
+    let rOk: Bool = do { try maps.mapRemoveRange(&m, start: 0x102000, end: 0x104000); true } catch _ { false }
+    if !rOk || m.count != 3 { return fail("maps: partial remove count") }
+    if maps.mapLookup(m, va: 0x102500) != nil { return fail("maps: removed hole still mapped") }
+    if maps.mapLookup(m, va: 0x104000) == nil { return fail("maps: right survivor missing") }
+
+    // Middle-hole split on single entry
+    let r2Ok: Bool = do { try maps.mapRemoveRange(&m, start: 0x100000, end: 0x105000); true } catch _ { false }
+    if !r2Ok || m.count != 0 { return fail("maps: full range remove") }
+    let ok2: Bool = do { try maps.mapInsert(&m, e1); true } catch _ { false }
+    let r3Ok: Bool = do { try maps.mapRemoveRange(&m, start: 0x101000, end: 0x104000); true } catch _ { false }
+    if !ok2 || !r3Ok || m.count != 2 || m.entries[0].end != 0x101000 || m.entries[1].start != 0x104000 || m.entries[1].offset != 0x6000 {
+        return fail("maps: middle-hole split")
+    }
+
+    // findSpace honours free hint and avoids occupied region
+    let s1 = maps.mapFindSpace(m, len: 0x2000, hint: 0x200000, align: 4096) ?? 0
+    if s1 != 0x200000 { return fail("maps: findSpace hint") }
+    let s2 = maps.mapFindSpace(m, len: 0x2000, hint: 0x100000, align: 4096) ?? 0
+    if s2 == 0 || s2 == 0x100000 { return fail("maps: findSpace should dodge occupied hint") }
+
+    // COW fork clone marks private entries needsCopy=true, preserves shared entries
+    var shared = maps.MapEntry.empty()
+    shared.start = 0x300000
+    shared.end = 0x301000
+    shared.objId = 9
+    shared.prot = maps.PROT_READ | maps.PROT_WRITE
+    shared.maxProt = maps.PROT_READ | maps.PROT_WRITE
+    shared.isShared = true
+    let ok3: Bool = do { try maps.mapInsert(&m, shared); true } catch _ { false }
+    if !ok3 { return fail("maps: insert shared") }
+
+    var child = maps.RangeMap.empty()
+    maps.mapCloneForFork(&m, dst: &child)
+    if child.count != 3 || !m.entries[0].needsCopy || !child.entries[0].needsCopy || child.entries[2].needsCopy {
+        return fail("maps: COW fork clone flags")
+    }
+    true
+}
+
+// =========================================================================
+// 2. packages/lib/elf
+// =========================================================================
+
+func putLE16(_ b: inout [256]UInt8, _ off: Int, _ v: UInt16) {
+    b[off] = (v & 0xff).toWrapping[UInt8]()
+    b[off &+ 1] = ((v >> 8) & 0xff).toWrapping[UInt8]()
+}
+
+func putLE32(_ b: inout [256]UInt8, _ off: Int, _ v: UInt32) {
+    b[off] = (v & 0xff).toWrapping[UInt8]()
+    b[off &+ 1] = ((v >> 8) & 0xff).toWrapping[UInt8]()
+    b[off &+ 2] = ((v >> 16) & 0xff).toWrapping[UInt8]()
+    b[off &+ 3] = ((v >> 24) & 0xff).toWrapping[UInt8]()
+}
+
+func putLE64(_ b: inout [256]UInt8, _ off: Int, _ v: UInt64) {
+    putLE32(&b, off, (v & 0xffff_ffff).toWrapping[UInt32]())
+    putLE32(&b, off &+ 4, ((v >> 32) & 0xffff_ffff).toWrapping[UInt32]())
+}
+
+func makeSynthElf(etype: UInt16, emach: UInt16, withInterp: Bool) -> [256]UInt8 {
+    var b: [256]UInt8 = [0; 256]
+    b[0] = 0x7f; b[1] = b'E'; b[2] = b'L'; b[3] = b'F'
+    b[4] = 2; b[5] = 1; b[6] = 1 // ELF64 LE v1
+    putLE16(&b, 16, etype)
+    putLE16(&b, 18, emach)
+    putLE32(&b, 20, 1)
+    putLE64(&b, 24, 0x401000) // e_entry
+    putLE64(&b, 32, 64)       // e_phoff
+    putLE16(&b, 52, 64)       // e_ehsize
+    putLE16(&b, 54, 56)       // e_phentsize
+    putLE16(&b, 56, if withInterp { 2 } else { 1 }) // e_phnum
+
+    // PHDR[0]: PT_LOAD at offset 64
+    putLE32(&b, 64, elf.PT_LOAD)
+    putLE32(&b, 68, elf.PF_R | elf.PF_X)
+    putLE64(&b, 72, 0)         // p_offset
+    putLE64(&b, 80, 0x400000)  // p_vaddr
+    putLE64(&b, 88, 0x400000)  // p_paddr
+    putLE64(&b, 96, 0x1000)    // p_filesz
+    putLE64(&b, 104, 0x2000)   // p_memsz
+    putLE64(&b, 112, 0x1000)   // p_align
+
+    if withInterp {
+        // PHDR[1]: PT_INTERP at offset 120
+        putLE32(&b, 120, elf.PT_INTERP)
+        putLE32(&b, 124, elf.PF_R)
+        putLE64(&b, 128, 200) // p_offset
+        putLE64(&b, 136, 200) // p_vaddr
+        putLE64(&b, 144, 200) // p_paddr
+        putLE64(&b, 152, 22)  // p_filesz
+        putLE64(&b, 160, 22)  // p_memsz
+        putLE64(&b, 168, 1)   // p_align
+    }
+    b
+}
+
+func testElf() -> Bool {
+    // 1. Static ET_EXEC on amd64, arm64, riscv64
+    let machines: [3]UInt16 = [elf.EM_X86_64, elf.EM_AARCH64, elf.EM_RISCV]
+    var mi: Int = 0
+    while mi < 3 {
+        let mach = machines[mi]
+        let buf = makeSynthElf(etype: elf.ET_EXEC, emach: mach, withInterp: false)
+        var info = elf.ElfInfo.empty()
+        let ok: Bool = do {
+            try elf.parseElf64(buf.span(), fileSize: 0x4000, expectedMachine: mach, out: &info)
+            true
+        } catch _ { false }
+        if !ok || info.isDyn || info.entry != 0x401000 || info.loadCount != 1 || info.hasInterp {
+            return fail("elf: static ET_EXEC parse failed")
+        }
+        mi = mi &+ 1
+    }
+
+    // 2. Dynamic ET_DYN + PT_INTERP
+    let dynBuf = makeSynthElf(etype: elf.ET_DYN, emach: elf.EM_AARCH64, withInterp: true)
+    var dynInfo = elf.ElfInfo.empty()
+    let dOk: Bool = do {
+        try elf.parseElf64(dynBuf.span(), fileSize: 0x4000, expectedMachine: elf.EM_AARCH64, out: &dynInfo)
+        true
+    } catch _ { false }
+    if !dOk || !dynInfo.isDyn || !dynInfo.hasInterp || dynInfo.interpOff != 200 || dynInfo.interpLen != 22 {
+        return fail("elf: ET_DYN + PT_INTERP parse failed")
+    }
+
+    // 3. Wrong e_machine rejected with ENOEXEC
+    let wrongErr: errno.Errno = do {
+        try elf.parseElf64(dynBuf.span(), fileSize: 0x4000, expectedMachine: elf.EM_X86_64, out: &dynInfo)
+        errno.OK
+    } catch let e { e }
+    if wrongErr != errno.ENOEXEC { return fail("elf: wrong machine should throw ENOEXEC") }
+
+    // 4. Malformed magic rejected with ENOEXEC
+    var bad = dynBuf
+    bad[0] = 0x00
+    let badErr: errno.Errno = do {
+        try elf.parseElf64(bad.span(), fileSize: 0x4000, expectedMachine: elf.EM_AARCH64, out: &dynInfo)
+        errno.OK
+    } catch let e { e }
+    if badErr != errno.ENOEXEC { return fail("elf: bad magic should throw ENOEXEC") }
+
+    // 5. Shebang parsing: `#! /rescue/sh -e \n`
+    let sbStr = "#!  /rescue/sh  -e  \necho hi\n"
+    var sbBytes: [64]UInt8 = [0; 64]
+    var n: Int = 0
+    for ch in sbStr.bytes() { sbBytes[n] = ch; n = n &+ 1 }
+    var sb = elf.ShebangInfo.empty()
+    let sbSpan = sbBytes.span().slice(from: 0, to: n) ?? sbBytes.span()
+    if !elf.parseShebang(sbSpan, out: &sb) || sb.interpLen != 10 || !sb.hasArg || sb.argLen != 2 {
+        return fail("elf: shebang parse with arg")
+    }
+    if sb.interp[0] != b'/' || sb.interp[9] != b'h' || sb.arg[0] != b'-' || sb.arg[1] != b'e' {
+        return fail("elf: shebang bytes mismatch")
+    }
+    true
+}
+
+// =========================================================================
+// 3. packages/lib/archive
+// =========================================================================
+
+struct MemTar {
+    var data: [3072]UInt8
+    var size: UInt64
+}
+
+extension MemTar: archive.TarReader {
+    public func totalSize() -> UInt64 { self.size }
+    public func readAt(_ off: UInt64, _ dst: inout MutSpan[UInt8], len: Int) -> Bool {
+        if off &+ len.to[UInt64]() > self.size { return false }
+        var i: Int = 0
+        while i < len {
+            let v = self.data[off.to[Int]() &+ i]
+            let _ = dst.withMutElement(at: i, { slot => slot = v })
+            i = i &+ 1
+        }
+        true
+    }
+}
+
+func writeStrAt(_ buf: inout [3072]UInt8, _ off: Int, _ s: Str) {
+    var i: Int = 0
+    for b in s.bytes() {
+        buf[off &+ i] = b
+        i = i &+ 1
+    }
+}
+
+func writeOctal(_ buf: inout [3072]UInt8, _ off: Int, _ width: Int, _ val: UInt64) {
+    var v = val
+    var i = width &- 2
+    buf[off &+ width &- 1] = 0
+    while i >= 0 {
+        buf[off &+ i] = b'0' &+ (v & 7).toWrapping[UInt8]()
+        v = v >> 3
+        i = i &- 1
+    }
+}
+
+func sealTarHeader(_ buf: inout [3072]UInt8, _ blkOff: Int, name: Str, link: Str, mode: UInt64, size: UInt64, typeflag: UInt8) {
+    writeStrAt(&buf, blkOff &+ 0, name)
+    writeOctal(&buf, blkOff &+ 100, 8, mode)
+    writeOctal(&buf, blkOff &+ 108, 8, 0)
+    writeOctal(&buf, blkOff &+ 116, 8, 0)
+    writeOctal(&buf, blkOff &+ 124, 12, size)
+    writeOctal(&buf, blkOff &+ 136, 12, 0)
+    var i: Int = 0
+    while i < 8 { buf[blkOff &+ 148 &+ i] = b' '; i = i &+ 1 }
+    buf[blkOff &+ 156] = typeflag
+    writeStrAt(&buf, blkOff &+ 157, link)
+    writeStrAt(&buf, blkOff &+ 257, "ustar")
+    buf[blkOff &+ 263] = b'0'; buf[blkOff &+ 264] = b'0'
+    var csum: UInt64 = 0
+    i = 0
+    while i < 512 {
+        csum = csum &+ buf[blkOff &+ i].to[UInt64]()
+        i = i &+ 1
+    }
+    writeOctal(&buf, blkOff &+ 148, 7, csum)
+    buf[blkOff &+ 155] = b' '
+}
+
+func testArchive() -> Bool {
+    // Block 0: dir "bin/"
+    // Block 1: reg "bin/hi" (size 5, data in Block 2 = "hello")
+    // Block 3: symlink "bin/sym" -> "hi"
+    // Block 4: hardlink "bin/hlink" -> "bin/hi"
+    // Block 5: zero EOF block
+    var tar = MemTar(data: [0; 3072], size: 3072)
+    sealTarHeader(&tar.data, 0, name: "bin/", link: "", mode: 0o755, size: 0, typeflag: b'5')
+    sealTarHeader(&tar.data, 512, name: "bin/hi", link: "", mode: 0o644, size: 5, typeflag: b'0')
+    writeStrAt(&tar.data, 1024, "hello")
+    sealTarHeader(&tar.data, 1536, name: "bin/sym", link: "hi", mode: 0o777, size: 0, typeflag: b'2')
+    sealTarHeader(&tar.data, 2048, name: "bin/hlink", link: "bin/hi", mode: 0o644, size: 0, typeflag: b'1')
+
+    var cur = archive.TarCursor.start()
+    var ent = archive.TarEntry.empty()
+
+    let e1: Bool = do { try archive.tarNext(tar, &cur, out: &ent) } catch _ { false }
+    if !e1 || ent.kind != archive.TAR_TYPE_DIR || ent.pathLen != 3 { return fail("archive: dir entry") }
+
+    let e2: Bool = do { try archive.tarNext(tar, &cur, out: &ent) } catch _ { false }
+    if !e2 || ent.kind != archive.TAR_TYPE_REG || ent.size != 5 || ent.dataOffset != 1024 { return fail("archive: reg entry") }
+
+    let e3: Bool = do { try archive.tarNext(tar, &cur, out: &ent) } catch _ { false }
+    if !e3 || ent.kind != archive.TAR_TYPE_SYMLINK || ent.linkLen != 2 { return fail("archive: symlink entry") }
+
+    let e4: Bool = do { try archive.tarNext(tar, &cur, out: &ent) } catch _ { false }
+    if !e4 || ent.kind != archive.TAR_TYPE_HARDLINK || ent.linkLen != 6 { return fail("archive: hardlink entry") }
+
+    let e5: Bool = do { try archive.tarNext(tar, &cur, out: &ent) } catch _ { true }
+    if e5 || !cur.done { return fail("archive: EOF zero block") }
+
+    // Bad checksum must be rejected with EINVAL
+    tar.data[10] = b'X'
+    var badCur = archive.TarCursor.start()
+    let badErr: errno.Errno = do {
+        let _ = try archive.tarNext(tar, &badCur, out: &ent)
+        errno.OK
+    } catch let e { e }
+    if badErr != errno.EINVAL { return fail("archive: bad checksum should throw EINVAL") }
+    true
+}
+
+// =========================================================================
+// 4. packages/lib/signals
+// =========================================================================
+
+func testSignals() -> Bool {
+    var st = signals.SigState.empty()
+
+    // SIGKILL & SIGSTOP cannot be caught or blocked
+    let killAct = signals.SigAction(handler: 0x1234, flags: 0, mask: signals.SigSet.empty())
+    let kErr: errno.Errno = do {
+        let _ = try signals.sigSetAction(&st, sig: signals.SIGKILL, act: killAct, applyNew: true)
+        errno.OK
+    } catch let e { e }
+    if kErr != errno.EINVAL { return fail("signals: SIGKILL must reject handler") }
+
+    var blk = signals.SigSet.empty()
+    blk.add(signals.SIGKILL)
+    blk.add(signals.SIGSTOP)
+    blk.add(signals.SIGUSR1)
+    let mOk: Bool = do {
+        let _ = try signals.sigSetMask(&st, how: signals.SIG_BLOCK, newSet: blk, applyNew: true)
+        true
+    } catch _ { false }
+    if !mOk || st.mask.contains(signals.SIGKILL) || st.mask.contains(signals.SIGSTOP) || !st.mask.contains(signals.SIGUSR1) {
+        return fail("signals: sigSetMask stripUncatchable")
+    }
+
+    // Install USR1 handler with SA_RESETHAND, post while masked -> not deliverable yet
+    let usrAct = signals.SigAction(handler: 0x5555, flags: signals.SA_RESETHAND, mask: signals.SigSet.empty())
+    let aOk: Bool = do {
+        let _ = try signals.sigSetAction(&st, sig: signals.SIGUSR1, act: usrAct, applyNew: true)
+        true
+    } catch _ { false }
+    if !aOk { return fail("signals: install USR1") }
+    signals.sigPost(&st, sig: signals.SIGUSR1)
+    if signals.sigHasDeliverable(st) { return fail("signals: masked USR1 should not be deliverable") }
+
+    // Unblock USR1 -> dequeue delivers CATCH, blocks USR1 (no SA_NODEFER), resets handler to SIG_DFL
+    var unblk = signals.SigSet.empty()
+    unblk.add(signals.SIGUSR1)
+    let uOk: Bool = do {
+        let _ = try signals.sigSetMask(&st, how: signals.SIG_UNBLOCK, newSet: unblk, applyNew: true)
+        true
+    } catch _ { false }
+    if !uOk || !signals.sigHasDeliverable(st) { return fail("signals: unmasked USR1 should be deliverable") }
+    if let d = signals.sigDequeue(&st) {
+        if d.kind != signals.DELIVER_CATCH || d.sig != signals.SIGUSR1 || d.handler != 0x5555 {
+            return fail("signals: USR1 delivery fields")
+        }
+    } else {
+        return fail("signals: USR1 dequeue returned nil")
+    }
+    if !st.mask.contains(signals.SIGUSR1) || st.actions[signals.SIGUSR1 &- 1].handler != signals.SIG_DFL {
+        return fail("signals: SA_RESETHAND + implicit mask")
+    }
+
+    // exec resets caught handlers to SIG_DFL but preserves SIG_IGN
+    let ignAct = signals.SigAction(handler: signals.SIG_IGN, flags: 0, mask: signals.SigSet.empty())
+    let cAct = signals.SigAction(handler: 0x7777, flags: signals.SA_NODEFER, mask: signals.SigSet.empty())
+    let _ = do { let _ = try signals.sigSetAction(&st, sig: signals.SIGINT, act: ignAct, applyNew: true); true } catch _ { false }
+    let _ = do { let _ = try signals.sigSetAction(&st, sig: signals.SIGTERM, act: cAct, applyNew: true); true } catch _ { false }
+    signals.sigResetOnExec(&st)
+    if st.actions[signals.SIGINT &- 1].handler != signals.SIG_IGN || st.actions[signals.SIGTERM &- 1].handler != signals.SIG_DFL {
+        return fail("signals: sigResetOnExec")
+    }
+    true
+}
+
+public func main() -> Int32 {
+    if !testMaps() { return 1 }
+    if !testElf() { return 2 }
+    if !testArchive() { return 3 }
+    if !testSignals() { return 4 }
+    io.print("VB_HOST_M2_OK (maps + elf + archive + signals)")
+    0
+}

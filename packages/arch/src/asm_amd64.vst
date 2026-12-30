@@ -96,6 +96,7 @@ asm {
         movq %rsp, %rdi
         call vb_arch_trap_enter
     amd64_trap_return:
+        cli
         popq %r15
         popq %r14
         popq %r13
@@ -117,6 +118,59 @@ asm {
         swapgs
     2:
         iretq
+
+    .balign 16
+    .globl amd64_syscall_entry
+    amd64_syscall_entry:
+        swapgs
+        movq %rsp, %gs:VB_PERCPU_SCRATCH0
+        movq %gs:VB_PERCPU_KSTACK_TOP, %rsp
+        pushq $0x1b
+        pushq %gs:VB_PERCPU_SCRATCH0
+        pushq %r11
+        pushq $0x23
+        pushq %rcx
+        pushq $0
+        pushq $0x100
+        pushq %rax
+        pushq %rcx
+        pushq %rdx
+        pushq %rbx
+        pushq %rbp
+        pushq %rsi
+        pushq %rdi
+        pushq %r8
+        pushq %r9
+        pushq %r10
+        pushq %r11
+        pushq %r12
+        pushq %r13
+        pushq %r14
+        pushq %r15
+        cld
+        movq %rsp, %rdi
+        call vb_arch_trap_enter
+        jmp amd64_trap_return
+
+    .balign 16
+    .globl vb_arch_enter_user
+    .type vb_arch_enter_user, @function
+    vb_arch_enter_user:
+        cli
+        andq $-16, %rsi
+        subq $176, %rsi
+        movq %rsi, %rdx
+        movl $22, %ecx
+    3:
+        movq (%rdi), %rax
+        movq %rax, (%rdx)
+        addq $8, %rdi
+        addq $8, %rdx
+        decl %ecx
+        jnz 3b
+        movq %rsi, %rsp
+        jmp amd64_trap_return
+    .size vb_arch_enter_user, . - vb_arch_enter_user
 
     .section .rodata.trap_stubs, "a", @progbits
     .balign 8
@@ -155,6 +209,32 @@ asm {
         wrmsr
         movl $0xc0000102, %ecx
         xorl %eax, %eax
+        xorl %edx, %edx
+        wrmsr
+        /* Enable SSE2 for userland (CR0.MP=1, CR0.EM=0; CR4.OSFXSR|OSXMMEXCPT) */
+        movq %cr0, %rax
+        andq $~(1 << 2), %rax
+        orq $(1 << 1), %rax
+        movq %rax, %cr0
+        movq %cr4, %rax
+        orq $((1 << 9) | (1 << 10)), %rax
+        movq %rax, %cr4
+        /* Enable SYSCALL/SYSRET MSRs: EFER.SCE=1, STAR, LSTAR, FMASK */
+        movl $0xc0000080, %ecx
+        rdmsr
+        orl $1, %eax
+        wrmsr
+        movl $0xc0000081, %ecx
+        xorl %eax, %eax
+        movl $0x00130008, %edx
+        wrmsr
+        leaq amd64_syscall_entry(%rip), %rax
+        movq %rax, %rdx
+        shrq $32, %rdx
+        movl $0xc0000082, %ecx
+        wrmsr
+        movl $0xc0000084, %ecx
+        movl $0x4700, %eax
         xorl %edx, %edx
         wrmsr
         ret
@@ -245,6 +325,36 @@ asm {
     .balign 8
         .quad .Lprobe_load
         .quad .Lprobe_fail
+
+    .section .text.probe, "ax", @progbits
+    .globl vb_arch_copy_user
+    .type vb_arch_copy_user, @function
+    vb_arch_copy_user:
+        testq %rdx, %rdx
+        jz .Lcopy_ok
+    .Lcopy_loop:
+    .Lcopy_ld:
+        movb (%rsi), %al
+    .Lcopy_st:
+        movb %al, (%rdi)
+        incq %rsi
+        incq %rdi
+        decq %rdx
+        jnz .Lcopy_loop
+    .Lcopy_ok:
+        xorl %eax, %eax
+        ret
+    .Lcopy_fail:
+        movl $1, %eax
+        ret
+    .size vb_arch_copy_user, . - vb_arch_copy_user
+
+    .section .fixups, "a", @progbits
+    .balign 8
+        .quad .Lcopy_ld
+        .quad .Lcopy_fail
+        .quad .Lcopy_st
+        .quad .Lcopy_fail
 
     /* ---------------- Secondary CPU real-mode SIPI trampoline ---------------- */
     .section .rodata.ap_trampoline, "a", @progbits

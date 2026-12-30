@@ -1,0 +1,375 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Zero-unsafe sorted non-overlapping virtual address range map (docs/lld/address-spaces.md).
+
+module maps
+forbid RawMemory, Mmio, Asm, Extern
+
+import foundation.errno
+
+public const PROT_NONE: UInt8 = 0
+public const PROT_READ: UInt8 = 1
+public const PROT_WRITE: UInt8 = 2
+public const PROT_EXEC: UInt8 = 4
+
+public const VM_OBJ_NONE: UInt32 = 0
+public const MAX_MAP_ENTRIES: Int = 128
+
+public struct MapEntry {
+    public var start: UInt64
+    public var end: UInt64
+    public var objId: UInt32
+    public var offset: UInt64
+    public var prot: UInt8
+    public var maxProt: UInt8
+    public var isShared: Bool
+    public var needsCopy: Bool
+    public var isStack: Bool
+
+    public comptime static func empty() -> MapEntry {
+        MapEntry(
+            start: 0,
+            end: 0,
+            objId: VM_OBJ_NONE,
+            offset: 0,
+            prot: PROT_NONE,
+            maxProt: PROT_NONE,
+            isShared: false,
+            needsCopy: false,
+            isStack: false
+        )
+    }
+}
+
+public struct RangeMap {
+    public var entries: [128]MapEntry
+    public var count: Int
+    public var minVa: UInt64
+    public var maxVa: UInt64
+
+    public comptime static func empty() -> RangeMap {
+        RangeMap(
+            entries: [MapEntry.empty(); 128],
+            count: 0,
+            minVa: 0x0000_0000_0001_0000,
+            maxVa: 0x0000_003f_ffff_0000
+        )
+    }
+}
+
+public func mapInit(_ m: inout RangeMap, minVa: UInt64, maxVa: UInt64) {
+    m.count = 0
+    m.minVa = minVa
+    m.maxVa = maxVa
+}
+
+public func mapLookup(_ m: RangeMap, va: UInt64) -> Int? {
+    var lo: Int = 0
+    var hi: Int = m.count
+    while lo < hi {
+        let mid = lo &+ ((hi &- lo) / 2)
+        if va < m.entries[mid].start {
+            hi = mid
+        } else if va >= m.entries[mid].end {
+            lo = mid &+ 1
+        } else {
+            return mid
+        }
+    }
+    nil
+}
+
+public func mapOverlaps(_ m: RangeMap, start: UInt64, end: UInt64) -> Bool {
+    if start >= end {
+        return false
+    }
+    var i: Int = 0
+    while i < m.count {
+        let e = m.entries[i]
+        if e.end > start && e.start < end {
+            return true
+        }
+        if e.start >= end {
+            break
+        }
+        i = i &+ 1
+    }
+    false
+}
+
+public func mapInsert(_ m: inout RangeMap, _ entry: MapEntry) throws(errno.Errno) {
+    if entry.start >= entry.end || (entry.start & 4095) != 0 || (entry.end & 4095) != 0 {
+        throw errno.EINVAL
+    }
+    if entry.start < m.minVa || entry.end > m.maxVa {
+        throw errno.EINVAL
+    }
+    if m.count >= MAX_MAP_ENTRIES {
+        throw errno.ENOMEM
+    }
+    if mapOverlaps(m, start: entry.start, end: entry.end) {
+        throw errno.EEXIST
+    }
+
+    var pos: Int = 0
+    while pos < m.count && m.entries[pos].start < entry.start {
+        pos = pos &+ 1
+    }
+    var i = m.count
+    while i > pos {
+        m.entries[i] = m.entries[i &- 1]
+        i = i &- 1
+    }
+    m.entries[pos] = entry
+    m.count = m.count &+ 1
+}
+
+// Removes all mappings overlapping [start, end), trimming or splitting entries as needed.
+public func mapRemoveRange(_ m: inout RangeMap, start: UInt64, end: UInt64) throws(errno.Errno) {
+    if start >= end || (start & 4095) != 0 || (end & 4095) != 0 {
+        throw errno.EINVAL
+    }
+
+    // Pre-check whether any entry needs to split into 2 pieces (requires 1 extra slot).
+    var splitsNeeded: Int = 0
+    var i: Int = 0
+    while i < m.count {
+        let e = m.entries[i]
+        if e.start < start && e.end > end {
+            splitsNeeded = splitsNeeded &+ 1
+        }
+        i = i &+ 1
+    }
+    if m.count &+ splitsNeeded > MAX_MAP_ENTRIES {
+        throw errno.ENOMEM
+    }
+
+    i = 0
+    while i < m.count {
+        let e = m.entries[i]
+        if e.end <= start {
+            i = i &+ 1
+            continue
+        }
+        if e.start >= end {
+            break
+        }
+        if e.start >= start && e.end <= end {
+            // Fully covered: delete entry i
+            var j = i
+            while j &+ 1 < m.count {
+                m.entries[j] = m.entries[j &+ 1]
+                j = j &+ 1
+            }
+            m.count = m.count &- 1
+        } else if e.start < start && e.end > end {
+            // Split middle hole: [e.start, start) and [end, e.end)
+            var right = e
+            right.start = end
+            right.offset = e.offset &+ (end &- e.start)
+            m.entries[i].end = start
+
+            var j = m.count
+            while j > i &+ 1 {
+                m.entries[j] = m.entries[j &- 1]
+                j = j &- 1
+            }
+            m.entries[i &+ 1] = right
+            m.count = m.count &+ 1
+            i = i &+ 2
+        } else if e.start < start {
+            // Trim right tail
+            m.entries[i].end = start
+            i = i &+ 1
+        } else {
+            // Trim left head
+            let delta = end &- e.start
+            m.entries[i].start = end
+            m.entries[i].offset = e.offset &+ delta
+            i = i &+ 1
+        }
+    }
+}
+
+public func mapProtectRange(_ m: inout RangeMap, start: UInt64, end: UInt64, prot: UInt8) throws(errno.Errno) {
+    if start >= end || (start & 4095) != 0 || (end & 4095) != 0 {
+        throw errno.EINVAL
+    }
+
+    // Validate maxProt and pre-count splits so failure leaves map unchanged.
+    var extra: Int = 0
+    var i: Int = 0
+    while i < m.count {
+        let e = m.entries[i]
+        if e.end > start && e.start < end {
+            if (prot & ~e.maxProt) != 0 {
+                throw errno.EACCES
+            }
+            if e.start < start && e.end > end {
+                extra = extra &+ 2
+            } else if e.start < start || e.end > end {
+                extra = extra &+ 1
+            }
+        }
+        i = i &+ 1
+    }
+    if m.count &+ extra > MAX_MAP_ENTRIES {
+        throw errno.ENOMEM
+    }
+
+    i = 0
+    while i < m.count {
+        let e = m.entries[i]
+        if e.end <= start {
+            i = i &+ 1
+            continue
+        }
+        if e.start >= end {
+            break
+        }
+        if e.start >= start && e.end <= end {
+            m.entries[i].prot = prot
+            i = i &+ 1
+        } else if e.start < start && e.end > end {
+            // Split into 3: [e.start, start), [start, end), [end, e.end)
+            var mid = e
+            mid.start = start
+            mid.end = end
+            mid.offset = e.offset &+ (start &- e.start)
+            mid.prot = prot
+
+            var right = e
+            right.start = end
+            right.offset = e.offset &+ (end &- e.start)
+
+            m.entries[i].end = start
+
+            var j = m.count &+ 1
+            while j > i &+ 2 {
+                m.entries[j] = m.entries[j &- 2]
+                j = j &- 1
+            }
+            m.entries[i &+ 1] = mid
+            m.entries[i &+ 2] = right
+            m.count = m.count &+ 2
+            i = i &+ 3
+        } else if e.start < start {
+            // Split into 2: [e.start, start), [start, e.end)
+            var right = e
+            right.start = start
+            right.offset = e.offset &+ (start &- e.start)
+            right.prot = prot
+            m.entries[i].end = start
+
+            var j = m.count
+            while j > i &+ 1 {
+                m.entries[j] = m.entries[j &- 1]
+                j = j &- 1
+            }
+            m.entries[i &+ 1] = right
+            m.count = m.count &+ 1
+            i = i &+ 2
+        } else {
+            // Split into 2: [e.start, end), [end, e.end)
+            var right = e
+            right.start = end
+            right.offset = e.offset &+ (end &- e.start)
+            m.entries[i].end = end
+            m.entries[i].prot = prot
+
+            var j = m.count
+            while j > i &+ 1 {
+                m.entries[j] = m.entries[j &- 1]
+                j = j &- 1
+            }
+            m.entries[i &+ 1] = right
+            m.count = m.count &+ 1
+            i = i &+ 2
+        }
+    }
+}
+
+public func mapFindSpace(
+    _ m: RangeMap,
+    len: UInt64,
+    hint: UInt64,
+    align: UInt64
+) -> UInt64? {
+    if len == 0 || (len & 4095) != 0 {
+        return nil
+    }
+    let a: UInt64 = if align >= 4096 && (align & (align &- 1)) == 0 { align } else { 4096 }
+    let mask = a &- 1
+
+    // 1. Honour non-zero hint if aligned and free.
+    if hint != 0 {
+        let cand = (hint &+ mask) & ~mask
+        let (end, ovf) = cand.addingChecked(len)
+        if !ovf && cand >= m.minVa && end <= m.maxVa && !mapOverlaps(m, start: cand, end: end) {
+            return cand
+        }
+    }
+
+    // 2. Prefer mmap arena starting at 0x0000_0000_5000_0000 upward so stack/shared page stay clear.
+    let arenaBase: UInt64 = 0x0000_0000_5000_0000
+    var cursor: UInt64 = if arenaBase > m.minVa { (arenaBase &+ mask) & ~mask } else { (m.minVa &+ mask) & ~mask }
+    var i: Int = 0
+    while i < m.count {
+        let e = m.entries[i]
+        if e.end <= cursor {
+            i = i &+ 1
+            continue
+        }
+        let (end, ovf) = cursor.addingChecked(len)
+        if ovf || end > m.maxVa {
+            break
+        }
+        if end <= e.start {
+            return cursor
+        }
+        cursor = (e.end &+ mask) & ~mask
+        i = i &+ 1
+    }
+    let (end, ovf) = cursor.addingChecked(len)
+    if !ovf && cursor >= m.minVa && end <= m.maxVa && !mapOverlaps(m, start: cursor, end: end) {
+        return cursor
+    }
+
+    // 3. Fallback: scan from minVa upward.
+    cursor = (m.minVa &+ mask) & ~mask
+    i = 0
+    while i < m.count {
+        let e = m.entries[i]
+        let (end2, ovf2) = cursor.addingChecked(len)
+        if ovf2 || end2 > m.maxVa {
+            return nil
+        }
+        if end2 <= e.start {
+            return cursor
+        }
+        if e.end > cursor {
+            cursor = (e.end &+ mask) & ~mask
+        }
+        i = i &+ 1
+    }
+    let (end3, ovf3) = cursor.addingChecked(len)
+    if !ovf3 && end3 <= m.maxVa {
+        return cursor
+    }
+    nil
+}
+
+public func mapCloneForFork(_ src: inout RangeMap, dst: inout RangeMap) {
+    dst.minVa = src.minVa
+    dst.maxVa = src.maxVa
+    dst.count = src.count
+    var i: Int = 0
+    while i < src.count {
+        if !src.entries[i].isShared {
+            src.entries[i].needsCopy = true
+        }
+        dst.entries[i] = src.entries[i]
+        i = i &+ 1
+    }
+}

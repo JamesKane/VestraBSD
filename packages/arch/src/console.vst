@@ -115,6 +115,16 @@ static gConsoleModel: Atomic[UInt32] = Atomic(0)
             volatileStore(MutPtr[UInt32].fromAddress(base.toWrapping[UInt]()), byte.to[UInt32]())
         }
     } else {
+        let va = gConsoleMmioVa.load(order: .acquire)
+        if va != 0 {
+            // Safety: 16550 MMIO UART LSR (+5) bit 5 (THRE) and THR (+0) after kmapDevice.
+            with RawMemory, Mmio {
+                let lsr = Ptr[UInt8].fromAddress((va &+ 5).toWrapping[UInt]())
+                while (volatileLoad(lsr) & 0x20) == 0 {}
+                volatileStore(MutPtr[UInt8].fromAddress(va.toWrapping[UInt]()), byte)
+            }
+            return
+        }
         var a0: UInt64 = byte.to[UInt64]()
         var a1: UInt64 = 0
         let a6: UInt64 = 2

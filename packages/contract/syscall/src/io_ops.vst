@@ -1,0 +1,1012 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Zero-unsafe Layer 6 File, VFS, Pipe, TTY, ioctl, fcntl, and poll/select
+// syscall handlers (docs/lld/syscall-path.md, docs/lld/vnode-layer.md).
+
+module contract_syscall.io_ops
+forbid RawMemory, Mmio, Asm, Extern
+
+import arch.uaccess
+import contract_syscall.sysctl
+import core.exec_sched
+import foundation.errno
+import proc.table
+import signals
+import vfs.fd
+import vfs.pipe
+import vfs.tty
+import vfs.vnode
+
+public const AT_FDCWD: Int32 = -100
+public const AT_SYMLINK_NOFOLLOW: UInt32 = 0x0200
+public const AT_REMOVEDIR: UInt32 = 0x0800
+
+// FreeBSD fcntl commands (sys/fcntl.h)
+const F_DUPFD: Int = 0
+const F_GETFD: Int = 1
+const F_SETFD: Int = 2
+const F_GETFL: Int = 3
+const F_SETFL: Int = 4
+const F_DUPFD_CLOEXEC: Int = 17
+const F_DUP2FD: Int = 10
+const F_DUP2FD_CLOEXEC: Int = 18
+
+// FreeBSD ioctl commands (verified from sys/ttycom.h & sys/filio.h)
+const TIOCFLUSH: UInt64 = 0x8004_7410
+const TIOCGETA: UInt64 = 0x402c_7413
+const TIOCSETA: UInt64 = 0x802c_7414
+const TIOCSETAW: UInt64 = 0x802c_7415
+const TIOCSETAF: UInt64 = 0x802c_7416
+const TIOCSCTTY: UInt64 = 0x2000_7461
+const TIOCGSID: UInt64 = 0x4004_7463
+const TIOCSWINSZ: UInt64 = 0x8008_7467
+const TIOCGWINSZ: UInt64 = 0x4008_7468
+const TIOCSPGRP: UInt64 = 0x8004_7476
+const TIOCGPGRP: UInt64 = 0x4004_7477
+const FIOCLEX: UInt64 = 0x2000_6601
+const FIONCLEX: UInt64 = 0x2000_6602
+const FIONBIO: UInt64 = 0x8004_667e
+const FIONREAD: UInt64 = 0x4004_667f
+
+func putLE16(_ b: inout [224]UInt8, _ off: Int, _ v: UInt16) {
+    b[off] = (v & 0xff).toWrapping[UInt8]()
+    b[off &+ 1] = ((v >> 8) & 0xff).toWrapping[UInt8]()
+}
+
+func putLE32(_ b: inout [224]UInt8, _ off: Int, _ v: UInt32) {
+    b[off] = (v & 0xff).toWrapping[UInt8]()
+    b[off &+ 1] = ((v >> 8) & 0xff).toWrapping[UInt8]()
+    b[off &+ 2] = ((v >> 16) & 0xff).toWrapping[UInt8]()
+    b[off &+ 3] = ((v >> 24) & 0xff).toWrapping[UInt8]()
+}
+
+func putLE64(_ b: inout [224]UInt8, _ off: Int, _ v: UInt64) {
+    putLE32(&b, off, (v & 0xffff_ffff).toWrapping[UInt32]())
+    putLE32(&b, off &+ 4, (v >> 32).toWrapping[UInt32]())
+}
+
+// Serializes exact 224-byte FreeBSD 16.0 `struct stat` (zero-padded AbiZero buffer!).
+public func copyOutFreeBsdStat(userAddr: UInt64, st: vnode.VStat) throws(errno.Errno) {
+    if userAddr == 0 { throw errno.EFAULT }
+    var buf: [224]UInt8 = [0; 224]
+    let dev: UInt64 = if st.kind == vnode.VCHR { 2 } else { 1 }
+    let rdev: UInt64 = if st.kind == vnode.VCHR { st.devKind.to[UInt64]() } else { 0 }
+    putLE64(&buf, 0, dev)                             // st_dev
+    putLE64(&buf, 8, st.ino)                          // st_ino
+    putLE64(&buf, 16, st.nlink.to[UInt64]())          // st_nlink
+    putLE16(&buf, 24, st.mode.toWrapping[UInt16]())   // st_mode
+    putLE32(&buf, 28, st.uid)                         // st_uid
+    putLE32(&buf, 32, st.gid)                         // st_gid
+    putLE64(&buf, 40, rdev)                           // st_rdev
+    putLE64(&buf, 112, st.size)                       // st_size
+    putLE64(&buf, 120, (st.size &+ 511) / 512)        // st_blocks
+    putLE32(&buf, 128, 4096)                          // st_blksize
+    if !uaccess.archCopyOut(userAddr, src: buf.span(), len: 224) {
+        throw errno.EFAULT
+    }
+}
+
+public func resolveDirFd(_ dirfd: Int32) throws(errno.Errno) -> UInt32 {
+    if dirfd == AT_FDCWD {
+        return table.procGetCwd()
+    }
+    let fid = try table.procFdLookup(dirfd.to[Int](), requiring: fd.CAP_LOOKUP)
+    let f = if let desc = fd.fileGet(fid) { desc } else { throw errno.EBADF }
+    if f.kind != fd.FILE_VNODE || f.vnodeId == vnode.VNODE_NONE {
+        throw errno.ENOTDIR
+    }
+    let st = try vnode.vfsStat(f.vnodeId)
+    if st.kind != vnode.VDIR {
+        throw errno.ENOTDIR
+    }
+    f.vnodeId
+}
+
+public func sysOpenAt(dirfd: Int32, pathPtr: UInt64, flags: UInt32, mode: UInt32) throws(errno.Errno) -> UInt64 {
+    var pbuf: [256]UInt8 = [0; 256]
+    var pSpan = pbuf.mutSpan()
+    let plen = try uaccess.archCopyInStr(pathPtr, dst: &pSpan, maxLen: 256)
+    let startDir = try resolveDirFd(dirfd)
+
+    let followLast = (flags & fd.O_NOFOLLOW) == 0 && (flags & fd.O_EXCL) == 0
+    var vid = vnode.VNODE_NONE
+    let lookupErr: errno.Errno = do {
+        vid = try vnode.vfsLookup(startDir: startDir, path: pbuf.span(), pathLen: plen, followLast: followLast)
+        errno.OK
+    } catch let e {
+        e
+    }
+
+    if lookupErr == errno.OK {
+        if (flags & fd.O_CREAT) != 0 && (flags & fd.O_EXCL) != 0 {
+            throw errno.EEXIST
+        }
+        let st = try vnode.vfsStat(vid)
+        if (flags & fd.O_NOFOLLOW) != 0 && st.kind == vnode.VLNK {
+            throw errno.EMLINK
+        }
+        if (flags & fd.O_DIRECTORY) != 0 && st.kind != vnode.VDIR {
+            throw errno.ENOTDIR
+        }
+        let acc = flags & fd.O_ACCMODE
+        if st.kind == vnode.VDIR && (acc == fd.O_WRONLY || acc == fd.O_RDWR) {
+            throw errno.EISDIR
+        }
+        if (flags & fd.O_TRUNC) != 0 && st.kind == vnode.VREG && (acc == fd.O_WRONLY || acc == fd.O_RDWR) {
+            try vnode.vfsTruncate(vid, newSize: 0)
+        }
+    } else if lookupErr == errno.ENOENT && (flags & fd.O_CREAT) != 0 {
+        let um = table.procGetUmask()
+        let effMode = (mode & ~um) & 0o777
+        vid = try vnode.vfsCreateReg(startDir: startDir, path: pbuf.span(), pathLen: plen, mode: effMode, excl: (flags & fd.O_EXCL) != 0)
+    } else {
+        throw lookupErr
+    }
+
+    let st2 = try vnode.vfsStat(vid)
+    let fkind: UInt8 = if st2.kind == vnode.VCHR && (st2.devKind == vnode.DEV_CONSOLE || st2.devKind == vnode.DEV_TTY) {
+        fd.FILE_TTY
+    } else {
+        fd.FILE_VNODE
+    }
+
+    let fid = try fd.fileAlloc(kind: fkind, vnodeId: vid, pipeId: 0, flags: flags)
+    let fdNum: Int = do {
+        try table.procFdAlloc(minFd: 0, fileId: fid, cloexec: (flags & fd.O_CLOEXEC) != 0)
+    } catch let e {
+        fd.fileRelease(fid)
+        throw e
+    }
+    fdNum.to[UInt64]()
+}
+
+func readFileDesc(
+    _ f: fd.FileDesc,
+    fileId: UInt32,
+    userBuf: UInt64,
+    count: Int,
+    useExplicitOff: Bool,
+    explicitOff: UInt64
+) using exec_sched.Sleepable throws(errno.Errno) -> UInt64 {
+    if count == 0 { return 0 }
+    if count < 0 || userBuf == 0 { throw errno.EFAULT }
+    if (f.flags & fd.O_ACCMODE) == fd.O_WRONLY {
+        throw errno.EBADF
+    }
+
+    let nonblock = (f.flags & fd.O_NONBLOCK) != 0
+    var kbuf: [1024]UInt8 = [0; 1024]
+
+    if f.kind == fd.FILE_TTY {
+        let step = if count < 1024 { count } else { 1024 }
+        var kSpan = kbuf.mutSpan()
+        let got = try tty.ttyRead(dst: &kSpan, len: step, nonblock: nonblock, hasPendingSig: table.procHasPendingSig)
+        if got > 0 && !uaccess.archCopyOut(userBuf, src: kbuf.span(), len: got) {
+            throw errno.EFAULT
+        }
+        return got.to[UInt64]()
+    }
+
+    if f.kind == fd.FILE_PIPE_RD {
+        let step = if count < 1024 { count } else { 1024 }
+        var kSpan = kbuf.mutSpan()
+        let got = try pipe.pipeRead(f.pipeId, dst: &kSpan, len: step, nonblock: nonblock, hasPendingSig: table.procHasPendingSig)
+        if got > 0 && !uaccess.archCopyOut(userBuf, src: kbuf.span(), len: got) {
+            throw errno.EFAULT
+        }
+        return got.to[UInt64]()
+    }
+
+    if f.kind != fd.FILE_VNODE {
+        throw errno.EBADF
+    }
+    let st = try vnode.vfsStat(f.vnodeId)
+    if st.kind == vnode.VDIR {
+        throw errno.EISDIR
+    }
+    if st.kind == vnode.VCHR {
+        if st.devKind == vnode.DEV_NULL { return 0 }
+        if st.devKind == vnode.DEV_ZERO {
+            var done: Int = 0
+            while done < count {
+                let step = if count &- done < 1024 { count &- done } else { 1024 }
+                if !uaccess.archCopyOut(userBuf &+ done.to[UInt64](), src: kbuf.span(), len: step) {
+                    throw errno.EFAULT
+                }
+                done = done &+ step
+            }
+            return count.to[UInt64]()
+        }
+        if st.devKind == vnode.DEV_RANDOM {
+            var done: Int = 0
+            while done < count {
+                let step = if count &- done < 1024 { count &- done } else { 1024 }
+                var kSpan = kbuf.mutSpan()
+                sysctl.fillRandomBytes(&kSpan, len: step)
+                if !uaccess.archCopyOut(userBuf &+ done.to[UInt64](), src: kbuf.span(), len: step) {
+                    throw errno.EFAULT
+                }
+                done = done &+ step
+            }
+            return count.to[UInt64]()
+        }
+        return 0
+    }
+
+    var curOff = if useExplicitOff { explicitOff } else { f.offset }
+    var total: Int = 0
+    while total < count {
+        let step = if count &- total < 1024 { count &- total } else { 1024 }
+        var kSpan = kbuf.mutSpan()
+        let got = vnode.vfsReadReg(f.vnodeId, offset: curOff, dst: &kSpan, len: step)
+        if got <= 0 { break }
+        if !uaccess.archCopyOut(userBuf &+ total.to[UInt64](), src: kbuf.span(), len: got) {
+            throw errno.EFAULT
+        }
+        curOff = curOff &+ got.to[UInt64]()
+        total = total &+ got
+        if got < step { break }
+    }
+    if !useExplicitOff {
+        fd.fileSetOffset(fileId, curOff)
+    }
+    total.to[UInt64]()
+}
+
+func writeFileDesc(
+    _ f: fd.FileDesc,
+    fileId: UInt32,
+    userBuf: UInt64,
+    count: Int,
+    useExplicitOff: Bool,
+    explicitOff: UInt64
+) using exec_sched.Sleepable throws(errno.Errno) -> UInt64 {
+    if count == 0 { return 0 }
+    if count < 0 || userBuf == 0 { throw errno.EFAULT }
+    if (f.flags & fd.O_ACCMODE) == fd.O_RDONLY {
+        throw errno.EBADF
+    }
+
+    let nonblock = (f.flags & fd.O_NONBLOCK) != 0
+    var kbuf: [1024]UInt8 = [0; 1024]
+
+    if f.kind == fd.FILE_TTY {
+        var total: Int = 0
+        while total < count {
+            let step = if count &- total < 1024 { count &- total } else { 1024 }
+            var kSpan = kbuf.mutSpan()
+            if !uaccess.archCopyIn(userBuf &+ total.to[UInt64](), dst: &kSpan, len: step) {
+                throw errno.EFAULT
+            }
+            let _ = tty.ttyWrite(kbuf.span(), len: step)
+            total = total &+ step
+        }
+        return total.to[UInt64]()
+    }
+
+    if f.kind == fd.FILE_PIPE_WR {
+        var total: Int = 0
+        while total < count {
+            let step = if count &- total < 1024 { count &- total } else { 1024 }
+            var kSpan = kbuf.mutSpan()
+            if !uaccess.archCopyIn(userBuf &+ total.to[UInt64](), dst: &kSpan, len: step) {
+                throw errno.EFAULT
+            }
+            let nw: Int = do {
+                try pipe.pipeWrite(f.pipeId, src: kbuf.span(), len: step, nonblock: nonblock, hasPendingSig: table.procHasPendingSig)
+            } catch let e {
+                if e == errno.EPIPE {
+                    let _ = table.procPostSignalToPid(table.procGetPid(), sig: signals.SIGPIPE)
+                }
+                if total > 0 { return total.to[UInt64]() }
+                throw e
+            }
+            total = total &+ nw
+            if nw < step { break }
+        }
+        return total.to[UInt64]()
+    }
+
+    if f.kind != fd.FILE_VNODE {
+        throw errno.EBADF
+    }
+    let st = try vnode.vfsStat(f.vnodeId)
+    if st.kind == vnode.VDIR { throw errno.EISDIR }
+    if st.kind == vnode.VCHR {
+        // /dev/null, /dev/zero, /dev/random absorb writes
+        return count.to[UInt64]()
+    }
+
+    var curOff = if useExplicitOff {
+        explicitOff
+    } else if (f.flags & fd.O_APPEND) != 0 {
+        st.size
+    } else {
+        f.offset
+    }
+
+    var total: Int = 0
+    while total < count {
+        let step = if count &- total < 1024 { count &- total } else { 1024 }
+        var kSpan = kbuf.mutSpan()
+        if !uaccess.archCopyIn(userBuf &+ total.to[UInt64](), dst: &kSpan, len: step) {
+            throw errno.EFAULT
+        }
+        let nw = vnode.vfsWriteReg(f.vnodeId, offset: curOff, src: kbuf.span(), len: step)
+        if nw <= 0 { break }
+        curOff = curOff &+ nw.to[UInt64]()
+        total = total &+ nw
+        if nw < step { break }
+    }
+    if !useExplicitOff {
+        fd.fileSetOffset(fileId, curOff)
+    }
+    total.to[UInt64]()
+}
+
+public func sysRead(fdNum: Int, buf: UInt64, count: Int) using exec_sched.Sleepable throws(errno.Errno) -> UInt64 {
+    let fid = try table.procFdLookup(fdNum, requiring: fd.CAP_READ)
+    let f = if let desc = fd.fileGet(fid) { desc } else { throw errno.EBADF }
+    try readFileDesc(f, fileId: fid, userBuf: buf, count: count, useExplicitOff: false, explicitOff: 0)
+}
+
+public func sysPread(fdNum: Int, buf: UInt64, count: Int, off: Int64) using exec_sched.Sleepable throws(errno.Errno) -> UInt64 {
+    if off < 0 { throw errno.EINVAL }
+    let fid = try table.procFdLookup(fdNum, requiring: fd.CAP_READ)
+    let f = if let desc = fd.fileGet(fid) { desc } else { throw errno.EBADF }
+    try readFileDesc(f, fileId: fid, userBuf: buf, count: count, useExplicitOff: true, explicitOff: off.toWrapping[UInt64]())
+}
+
+public func sysWrite(fdNum: Int, buf: UInt64, count: Int) using exec_sched.Sleepable throws(errno.Errno) -> UInt64 {
+    let fid = try table.procFdLookup(fdNum, requiring: fd.CAP_WRITE)
+    let f = if let desc = fd.fileGet(fid) { desc } else { throw errno.EBADF }
+    try writeFileDesc(f, fileId: fid, userBuf: buf, count: count, useExplicitOff: false, explicitOff: 0)
+}
+
+public func sysPwrite(fdNum: Int, buf: UInt64, count: Int, off: Int64) using exec_sched.Sleepable throws(errno.Errno) -> UInt64 {
+    if off < 0 { throw errno.EINVAL }
+    let fid = try table.procFdLookup(fdNum, requiring: fd.CAP_WRITE)
+    let f = if let desc = fd.fileGet(fid) { desc } else { throw errno.EBADF }
+    try writeFileDesc(f, fileId: fid, userBuf: buf, count: count, useExplicitOff: true, explicitOff: off.toWrapping[UInt64]())
+}
+
+public func sysReadv(fdNum: Int, iovPtr: UInt64, iovCnt: Int) using exec_sched.Sleepable throws(errno.Errno) -> UInt64 {
+    if iovCnt < 0 || iovCnt > 1024 { throw errno.EINVAL }
+    let fid = try table.procFdLookup(fdNum, requiring: fd.CAP_READ)
+    var total: UInt64 = 0
+    var i: Int = 0
+    while i < iovCnt {
+        let base = if let v = uaccess.archCopyInU64(iovPtr &+ (i * 16).to[UInt64]()) { v } else { throw errno.EFAULT }
+        let ilen = if let v = uaccess.archCopyInU64(iovPtr &+ (i * 16 &+ 8).to[UInt64]()) { v } else { throw errno.EFAULT }
+        if ilen > 0 {
+            let f = if let desc = fd.fileGet(fid) { desc } else { throw errno.EBADF }
+            let n = try readFileDesc(f, fileId: fid, userBuf: base, count: ilen.to[Int](), useExplicitOff: false, explicitOff: 0)
+            total = total &+ n
+            if n < ilen { break }
+        }
+        i = i &+ 1
+    }
+    total
+}
+
+public func sysWritev(fdNum: Int, iovPtr: UInt64, iovCnt: Int) using exec_sched.Sleepable throws(errno.Errno) -> UInt64 {
+    if iovCnt < 0 || iovCnt > 1024 { throw errno.EINVAL }
+    let fid = try table.procFdLookup(fdNum, requiring: fd.CAP_WRITE)
+    var total: UInt64 = 0
+    var i: Int = 0
+    while i < iovCnt {
+        let base = if let v = uaccess.archCopyInU64(iovPtr &+ (i * 16).to[UInt64]()) { v } else { throw errno.EFAULT }
+        let ilen = if let v = uaccess.archCopyInU64(iovPtr &+ (i * 16 &+ 8).to[UInt64]()) { v } else { throw errno.EFAULT }
+        if ilen > 0 {
+            let f = if let desc = fd.fileGet(fid) { desc } else { throw errno.EBADF }
+            let n = try writeFileDesc(f, fileId: fid, userBuf: base, count: ilen.to[Int](), useExplicitOff: false, explicitOff: 0)
+            total = total &+ n
+            if n < ilen { break }
+        }
+        i = i &+ 1
+    }
+    total
+}
+
+public func sysLseek(fdNum: Int, offset: Int64, whence: Int) throws(errno.Errno) -> UInt64 {
+    let fid = try table.procFdLookup(fdNum, requiring: fd.CAP_SEEK)
+    let f = if let desc = fd.fileGet(fid) { desc } else { throw errno.EBADF }
+    if f.kind == fd.FILE_PIPE_RD || f.kind == fd.FILE_PIPE_WR || f.kind == fd.FILE_TTY {
+        throw errno.ESPIPE
+    }
+    let st = try vnode.vfsStat(f.vnodeId)
+    let base: Int64 = if whence == 0 {
+        0
+    } else if whence == 1 {
+        f.offset.toWrapping[Int64]()
+    } else if whence == 2 {
+        st.size.toWrapping[Int64]()
+    } else {
+        throw errno.EINVAL
+    }
+    let target = base &+ offset
+    if target < 0 {
+        throw errno.EINVAL
+    }
+    let u = target.toWrapping[UInt64]()
+    fd.fileSetOffset(fid, u)
+    u
+}
+
+public func sysFstat(fdNum: Int, statPtr: UInt64) throws(errno.Errno) {
+    let fid = try table.procFdLookup(fdNum, requiring: fd.CAP_FSTAT)
+    let f = if let desc = fd.fileGet(fid) { desc } else { throw errno.EBADF }
+    if f.kind == fd.FILE_PIPE_RD || f.kind == fd.FILE_PIPE_WR {
+        let pst = vnode.VStat(
+            ino: 10000 &+ f.pipeId.to[UInt64](),
+            kind: vnode.VFIFO,
+            devKind: vnode.DEV_NONE,
+            mode: vnode.S_IFIFO | 0o600,
+            nlink: 1,
+            uid: 0,
+            gid: 0,
+            size: 0
+        )
+        try copyOutFreeBsdStat(userAddr: statPtr, st: pst)
+        return
+    }
+    let st = try vnode.vfsStat(f.vnodeId)
+    try copyOutFreeBsdStat(userAddr: statPtr, st: st)
+}
+
+public func sysFstatAt(dirfd: Int32, pathPtr: UInt64, statPtr: UInt64, flags: UInt32) throws(errno.Errno) {
+    var pbuf: [256]UInt8 = [0; 256]
+    var pSpan = pbuf.mutSpan()
+    let plen = try uaccess.archCopyInStr(pathPtr, dst: &pSpan, maxLen: 256)
+    let startDir = try resolveDirFd(dirfd)
+    let follow = (flags & AT_SYMLINK_NOFOLLOW) == 0
+    let vid = try vnode.vfsLookup(startDir: startDir, path: pbuf.span(), pathLen: plen, followLast: follow)
+    let st = try vnode.vfsStat(vid)
+    try copyOutFreeBsdStat(userAddr: statPtr, st: st)
+}
+
+public func sysGetDirentries(fdNum: Int, bufPtr: UInt64, nbytes: Int, basepPtr: UInt64) throws(errno.Errno) -> UInt64 {
+    let fid = try table.procFdLookup(fdNum, requiring: fd.CAP_READ)
+    let f = if let desc = fd.fileGet(fid) { desc } else { throw errno.EBADF }
+    if f.kind != fd.FILE_VNODE { throw errno.ENOTDIR }
+    let st = try vnode.vfsStat(f.vnodeId)
+    if st.kind != vnode.VDIR { throw errno.ENOTDIR }
+
+    var curIdx = f.offset.to[Int]()
+    if basepPtr != 0 {
+        let _ = uaccess.archCopyOutU64(basepPtr, curIdx.to[UInt64]())
+    }
+    var outOff: Int = 0
+    var recBuf: [128]UInt8 = [0; 128]
+
+    while outOff < nbytes {
+        let entOpt = vnode.vfsReadDirEntry(f.vnodeId, index: curIdx)
+        if let ent = entOpt {
+            let rawLen = 24 &+ ent.nameLen &+ 1
+            let recLen = (rawLen &+ 7) & ~7
+            if recLen > 128 || outOff &+ recLen > nbytes {
+                break
+            }
+            var k: Int = 0
+            while k < recLen { recBuf[k] = 0; k = k &+ 1 }
+
+            // d_fileno (0..7)
+            var b: Int = 0
+            while b < 8 {
+                recBuf[b] = ((ent.ino >> (b * 8).to[UInt64]()) & 0xff).toWrapping[UInt8]()
+                b = b &+ 1
+            }
+            // d_off (8..15)
+            let nextOff = (curIdx &+ 1).to[UInt64]()
+            b = 0
+            while b < 8 {
+                recBuf[8 &+ b] = ((nextOff >> (b * 8).to[UInt64]()) & 0xff).toWrapping[UInt8]()
+                b = b &+ 1
+            }
+            // d_reclen (16..17)
+            recBuf[16] = (recLen & 0xff).toWrapping[UInt8]()
+            recBuf[17] = ((recLen >> 8) & 0xff).toWrapping[UInt8]()
+            // d_type (18)
+            let dt: UInt8 = if ent.kind == vnode.VDIR {
+                4
+            } else if ent.kind == vnode.VREG {
+                8
+            } else if ent.kind == vnode.VLNK {
+                10
+            } else if ent.kind == vnode.VCHR {
+                2
+            } else {
+                1
+            }
+            recBuf[18] = dt
+            // d_namlen (20..21)
+            recBuf[20] = (ent.nameLen & 0xff).toWrapping[UInt8]()
+            recBuf[21] = ((ent.nameLen >> 8) & 0xff).toWrapping[UInt8]()
+            // d_name (24..)
+            k = 0
+            while k < ent.nameLen {
+                recBuf[24 &+ k] = ent.name[k]
+                k = k &+ 1
+            }
+            recBuf[24 &+ ent.nameLen] = 0
+
+            if !uaccess.archCopyOut(bufPtr &+ outOff.to[UInt64](), src: recBuf.span(), len: recLen) {
+                throw errno.EFAULT
+            }
+            outOff = outOff &+ recLen
+            curIdx = curIdx &+ 1
+        } else {
+            break
+        }
+    }
+    fd.fileSetOffset(fid, curIdx.to[UInt64]())
+    outOff.to[UInt64]()
+}
+
+public func sysPipe2(fildesPtr: UInt64, flags: UInt32) throws(errno.Errno) {
+    if fildesPtr == 0 { throw errno.EFAULT }
+    let pid = try pipe.pipeCreate()
+    let cloexec = (flags & fd.O_CLOEXEC) != 0
+    let nb = flags & fd.O_NONBLOCK
+
+    let rfid: UInt32 = do {
+        try fd.fileAlloc(kind: fd.FILE_PIPE_RD, vnodeId: vnode.VNODE_NONE, pipeId: pid, flags: fd.O_RDONLY | nb)
+    } catch let e {
+        pipe.pipeRelease(pid, isWriter: false)
+        pipe.pipeRelease(pid, isWriter: true)
+        throw e
+    }
+    let wfid: UInt32 = do {
+        try fd.fileAlloc(kind: fd.FILE_PIPE_WR, vnodeId: vnode.VNODE_NONE, pipeId: pid, flags: fd.O_WRONLY | nb)
+    } catch let e {
+        fd.fileRelease(rfid)
+        pipe.pipeRelease(pid, isWriter: true)
+        throw e
+    }
+    let rfd: Int = do {
+        try table.procFdAlloc(minFd: 0, fileId: rfid, cloexec: cloexec)
+    } catch let e {
+        fd.fileRelease(rfid)
+        fd.fileRelease(wfid)
+        throw e
+    }
+    let wfd: Int = do {
+        try table.procFdAlloc(minFd: 0, fileId: wfid, cloexec: cloexec)
+    } catch let e {
+        let _ = do { try table.procFdClose(rfd); true } catch _ { false }
+        fd.fileRelease(wfid)
+        throw e
+    }
+
+    if !uaccess.archCopyOutU32(fildesPtr, rfd.toWrapping[UInt32]())
+        || !uaccess.archCopyOutU32(fildesPtr &+ 4, wfd.toWrapping[UInt32]())
+    {
+        let _ = do { try table.procFdClose(rfd); true } catch _ { false }
+        let _ = do { try table.procFdClose(wfd); true } catch _ { false }
+        throw errno.EFAULT
+    }
+}
+
+public func sysFcntl(fdNum: Int, cmd: Int, arg: UInt64) throws(errno.Errno) -> UInt64 {
+    let fid = try table.procFdLookup(fdNum, requiring: 0)
+    if cmd == F_DUPFD {
+        return (try table.procFdDupMin(oldFd: fdNum, minFd: arg.to[Int](), cloexec: false)).to[UInt64]()
+    }
+    if cmd == F_DUPFD_CLOEXEC {
+        return (try table.procFdDupMin(oldFd: fdNum, minFd: arg.to[Int](), cloexec: true)).to[UInt64]()
+    }
+    if cmd == F_DUP2FD {
+        return (try table.procFdDup2(oldFd: fdNum, newFd: arg.to[Int](), cloexec: false)).to[UInt64]()
+    }
+    if cmd == F_DUP2FD_CLOEXEC {
+        return (try table.procFdDup2(oldFd: fdNum, newFd: arg.to[Int](), cloexec: true)).to[UInt64]()
+    }
+    if cmd == F_GETFD {
+        return (try table.procFdGetFlags(fdNum)).to[UInt64]()
+    }
+    if cmd == F_SETFD {
+        try table.procFdSetFlags(fdNum, arg.toWrapping[UInt32]())
+        return 0
+    }
+    if cmd == F_GETFL {
+        let f = if let desc = fd.fileGet(fid) { desc } else { throw errno.EBADF }
+        return f.flags.to[UInt64]()
+    }
+    if cmd == F_SETFL {
+        fd.fileSetFlags(fid, arg.toWrapping[UInt32]())
+        return 0
+    }
+    throw errno.EINVAL
+}
+
+public func sysIoctl(fdNum: Int, com: UInt64, dataPtr: UInt64) throws(errno.Errno) -> UInt64 {
+    let fid = try table.procFdLookup(fdNum, requiring: fd.CAP_IOCTL)
+    let f = if let desc = fd.fileGet(fid) { desc } else { throw errno.EBADF }
+
+    if com == FIOCLEX {
+        try table.procFdSetFlags(fdNum, fd.FD_CLOEXEC)
+        return 0
+    }
+    if com == FIONCLEX {
+        try table.procFdSetFlags(fdNum, 0)
+        return 0
+    }
+    if com == FIONBIO {
+        let v = if let x = uaccess.archCopyInU32(dataPtr) { x } else { throw errno.EFAULT }
+        let nf = if v != 0 { f.flags | fd.O_NONBLOCK } else { f.flags & ~fd.O_NONBLOCK }
+        fd.fileSetFlags(fid, nf)
+        return 0
+    }
+
+    if f.kind != fd.FILE_TTY {
+        throw errno.ENOTTY
+    }
+
+    if com == TIOCGETA {
+        let t = tty.ttyGetTermios()
+        var buf: [44]UInt8 = [0; 44]
+        let fields: [4]UInt32 = [t.iflag, t.oflag, t.cflag, t.lflag]
+        var fi: Int = 0
+        while fi < 4 {
+            buf[fi * 4] = (fields[fi] & 0xff).toWrapping[UInt8]()
+            buf[fi * 4 &+ 1] = ((fields[fi] >> 8) & 0xff).toWrapping[UInt8]()
+            buf[fi * 4 &+ 2] = ((fields[fi] >> 16) & 0xff).toWrapping[UInt8]()
+            buf[fi * 4 &+ 3] = ((fields[fi] >> 24) & 0xff).toWrapping[UInt8]()
+            fi = fi &+ 1
+        }
+        var ci: Int = 0
+        while ci < 20 {
+            buf[16 &+ ci] = t.cc[ci]
+            ci = ci &+ 1
+        }
+        let sp: [2]UInt32 = [t.ispeed, t.ospeed]
+        fi = 0
+        while fi < 2 {
+            buf[36 &+ fi * 4] = (sp[fi] & 0xff).toWrapping[UInt8]()
+            buf[36 &+ fi * 4 &+ 1] = ((sp[fi] >> 8) & 0xff).toWrapping[UInt8]()
+            buf[36 &+ fi * 4 &+ 2] = ((sp[fi] >> 16) & 0xff).toWrapping[UInt8]()
+            buf[36 &+ fi * 4 &+ 3] = ((sp[fi] >> 24) & 0xff).toWrapping[UInt8]()
+            fi = fi &+ 1
+        }
+        if !uaccess.archCopyOut(dataPtr, src: buf.span(), len: 44) { throw errno.EFAULT }
+        return 0
+    }
+    if com == TIOCSETA || com == TIOCSETAW || com == TIOCSETAF {
+        var buf: [44]UInt8 = [0; 44]
+        var bSpan = buf.mutSpan()
+        if !uaccess.archCopyIn(dataPtr, dst: &bSpan, len: 44) { throw errno.EFAULT }
+        var t = tty.ttyGetTermios()
+        t.iflag = buf[0].to[UInt32]() | (buf[1].to[UInt32]() << 8) | (buf[2].to[UInt32]() << 16) | (buf[3].to[UInt32]() << 24)
+        t.oflag = buf[4].to[UInt32]() | (buf[5].to[UInt32]() << 8) | (buf[6].to[UInt32]() << 16) | (buf[7].to[UInt32]() << 24)
+        t.cflag = buf[8].to[UInt32]() | (buf[9].to[UInt32]() << 8) | (buf[10].to[UInt32]() << 16) | (buf[11].to[UInt32]() << 24)
+        t.lflag = buf[12].to[UInt32]() | (buf[13].to[UInt32]() << 8) | (buf[14].to[UInt32]() << 16) | (buf[15].to[UInt32]() << 24)
+        var ci: Int = 0
+        while ci < 20 { t.cc[ci] = buf[16 &+ ci]; ci = ci &+ 1 }
+        t.ispeed = buf[36].to[UInt32]() | (buf[37].to[UInt32]() << 8) | (buf[38].to[UInt32]() << 16) | (buf[39].to[UInt32]() << 24)
+        t.ospeed = buf[40].to[UInt32]() | (buf[41].to[UInt32]() << 8) | (buf[42].to[UInt32]() << 16) | (buf[43].to[UInt32]() << 24)
+        tty.ttySetTermios(t)
+        return 0
+    }
+    if com == TIOCGWINSZ {
+        let ws = tty.ttyGetWinSize()
+        var buf: [8]UInt8 = [0; 8]
+        buf[0] = (ws.rows & 0xff).toWrapping[UInt8]()
+        buf[1] = ((ws.rows >> 8) & 0xff).toWrapping[UInt8]()
+        buf[2] = (ws.cols & 0xff).toWrapping[UInt8]()
+        buf[3] = ((ws.cols >> 8) & 0xff).toWrapping[UInt8]()
+        if !uaccess.archCopyOut(dataPtr, src: buf.span(), len: 8) { throw errno.EFAULT }
+        return 0
+    }
+    if com == TIOCSWINSZ {
+        var buf: [8]UInt8 = [0; 8]
+        var bSpan = buf.mutSpan()
+        if !uaccess.archCopyIn(dataPtr, dst: &bSpan, len: 8) { throw errno.EFAULT }
+        let rows = buf[0].to[UInt16]() | (buf[1].to[UInt16]() << 8)
+        let cols = buf[2].to[UInt16]() | (buf[3].to[UInt16]() << 8)
+        tty.ttySetWinSize(tty.WinSize(rows: rows, cols: cols, xpixel: 0, ypixel: 0))
+        return 0
+    }
+    if com == TIOCGPGRP {
+        if !uaccess.archCopyOutU32(dataPtr, tty.ttyGetFgPgrp()) { throw errno.EFAULT }
+        return 0
+    }
+    if com == TIOCSPGRP {
+        let pg = if let x = uaccess.archCopyInU32(dataPtr) { x } else { throw errno.EFAULT }
+        tty.ttySetFgPgrp(pg)
+        return 0
+    }
+    if com == TIOCSCTTY {
+        let sid = try table.procGetSid(0)
+        let pg = try table.procGetPgrp(0)
+        tty.ttySetSession(sid, pgrp: pg)
+        return 0
+    }
+    if com == TIOCGSID {
+        let sid = try table.procGetSid(0)
+        if !uaccess.archCopyOutU32(dataPtr, sid) { throw errno.EFAULT }
+        return 0
+    }
+    if com == TIOCFLUSH || com == FIONREAD {
+        if com == FIONREAD {
+            let n: UInt32 = if tty.ttyPollReadable() { 1 } else { 0 }
+            if !uaccess.archCopyOutU32(dataPtr, n) { throw errno.EFAULT }
+        }
+        return 0
+    }
+    throw errno.ENOTTY
+}
+
+public func sysPoll(fdsPtr: UInt64, nfds: Int, timeoutMs: Int32) using exec_sched.Sleepable throws(errno.Errno) -> UInt64 {
+    if nfds < 0 || nfds > 64 { throw errno.EINVAL }
+    let startTicks = exec_sched.ticksNow()
+    let freq = exec_sched.ticksFreq()
+    let deadlineTicks: UInt64 = if timeoutMs > 0 {
+        startTicks &+ (freq * timeoutMs.to[UInt64]()) / 1000
+    } else {
+        0
+    }
+
+    while true {
+        var ready: UInt64 = 0
+        var i: Int = 0
+        while i < nfds {
+            let entryAddr = fdsPtr &+ (i * 8).to[UInt64]()
+            let fdRaw = if let x = uaccess.archCopyInU32(entryAddr) { x.toWrapping[Int32]() } else { throw errno.EFAULT }
+            let evWord = if let x = uaccess.archCopyInU32(entryAddr &+ 4) { x } else { throw errno.EFAULT }
+            let events = (evWord & 0xffff).toWrapping[UInt16]()
+            var revents: UInt16 = 0
+            if fdRaw >= 0 {
+                let fidOpt: UInt32? = do {
+                    try table.procFdLookup(fdRaw.to[Int](), requiring: 0)
+                } catch _ {
+                    nil
+                }
+                if let fid = fidOpt {
+                    if let f = fd.fileGet(fid) {
+                        if f.kind == fd.FILE_PIPE_RD {
+                            revents = pipe.pipePollFlags(f.pipeId, isWriter: false) & (events | 0x10)
+                        } else if f.kind == fd.FILE_PIPE_WR {
+                            revents = pipe.pipePollFlags(f.pipeId, isWriter: true) & (events | 0x10)
+                        } else if f.kind == fd.FILE_TTY {
+                            if (events & 1) != 0 && tty.ttyPollReadable() { revents = revents | 1 }
+                            if (events & 4) != 0 { revents = revents | 4 }
+                        } else {
+                            revents = events & 5
+                        }
+                    } else {
+                        revents = 0x20 // POLLNVAL
+                    }
+                } else {
+                    revents = 0x20 // POLLNVAL
+                }
+            }
+            let outWord = (evWord & 0xffff) | (revents.to[UInt32]() << 16)
+            if !uaccess.archCopyOutU32(entryAddr &+ 4, outWord) { throw errno.EFAULT }
+            if revents != 0 { ready = ready &+ 1 }
+            i = i &+ 1
+        }
+        if ready > 0 || timeoutMs == 0 {
+            return ready
+        }
+        if table.procHasPendingSig() {
+            throw errno.EINTR
+        }
+        if timeoutMs > 0 && exec_sched.ticksNow() >= deadlineTicks {
+            return 0
+        }
+        exec_sched.sleepMs(5)
+    }
+}
+
+public func sysCopyFileRange(
+    inFd: Int,
+    inOffPtr: UInt64,
+    outFd: Int,
+    outOffPtr: UInt64,
+    len: Int
+) using exec_sched.Sleepable throws(errno.Errno) -> UInt64 {
+    if len < 0 { throw errno.EINVAL }
+    if len == 0 { return 0 }
+    let inFid = try table.procFdLookup(inFd, requiring: fd.CAP_READ)
+    let outFid = try table.procFdLookup(outFd, requiring: fd.CAP_WRITE)
+    let inf = if let d = fd.fileGet(inFid) { d } else { throw errno.EBADF }
+    let outf = if let d = fd.fileGet(outFid) { d } else { throw errno.EBADF }
+    if inf.kind != fd.FILE_VNODE || outf.kind != fd.FILE_VNODE {
+        throw errno.EINVAL
+    }
+    let inst = try vnode.vfsStat(inf.vnodeId)
+    let outst = try vnode.vfsStat(outf.vnodeId)
+    if inst.kind != vnode.VREG || outst.kind != vnode.VREG {
+        throw errno.EINVAL
+    }
+
+    var inOff = if inOffPtr != 0 {
+        if let v = uaccess.archCopyInU64(inOffPtr) { v } else { throw errno.EFAULT }
+    } else {
+        inf.offset
+    }
+    var outOff = if outOffPtr != 0 {
+        if let v = uaccess.archCopyInU64(outOffPtr) { v } else { throw errno.EFAULT }
+    } else {
+        outf.offset
+    }
+
+    var buf: [1024]UInt8 = [0; 1024]
+    var total: Int = 0
+    while total < len {
+        let step = if len &- total < 1024 { len &- total } else { 1024 }
+        var bSpan = buf.mutSpan()
+        let got = vnode.vfsReadReg(inf.vnodeId, offset: inOff, dst: &bSpan, len: step)
+        if got <= 0 { break }
+        let nw = vnode.vfsWriteReg(outf.vnodeId, offset: outOff, src: buf.span(), len: got)
+        if nw <= 0 { break }
+        inOff = inOff &+ nw.to[UInt64]()
+        outOff = outOff &+ nw.to[UInt64]()
+        total = total &+ nw
+        if nw < step { break }
+    }
+
+    if inOffPtr != 0 {
+        let _ = uaccess.archCopyOutU64(inOffPtr, inOff)
+    } else {
+        fd.fileSetOffset(inFid, inOff)
+    }
+    if outOffPtr != 0 {
+        let _ = uaccess.archCopyOutU64(outOffPtr, outOff)
+    } else {
+        fd.fileSetOffset(outFid, outOff)
+    }
+    total.to[UInt64]()
+}
+
+// MARK: - Path & Namespace Helpers (kept out of dispatchSyscall to minimize stack frame size)
+
+public func sysChdir(pathPtr: UInt64) throws(errno.Errno) {
+    var pbuf: [256]UInt8 = [0; 256]
+    var pSpan = pbuf.mutSpan()
+    let plen = try uaccess.archCopyInStr(pathPtr, dst: &pSpan, maxLen: 256)
+    let vid = try vnode.vfsLookup(startDir: table.procGetCwd(), path: pbuf.span(), pathLen: plen, followLast: true)
+    let st = try vnode.vfsStat(vid)
+    if st.kind != vnode.VDIR { throw errno.ENOTDIR }
+    table.procSetCwd(vid)
+}
+
+public func sysGetcwd(bufPtr: UInt64, want: Int) throws(errno.Errno) {
+    if bufPtr == 0 || want <= 0 { throw errno.EINVAL }
+    var buf: [256]UInt8 = [0; 256]
+    var bSpan = buf.mutSpan()
+    let nbytes = try vnode.vfsBuildPath(table.procGetCwd(), dst: &bSpan)
+    if nbytes &+ 1 > want { throw errno.ERANGE }
+    if !uaccess.archCopyOut(bufPtr, src: buf.span(), len: nbytes &+ 1) { throw errno.EFAULT }
+}
+
+public func sysRealpathAt(dfd: Int32, pathPtr: UInt64, outPtr: UInt64, outSz: Int) throws(errno.Errno) {
+    var pbuf: [256]UInt8 = [0; 256]
+    var pSpan = pbuf.mutSpan()
+    let plen = try uaccess.archCopyInStr(pathPtr, dst: &pSpan, maxLen: 256)
+    let startDir = try resolveDirFd(dfd)
+    let vid = try vnode.vfsLookup(startDir: startDir, path: pbuf.span(), pathLen: plen, followLast: true)
+    var outBuf: [256]UInt8 = [0; 256]
+    var oSpan = outBuf.mutSpan()
+    let nbytes = try vnode.vfsBuildPath(vid, dst: &oSpan)
+    if nbytes &+ 1 > outSz { throw errno.ERANGE }
+    if !uaccess.archCopyOut(outPtr, src: outBuf.span(), len: nbytes &+ 1) { throw errno.EFAULT }
+}
+
+public func sysMkdirAt(dfd: Int32, pathPtr: UInt64, mode: UInt32) throws(errno.Errno) {
+    var pbuf: [256]UInt8 = [0; 256]
+    var pSpan = pbuf.mutSpan()
+    let plen = try uaccess.archCopyInStr(pathPtr, dst: &pSpan, maxLen: 256)
+    let startDir = try resolveDirFd(dfd)
+    let eff = (mode & ~table.procGetUmask()) & 0o777
+    let _ = try vnode.vfsMkdir(startDir: startDir, path: pbuf.span(), pathLen: plen, mode: eff)
+}
+
+public func sysRmdir(pathPtr: UInt64) throws(errno.Errno) {
+    var pbuf: [256]UInt8 = [0; 256]
+    var pSpan = pbuf.mutSpan()
+    let plen = try uaccess.archCopyInStr(pathPtr, dst: &pSpan, maxLen: 256)
+    try vnode.vfsRmdir(startDir: table.procGetCwd(), path: pbuf.span(), pathLen: plen)
+}
+
+public func sysUnlinkAt(dfd: Int32, pathPtr: UInt64, flags: UInt32) throws(errno.Errno) {
+    var pbuf: [256]UInt8 = [0; 256]
+    var pSpan = pbuf.mutSpan()
+    let plen = try uaccess.archCopyInStr(pathPtr, dst: &pSpan, maxLen: 256)
+    let startDir = try resolveDirFd(dfd)
+    if (flags & AT_REMOVEDIR) != 0 {
+        try vnode.vfsRmdir(startDir: startDir, path: pbuf.span(), pathLen: plen)
+    } else {
+        try vnode.vfsUnlink(startDir: startDir, path: pbuf.span(), pathLen: plen)
+    }
+}
+
+public func sysLinkAt(odfd: Int32, op: UInt64, np: UInt64) throws(errno.Errno) {
+    var obuf: [256]UInt8 = [0; 256]
+    var oSpan = obuf.mutSpan()
+    let olen = try uaccess.archCopyInStr(op, dst: &oSpan, maxLen: 256)
+    var nbuf: [256]UInt8 = [0; 256]
+    var nSpan = nbuf.mutSpan()
+    let nlen = try uaccess.archCopyInStr(np, dst: &nSpan, maxLen: 256)
+    let startDir = try resolveDirFd(odfd)
+    try vnode.vfsLink(startDir: startDir, oldPath: obuf.span(), oldLen: olen, newPath: nbuf.span(), newLen: nlen)
+}
+
+public func sysSymlinkAt(tp: UInt64, dfd: Int32, lp: UInt64) throws(errno.Errno) {
+    var tbuf: [256]UInt8 = [0; 256]
+    var tSpan = tbuf.mutSpan()
+    let tlen = try uaccess.archCopyInStr(tp, dst: &tSpan, maxLen: 256)
+    var lbuf: [256]UInt8 = [0; 256]
+    var lSpan = lbuf.mutSpan()
+    let llen = try uaccess.archCopyInStr(lp, dst: &lSpan, maxLen: 256)
+    let startDir = try resolveDirFd(dfd)
+    try vnode.vfsSymlink(startDir: startDir, target: tbuf.span(), targetLen: tlen, linkPath: lbuf.span(), linkLen: llen)
+}
+
+public func sysReadlinkAt(dfd: Int32, pathPtr: UInt64, bufPtr: UInt64, bufSz: Int) throws(errno.Errno) -> UInt64 {
+    var pbuf: [256]UInt8 = [0; 256]
+    var pSpan = pbuf.mutSpan()
+    let plen = try uaccess.archCopyInStr(pathPtr, dst: &pSpan, maxLen: 256)
+    let startDir = try resolveDirFd(dfd)
+    let vid = try vnode.vfsLookup(startDir: startDir, path: pbuf.span(), pathLen: plen, followLast: false)
+    var outBuf: [256]UInt8 = [0; 256]
+    var oSpan = outBuf.mutSpan()
+    let got = try vnode.vfsReadlink(vid, dst: &oSpan)
+    let copyN = if got < bufSz { got } else { bufSz }
+    if copyN > 0 && !uaccess.archCopyOut(bufPtr, src: outBuf.span(), len: copyN) { throw errno.EFAULT }
+    copyN.to[UInt64]()
+}
+
+public func sysRenameAt(odfd: Int32, op: UInt64, ndfd: Int32, np: UInt64) throws(errno.Errno) {
+    var obuf: [256]UInt8 = [0; 256]
+    var oSpan = obuf.mutSpan()
+    let olen = try uaccess.archCopyInStr(op, dst: &oSpan, maxLen: 256)
+    var nbuf: [256]UInt8 = [0; 256]
+    var nSpan = nbuf.mutSpan()
+    let nlen = try uaccess.archCopyInStr(np, dst: &nSpan, maxLen: 256)
+    let oDir = try resolveDirFd(odfd)
+    let nDir = try resolveDirFd(ndfd)
+    try vnode.vfsRename(oldDir: oDir, oldPath: obuf.span(), oldLen: olen, newDir: nDir, newPath: nbuf.span(), newLen: nlen)
+}
+
+public func sysChmodAt(dfd: Int32, pathPtr: UInt64, mode: UInt32) throws(errno.Errno) {
+    var pbuf: [256]UInt8 = [0; 256]
+    var pSpan = pbuf.mutSpan()
+    let plen = try uaccess.archCopyInStr(pathPtr, dst: &pSpan, maxLen: 256)
+    let vid = try vnode.vfsLookup(startDir: try resolveDirFd(dfd), path: pbuf.span(), pathLen: plen, followLast: true)
+    try vnode.vfsChmod(vid, mode: mode)
+}
+
+public func sysChownAt(dfd: Int32, pathPtr: UInt64, uid: UInt32, gid: UInt32) throws(errno.Errno) {
+    var pbuf: [256]UInt8 = [0; 256]
+    var pSpan = pbuf.mutSpan()
+    let plen = try uaccess.archCopyInStr(pathPtr, dst: &pSpan, maxLen: 256)
+    let vid = try vnode.vfsLookup(startDir: try resolveDirFd(dfd), path: pbuf.span(), pathLen: plen, followLast: true)
+    try vnode.vfsChown(vid, uid: uid, gid: gid)
+}
+
+public func sysAccessAt(dfd: Int32, pathPtr: UInt64, amode: UInt32) throws(errno.Errno) {
+    var pbuf: [256]UInt8 = [0; 256]
+    var pSpan = pbuf.mutSpan()
+    let plen = try uaccess.archCopyInStr(pathPtr, dst: &pSpan, maxLen: 256)
+    let vid = try vnode.vfsLookup(startDir: try resolveDirFd(dfd), path: pbuf.span(), pathLen: plen, followLast: true)
+    let st = try vnode.vfsStat(vid)
+    if (amode & 1) != 0 && st.kind == vnode.VREG && (st.mode & 0o111) == 0 {
+        throw errno.EACCES
+    }
+}
+
+public func sysGetRandom(bufPtr: UInt64, want: Int) throws(errno.Errno) -> UInt64 {
+    if want < 0 || (want > 0 && bufPtr == 0) { throw errno.EFAULT }
+    var buf: [256]UInt8 = [0; 256]
+    var done: Int = 0
+    while done < want {
+        let step = if want &- done < 256 { want &- done } else { 256 }
+        var bSpan = buf.mutSpan()
+        sysctl.fillRandomBytes(&bSpan, len: step)
+        if !uaccess.archCopyOut(bufPtr &+ done.to[UInt64](), src: buf.span(), len: step) { throw errno.EFAULT }
+        done = done &+ step
+    }
+    want.to[UInt64]()
+}

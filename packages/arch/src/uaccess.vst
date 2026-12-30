@@ -1,0 +1,373 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// L1 safe user-memory access (.fixups-protected copyIn/copyOut/copyInStr),
+// per-ISA user page-table & TLS switching, and shared-page sigcode bytes
+// (docs/lld/syscall-path.md).
+
+module arch.uaccess
+
+import arch.address_map
+import arch.mmu_ops
+import arch.trap
+import foundation.errno
+
+@extern("C") func vb_arch_copy_user(_ dst: UInt64, _ src: UInt64, _ len: UInt64) -> UInt32
+@extern("C") func vb_arch_enter_user(_ tf: inout trap.TrapFrame, _ kstackTop: UInt64) -> Never
+
+@when(cfg.arch == .aarch64)
+@extern("C") func vb_arch_user_table_switch(_ rootPa: UInt64)
+
+func validUserRange(_ addr: UInt64, _ len: Int) -> Bool {
+    if len < 0 {
+        return false
+    }
+    if len == 0 {
+        return true
+    }
+    if addr == 0 || addr >= address_map.userMaxVa() {
+        return false
+    }
+    let (end, ovf) = addr.addingChecked(len.to[UInt64]())
+    !ovf && end <= address_map.userMaxVa()
+}
+
+public func archCopyIn(_ userAddr: UInt64, dst: inout MutSpan[UInt8], len: Int) -> Bool {
+    if len == 0 {
+        return true
+    }
+    if len < 0 || len > dst.count || !validUserRange(userAddr, len) {
+        return false
+    }
+    // Safety: `vb_arch_copy_user` runs under `.fixups` recovery; user range checked above.
+    let rc: UInt32 = with RawMemory, Extern {
+        let dstAddr = dst.pointer.address.to[UInt64]()
+        vb_arch_copy_user(dstAddr, userAddr, len.to[UInt64]())
+    }
+    rc == 0
+}
+
+public func archCopyOut(_ userAddr: UInt64, src: Span[UInt8], len: Int) -> Bool {
+    if len == 0 {
+        return true
+    }
+    if len < 0 || len > src.count || !validUserRange(userAddr, len) {
+        return false
+    }
+    // Safety: `vb_arch_copy_user` runs under `.fixups` recovery; user range checked above.
+    let rc: UInt32 = with RawMemory, Extern {
+        let srcAddr = src.pointer.address.to[UInt64]()
+        vb_arch_copy_user(userAddr, srcAddr, len.to[UInt64]())
+    }
+    rc == 0
+}
+
+public func archCopyInU64(_ userAddr: UInt64) -> UInt64? {
+    var buf: [8]UInt8 = [0; 8]
+    var sp = buf.mutSpan()
+    if !archCopyIn(userAddr, dst: &sp, len: 8) {
+        return nil
+    }
+    var v: UInt64 = 0
+    var i: Int = 0
+    while i < 8 {
+        v = v | (buf[i].to[UInt64]() << (i * 8).to[UInt64]())
+        i = i &+ 1
+    }
+    v
+}
+
+public func archCopyOutU64(_ userAddr: UInt64, _ val: UInt64) -> Bool {
+    var buf: [8]UInt8 = [0; 8]
+    var i: Int = 0
+    while i < 8 {
+        buf[i] = ((val >> (i * 8).to[UInt64]()) & 0xff).toWrapping[UInt8]()
+        i = i &+ 1
+    }
+    archCopyOut(userAddr, src: buf.span(), len: 8)
+}
+
+public func archCopyInU32(_ userAddr: UInt64) -> UInt32? {
+    var buf: [4]UInt8 = [0; 4]
+    var sp = buf.mutSpan()
+    if !archCopyIn(userAddr, dst: &sp, len: 4) {
+        return nil
+    }
+    let b0 = buf[0].to[UInt32]()
+    let b1 = buf[1].to[UInt32]()
+    let b2 = buf[2].to[UInt32]()
+    let b3 = buf[3].to[UInt32]()
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+public func archCopyOutU32(_ userAddr: UInt64, _ val: UInt32) -> Bool {
+    var buf: [4]UInt8 = [0; 4]
+    buf[0] = (val & 0xff).toWrapping[UInt8]()
+    buf[1] = ((val >> 8) & 0xff).toWrapping[UInt8]()
+    buf[2] = ((val >> 16) & 0xff).toWrapping[UInt8]()
+    buf[3] = ((val >> 24) & 0xff).toWrapping[UInt8]()
+    archCopyOut(userAddr, src: buf.span(), len: 4)
+}
+
+public func archCopyInStr(_ userAddr: UInt64, dst: inout MutSpan[UInt8], maxLen: Int) throws(errno.Errno) -> Int {
+    if userAddr == 0 || userAddr >= address_map.userMaxVa() {
+        throw errno.EFAULT
+    }
+    let limit = if maxLen < dst.count { maxLen } else { dst.count }
+    if limit <= 1 {
+        throw errno.ENAMETOOLONG
+    }
+    var i: Int = 0
+    var byteBuf: [1]UInt8 = [0; 1]
+    while i < limit &- 1 {
+        var bSpan = byteBuf.mutSpan()
+        if !archCopyIn(userAddr &+ i.to[UInt64](), dst: &bSpan, len: 1) {
+            throw errno.EFAULT
+        }
+        let b = byteBuf[0]
+        dst[i] = b
+        if b == 0 {
+            return i
+        }
+        i = i &+ 1
+    }
+    dst[limit &- 1] = 0
+    throw errno.ENAMETOOLONG
+}
+
+// MARK: - User page table, TLS base, and initial ring-3/EL0/U-mode entry
+
+public func archSwitchUserTable(_ rootPa: UInt64) {
+    comptime if cfg.arch == .aarch64 {
+        // Safety: switches TTBR0_EL1 to active process user page table root (kernel stays in TTBR1_EL1).
+        with Extern {
+            vb_arch_user_table_switch(rootPa)
+        }
+    } else {
+        mmu_ops.archTableSwitch(rootPa)
+    }
+}
+
+public func archSetTlsBase(_ base: UInt64) {
+    comptime if cfg.arch == .x86_64 {
+        let lo = (base & 0xffff_ffff).toWrapping[UInt32]()
+        let hi = (base >> 32).toWrapping[UInt32]()
+        let msr: UInt32 = 0xc000_0100
+        // Safety: writes user TLS base into MSR_FS_BASE (0xc0000100).
+        with Asm {
+            asm(in: ["eax": lo, "edx": hi, "ecx": msr]) {
+                "wrmsr"
+            }
+        }
+    } else if cfg.arch == .aarch64 {
+        // Safety: writes user TLS base into TPIDR_EL0.
+        with Asm {
+            asm(in: [v: base]) { "msr tpidr_el0, {v}" }
+        }
+    } else {
+        // RISC-V user TLS lives in user `tp` register inside TrapFrame.
+        let _ = base
+    }
+}
+
+public func archGetTlsBase() -> UInt64 {
+    comptime if cfg.arch == .x86_64 {
+        var lo: UInt32 = 0
+        var hi: UInt32 = 0
+        let msr: UInt32 = 0xc000_0100
+        // Safety: reads MSR_FS_BASE (0xc0000100).
+        with Asm {
+            asm(in: ["ecx": msr], out: ["eax": &lo, "edx": &hi]) {
+                "rdmsr"
+            }
+        }
+        lo.to[UInt64]() | (hi.to[UInt64]() << 32)
+    } else if cfg.arch == .aarch64 {
+        var v: UInt64 = 0
+        // Safety: reads TPIDR_EL0.
+        with Asm {
+            asm(out: [r: &v]) { "mrs {r}, tpidr_el0" }
+        }
+        v
+    } else {
+        0
+    }
+}
+
+public func archEnterUser(_ tf: trap.TrapFrame, kstackTop: UInt64) -> Never {
+    var localTf = copy tf
+    // Safety: transfers CPU to user mode using validated TrapFrame at top of current thread's kernel stack.
+    with Extern {
+        vb_arch_enter_user(&localTf, kstackTop)
+    }
+}
+
+// MARK: - Per-ISA sigcode trampoline bytes (invokes SYS_sigreturn = 417)
+
+public func archWriteSigcode(_ page: inout MutSpan[UInt8], offset: Int) {
+    comptime if cfg.arch == .x86_64 {
+        // mov %rsp, %rdi; mov $417, %eax; syscall; ud2
+        let code: [12]UInt8 = [
+            0x48, 0x89, 0xe7,
+            0xb8, 0xa1, 0x01, 0x00, 0x00,
+            0x0f, 0x05,
+            0x0f, 0x0b,
+        ]
+        var i: Int = 0
+        while i < 12 {
+            page[offset &+ i] = code[i]
+            i = i &+ 1
+        }
+    } else if cfg.arch == .aarch64 {
+        // mov x0, sp; movz x8, #417; svc #0; brk #0
+        let code: [16]UInt8 = [
+            0xe0, 0x03, 0x00, 0x91,
+            0x28, 0x34, 0x80, 0xd2,
+            0x01, 0x00, 0x00, 0xd4,
+            0x00, 0x00, 0x20, 0xd4,
+        ]
+        var i: Int = 0
+        while i < 16 {
+            page[offset &+ i] = code[i]
+            i = i &+ 1
+        }
+    } else {
+        // mv a0, sp; addi t0, zero, 417; ecall; ebreak
+        let code: [16]UInt8 = [
+            0x13, 0x05, 0x01, 0x00,
+            0x93, 0x02, 0x10, 0x1a,
+            0x73, 0x00, 0x00, 0x00,
+            0x73, 0x00, 0x10, 0x00,
+        ]
+        var i: Int = 0
+        while i < 16 {
+            page[offset &+ i] = code[i]
+            i = i &+ 1
+        }
+    }
+}
+
+// MARK: - User signal frame context (saved on user stack before handler, restored by sigreturn)
+
+public const SIGCTX_MAGIC: UInt64 = 0x5642_5349_4743_5458 // "VBSIGCTX"
+
+@repr(C)
+public struct UserSigContext {
+    public var sigMask: [4]UInt32 // offset 0: matches FreeBSD ucontext_t.uc_sigmask
+    public var magic: UInt64
+    public var savedTls: UInt64
+    public var savedTf: trap.TrapFrame
+}
+
+public func archDeliverUserSignal(
+    _ tf: inout trap.TrapFrame,
+    sig: Int,
+    handler: UInt64,
+    oldMask: [4]UInt32
+) -> Bool {
+    let ctxSize = Type.of(UserSigContext).size.to[UInt64]()
+    let curSp = trap.tfSp(tf)
+    // Reserve space for UserSigContext + siginfo (128 bytes) + return address slot, 16-byte aligned.
+    let redZone: UInt64 = 128
+    if curSp < redZone &+ ctxSize &+ 256 {
+        return false
+    }
+    let siAddr = (curSp &- redZone &- 128) & ~15
+    let ctxAddr = (siAddr &- ctxSize) & ~15
+
+    let ctx = [UserSigContext(
+        sigMask: oldMask,
+        magic: SIGCTX_MAGIC,
+        savedTls: archGetTlsBase(),
+        savedTf: copy tf
+    )]
+    // Copy UserSigContext to user stack at ctxAddr
+    // Safety: serializes local UserSigContext struct to user stack via .fixups copyOut.
+    let ctxOk: Bool = with RawMemory {
+        let p = ctx.span().pointer.cast[UInt8]()
+        let sp = Span.raw(p, count: Type.of(UserSigContext).size)
+        archCopyOut(ctxAddr, src: sp, len: Type.of(UserSigContext).size)
+    }
+    if !ctxOk {
+        return false
+    }
+
+    // Write minimal siginfo_t (si_signo at offset 0)
+    var siBuf: [128]UInt8 = [0; 128]
+    let s32 = sig.toWrapping[UInt32]()
+    siBuf[0] = (s32 & 0xff).toWrapping[UInt8]()
+    siBuf[1] = ((s32 >> 8) & 0xff).toWrapping[UInt8]()
+    siBuf[2] = ((s32 >> 16) & 0xff).toWrapping[UInt8]()
+    siBuf[3] = ((s32 >> 24) & 0xff).toWrapping[UInt8]()
+    if !archCopyOut(siAddr, src: siBuf.span(), len: 128) {
+        return false
+    }
+
+    let sigcodeVa = address_map.userSigcodeVa()
+    comptime if cfg.arch == .x86_64 {
+        // Push return address (`sigcodeVa`) at ctxAddr - 8 so handler `ret` pops it and leaves RSP = ctxAddr!
+        let newSp = ctxAddr &- 8
+        if !archCopyOutU64(newSp, sigcodeVa) {
+            return false
+        }
+        tf.rip = handler
+        tf.rsp = newSp
+        tf.rdi = sig.to[UInt64]()
+        tf.rsi = siAddr
+        tf.rdx = ctxAddr
+    } else if cfg.arch == .aarch64 {
+        tf.elr = handler
+        tf.sp = ctxAddr
+        tf.lr = sigcodeVa
+        tf.x[0] = sig.to[UInt64]()
+        tf.x[1] = siAddr
+        tf.x[2] = ctxAddr
+    } else {
+        tf.sepc = handler
+        tf.sp = ctxAddr
+        tf.ra = sigcodeVa
+        tf.a[0] = sig.to[UInt64]()
+        tf.a[1] = siAddr
+        tf.a[2] = ctxAddr
+    }
+    true
+}
+
+public func archRestoreUserSignal(
+    _ tf: inout trap.TrapFrame,
+    ctxUserAddr: UInt64,
+    outMask: inout [4]UInt32
+) -> Bool {
+    var rawBuf: [512]UInt8 = [0; 512]
+    let ctxSize = Type.of(UserSigContext).size
+    if ctxSize > 512 {
+        return false
+    }
+    var mSpan = rawBuf.mutSpan()
+    if !archCopyIn(ctxUserAddr, dst: &mSpan, len: ctxSize) {
+        return false
+    }
+    // Safety: loads validated UserSigContext from local stack buffer.
+    let ctx: UserSigContext = with RawMemory {
+        rawBuf.span().pointer.cast[UserSigContext]().load()
+    }
+    if ctx.magic != SIGCTX_MAGIC {
+        return false
+    }
+    outMask = ctx.sigMask
+    var restored = copy ctx.savedTf
+    // Sanitize privilege bits so userland cannot escalate via forged sigreturn context!
+    comptime if cfg.arch == .x86_64 {
+        restored.cs = 0x23
+        restored.ss = 0x1b
+        restored.rflags = (restored.rflags & 0x0000_0dd5) | 0x202
+    } else if cfg.arch == .aarch64 {
+        restored.spsr = (restored.spsr & 0xf000_0000)
+    } else {
+        // User mode (SPP=0), SPIE=1 (bit 5), FS=Dirty (3 << 13 = 0x6000)
+        restored.sstatus = 0x6020
+    }
+    tf = copy restored
+    archSetTlsBase(ctx.savedTls)
+    true
+}

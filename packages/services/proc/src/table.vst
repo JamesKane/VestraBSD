@@ -1,0 +1,1074 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Zero-unsafe Layer 5 Process Table, transactional COW fork/vfork, signal
+// delivery & sigreturn, _exit, reparenting, and wait4/wait6
+// (docs/lld/process-lifecycle.md).
+
+module proc.table
+forbid RawMemory, Mmio, Asm, Extern
+
+import arch.trap
+import arch.uaccess
+import core.exec_sched
+import core.mem_vmspace
+import foundation.errno
+import foundation.log
+import foundation.sync
+import signals
+import vfs.fd
+import vfs.tty
+import vfs.vnode
+
+public const MAX_PROCS: Int = 64
+public const PROC_NONE: UInt32 = 0
+
+public const STAGE_FREE: UInt8 = 0
+public const STAGE_MAKING: UInt8 = 1
+public const STAGE_ALIVE: UInt8 = 2
+public const STAGE_EXITING: UInt8 = 3
+public const STAGE_ZOMBIE: UInt8 = 4
+public const STAGE_GONE: UInt8 = 5
+
+public const WNOHANG: UInt32 = 1
+public const WUNTRACED: UInt32 = 2
+
+const WCHAN_WAIT_BASE: UInt64 = 0x5741_4954_0000_0000
+const WCHAN_VFORK_BASE: UInt64 = 0x5646_524b_0000_0000
+
+public struct ProcSlot {
+    public var stage: UInt8
+    public var pid: UInt32
+    public var ppid: UInt32
+    public var pgrp: UInt32
+    public var sid: UInt32
+    public var uid: UInt32
+    public var euid: UInt32
+    public var suid: UInt32
+    public var gid: UInt32
+    public var egid: UInt32
+    public var sgid: UInt32
+    public var umask: UInt32
+    public var capMode: Bool
+    public var vmSpaceId: UInt32
+    public var cwdVnode: UInt32
+    public var rootVnode: UInt32
+    public var brkBase: UInt64
+    public var brkAddr: UInt64
+    public var exitStatus: Int32
+    public var vforkParentPid: UInt32
+    public var tlsBase: UInt64
+    public var comm: [32]UInt8
+    public var sig: signals.SigState
+    public var fdt: fd.FdTable
+    public var initTf: trap.TrapFrame
+
+    public comptime static func empty() -> ProcSlot {
+        ProcSlot(
+            stage: STAGE_FREE,
+            pid: 0,
+            ppid: 0,
+            pgrp: 0,
+            sid: 0,
+            uid: 0,
+            euid: 0,
+            suid: 0,
+            gid: 0,
+            egid: 0,
+            sgid: 0,
+            umask: 0o022,
+            capMode: false,
+            vmSpaceId: mem_vmspace.VMSPACE_NONE,
+            cwdVnode: vnode.VNODE_NONE,
+            rootVnode: vnode.VNODE_NONE,
+            brkBase: 0,
+            brkAddr: 0,
+            exitStatus: 0,
+            vforkParentPid: 0,
+            tlsBase: 0,
+            comm: [0; 32],
+            sig: signals.SigState.empty(),
+            fdt: fd.FdTable.empty(),
+            initTf: trap.tfEmpty()
+        )
+    }
+}
+
+struct ProcTable {
+    var slots: [64]ProcSlot
+    var nextPid: UInt32
+
+    comptime static func empty() -> ProcTable {
+        ProcTable(slots: [ProcSlot.empty(); 64], nextPid: 1)
+    }
+}
+
+static gProcs: sync.SpinLock[ProcTable] = sync.SpinLock[ProcTable].make(ProcTable.empty())
+
+public func procInit() {
+    tty.ttyRegisterSignalCallback(procKillPgrp)
+}
+
+func findSlotByPidLocked(_ tbl: ProcTable, _ pid: UInt32) -> Int? {
+    if pid == 0 { return nil }
+    var i: Int = 0
+    while i < MAX_PROCS {
+        if tbl.slots[i].stage != STAGE_FREE && tbl.slots[i].pid == pid {
+            return i
+        }
+        i = i &+ 1
+    }
+    nil
+}
+
+func curPid() -> UInt32 {
+    exec_sched.threadCurrentProcId()
+}
+
+// MARK: - Basic Process Accessors (zero-unsafe)
+
+public func procGetPid() -> UInt32 { curPid() }
+
+public func procGetPpid() -> UInt32 {
+    let pid = curPid()
+    gProcs.withLock({ tbl =>
+        if let idx = findSlotByPidLocked(tbl, pid) { tbl.slots[idx].ppid } else { 0 }
+    })
+}
+
+public func procGetPgrp(_ targetPid: UInt32) throws(errno.Errno) -> UInt32 {
+    let want = if targetPid == 0 { curPid() } else { targetPid }
+    let res: UInt32? = gProcs.withLock({ tbl =>
+        if let idx = findSlotByPidLocked(tbl, want) { tbl.slots[idx].pgrp } else { nil }
+    })
+    if let p = res { p } else { throw errno.ESRCH }
+}
+
+public func procSetPgrp(_ targetPid: UInt32, _ pgid: UInt32) throws(errno.Errno) {
+    let myPid = curPid()
+    let want = if targetPid == 0 { myPid } else { targetPid }
+    let newPg = if pgid == 0 { want } else { pgid }
+    let ok: Bool = gProcs.withLock({ tbl =>
+        if let idx = findSlotByPidLocked(tbl, want) {
+            tbl.slots[idx].pgrp = newPg
+            return true
+        }
+        false
+    })
+    if !ok { throw errno.ESRCH }
+}
+
+public func procSetSid() throws(errno.Errno) -> UInt32 {
+    let myPid = curPid()
+    let ok: Bool = gProcs.withLock({ tbl =>
+        if let idx = findSlotByPidLocked(tbl, myPid) {
+            tbl.slots[idx].sid = myPid
+            tbl.slots[idx].pgrp = myPid
+            return true
+        }
+        false
+    })
+    if !ok { throw errno.EPERM }
+    myPid
+}
+
+public func procGetSid(_ targetPid: UInt32) throws(errno.Errno) -> UInt32 {
+    let want = if targetPid == 0 { curPid() } else { targetPid }
+    let res: UInt32? = gProcs.withLock({ tbl =>
+        if let idx = findSlotByPidLocked(tbl, want) { tbl.slots[idx].sid } else { nil }
+    })
+    if let s = res { s } else { throw errno.ESRCH }
+}
+
+public func procGetUid() -> UInt32 {
+    let pid = curPid()
+    gProcs.withLock({ tbl => if let i = findSlotByPidLocked(tbl, pid) { tbl.slots[i].uid } else { 0 } })
+}
+
+public func procGetEuid() -> UInt32 {
+    let pid = curPid()
+    gProcs.withLock({ tbl => if let i = findSlotByPidLocked(tbl, pid) { tbl.slots[i].euid } else { 0 } })
+}
+
+public func procGetGid() -> UInt32 {
+    let pid = curPid()
+    gProcs.withLock({ tbl => if let i = findSlotByPidLocked(tbl, pid) { tbl.slots[i].gid } else { 0 } })
+}
+
+public func procGetEgid() -> UInt32 {
+    let pid = curPid()
+    gProcs.withLock({ tbl => if let i = findSlotByPidLocked(tbl, pid) { tbl.slots[i].egid } else { 0 } })
+}
+
+public func procUmask(_ newMask: UInt32) -> UInt32 {
+    let pid = curPid()
+    gProcs.withLock({ tbl =>
+        if let i = findSlotByPidLocked(tbl, pid) {
+            let old = tbl.slots[i].umask
+            tbl.slots[i].umask = newMask & 0o777
+            return old
+        }
+        0o022
+    })
+}
+
+public func procGetUmask() -> UInt32 {
+    let pid = curPid()
+    gProcs.withLock({ tbl => if let i = findSlotByPidLocked(tbl, pid) { tbl.slots[i].umask } else { 0o022 } })
+}
+
+public func procInCapMode() -> Bool {
+    let pid = curPid()
+    gProcs.withLock({ tbl => if let i = findSlotByPidLocked(tbl, pid) { tbl.slots[i].capMode } else { false } })
+}
+
+public func procEnterCapMode() {
+    let pid = curPid()
+    gProcs.withLock({ tbl =>
+        if let i = findSlotByPidLocked(tbl, pid) {
+            tbl.slots[i].capMode = true
+        }
+    })
+}
+
+public func procGetCwd() -> UInt32 {
+    let pid = curPid()
+    gProcs.withLock({ tbl =>
+        if let i = findSlotByPidLocked(tbl, pid) { tbl.slots[i].cwdVnode } else { vnode.vfsRootId() }
+    })
+}
+
+public func procSetCwd(_ newDir: UInt32) {
+    let pid = curPid()
+    vnode.vnodeRetain(newDir)
+    let old: UInt32 = gProcs.withLock({ tbl =>
+        if let i = findSlotByPidLocked(tbl, pid) {
+            let prev = tbl.slots[i].cwdVnode
+            tbl.slots[i].cwdVnode = newDir
+            return prev
+        }
+        vnode.VNODE_NONE
+    })
+    if old != vnode.VNODE_NONE {
+        vnode.vnodeRelease(old)
+    }
+}
+
+public func procGetVmSpace() -> UInt32 {
+    let pid = curPid()
+    gProcs.withLock({ tbl =>
+        if let i = findSlotByPidLocked(tbl, pid) { tbl.slots[i].vmSpaceId } else { mem_vmspace.VMSPACE_NONE }
+    })
+}
+
+public func procGetBrk() -> (UInt64, UInt64) {
+    let pid = curPid()
+    gProcs.withLock({ tbl =>
+        if let i = findSlotByPidLocked(tbl, pid) {
+            (tbl.slots[i].brkBase, tbl.slots[i].brkAddr)
+        } else {
+            (0, 0)
+        }
+    })
+}
+
+public func procSetBrk(_ newBrk: UInt64) {
+    let pid = curPid()
+    gProcs.withLock({ tbl =>
+        if let i = findSlotByPidLocked(tbl, pid) {
+            tbl.slots[i].brkAddr = newBrk
+        }
+    })
+}
+
+// MARK: - Per-process FdTable Wrappers
+
+public func procFdLookup(_ fdNum: Int, requiring: UInt64) throws(errno.Errno) -> UInt32 {
+    let pid = curPid()
+    let (fid, err): (UInt32, errno.Errno) = gProcs.withLock({ tbl =>
+        if let i = findSlotByPidLocked(tbl, pid) {
+            do {
+                let f = try fd.fdLookup(tbl.slots[i].fdt, fd: fdNum, requiring: requiring)
+                (f, errno.OK)
+            } catch let e {
+                (fd.FILE_NONE, e)
+            }
+        } else {
+            (fd.FILE_NONE, errno.EBADF)
+        }
+    })
+    if err != errno.OK { throw err }
+    fid
+}
+
+public func procFdAlloc(minFd: Int, fileId: UInt32, cloexec: Bool) throws(errno.Errno) -> Int {
+    let pid = curPid()
+    let (num, err): (Int, errno.Errno) = gProcs.withLock({ tbl =>
+        if let i = findSlotByPidLocked(tbl, pid) {
+            do {
+                let n = try fd.fdAllocAt(&tbl.slots[i].fdt, minFd: minFd, fileId: fileId, cloexec: cloexec)
+                (n, errno.OK)
+            } catch let e {
+                (-1, e)
+            }
+        } else {
+            (-1, errno.EBADF)
+        }
+    })
+    if err != errno.OK { throw err }
+    num
+}
+
+public func procFdClose(_ fdNum: Int) throws(errno.Errno) {
+    let pid = curPid()
+    let (oldFile, err): (UInt32, errno.Errno) = gProcs.withLock({ tbl =>
+        if let i = findSlotByPidLocked(tbl, pid) {
+            if fdNum < 0 || fdNum >= fd.MAX_FDS || tbl.slots[i].fdt.slots[fdNum].fileId == fd.FILE_NONE {
+                return (fd.FILE_NONE, errno.EBADF)
+            }
+            let fid = tbl.slots[i].fdt.slots[fdNum].fileId
+            tbl.slots[i].fdt.slots[fdNum] = fd.FdSlot.empty()
+            return (fid, errno.OK)
+        }
+        (fd.FILE_NONE, errno.EBADF)
+    })
+    if err != errno.OK { throw err }
+    if oldFile != fd.FILE_NONE {
+        fd.fileRelease(oldFile)
+    }
+}
+
+public func procFdDup2(oldFd: Int, newFd: Int, cloexec: Bool) throws(errno.Errno) -> Int {
+    let pid = curPid()
+    let (toRetain, toRelease, err): (UInt32, UInt32, errno.Errno) = gProcs.withLock({ tbl =>
+        if let i = findSlotByPidLocked(tbl, pid) {
+            if oldFd < 0 || oldFd >= fd.MAX_FDS || newFd < 0 || newFd >= fd.MAX_FDS {
+                return (fd.FILE_NONE, fd.FILE_NONE, errno.EBADF)
+            }
+            let sl = tbl.slots[i].fdt.slots[oldFd]
+            if sl.fileId == fd.FILE_NONE {
+                return (fd.FILE_NONE, fd.FILE_NONE, errno.EBADF)
+            }
+            if oldFd == newFd {
+                if cloexec {
+                    tbl.slots[i].fdt.slots[newFd].fdFlags = tbl.slots[i].fdt.slots[newFd].fdFlags | fd.FD_CLOEXEC
+                }
+                return (fd.FILE_NONE, fd.FILE_NONE, errno.OK)
+            }
+            let prev = tbl.slots[i].fdt.slots[newFd].fileId
+            tbl.slots[i].fdt.slots[newFd] = fd.FdSlot(
+                fileId: sl.fileId,
+                fdFlags: if cloexec { fd.FD_CLOEXEC } else { 0 },
+                rights: sl.rights
+            )
+            return (sl.fileId, prev, errno.OK)
+        }
+        (fd.FILE_NONE, fd.FILE_NONE, errno.EBADF)
+    })
+    if err != errno.OK { throw err }
+    if toRetain != fd.FILE_NONE { fd.fileRetain(toRetain) }
+    if toRelease != fd.FILE_NONE { fd.fileRelease(toRelease) }
+    newFd
+}
+
+public func procFdDupMin(oldFd: Int, minFd: Int, cloexec: Bool) throws(errno.Errno) -> Int {
+    let pid = curPid()
+    let (newNum, toRetain, err): (Int, UInt32, errno.Errno) = gProcs.withLock({ tbl =>
+        if let i = findSlotByPidLocked(tbl, pid) {
+            if oldFd < 0 || oldFd >= fd.MAX_FDS || minFd < 0 || minFd >= fd.MAX_FDS {
+                return (-1, fd.FILE_NONE, errno.EBADF)
+            }
+            let sl = tbl.slots[i].fdt.slots[oldFd]
+            if sl.fileId == fd.FILE_NONE {
+                return (-1, fd.FILE_NONE, errno.EBADF)
+            }
+            var k = minFd
+            while k < fd.MAX_FDS {
+                if tbl.slots[i].fdt.slots[k].fileId == fd.FILE_NONE {
+                    tbl.slots[i].fdt.slots[k] = fd.FdSlot(
+                        fileId: sl.fileId,
+                        fdFlags: if cloexec { fd.FD_CLOEXEC } else { 0 },
+                        rights: sl.rights
+                    )
+                    return (k, sl.fileId, errno.OK)
+                }
+                k = k &+ 1
+            }
+            return (-1, fd.FILE_NONE, errno.EMFILE)
+        }
+        (-1, fd.FILE_NONE, errno.EBADF)
+    })
+    if err != errno.OK { throw err }
+    if toRetain != fd.FILE_NONE { fd.fileRetain(toRetain) }
+    newNum
+}
+
+public func procFdGetFlags(_ fdNum: Int) throws(errno.Errno) -> UInt32 {
+    let pid = curPid()
+    let (fl, err): (UInt32, errno.Errno) = gProcs.withLock({ tbl =>
+        if let i = findSlotByPidLocked(tbl, pid) {
+            if fdNum < 0 || fdNum >= fd.MAX_FDS || tbl.slots[i].fdt.slots[fdNum].fileId == fd.FILE_NONE {
+                return (0, errno.EBADF)
+            }
+            return (tbl.slots[i].fdt.slots[fdNum].fdFlags, errno.OK)
+        }
+        (0, errno.EBADF)
+    })
+    if err != errno.OK { throw err }
+    fl
+}
+
+public func procFdSetFlags(_ fdNum: Int, _ flags: UInt32) throws(errno.Errno) {
+    let pid = curPid()
+    let err: errno.Errno = gProcs.withLock({ tbl =>
+        if let i = findSlotByPidLocked(tbl, pid) {
+            if fdNum < 0 || fdNum >= fd.MAX_FDS || tbl.slots[i].fdt.slots[fdNum].fileId == fd.FILE_NONE {
+                return errno.EBADF
+            }
+            tbl.slots[i].fdt.slots[fdNum].fdFlags = flags & fd.FD_CLOEXEC
+            return errno.OK
+        }
+        errno.EBADF
+    })
+    if err != errno.OK { throw err }
+}
+
+// MARK: - Signals (kill, sigprocmask, sigaction, delivery, sigreturn)
+
+public func procPostSignalToPid(_ targetPid: UInt32, sig: Int) -> Bool {
+    if targetPid == 0 || sig < 0 || sig > signals.MAX_SIG {
+        return false
+    }
+    let found: Bool = gProcs.withLock({ tbl =>
+        if let idx = findSlotByPidLocked(tbl, targetPid) {
+            if tbl.slots[idx].stage != STAGE_ALIVE && tbl.slots[idx].stage != STAGE_MAKING {
+                return true // zombie still exists for kill(pid, 0)
+            }
+            if sig > 0 {
+                signals.sigPost(&tbl.slots[idx].sig, sig: sig)
+            }
+            return true
+        }
+        false
+    })
+    if found && sig > 0 {
+        exec_sched.wchanWakeAll(key: WCHAN_WAIT_BASE | targetPid.to[UInt64]())
+    }
+    found
+}
+
+public func procKillPgrp(_ pgrp: UInt32, _ sig: Int) {
+    if pgrp == 0 || sig <= 0 { return }
+    var woken: [16]UInt32 = [0; 16]
+    var nWoken: Int = 0
+    gProcs.withLock({ tbl =>
+        var i: Int = 0
+        while i < MAX_PROCS {
+            if tbl.slots[i].stage == STAGE_ALIVE && tbl.slots[i].pgrp == pgrp {
+                signals.sigPost(&tbl.slots[i].sig, sig: sig)
+                if nWoken < 16 {
+                    woken[nWoken] = tbl.slots[i].pid
+                    nWoken = nWoken &+ 1
+                }
+            }
+            i = i &+ 1
+        }
+    })
+    var k: Int = 0
+    while k < nWoken {
+        exec_sched.wchanWakeAll(key: WCHAN_WAIT_BASE | woken[k].to[UInt64]())
+        k = k &+ 1
+    }
+}
+
+public func procKill(target: Int32, sig: Int) throws(errno.Errno) {
+    if sig < 0 || sig > signals.MAX_SIG {
+        throw errno.EINVAL
+    }
+    if target > 0 {
+        if !procPostSignalToPid(target.toWrapping[UInt32](), sig: sig) {
+            throw errno.ESRCH
+        }
+        return
+    }
+    if target == 0 {
+        let pg = try procGetPgrp(0)
+        if sig > 0 { procKillPgrp(pg, sig) }
+        return
+    }
+    if target < -1 {
+        let pg = (0 &- target).toWrapping[UInt32]()
+        if sig > 0 { procKillPgrp(pg, sig) }
+        return
+    }
+    // target == -1: all processes except PID 1
+    var found = false
+    gProcs.withLock({ tbl =>
+        var i: Int = 0
+        while i < MAX_PROCS {
+            if tbl.slots[i].stage == STAGE_ALIVE && tbl.slots[i].pid > 1 {
+                found = true
+                if sig > 0 {
+                    signals.sigPost(&tbl.slots[i].sig, sig: sig)
+                }
+            }
+            i = i &+ 1
+        }
+    })
+    if !found { throw errno.ESRCH }
+}
+
+public func procHasPendingSig() -> Bool {
+    let pid = curPid()
+    gProcs.withLock({ tbl =>
+        if let i = findSlotByPidLocked(tbl, pid) {
+            signals.sigHasDeliverable(tbl.slots[i].sig)
+        } else {
+            false
+        }
+    })
+}
+
+public func procSigProcmask(how: Int, newSet: signals.SigSet, applyNew: Bool) throws(errno.Errno) -> signals.SigSet {
+    let pid = curPid()
+    let (old, err): (signals.SigSet, errno.Errno) = gProcs.withLock({ tbl =>
+        if let i = findSlotByPidLocked(tbl, pid) {
+            do {
+                let o = try signals.sigSetMask(&tbl.slots[i].sig, how: how, newSet: newSet, applyNew: applyNew)
+                (o, errno.OK)
+            } catch let e {
+                (signals.SigSet.empty(), e)
+            }
+        } else {
+            (signals.SigSet.empty(), errno.ESRCH)
+        }
+    })
+    if err != errno.OK { throw err }
+    old
+}
+
+public func procSigAction(sig: Int, act: signals.SigAction, applyNew: Bool) throws(errno.Errno) -> signals.SigAction {
+    let pid = curPid()
+    let (old, err): (signals.SigAction, errno.Errno) = gProcs.withLock({ tbl =>
+        if let i = findSlotByPidLocked(tbl, pid) {
+            do {
+                let o = try signals.sigSetAction(&tbl.slots[i].sig, sig: sig, act: act, applyNew: applyNew)
+                (o, errno.OK)
+            } catch let e {
+                (signals.SigAction.dflt(), e)
+            }
+        } else {
+            (signals.SigAction.dflt(), errno.ESRCH)
+        }
+    })
+    if err != errno.OK { throw err }
+    old
+}
+
+public func procSigPending() -> signals.SigSet {
+    let pid = curPid()
+    gProcs.withLock({ tbl =>
+        if let i = findSlotByPidLocked(tbl, pid) { tbl.slots[i].sig.pending } else { signals.SigSet.empty() }
+    })
+}
+
+public func procBeforeUserReturn(_ tf: inout trap.TrapFrame) using exec_sched.Sleepable {
+    let pid = curPid()
+    if pid == 0 { return }
+
+    let delOpt: signals.SigDelivery? = gProcs.withLock({ tbl =>
+        if let i = findSlotByPidLocked(tbl, pid) {
+            signals.sigDequeue(&tbl.slots[i].sig)
+        } else {
+            nil
+        }
+    })
+    if let del = delOpt {
+        if del.kind == signals.DELIVER_TERM {
+            procExit(code: del.sig.toWrapping[Int32](), signaled: true)
+        } else if del.kind == signals.DELIVER_CATCH {
+            if !uaccess.archDeliverUserSignal(&tf, sig: del.sig, handler: del.handler, oldMask: del.oldMask.bits) {
+                procExit(code: signals.SIGSEGV.toWrapping[Int32](), signaled: true)
+            }
+        }
+    }
+}
+
+public func procSigReturn(_ tf: inout trap.TrapFrame, ucpAddr: UInt64) throws(errno.Errno) {
+    var maskBits: [4]UInt32 = [0; 4]
+    if !uaccess.archRestoreUserSignal(&tf, ctxUserAddr: ucpAddr, outMask: &maskBits) {
+        throw errno.EFAULT
+    }
+    var restoredMask = signals.SigSet(bits: maskBits)
+    restoredMask.stripUncatchable()
+    let pid = curPid()
+    gProcs.withLock({ tbl =>
+        if let i = findSlotByPidLocked(tbl, pid) {
+            tbl.slots[i].sig.mask = restoredMask
+        }
+    })
+}
+
+// MARK: - User Fault Handler (demand paging, COW, or SIGSEGV/SIGILL)
+
+public func procHandleUserFault(_ info: inout trap.TrapInfo, _ tf: inout trap.TrapFrame) using exec_sched.Sleepable -> UInt8 {
+    let _ = trap.tfPc(tf)
+    if info.kind == trap.TRAP_PAGE_FAULT {
+        let vmId = exec_sched.threadCurrentVmSpace()
+        if vmId != mem_vmspace.VMSPACE_NONE {
+            if mem_vmspace.vmSpaceFault(vmId, faultVa: info.faultAddr, isWrite: info.isWrite != 0, isExec: info.isExec != 0) {
+                return trap.TRAP_HANDLED
+            }
+        }
+    }
+    if info.fromUser != 0 && curPid() != 0 {
+        let sig = if info.kind == trap.TRAP_ILLEGAL {
+            signals.SIGILL
+        } else if info.kind == trap.TRAP_ARITHMETIC {
+            signals.SIGFPE
+        } else {
+            signals.SIGSEGV
+        }
+        var lb = log.LogBuf.empty()
+        lb.appendStr("  user-fault pid=")
+        lb.appendDec(curPid().to[UInt64]())
+        lb.appendStr(" kind=")
+        lb.appendDec(info.kind.to[UInt64]())
+        lb.appendStr(" pc=")
+        lb.appendHex(info.pc)
+        lb.appendStr(" addr=")
+        lb.appendHex(info.faultAddr)
+        lb.appendStr(" sig=")
+        lb.appendDec(sig.to[UInt64]())
+        lb.flush()
+        // Synchronous hardware traps (SIGSEGV/SIGILL/SIGFPE) cannot resume if masked or ignored.
+        let myPid = curPid()
+        gProcs.withLock({ tbl =>
+            if let idx = findSlotByPidLocked(tbl, myPid) {
+                if tbl.slots[idx].sig.mask.contains(sig) || tbl.slots[idx].sig.actions[sig &- 1].handler == signals.SIG_IGN {
+                    tbl.slots[idx].sig.mask.remove(sig)
+                    tbl.slots[idx].sig.actions[sig &- 1].handler = signals.SIG_DFL
+                }
+                signals.sigPost(&tbl.slots[idx].sig, sig: sig)
+            }
+        })
+        return trap.TRAP_HANDLED
+    }
+    trap.TRAP_UNHANDLED
+}
+
+// MARK: - Transactional COW fork / vfork, _exit, and wait4
+
+public func userThreadStart(_ childPidU64: UInt64) using exec_sched.Sleepable {
+    let childPid = childPidU64.toWrapping[UInt32]()
+    let (found, vmId, tls, tf): (Bool, UInt32, UInt64, trap.TrapFrame) = gProcs.withLock({ tbl =>
+        if let i = findSlotByPidLocked(tbl, childPid) {
+            (true, tbl.slots[i].vmSpaceId, tbl.slots[i].tlsBase, copy tbl.slots[i].initTf)
+        } else {
+            (false, mem_vmspace.VMSPACE_NONE, 0, trap.tfEmpty())
+        }
+    })
+    if !found || vmId == mem_vmspace.VMSPACE_NONE {
+        exec_sched.threadExit()
+    }
+    exec_sched.threadSetCurrentProcId(childPid)
+    exec_sched.threadSetCurrentVmSpace(vmId)
+    exec_sched.threadSetCurrentTls(tls)
+    let ktop = exec_sched.threadCurrentStackTop()
+    uaccess.archEnterUser(tf, kstackTop: ktop)
+}
+
+public func procFork(_ parentTf: trap.TrapFrame, isVfork: Bool) using exec_sched.Sleepable throws(errno.Errno) -> UInt32 {
+    let parentPid = curPid()
+    let parentVm = procGetVmSpace()
+    if parentPid == 0 || parentVm == mem_vmspace.VMSPACE_NONE {
+        throw errno.EINVAL
+    }
+
+    // 1. Clone user address space via COW before taking gProcs.
+    let childVm = try mem_vmspace.vmSpaceFork(parentVm)
+    var childTf = copy parentTf
+    trap.tfSetForkChild(&childTf)
+    let parentTls = uaccess.archGetTlsBase()
+
+    var retainedFiles: [64]UInt32 = [fd.FILE_NONE; 64]
+    var nRetain: Int = 0
+    var cwdToRetain = vnode.VNODE_NONE
+    var rootToRetain = vnode.VNODE_NONE
+
+    let childPid: UInt32 = gProcs.withLock({ tbl =>
+        let pIdx = if let idx = findSlotByPidLocked(tbl, parentPid) { idx } else { return PROC_NONE }
+        var freeIdx: Int = -1
+        var i: Int = 0
+        while i < MAX_PROCS {
+            if tbl.slots[i].stage == STAGE_FREE {
+                freeIdx = i
+                break
+            }
+            i = i &+ 1
+        }
+        if freeIdx < 0 {
+            return PROC_NONE
+        }
+        let pid = tbl.nextPid
+        tbl.nextPid = tbl.nextPid &+ 1
+
+        tbl.slots[freeIdx] = ProcSlot.empty()
+        tbl.slots[freeIdx].stage = STAGE_ALIVE
+        tbl.slots[freeIdx].pid = pid
+        tbl.slots[freeIdx].ppid = parentPid
+        tbl.slots[freeIdx].pgrp = tbl.slots[pIdx].pgrp
+        tbl.slots[freeIdx].sid = tbl.slots[pIdx].sid
+        tbl.slots[freeIdx].uid = tbl.slots[pIdx].uid
+        tbl.slots[freeIdx].euid = tbl.slots[pIdx].euid
+        tbl.slots[freeIdx].suid = tbl.slots[pIdx].suid
+        tbl.slots[freeIdx].gid = tbl.slots[pIdx].gid
+        tbl.slots[freeIdx].egid = tbl.slots[pIdx].egid
+        tbl.slots[freeIdx].sgid = tbl.slots[pIdx].sgid
+        tbl.slots[freeIdx].umask = tbl.slots[pIdx].umask
+        tbl.slots[freeIdx].capMode = tbl.slots[pIdx].capMode
+        tbl.slots[freeIdx].vmSpaceId = childVm
+        tbl.slots[freeIdx].cwdVnode = tbl.slots[pIdx].cwdVnode
+        tbl.slots[freeIdx].rootVnode = tbl.slots[pIdx].rootVnode
+        tbl.slots[freeIdx].brkBase = tbl.slots[pIdx].brkBase
+        tbl.slots[freeIdx].brkAddr = tbl.slots[pIdx].brkAddr
+        tbl.slots[freeIdx].vforkParentPid = if isVfork { parentPid } else { 0 }
+        tbl.slots[freeIdx].tlsBase = parentTls
+        tbl.slots[freeIdx].comm = tbl.slots[pIdx].comm
+        tbl.slots[freeIdx].sig = copy tbl.slots[pIdx].sig
+        tbl.slots[freeIdx].sig.pending = signals.SigSet.empty()
+        tbl.slots[freeIdx].initTf = copy childTf
+
+        cwdToRetain = tbl.slots[pIdx].cwdVnode
+        rootToRetain = tbl.slots[pIdx].rootVnode
+        var fi: Int = 0
+        while fi < fd.MAX_FDS {
+            let sl = tbl.slots[pIdx].fdt.slots[fi]
+            tbl.slots[freeIdx].fdt.slots[fi] = sl
+            if sl.fileId != fd.FILE_NONE {
+                retainedFiles[nRetain] = sl.fileId
+                nRetain = nRetain &+ 1
+            }
+            fi = fi &+ 1
+        }
+        pid
+    })
+
+    if childPid == PROC_NONE {
+        mem_vmspace.vmSpaceRelease(childVm)
+        throw errno.EAGAIN
+    }
+
+    // Retain cloned vnodes & open file descriptions outside gProcs.
+    if cwdToRetain != vnode.VNODE_NONE { vnode.vnodeRetain(cwdToRetain) }
+    if rootToRetain != vnode.VNODE_NONE { vnode.vnodeRetain(rootToRetain) }
+    var ri: Int = 0
+    while ri < nRetain {
+        fd.fileRetain(retainedFiles[ri])
+        ri = ri &+ 1
+    }
+
+    let spawned: Bool = do {
+        let _ = try exec_sched.threadSpawnUser(
+            name: "uproc",
+            procId: childPid,
+            vmSpaceId: childVm,
+            tlsBase: parentTls,
+            entry: userThreadStart,
+            arg: childPid.to[UInt64]()
+        )
+        true
+    } catch _ {
+        false
+    }
+    if !spawned {
+        // Transactional unwind on thread allocation failure!
+        gProcs.withLock({ tbl =>
+            if let ci = findSlotByPidLocked(tbl, childPid) {
+                tbl.slots[ci] = ProcSlot.empty()
+            }
+        })
+        ri = 0
+        while ri < nRetain {
+            fd.fileRelease(retainedFiles[ri])
+            ri = ri &+ 1
+        }
+        if cwdToRetain != vnode.VNODE_NONE { vnode.vnodeRelease(cwdToRetain) }
+        if rootToRetain != vnode.VNODE_NONE { vnode.vnodeRelease(rootToRetain) }
+        mem_vmspace.vmSpaceRelease(childVm)
+        throw errno.ENOMEM
+    }
+
+    if isVfork {
+        while true {
+            let waiting: Bool = gProcs.withLock({ tbl =>
+                if let ci = findSlotByPidLocked(tbl, childPid) {
+                    tbl.slots[ci].stage == STAGE_ALIVE && tbl.slots[ci].vforkParentPid == parentPid
+                } else {
+                    false
+                }
+            })
+            if !waiting { break }
+            exec_sched.wchanSleep(key: WCHAN_VFORK_BASE | childPid.to[UInt64](), timeoutMs: 20)
+        }
+    }
+    childPid
+}
+
+public func procWakeVforkParent(_ childPid: UInt32) {
+    let parentPid: UInt32 = gProcs.withLock({ tbl =>
+        if let ci = findSlotByPidLocked(tbl, childPid) {
+            let p = tbl.slots[ci].vforkParentPid
+            tbl.slots[ci].vforkParentPid = 0
+            return p
+        }
+        0
+    })
+    if parentPid != 0 {
+        exec_sched.wchanWakeAll(key: WCHAN_VFORK_BASE | childPid.to[UInt64]())
+    }
+}
+
+public func procExit(code: Int32, signaled: Bool) -> Never {
+    let myPid = curPid()
+    if myPid == 1 {
+        var lb = log.LogBuf.empty()
+        lb.appendStr("PANIC: PID 1 exited code=")
+        lb.appendDec(code.to[UInt64]())
+        lb.appendStr(" sig=")
+        lb.appendDec(if signaled { 1 } else { 0 })
+        lb.flush()
+    }
+    let waitStatus: Int32 = if signaled { code & 0x7f } else { (code & 0xff) << 8 }
+
+    var filesToClose: [64]UInt32 = [fd.FILE_NONE; 64]
+    var nFiles: Int = 0
+    var vmToDrop = mem_vmspace.VMSPACE_NONE
+    var cwdToDrop = vnode.VNODE_NONE
+    var rootToDrop = vnode.VNODE_NONE
+    var vforkPar: UInt32 = 0
+
+    gProcs.withLock({ tbl =>
+        if let i = findSlotByPidLocked(tbl, myPid) {
+            tbl.slots[i].stage = STAGE_EXITING
+            vmToDrop = tbl.slots[i].vmSpaceId
+            tbl.slots[i].vmSpaceId = mem_vmspace.VMSPACE_NONE
+            cwdToDrop = tbl.slots[i].cwdVnode
+            tbl.slots[i].cwdVnode = vnode.VNODE_NONE
+            rootToDrop = tbl.slots[i].rootVnode
+            tbl.slots[i].rootVnode = vnode.VNODE_NONE
+            vforkPar = tbl.slots[i].vforkParentPid
+            tbl.slots[i].vforkParentPid = 0
+            var fi: Int = 0
+            while fi < fd.MAX_FDS {
+                let fid = tbl.slots[i].fdt.slots[fi].fileId
+                if fid != fd.FILE_NONE {
+                    filesToClose[nFiles] = fid
+                    nFiles = nFiles &+ 1
+                    tbl.slots[i].fdt.slots[fi] = fd.FdSlot.empty()
+                }
+                fi = fi &+ 1
+            }
+        }
+    })
+
+    // Switch CPU back to kernel-only page tables before releasing VmSpace!
+    exec_sched.threadSetCurrentVmSpace(mem_vmspace.VMSPACE_NONE)
+    if vmToDrop != mem_vmspace.VMSPACE_NONE {
+        mem_vmspace.vmSpaceRelease(vmToDrop)
+    }
+    var k: Int = 0
+    while k < nFiles {
+        fd.fileRelease(filesToClose[k])
+        k = k &+ 1
+    }
+    if cwdToDrop != vnode.VNODE_NONE { vnode.vnodeRelease(cwdToDrop) }
+    if rootToDrop != vnode.VNODE_NONE { vnode.vnodeRelease(rootToDrop) }
+
+    if vforkPar != 0 {
+        exec_sched.wchanWakeAll(key: WCHAN_VFORK_BASE | myPid.to[UInt64]())
+    }
+
+    // Reparent children to PID 1, transition to ZOMBIE, post SIGCHLD to parent, wake wait4!
+    let (parentPid, reparentedZombie): (UInt32, Bool) = gProcs.withLock({ tbl =>
+        var anyReparentedZombie = false
+        var i: Int = 0
+        while i < MAX_PROCS {
+            if tbl.slots[i].stage != STAGE_FREE && tbl.slots[i].ppid == myPid && tbl.slots[i].pid != 1 {
+                tbl.slots[i].ppid = 1
+                if tbl.slots[i].stage == STAGE_ZOMBIE {
+                    anyReparentedZombie = true
+                }
+            }
+            i = i &+ 1
+        }
+        var par: UInt32 = 0
+        if let me = findSlotByPidLocked(tbl, myPid) {
+            tbl.slots[me].exitStatus = waitStatus
+            tbl.slots[me].stage = STAGE_ZOMBIE
+            par = tbl.slots[me].ppid
+            if let pi = findSlotByPidLocked(tbl, par) {
+                signals.sigPost(&tbl.slots[pi].sig, sig: signals.SIGCHLD)
+            }
+        }
+        (par, anyReparentedZombie)
+    })
+
+    if parentPid != 0 {
+        exec_sched.wchanWakeAll(key: WCHAN_WAIT_BASE | parentPid.to[UInt64]())
+    }
+    if reparentedZombie {
+        exec_sched.wchanWakeAll(key: WCHAN_WAIT_BASE | 1)
+    }
+
+    exec_sched.threadExit()
+}
+
+public func procWait4(
+    wantPid: Int32,
+    options: UInt32,
+    outStatus: inout Int32
+) using exec_sched.Sleepable throws(errno.Errno) -> UInt32 {
+    let myPid = curPid()
+    let myPgrp = try procGetPgrp(0)
+
+    while true {
+        let (foundPid, status, hasMatch): (UInt32, Int32, Bool) = gProcs.withLock({ tbl =>
+            var matchedAny = false
+            var i: Int = 0
+            while i < MAX_PROCS {
+                let st = tbl.slots[i].stage
+                if st != STAGE_FREE && tbl.slots[i].ppid == myPid {
+                    let cpid = tbl.slots[i].pid
+                    let cpgrp = tbl.slots[i].pgrp
+                    let matches = if wantPid == -1 {
+                        true
+                    } else if wantPid > 0 {
+                        cpid == wantPid.toWrapping[UInt32]()
+                    } else if wantPid == 0 {
+                        cpgrp == myPgrp
+                    } else {
+                        cpgrp == (0 &- wantPid).toWrapping[UInt32]()
+                    }
+                    if matches {
+                        matchedAny = true
+                        if st == STAGE_ZOMBIE {
+                            let es = tbl.slots[i].exitStatus
+                            tbl.slots[i] = ProcSlot.empty()
+                            return (cpid, es, true)
+                        }
+                    }
+                }
+                i = i &+ 1
+            }
+            (PROC_NONE, 0, matchedAny)
+        })
+
+        if foundPid != PROC_NONE {
+            outStatus = status
+            return foundPid
+        }
+        if !hasMatch {
+            throw errno.ECHILD
+        }
+        if (options & WNOHANG) != 0 {
+            outStatus = 0
+            return 0
+        }
+        if procHasPendingSig() {
+            throw errno.EINTR
+        }
+        exec_sched.wchanSleep(key: WCHAN_WAIT_BASE | myPid.to[UInt64](), timeoutMs: 20)
+    }
+}
+
+// MARK: - Internal helpers for `proc.exec`
+
+public func procAllocInitSlot(
+    vmSpaceId: UInt32,
+    brkAddr: UInt64,
+    initTf: trap.TrapFrame,
+    cwdId: UInt32,
+    consFileId: UInt32
+) throws(errno.Errno) -> UInt32 {
+    vnode.vnodeRetain(cwdId)
+    vnode.vnodeRetain(cwdId)
+    fd.fileRetain(consFileId)
+    fd.fileRetain(consFileId)
+
+    let pid: UInt32 = gProcs.withLock({ tbl =>
+        tbl.slots[0] = ProcSlot.empty()
+        tbl.slots[0].stage = STAGE_ALIVE
+        tbl.slots[0].pid = 1
+        tbl.slots[0].ppid = 0
+        tbl.slots[0].pgrp = 1
+        tbl.slots[0].sid = 1
+        tbl.slots[0].vmSpaceId = vmSpaceId
+        tbl.slots[0].cwdVnode = cwdId
+        tbl.slots[0].rootVnode = cwdId
+        tbl.slots[0].brkBase = brkAddr
+        tbl.slots[0].brkAddr = brkAddr
+        tbl.slots[0].initTf = copy initTf
+        tbl.slots[0].comm[0] = b'i'
+        tbl.slots[0].comm[1] = b'n'
+        tbl.slots[0].comm[2] = b'i'
+        tbl.slots[0].comm[3] = b't'
+        tbl.slots[0].fdt.slots[0] = fd.FdSlot(fileId: consFileId, fdFlags: 0, rights: fd.CAP_ALL)
+        tbl.slots[0].fdt.slots[1] = fd.FdSlot(fileId: consFileId, fdFlags: 0, rights: fd.CAP_ALL)
+        tbl.slots[0].fdt.slots[2] = fd.FdSlot(fileId: consFileId, fdFlags: 0, rights: fd.CAP_ALL)
+        tbl.nextPid = 2
+        1
+    })
+    pid
+}
+
+public func procSwapAfterExec(
+    newVmSpace: UInt32,
+    newBrk: UInt64,
+    commName: Span[UInt8],
+    commLen: Int
+) -> UInt32 {
+    let pid = curPid()
+    var cloexecFiles: [64]UInt32 = [fd.FILE_NONE; 64]
+    var nCloexec: Int = 0
+
+    let oldVm: UInt32 = gProcs.withLock({ tbl =>
+        if let i = findSlotByPidLocked(tbl, pid) {
+            let prev = tbl.slots[i].vmSpaceId
+            tbl.slots[i].vmSpaceId = newVmSpace
+            tbl.slots[i].brkBase = newBrk
+            tbl.slots[i].brkAddr = newBrk
+            tbl.slots[i].tlsBase = 0
+            signals.sigResetOnExec(&tbl.slots[i].sig)
+            var k: Int = 0
+            while k < 31 && k < commLen {
+                tbl.slots[i].comm[k] = commName.get(k) ?? 0
+                k = k &+ 1
+            }
+            tbl.slots[i].comm[k] = 0
+            var fi: Int = 0
+            while fi < fd.MAX_FDS {
+                if tbl.slots[i].fdt.slots[fi].fileId != fd.FILE_NONE
+                    && (tbl.slots[i].fdt.slots[fi].fdFlags & fd.FD_CLOEXEC) != 0
+                {
+                    cloexecFiles[nCloexec] = tbl.slots[i].fdt.slots[fi].fileId
+                    nCloexec = nCloexec &+ 1
+                    tbl.slots[i].fdt.slots[fi] = fd.FdSlot.empty()
+                }
+                fi = fi &+ 1
+            }
+            return prev
+        }
+        mem_vmspace.VMSPACE_NONE
+    })
+
+    var ci: Int = 0
+    while ci < nCloexec {
+        fd.fileRelease(cloexecFiles[ci])
+        ci = ci &+ 1
+    }
+    exec_sched.threadSetCurrentVmSpace(newVmSpace)
+    exec_sched.threadSetCurrentTls(0)
+    procWakeVforkParent(pid)
+    oldVm
+}

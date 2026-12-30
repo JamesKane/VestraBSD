@@ -21,7 +21,7 @@ VestraBSD is both an operating system and a real-world, production-scale stress 
 | [m0-baseline.md](m0-baseline.md) | Pre-M0 compiler & spec readiness baseline (day-0 audit of `vestrac` vs VestraBSD needs) | 2026-12-30 | Published |
 | [m0-foundations.md](m0-foundations.md) | M0 Foundations (3-ISA `loader.efi` boot, ABI bridge, `foundation`, probes — 7 bugs & 4 ergonomic notes filed) | 2026-12-30 | Published |
 | [m1-core-kernel.md](m1-core-kernel.md) | M1 Core kernel (3-ISA 4-CPU SMP, W^X MMU, ACPI/FDT graph, scheduler+PI, crash dumps, model checker — 0 ICEs, 2 minor bugs, 5 ergonomic notes) | 2026-12-30 | Published |
-| `m2-first-program.md` | M2 First program (syscalls, VM spaces, processes, VFS, `/rescue/sh`) | TBD | Planned |
+| [m2-first-program.md](m2-first-program.md) | M2 First program (syscalls, VM spaces/COW, processes/ELF/`ld-elf.so.1`, VFS/tmpfs/devfs/pipes/TTY, `/rescue/init` & `/rescue/sh` exact oracle match on 3 ISAs — 0 ICEs, P1 stack-slot coloring feedback) | 2026-12-30 | Published |
 | `m3-disks-and-files.md` | M3 Disks and files (leases, DMA loans, zero-unsafe virtio, GEOM, UFS2) | TBD | Planned |
 | `m4-multi-user.md` | M4 Multi-user (signals, PTYs, kqueue, umtx, sysctl, Capsicum, sockets) | TBD | Planned |
 | `m5-network.md` | M5 Network (`Packet`, `lib.netparse`, `NetStack`, TCP, `virtio-net`) | TBD | Planned |

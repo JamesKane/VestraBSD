@@ -1,0 +1,376 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Zero-unsafe FreeBSD Console TTY line discipline (ICANON, ECHO, ECHOE, ISIG,
+// ICRNL, OPOST/ONLCR, Ctrl-C SIGINT, Ctrl-D EOF, backspace editing, termios/winsize)
+// (docs/lld/vnode-layer.md).
+
+module vfs.tty
+forbid RawMemory, Mmio, Asm, Extern
+
+import arch.console
+import core.exec_sched
+import foundation.errno
+import foundation.sync
+
+// FreeBSD termios flag bits (sys/sys/_termios.h)
+public const ICRNL: UInt32 = 0x0000_0100
+public const OPOST: UInt32 = 0x0000_0001
+public const ONLCR: UInt32 = 0x0000_0002
+public const ECHOE: UInt32 = 0x0000_0002
+public const ECHO: UInt32 = 0x0000_0008
+public const ISIG: UInt32 = 0x0000_0080
+public const ICANON: UInt32 = 0x0000_0100
+
+// FreeBSD c_cc indices
+public const VEOF: Int = 0
+public const VEOL: Int = 1
+public const VERASE: Int = 3
+public const VKILL: Int = 5
+public const VINTR: Int = 8
+public const VQUIT: Int = 9
+public const VMIN: Int = 16
+public const VTIME: Int = 17
+
+const WCHAN_TTY_RX: UInt64 = 0x5454_5952_5800_0001
+
+@repr(C)
+public struct Termios {
+    public var iflag: UInt32
+    public var oflag: UInt32
+    public var cflag: UInt32
+    public var lflag: UInt32
+    public var cc: [20]UInt8
+    public var ispeed: UInt32
+    public var ospeed: UInt32
+
+    public comptime static func defaultCons() -> Termios {
+        Termios(
+            iflag: ICRNL,
+            oflag: OPOST | ONLCR,
+            cflag: 0x0000_4b00, // CREAD | CS8
+            lflag: ICANON | ECHO | ECHOE | ISIG,
+            cc: [
+                0x04, 0xff, 0xff, 0x7f, 0x17, 0x15, 0x12, 0x08,
+                0x03, 0x1c, 0x1a, 0x19, 0x11, 0x13, 0x16, 0x0f,
+                0x01, 0x00, 0x14, 0xff,
+            ],
+            ispeed: 115200,
+            ospeed: 115200
+        )
+    }
+}
+
+@repr(C)
+public struct WinSize {
+    public var rows: UInt16
+    public var cols: UInt16
+    public var xpixel: UInt16
+    public var ypixel: UInt16
+
+    public comptime static func defaultCons() -> WinSize {
+        WinSize(rows: 24, cols: 80, xpixel: 0, ypixel: 0)
+    }
+}
+
+struct TtyState {
+    var termios: Termios
+    var winsize: WinSize
+    var fgPgrp: UInt32
+    var sessionId: UInt32
+    var editBuf: [256]UInt8
+    var editLen: Int
+    var readyBuf: [1024]UInt8
+    var readyHead: Int
+    var readyTail: Int
+    var readyCount: Int
+    var eofPending: Bool
+    var onSignalPgrp: (fn(UInt32, Int) -> Unit)?
+
+    comptime static func initial() -> TtyState {
+        TtyState(
+            termios: Termios.defaultCons(),
+            winsize: WinSize.defaultCons(),
+            fgPgrp: 1,
+            sessionId: 1,
+            editBuf: [0; 256],
+            editLen: 0,
+            readyBuf: [0; 1024],
+            readyHead: 0,
+            readyTail: 0,
+            readyCount: 0,
+            eofPending: false,
+            onSignalPgrp: nil
+        )
+    }
+}
+
+static gTty: sync.SpinLock[TtyState] = sync.SpinLock[TtyState].make(TtyState.initial())
+
+public func ttyRegisterSignalCallback(_ cb: fn(UInt32, Int) -> Unit) {
+    gTty.withLock({ st =>
+        st.onSignalPgrp = cb
+    })
+}
+
+func pushReady(_ st: inout TtyState, _ b: UInt8) {
+    if st.readyCount >= 1024 {
+        return
+    }
+    st.readyBuf[st.readyTail] = b
+    st.readyTail = (st.readyTail &+ 1) & 1023
+    st.readyCount = st.readyCount &+ 1
+}
+
+// Called from L3 timer tick (IRQ context — must NEVER sleep!).
+public func ttyPollRx() {
+    var processed = 0
+    while processed < 64 {
+        let raw = console.consoleGetcNonblock()
+        if raw < 0 {
+            break
+        }
+        processed = processed &+ 1
+        let ch = (raw & 0xff).toWrapping[UInt8]()
+
+        var wake = false
+        var sigToPost: Int = 0
+        var sigPgrp: UInt32 = 0
+        var sigCb: (fn(UInt32, Int) -> Unit)? = nil
+
+        gTty.withLock({ st =>
+            let iflag = st.termios.iflag
+            let lflag = st.termios.lflag
+            let isCanon = (lflag & ICANON) != 0
+            let isEcho = (lflag & ECHO) != 0
+            let isIsig = (lflag & ISIG) != 0
+
+            var b = ch
+            if (iflag & ICRNL) != 0 && b == b'\r' {
+                b = b'\n'
+            }
+
+            // Ctrl-C (VINTR) or Ctrl-\ (VQUIT)
+            if isIsig && b == st.termios.cc[VINTR] {
+                st.editLen = 0
+                if isEcho {
+                    console.earlyPutc(b'^')
+                    console.earlyPutc(b'C')
+                    console.earlyPutc(b'\r')
+                    console.earlyPutc(b'\n')
+                }
+                sigToPost = 2 // SIGINT
+                sigPgrp = st.fgPgrp
+                sigCb = st.onSignalPgrp
+                wake = true
+                return
+            }
+            if isIsig && b == st.termios.cc[VQUIT] {
+                st.editLen = 0
+                if isEcho {
+                    console.earlyPutc(b'^')
+                    console.earlyPutc(b'\\')
+                    console.earlyPutc(b'\r')
+                    console.earlyPutc(b'\n')
+                }
+                sigToPost = 3 // SIGQUIT
+                sigPgrp = st.fgPgrp
+                sigCb = st.onSignalPgrp
+                wake = true
+                return
+            }
+
+            if !isCanon {
+                pushReady(&st, b)
+                if isEcho {
+                    if b == b'\n' {
+                        console.earlyPutc(b'\r')
+                        console.earlyPutc(b'\n')
+                    } else {
+                        console.earlyPutc(b)
+                    }
+                }
+                wake = true
+                return
+            }
+
+            // Canonical mode line editing
+            if b == st.termios.cc[VERASE] || b == 0x08 || b == 0x7f {
+                if st.editLen > 0 {
+                    st.editLen = st.editLen &- 1
+                    if isEcho && (lflag & ECHOE) != 0 {
+                        console.earlyPutc(0x08)
+                        console.earlyPutc(b' ')
+                        console.earlyPutc(0x08)
+                    }
+                }
+                return
+            }
+            if b == st.termios.cc[VKILL] {
+                while st.editLen > 0 {
+                    st.editLen = st.editLen &- 1
+                    if isEcho && (lflag & ECHOE) != 0 {
+                        console.earlyPutc(0x08)
+                        console.earlyPutc(b' ')
+                        console.earlyPutc(0x08)
+                    }
+                }
+                return
+            }
+            if b == st.termios.cc[VEOF] {
+                if st.editLen > 0 {
+                    var i: Int = 0
+                    while i < st.editLen {
+                        pushReady(&st, st.editBuf[i])
+                        i = i &+ 1
+                    }
+                    st.editLen = 0
+                } else {
+                    st.eofPending = true
+                }
+                wake = true
+                return
+            }
+            if b == b'\n' {
+                var i: Int = 0
+                while i < st.editLen {
+                    pushReady(&st, st.editBuf[i])
+                    i = i &+ 1
+                }
+                st.editLen = 0
+                pushReady(&st, b'\n')
+                if isEcho {
+                    console.earlyPutc(b'\r')
+                    console.earlyPutc(b'\n')
+                }
+                wake = true
+                return
+            }
+            if st.editLen < 255 {
+                st.editBuf[st.editLen] = b
+                st.editLen = st.editLen &+ 1
+                if isEcho {
+                    console.earlyPutc(b)
+                }
+            }
+        })
+
+        if sigToPost != 0 {
+            if let cb = sigCb {
+                cb(sigPgrp, sigToPost)
+            }
+        }
+        if wake {
+            exec_sched.wchanWakeAll(key: WCHAN_TTY_RX)
+        }
+    }
+}
+
+public func ttyRead(
+    dst: inout MutSpan[UInt8],
+    len: Int,
+    nonblock: Bool,
+    hasPendingSig: fn() -> Bool
+) using exec_sched.Sleepable throws(errno.Errno) -> Int {
+    if len <= 0 || len > dst.count {
+        return 0
+    }
+    while true {
+        // Also poll UART directly in case timer tick hasn't fired yet.
+        ttyPollRx()
+
+        let (status, got): (Int, Int) = gTty.withLock({ st =>
+            if st.readyCount > 0 {
+                let isCanon = (st.termios.lflag & ICANON) != 0
+                var n: Int = 0
+                while n < len && st.readyCount > 0 {
+                    let b = st.readyBuf[st.readyHead]
+                    st.readyHead = (st.readyHead &+ 1) & 1023
+                    st.readyCount = st.readyCount &- 1
+                    dst[n] = b
+                    n = n &+ 1
+                    if isCanon && b == b'\n' {
+                        break
+                    }
+                }
+                return (2, n)
+            }
+            if st.eofPending {
+                st.eofPending = false
+                return (0, 0)
+            }
+            if nonblock {
+                return (-2, 0)
+            }
+            (1, 0)
+        })
+
+        if status == 2 { return got }
+        if status == 0 { return 0 }
+        if status == -2 { throw errno.EAGAIN }
+        if hasPendingSig() {
+            throw errno.EINTR
+        }
+        exec_sched.wchanSleep(key: WCHAN_TTY_RX, timeoutMs: 10)
+    }
+}
+
+public func ttyWrite(_ src: Span[UInt8], len: Int) -> Int {
+    if len <= 0 || len > src.count {
+        return 0
+    }
+    let oflag: UInt32 = gTty.withLock({ st => st.termios.oflag })
+    let mapNl = (oflag & OPOST) != 0 && (oflag & ONLCR) != 0
+    var i: Int = 0
+    while i < len {
+        let b = src.get(i) ?? 0
+        if mapNl && b == b'\n' {
+            console.earlyPutc(b'\r')
+        }
+        console.earlyPutc(b)
+        i = i &+ 1
+    }
+    len
+}
+
+public func ttyGetTermios() -> Termios {
+    gTty.withLock({ st => st.termios })
+}
+
+public func ttySetTermios(_ t: Termios) {
+    gTty.withLock({ st =>
+        st.termios = t
+    })
+}
+
+public func ttyGetWinSize() -> WinSize {
+    gTty.withLock({ st => st.winsize })
+}
+
+public func ttySetWinSize(_ ws: WinSize) {
+    gTty.withLock({ st =>
+        st.winsize = ws
+    })
+}
+
+public func ttyGetFgPgrp() -> UInt32 {
+    gTty.withLock({ st => st.fgPgrp })
+}
+
+public func ttySetFgPgrp(_ pgrp: UInt32) {
+    gTty.withLock({ st =>
+        st.fgPgrp = pgrp
+    })
+}
+
+public func ttySetSession(_ sid: UInt32, pgrp: UInt32) {
+    gTty.withLock({ st =>
+        st.sessionId = sid
+        st.fgPgrp = pgrp
+    })
+}
+
+public func ttyPollReadable() -> Bool {
+    ttyPollRx()
+    gTty.withLock({ st => st.readyCount > 0 || st.eofPending })
+}

@@ -31,6 +31,7 @@ public const USE_KMAP: UInt8 = 2
 public const USE_STACK: UInt8 = 3
 public const USE_SLAB: UInt8 = 4
 public const USE_DUMP: UInt8 = 5
+public const USE_USER: UInt8 = 6
 
 const FRAME_NONE: UInt32 = 0xffff_ffff
 const FRAME_FREE_CACHED: UInt32 = 0xff

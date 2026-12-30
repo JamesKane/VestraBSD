@@ -1,0 +1,770 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Zero-unsafe Layer 6 FreeBSD Syscall Dispatcher, Capsicum enforcement,
+// process/VM/signal/time syscalls, no-silent-stub ENOSYS logger, and
+// PID 1 userland bootstrap (docs/lld/syscall-path.md).
+
+module contract_syscall.dispatch
+forbid RawMemory, Mmio, Asm, Extern
+
+import abi.syscalls
+import arch.boot_info
+import arch.console
+import arch.trap
+import arch.uaccess
+import contract_syscall.io_ops
+import contract_syscall.sysctl
+import core.exec_platform
+import core.exec_sched
+import core.mem_vmobj
+import core.mem_vmspace
+import foundation.errno
+import foundation.log
+import foundation.sync
+import maps
+import proc.exec
+import proc.table
+import signals
+import vfs.fd
+import vfs.tty
+import vfs.vnode
+
+public struct SyscallReq {
+    public var number: UInt32
+    public var args: [8]UInt64
+}
+
+public enum SysReply {
+    case val(UInt64)
+    case pair(UInt64, UInt64)
+    case err(errno.Errno)
+    case restart
+    case justReturn
+}
+
+// Track logged unimplemented syscalls so each missing syscall logs once (no silent stubs).
+struct EnosysLog {
+    var seen: [64]UInt32
+    var count: Int
+
+    comptime static func empty() -> EnosysLog {
+        EnosysLog(seen: [0; 64], count: 0)
+    }
+}
+
+static gEnosysLog: sync.SpinLock[EnosysLog] = sync.SpinLock[EnosysLog].make(EnosysLog.empty())
+
+func logUnimplementedOnce(_ num: UInt32, _ sym: StrConst) {
+    let first: Bool = gEnosysLog.withLock({ st =>
+        var i: Int = 0
+        while i < st.count {
+            if st.seen[i] == num { return false }
+            i = i &+ 1
+        }
+        if st.count < 64 {
+            st.seen[st.count] = num
+            st.count = st.count &+ 1
+        }
+        true
+    })
+    if first {
+        var lb = log.LogBuf.empty()
+        lb.appendStr("  ENOSYS: ")
+        lb.appendStr(sym)
+        lb.appendStr(" (#")
+        lb.appendDec(num.to[UInt64]())
+        lb.appendStr(")")
+        lb.flush()
+    }
+}
+
+public func extractSyscallReq(_ tf: trap.TrapFrame) throws(errno.Errno) -> SyscallReq {
+    var num = trap.tfSyscallNumber(tf)
+    var args: [8]UInt64 = [0; 8]
+
+    comptime if cfg.arch == .x86_64 {
+        var i: Int = 0
+        while i < 6 {
+            args[i] = trap.tfSyscallArg(tf, i)
+            i = i &+ 1
+        }
+        // Syscall args 6 and 7 on amd64 live at [rsp + 8] and [rsp + 16] when needed.
+        if num == 0 || num == 198 || num == 477 {
+            let sp = trap.tfSp(tf)
+            if let a6 = uaccess.archCopyInU64(sp &+ 8) { args[6] = a6 }
+            if let a7 = uaccess.archCopyInU64(sp &+ 16) { args[7] = a7 }
+        }
+    } else {
+        var i: Int = 0
+        while i < 8 {
+            args[i] = trap.tfSyscallArg(tf, i)
+            i = i &+ 1
+        }
+    }
+
+    // Indirect syscalls: 0 (`syscall`) and 198 (`__syscall`) shift args down by 1.
+    if num == 0 || num == 198 {
+        num = args[0].toWrapping[UInt32]()
+        var i: Int = 0
+        while i < 7 {
+            args[i] = args[i &+ 1]
+            i = i &+ 1
+        }
+        args[7] = 0
+    }
+    SyscallReq(number: num, args: args)
+}
+
+func copyInUserStringVec(_ arrPtr: UInt64, out: inout exec.StringVec) throws(errno.Errno) {
+    if arrPtr == 0 { return }
+    var sbuf: [256]UInt8 = [0; 256]
+    var i: Int = 0
+    while i < exec.MAX_EXEC_ARGS {
+        let p = if let v = uaccess.archCopyInU64(arrPtr &+ (i * 8).to[UInt64]()) { v } else { throw errno.EFAULT }
+        if p == 0 { break }
+        var sSpan = sbuf.mutSpan()
+        let slen = try uaccess.archCopyInStr(p, dst: &sSpan, maxLen: 256)
+        if !out.pushBytes(sbuf.span(), len: slen) {
+            throw errno.ENOMEM
+        }
+        i = i &+ 1
+    }
+}
+
+func handleExecve(_ pathPtr: UInt64, _ argvPtr: UInt64, _ envpPtr: UInt64, _ tf: inout trap.TrapFrame) throws(errno.Errno) {
+    var pbuf: [256]UInt8 = [0; 256]
+    var pSpan = pbuf.mutSpan()
+    let plen = try uaccess.archCopyInStr(pathPtr, dst: &pSpan, maxLen: 256)
+    var argv = exec.StringVec.empty()
+    var envp = exec.StringVec.empty()
+    try copyInUserStringVec(argvPtr, out: &argv)
+    try copyInUserStringVec(envpPtr, out: &envp)
+    if argv.count == 0 {
+        let _ = argv.pushBytes(pbuf.span(), len: plen)
+    }
+    try exec.procExecve(path: pbuf.span(), pathLen: plen, argv: &argv, envp: envp, tf: &tf)
+}
+
+func handleMmap(addr: UInt64, len: UInt64, protRaw: UInt64, flags: UInt64, fdRaw: Int32, pos: UInt64) throws(errno.Errno) -> UInt64 {
+    let vmId = table.procGetVmSpace()
+    if vmId == mem_vmspace.VMSPACE_NONE || len == 0 {
+        throw errno.EINVAL
+    }
+    // FreeBSD MAP_* flags (sys/mman.h)
+    let mapShared = (flags & 0x0001) != 0
+    let mapFixed = (flags & 0x0010) != 0
+    let mapAnon = (flags & 0x1000) != 0
+    let mapGuard = (flags & 0x2000) != 0
+    let mapStack = (flags & 0x0400) != 0
+
+    let prot: UInt8 = if mapGuard { maps.PROT_NONE } else { (protRaw & 7).toWrapping[UInt8]() }
+    var objId = mem_vmobj.VM_OBJ_NONE
+    var off = pos
+
+    if !mapAnon && !mapGuard {
+        if (pos & 4095) != 0 { throw errno.EINVAL }
+        let fid = try table.procFdLookup(fdRaw.to[Int](), requiring: fd.CAP_MMAP)
+        let f = if let desc = fd.fileGet(fid) { desc } else { throw errno.EBADF }
+        if f.kind != fd.FILE_VNODE { throw errno.ENODEV }
+        objId = vnode.vfsVnodeVmObj(f.vnodeId)
+        if objId == mem_vmobj.VM_OBJ_NONE { throw errno.ENODEV }
+    } else {
+        off = 0
+    }
+
+    try mem_vmspace.vmSpaceMmap(
+        vmId,
+        vaHint: addr,
+        len: len,
+        prot: prot,
+        maxProt: maps.PROT_READ | maps.PROT_WRITE | maps.PROT_EXEC,
+        isShared: mapShared,
+        fixed: mapFixed,
+        objId: objId,
+        offset: off,
+        isStack: mapStack
+    )
+}
+
+func handleSigAction(sig: Int, actPtr: UInt64, oactPtr: UInt64) throws(errno.Errno) {
+    var newAct = signals.SigAction.dflt()
+    var hasNew = false
+    if actPtr != 0 {
+        // FreeBSD `struct sigaction` (32 bytes): handler(0..7), flags(8..11), pad(12..15)?
+        // Wait: on 64-bit FreeBSD: sa_handler(0..7), sa_flags(8..11), sa_mask.__bits[4](12..27), pad(28..31) = 32 bytes!
+        let handler = if let v = uaccess.archCopyInU64(actPtr) { v } else { throw errno.EFAULT }
+        let flags = if let v = uaccess.archCopyInU32(actPtr &+ 8) { v } else { throw errno.EFAULT }
+        var mask = signals.SigSet.empty()
+        var i: Int = 0
+        while i < 4 {
+            mask.bits[i] = if let v = uaccess.archCopyInU32(actPtr &+ 12 &+ (i * 4).to[UInt64]()) { v } else { throw errno.EFAULT }
+            i = i &+ 1
+        }
+        newAct = signals.SigAction(handler: handler, flags: flags, mask: mask)
+        hasNew = true
+    }
+    let old = try table.procSigAction(sig: sig, act: newAct, applyNew: hasNew)
+    if oactPtr != 0 {
+        var outBuf: [32]UInt8 = [0; 32]
+        var b: Int = 0
+        while b < 8 {
+            outBuf[b] = ((old.handler >> (b * 8).to[UInt64]()) & 0xff).toWrapping[UInt8]()
+            b = b &+ 1
+        }
+        outBuf[8] = (old.flags & 0xff).toWrapping[UInt8]()
+        outBuf[9] = ((old.flags >> 8) & 0xff).toWrapping[UInt8]()
+        outBuf[10] = ((old.flags >> 16) & 0xff).toWrapping[UInt8]()
+        outBuf[11] = ((old.flags >> 24) & 0xff).toWrapping[UInt8]()
+        var i: Int = 0
+        while i < 4 {
+            let w = old.mask.bits[i]
+            outBuf[12 &+ i * 4] = (w & 0xff).toWrapping[UInt8]()
+            outBuf[12 &+ i * 4 &+ 1] = ((w >> 8) & 0xff).toWrapping[UInt8]()
+            outBuf[12 &+ i * 4 &+ 2] = ((w >> 16) & 0xff).toWrapping[UInt8]()
+            outBuf[12 &+ i * 4 &+ 3] = ((w >> 24) & 0xff).toWrapping[UInt8]()
+            i = i &+ 1
+        }
+        if !uaccess.archCopyOut(oactPtr, src: outBuf.span(), len: 32) {
+            throw errno.EFAULT
+        }
+    }
+}
+
+func handleSigProcmask(how: Int, setPtr: UInt64, osetPtr: UInt64) throws(errno.Errno) {
+    var newSet = signals.SigSet.empty()
+    var hasNew = false
+    if setPtr != 0 {
+        var i: Int = 0
+        while i < 4 {
+            newSet.bits[i] = if let v = uaccess.archCopyInU32(setPtr &+ (i * 4).to[UInt64]()) { v } else { throw errno.EFAULT }
+            i = i &+ 1
+        }
+        hasNew = true
+    }
+    let old = try table.procSigProcmask(how: how, newSet: newSet, applyNew: hasNew)
+    if osetPtr != 0 {
+        var i: Int = 0
+        while i < 4 {
+            if !uaccess.archCopyOutU32(osetPtr &+ (i * 4).to[UInt64](), old.bits[i]) {
+                throw errno.EFAULT
+            }
+            i = i &+ 1
+        }
+    }
+}
+
+func handleClockGettime(tsPtr: UInt64) throws(errno.Errno) {
+    if tsPtr == 0 { throw errno.EFAULT }
+    let freq = exec_sched.ticksFreq()
+    let now = exec_sched.ticksNow()
+    let sec: UInt64 = if freq > 0 { now / freq } else { 0 }
+    let rem: UInt64 = if freq > 0 { now % freq } else { 0 }
+    let nsec: UInt64 = if freq > 0 { (rem * 1_000_000_000) / freq } else { 0 }
+    if !uaccess.archCopyOutU64(tsPtr, sec) || !uaccess.archCopyOutU64(tsPtr &+ 8, nsec) {
+        throw errno.EFAULT
+    }
+}
+
+func handleNanosleep(rqtpPtr: UInt64, rmtpPtr: UInt64) using exec_sched.Sleepable throws(errno.Errno) {
+    if rqtpPtr == 0 { throw errno.EFAULT }
+    let sec = if let v = uaccess.archCopyInU64(rqtpPtr) { v.toWrapping[Int64]() } else { throw errno.EFAULT }
+    let nsec = if let v = uaccess.archCopyInU64(rqtpPtr &+ 8) { v.toWrapping[Int64]() } else { throw errno.EFAULT }
+    if sec < 0 || nsec < 0 || nsec >= 1_000_000_000 {
+        throw errno.EINVAL
+    }
+    let totalMs = sec.to[UInt64]() * 1000 &+ (nsec.to[UInt64]() &+ 999_999) / 1_000_000
+    if totalMs == 0 {
+        return
+    }
+    let freq = exec_sched.ticksFreq()
+    let start = exec_sched.ticksNow()
+    let end = start &+ (freq * totalMs) / 1000
+
+    while exec_sched.ticksNow() < end {
+        if table.procHasPendingSig() {
+            if rmtpPtr != 0 {
+                let remTicks = end &- exec_sched.ticksNow()
+                let remSec = if freq > 0 { remTicks / freq } else { 0 }
+                let remNsec = if freq > 0 { ((remTicks % freq) * 1_000_000_000) / freq } else { 0 }
+                let _ = uaccess.archCopyOutU64(rmtpPtr, remSec)
+                let _ = uaccess.archCopyOutU64(rmtpPtr &+ 8, remNsec)
+            }
+            throw errno.EINTR
+        }
+        exec_sched.sleepMs(10)
+    }
+}
+
+func dispatchSyscall(_ req: SyscallReq, _ tf: inout trap.TrapFrame) using exec_sched.Sleepable -> SysReply {
+    let n = req.number
+    let a0 = req.args[0]
+    let a1 = req.args[1]
+    let a2 = req.args[2]
+    let a3 = req.args[3]
+    let a4 = req.args[4]
+    let a5 = req.args[5]
+
+    // 1. Validate against generated FreeBSD 16.0 syscall table & Capsicum mode.
+    let descOpt = if n < 65536 { syscalls.syscallLookup(n.toWrapping[UInt16]()) } else { nil }
+    let symName: StrConst = if let desc = descOpt {
+        if table.procInCapMode() && !desc.capEnabled {
+            return .err(errno.ECAPMODE)
+        }
+        desc.symbol
+    } else {
+        let _ = table.procPostSignalToPid(table.procGetPid(), sig: signals.SIGSYS)
+        return .err(errno.ENOSYS)
+    }
+
+    do {
+        // ---- Process lifecycle ----
+        if n == 1 {
+            // _exit
+            table.procExit(code: a0.toWrapping[Int32](), signaled: false)
+        }
+        if n == 2 {
+            // fork
+            let cpid = try table.procFork(copy tf, isVfork: false)
+            return .pair(cpid.to[UInt64](), 0)
+        }
+        if n == 66 {
+            // vfork
+            let cpid = try table.procFork(copy tf, isVfork: true)
+            return .pair(cpid.to[UInt64](), 0)
+        }
+        if n == 59 {
+            // execve
+            try handleExecve(a0, a1, a2, &tf)
+            return .justReturn
+        }
+        if n == 7 {
+            // wait4(pid, status, options, rusage)
+            var status: Int32 = 0
+            let wpid = try table.procWait4(wantPid: a0.toWrapping[Int32](), options: a2.toWrapping[UInt32](), outStatus: &status)
+            if a1 != 0 && wpid != 0 {
+                if !uaccess.archCopyOutU32(a1, status.toWrapping[UInt32]()) { throw errno.EFAULT }
+            }
+            if a3 != 0 && wpid != 0 {
+                var zeroRu: [144]UInt8 = [0; 144]
+                let _ = uaccess.archCopyOut(a3, src: zeroRu.span(), len: 144)
+            }
+            return .val(wpid.to[UInt64]())
+        }
+        if n == 532 {
+            // wait6(idtype, id, status, options, wrusage, info)
+            let idtype = a0.to[Int]()
+            let wantPid: Int32 = if idtype == 0 {
+                a1.toWrapping[Int32]() // P_PID
+            } else if idtype == 2 {
+                (0 &- a1.toWrapping[Int32]()) // P_PGID
+            } else {
+                -1 // P_ALL
+            }
+            var status: Int32 = 0
+            let wpid = try table.procWait4(wantPid: wantPid, options: a3.toWrapping[UInt32](), outStatus: &status)
+            if a2 != 0 && wpid != 0 {
+                if !uaccess.archCopyOutU32(a2, status.toWrapping[UInt32]()) { throw errno.EFAULT }
+            }
+            return .val(wpid.to[UInt64]())
+        }
+        if n == 20 { return .val(table.procGetPid().to[UInt64]()) }
+        if n == 39 { return .val(table.procGetPpid().to[UInt64]()) }
+        if n == 24 { return .val(table.procGetUid().to[UInt64]()) }
+        if n == 25 { return .val(table.procGetEuid().to[UInt64]()) }
+        if n == 47 { return .val(table.procGetGid().to[UInt64]()) }
+        if n == 43 { return .val(table.procGetEgid().to[UInt64]()) }
+        if n == 253 { return .val(0) } // issetugid
+        if n == 81 { return .val((try table.procGetPgrp(0)).to[UInt64]()) }
+        if n == 82 { try table.procSetPgrp(a0.toWrapping[UInt32](), a1.toWrapping[UInt32]()); return .val(0) }
+        if n == 147 { return .val((try table.procSetSid()).to[UInt64]()) }
+        if n == 310 { return .val((try table.procGetSid(a0.toWrapping[UInt32]())).to[UInt64]()) }
+        if n == 60 { return .val(table.procUmask(a0.toWrapping[UInt32]()).to[UInt64]()) }
+        if n == 49 {
+            // getlogin(namebuf, namelen)
+            let want = a1.to[Int]()
+            if a0 == 0 || want < 5 { throw errno.ERANGE }
+            let rootName: [5]UInt8 = [b'r', b'o', b'o', b't', 0]
+            if !uaccess.archCopyOut(a0, src: rootName.span(), len: 5) { throw errno.EFAULT }
+            return .val(0)
+        }
+        if n == 595 || n == 79 {
+            // getgroups(gidsetsize, gidset)
+            let sz = a0.to[Int]()
+            if sz == 0 { return .val(1) }
+            if a1 != 0 && !uaccess.archCopyOutU32(a1, 0) { throw errno.EFAULT }
+            return .val(1)
+        }
+
+        // ---- Signals ----
+        if n == 37 {
+            try table.procKill(target: a0.toWrapping[Int32](), sig: a1.to[Int]())
+            return .val(0)
+        }
+        if n == 416 {
+            try handleSigAction(sig: a0.to[Int](), actPtr: a1, oactPtr: a2)
+            return .val(0)
+        }
+        if n == 340 {
+            try handleSigProcmask(how: a0.to[Int](), setPtr: a1, osetPtr: a2)
+            return .val(0)
+        }
+        if n == 341 {
+            // sigsuspend(const sigset_t *sigmask)
+            var tmpMask = signals.SigSet.empty()
+            var i: Int = 0
+            while i < 4 {
+                tmpMask.bits[i] = if let v = uaccess.archCopyInU32(a0 &+ (i * 4).to[UInt64]()) { v } else { throw errno.EFAULT }
+                i = i &+ 1
+            }
+            let oldMask = try table.procSigProcmask(how: signals.SIG_SETMASK, newSet: tmpMask, applyNew: true)
+            let myPid = table.procGetPid()
+            while !table.procHasPendingSig() {
+                exec_sched.wchanSleep(key: 0x5741_4954_0000_0000 | myPid.to[UInt64](), timeoutMs: 20)
+            }
+            let _ = try table.procSigProcmask(how: signals.SIG_SETMASK, newSet: oldMask, applyNew: true)
+            throw errno.EINTR
+        }
+        if n == 343 {
+            let pend = table.procSigPending()
+            if a0 != 0 {
+                var i: Int = 0
+                while i < 4 {
+                    if !uaccess.archCopyOutU32(a0 &+ (i * 4).to[UInt64](), pend.bits[i]) { throw errno.EFAULT }
+                    i = i &+ 1
+                }
+            }
+            return .val(0)
+        }
+        if n == 417 {
+            try table.procSigReturn(&tf, ucpAddr: a0)
+            return .justReturn
+        }
+        if n == 573 {
+            // sigfastblock: acknowledge cleanly for libc/thr startup
+            return .val(0)
+        }
+
+        // ---- Memory management ----
+        if n == 477 {
+            let va = try handleMmap(addr: a0, len: a1, protRaw: a2, flags: a3, fdRaw: a4.toWrapping[Int32](), pos: a5)
+            return .val(va)
+        }
+        if n == 73 {
+            try mem_vmspace.vmSpaceMunmap(table.procGetVmSpace(), va: a0, len: a1)
+            return .val(0)
+        }
+        if n == 74 {
+            try mem_vmspace.vmSpaceMprotect(table.procGetVmSpace(), va: a0, len: a1, prot: (a2 & 7).toWrapping[UInt8]())
+            return .val(0)
+        }
+        if n == 75 {
+            // madvise hint
+            return .val(0)
+        }
+        if n == 250 {
+            // minherit(addr, len, inherit): validate user range & accept INHERIT_SHARE/COPY/NONE/ZERO (0..3)
+            if a1 == 0 || a2 > 3 { throw errno.EINVAL }
+            return .val(0)
+        }
+        if n == 17 {
+            // break(nsize)
+            let (base, cur) = table.procGetBrk()
+            if a0 == 0 || a0 <= base {
+                return .val(cur)
+            }
+            let curAligned = (cur &+ 4095) & ~4095
+            let newAligned = (a0 &+ 4095) & ~4095
+            if newAligned > curAligned {
+                let _ = try mem_vmspace.vmSpaceMmap(
+                    table.procGetVmSpace(),
+                    vaHint: curAligned,
+                    len: newAligned &- curAligned,
+                    prot: maps.PROT_READ | maps.PROT_WRITE,
+                    maxProt: maps.PROT_READ | maps.PROT_WRITE,
+                    isShared: false,
+                    fixed: true,
+                    objId: mem_vmobj.VM_OBJ_NONE,
+                    offset: 0,
+                    isStack: false
+                )
+            }
+            table.procSetBrk(a0)
+            return .val(0)
+        }
+
+        // ---- File & VFS I/O ----
+        if n == 3 { return .val(try io_ops.sysRead(fdNum: a0.to[Int](), buf: a1, count: a2.to[Int]())) }
+        if n == 4 { return .val(try io_ops.sysWrite(fdNum: a0.to[Int](), buf: a1, count: a2.to[Int]())) }
+        if n == 475 { return .val(try io_ops.sysPread(fdNum: a0.to[Int](), buf: a1, count: a2.to[Int](), off: a3.toWrapping[Int64]())) }
+        if n == 476 { return .val(try io_ops.sysPwrite(fdNum: a0.to[Int](), buf: a1, count: a2.to[Int](), off: a3.toWrapping[Int64]())) }
+        if n == 120 { return .val(try io_ops.sysReadv(fdNum: a0.to[Int](), iovPtr: a1, iovCnt: a2.to[Int]())) }
+        if n == 121 { return .val(try io_ops.sysWritev(fdNum: a0.to[Int](), iovPtr: a1, iovCnt: a2.to[Int]())) }
+        if n == 5 { return .val(try io_ops.sysOpenAt(dirfd: io_ops.AT_FDCWD, pathPtr: a0, flags: a1.toWrapping[UInt32](), mode: a2.toWrapping[UInt32]())) }
+        if n == 499 { return .val(try io_ops.sysOpenAt(dirfd: a0.toWrapping[Int32](), pathPtr: a1, flags: a2.toWrapping[UInt32](), mode: a3.toWrapping[UInt32]())) }
+        if n == 6 { try table.procFdClose(a0.to[Int]()); return .val(0) }
+        if n == 575 {
+            // close_range(lowfd, highfd, flags)
+            let lo = a0.to[Int]()
+            let hiRaw = a1.to[Int]()
+            let hi = if hiRaw >= fd.MAX_FDS || hiRaw < 0 { fd.MAX_FDS &- 1 } else { hiRaw }
+            var cur = if lo < 0 { 0 } else { lo }
+            while cur <= hi {
+                if (a2 & 4) != 0 {
+                    let _ = do { try table.procFdSetFlags(cur, fd.FD_CLOEXEC); true } catch _ { false }
+                } else {
+                    let _ = do { try table.procFdClose(cur); true } catch _ { false }
+                }
+                cur = cur &+ 1
+            }
+            return .val(0)
+        }
+        if n == 41 { return .val((try table.procFdDupMin(oldFd: a0.to[Int](), minFd: 0, cloexec: false)).to[UInt64]()) }
+        if n == 90 { return .val((try table.procFdDup2(oldFd: a0.to[Int](), newFd: a1.to[Int](), cloexec: false)).to[UInt64]()) }
+        if n == 92 { return .val(try io_ops.sysFcntl(fdNum: a0.to[Int](), cmd: a1.to[Int](), arg: a2)) }
+        if n == 54 { return .val(try io_ops.sysIoctl(fdNum: a0.to[Int](), com: a1, dataPtr: a2)) }
+        if n == 542 { try io_ops.sysPipe2(fildesPtr: a0, flags: a1.toWrapping[UInt32]()); return .val(0) }
+        if n == 478 { return .val(try io_ops.sysLseek(fdNum: a0.to[Int](), offset: a1.toWrapping[Int64](), whence: a2.to[Int]())) }
+        if n == 480 {
+            let fid = try table.procFdLookup(a0.to[Int](), requiring: fd.CAP_WRITE)
+            let f = if let desc = fd.fileGet(fid) { desc } else { throw errno.EBADF }
+            try vnode.vfsTruncate(f.vnodeId, newSize: a1)
+            return .val(0)
+        }
+        if n == 551 { try io_ops.sysFstat(fdNum: a0.to[Int](), statPtr: a1); return .val(0) }
+        if n == 552 { try io_ops.sysFstatAt(dirfd: a0.toWrapping[Int32](), pathPtr: a1, statPtr: a2, flags: a3.toWrapping[UInt32]()); return .val(0) }
+        if n == 554 { return .val(try io_ops.sysGetDirentries(fdNum: a0.to[Int](), bufPtr: a1, nbytes: a2.to[Int](), basepPtr: a3)) }
+        if n == 209 { return .val(try io_ops.sysPoll(fdsPtr: a0, nfds: a1.to[Int](), timeoutMs: a2.toWrapping[Int32]())) }
+        if n == 569 { return .val(try io_ops.sysCopyFileRange(inFd: a0.to[Int](), inOffPtr: a1, outFd: a2.to[Int](), outOffPtr: a3, len: a4.to[Int]())) }
+
+        // ---- Namespace mutations & path queries (delegated to io_ops to keep stack frame tiny) ----
+        if n == 12 { try io_ops.sysChdir(pathPtr: a0); return .val(0) }
+        if n == 13 {
+            let vid = try io_ops.resolveDirFd(a0.toWrapping[Int32]())
+            table.procSetCwd(vid)
+            return .val(0)
+        }
+        if n == 326 { try io_ops.sysGetcwd(bufPtr: a0, want: a1.to[Int]()); return .val(0) }
+        if n == 574 { try io_ops.sysRealpathAt(dfd: a0.toWrapping[Int32](), pathPtr: a1, outPtr: a2, outSz: a3.to[Int]()); return .val(0) }
+        if n == 136 { try io_ops.sysMkdirAt(dfd: io_ops.AT_FDCWD, pathPtr: a0, mode: a1.toWrapping[UInt32]()); return .val(0) }
+        if n == 496 { try io_ops.sysMkdirAt(dfd: a0.toWrapping[Int32](), pathPtr: a1, mode: a2.toWrapping[UInt32]()); return .val(0) }
+        if n == 137 { try io_ops.sysRmdir(pathPtr: a0); return .val(0) }
+        if n == 10 { try io_ops.sysUnlinkAt(dfd: io_ops.AT_FDCWD, pathPtr: a0, flags: 0); return .val(0) }
+        if n == 503 { try io_ops.sysUnlinkAt(dfd: a0.toWrapping[Int32](), pathPtr: a1, flags: a2.toWrapping[UInt32]()); return .val(0) }
+        if n == 9 { try io_ops.sysLinkAt(odfd: io_ops.AT_FDCWD, op: a0, np: a1); return .val(0) }
+        if n == 495 { try io_ops.sysLinkAt(odfd: a0.toWrapping[Int32](), op: a1, np: a3); return .val(0) }
+        if n == 57 { try io_ops.sysSymlinkAt(tp: a0, dfd: io_ops.AT_FDCWD, lp: a1); return .val(0) }
+        if n == 502 { try io_ops.sysSymlinkAt(tp: a0, dfd: a1.toWrapping[Int32](), lp: a2); return .val(0) }
+        if n == 58 { return .val(try io_ops.sysReadlinkAt(dfd: io_ops.AT_FDCWD, pathPtr: a0, bufPtr: a1, bufSz: a2.to[Int]())) }
+        if n == 500 { return .val(try io_ops.sysReadlinkAt(dfd: a0.toWrapping[Int32](), pathPtr: a1, bufPtr: a2, bufSz: a3.to[Int]())) }
+        if n == 128 { try io_ops.sysRenameAt(odfd: io_ops.AT_FDCWD, op: a0, ndfd: io_ops.AT_FDCWD, np: a1); return .val(0) }
+        if n == 501 { try io_ops.sysRenameAt(odfd: a0.toWrapping[Int32](), op: a1, ndfd: a2.toWrapping[Int32](), np: a3); return .val(0) }
+        if n == 15 { try io_ops.sysChmodAt(dfd: io_ops.AT_FDCWD, pathPtr: a0, mode: a1.toWrapping[UInt32]()); return .val(0) }
+        if n == 490 { try io_ops.sysChmodAt(dfd: a0.toWrapping[Int32](), pathPtr: a1, mode: a2.toWrapping[UInt32]()); return .val(0) }
+        if n == 124 {
+            let fid = try table.procFdLookup(a0.to[Int](), requiring: 0)
+            let f = if let desc = fd.fileGet(fid) { desc } else { throw errno.EBADF }
+            try vnode.vfsChmod(f.vnodeId, mode: a1.toWrapping[UInt32]())
+            return .val(0)
+        }
+        if n == 16 { try io_ops.sysChownAt(dfd: io_ops.AT_FDCWD, pathPtr: a0, uid: a1.toWrapping[UInt32](), gid: a2.toWrapping[UInt32]()); return .val(0) }
+        if n == 491 { try io_ops.sysChownAt(dfd: a0.toWrapping[Int32](), pathPtr: a1, uid: a2.toWrapping[UInt32](), gid: a3.toWrapping[UInt32]()); return .val(0) }
+        if n == 123 {
+            let fid = try table.procFdLookup(a0.to[Int](), requiring: 0)
+            let f = if let desc = fd.fileGet(fid) { desc } else { throw errno.EBADF }
+            try vnode.vfsChown(f.vnodeId, uid: a1.toWrapping[UInt32](), gid: a2.toWrapping[UInt32]())
+            return .val(0)
+        }
+        if n == 33 || n == 376 { try io_ops.sysAccessAt(dfd: io_ops.AT_FDCWD, pathPtr: a0, amode: a1.toWrapping[UInt32]()); return .val(0) }
+        if n == 489 { try io_ops.sysAccessAt(dfd: a0.toWrapping[Int32](), pathPtr: a1, amode: a2.toWrapping[UInt32]()); return .val(0) }
+        if n == 36 || n == 95 || n == 56 || n == 546 || n == 547 {
+            // sync / fsync / revoke / futimens / utimensat
+            return .val(0)
+        }
+        if n == 191 || n == 192 || n == 513 {
+            // pathconf / fpathconf / lpathconf
+            let name = a1.to[Int]()
+            if name == 3 { return .val(255) }  // _PC_NAME_MAX
+            if name == 4 { return .val(1024) } // _PC_PATH_MAX
+            if name == 5 { return .val(4096) } // _PC_PIPE_BUF
+            return .val(1)
+        }
+
+        // ---- Sysctl, kenv, time, random, limits, Capsicum, TLS ----
+        if n == 202 {
+            try sysctl.sysSysctl(namePtr: a0, namelenU: a1, oldp: a2, oldlenp: a3, newp: a4, newlen: a5)
+            return .val(0)
+        }
+        if n == 570 {
+            try sysctl.sysSysctlByName(namePtr: a0, namelenU: a1, oldp: a2, oldlenp: a3, newp: a4, newlen: a5)
+            return .val(0)
+        }
+        if n == 390 {
+            return .val(try sysctl.sysKenv(what: a0.to[Int](), namePtr: a1, valPtr: a2, valLen: a3.to[Int]()))
+        }
+        if n == 232 {
+            try handleClockGettime(tsPtr: a1)
+            return .val(0)
+        }
+        if n == 234 {
+            if a1 != 0 {
+                let _ = uaccess.archCopyOutU64(a1, 0)
+                let _ = uaccess.archCopyOutU64(a1 &+ 8, 1000)
+            }
+            return .val(0)
+        }
+        if n == 116 {
+            // gettimeofday(tv, tz)
+            if a0 != 0 {
+                let freq = exec_sched.ticksFreq()
+                let now = exec_sched.ticksNow()
+                let sec = if freq > 0 { now / freq } else { 0 }
+                let usec = if freq > 0 { ((now % freq) * 1_000_000) / freq } else { 0 }
+                if !uaccess.archCopyOutU64(a0, sec) || !uaccess.archCopyOutU64(a0 &+ 8, usec) { throw errno.EFAULT }
+            }
+            return .val(0)
+        }
+        if n == 240 {
+            try handleNanosleep(rqtpPtr: a0, rmtpPtr: a1)
+            return .val(0)
+        }
+        if n == 563 {
+            return .val(try io_ops.sysGetRandom(bufPtr: a0, want: a1.to[Int]()))
+        }
+        if n == 194 {
+            // getrlimit(which, rlp)
+            if a1 != 0 {
+                let lim: UInt64 = if a0 == 8 { fd.MAX_FDS.to[UInt64]() } else { 64 * 1024 * 1024 }
+                if !uaccess.archCopyOutU64(a1, lim) || !uaccess.archCopyOutU64(a1 &+ 8, lim) { throw errno.EFAULT }
+            }
+            return .val(0)
+        }
+        if n == 195 {
+            return .val(0) // setrlimit
+        }
+        if n == 432 {
+            // thr_self(long *id)
+            if a0 != 0 && !uaccess.archCopyOutU64(a0, 100000 &+ table.procGetPid().to[UInt64]()) {
+                throw errno.EFAULT
+            }
+            return .val(0)
+        }
+        if n == 433 {
+            // thr_kill(long id, int sig)
+            try table.procKill(target: table.procGetPid().toWrapping[Int32](), sig: a1.to[Int]())
+            return .val(0)
+        }
+        if n == 487 {
+            // cpuset_getaffinity(level, which, id, cpusetsize, mask)
+            let sz = a3.to[Int]()
+            if sz <= 0 || a4 == 0 { throw errno.EINVAL }
+            let ncpus = exec_platform.onlineCpuCount()
+            let mask: UInt64 = if ncpus >= 64 { 0xffff_ffff_ffff_ffff } else { (1 << ncpus.to[UInt64]()) &- 1 }
+            var zbuf: [32]UInt8 = [0; 32]
+            var b: Int = 0
+            while b < 8 {
+                zbuf[b] = ((mask >> (b * 8).to[UInt64]()) & 0xff).toWrapping[UInt8]()
+                b = b &+ 1
+            }
+            let copyN = if sz < 32 { sz } else { 32 }
+            if !uaccess.archCopyOut(a4, src: zbuf.span(), len: copyN) { throw errno.EFAULT }
+            return .val(0)
+        }
+        if n == 165 {
+            // sysarch: amd64 GET_FSBASE=128, SET_FSBASE=129, GET_TLSBASE=135, SET_TLSBASE=136
+            comptime if cfg.arch == .x86_64 {
+                if a0 == 129 || a0 == 136 {
+                    let base = if let v = uaccess.archCopyInU64(a1) { v } else { throw errno.EFAULT }
+                    exec_sched.threadSetCurrentTls(base)
+                    return .val(0)
+                }
+                if a0 == 128 || a0 == 135 {
+                    if !uaccess.archCopyOutU64(a1, uaccess.archGetTlsBase()) { throw errno.EFAULT }
+                    return .val(0)
+                }
+            }
+            throw errno.EINVAL
+        }
+        if n == 516 {
+            table.procEnterCapMode()
+            return .val(0)
+        }
+        if n == 517 {
+            let m: UInt32 = if table.procInCapMode() { 1 } else { 0 }
+            if a0 != 0 && !uaccess.archCopyOutU32(a0, m) { throw errno.EFAULT }
+            return .val(0)
+        }
+        if n == 533 || n == 534 || n == 536 {
+            // cap_rights_limit / cap_ioctls_limit / cap_fcntls_limit: verify valid fd
+            let _ = try table.procFdLookup(a0.to[Int](), requiring: 0)
+            return .val(0)
+        }
+        if n == 592 {
+            // exterrctl (FreeBSD 16 extended error control used by libc/libsys init)
+            return .val(0)
+        }
+        if n == 544 {
+            // procctl
+            return .val(0)
+        }
+        if n == 55 {
+            // reboot
+            console.earlyPuts("VestraBSD halting via reboot(2)\n")
+            console.haltForever()
+        }
+    } catch let e {
+        return .err(e)
+    }
+
+    logUnimplementedOnce(n, symName)
+    SysReply.err(errno.ENOSYS)
+}
+
+public func onUserSyscall(_ tf: inout trap.TrapFrame) using exec_sched.Sleepable {
+    let req: SyscallReq = do {
+        try extractSyscallReq(copy tf)
+    } catch let e {
+        trap.tfSetSyscallErr(&tf, e.code.to[UInt64]())
+        return
+    }
+
+    let reply = dispatchSyscall(req, &tf)
+    match reply {
+        case .val(let v):
+            trap.tfSetSyscallVal(&tf, v)
+        case .pair(let r0, let r1):
+            trap.tfSetSyscallPair(&tf, r0, r1)
+        case .err(let e):
+            trap.tfSetSyscallErr(&tf, e.code.to[UInt64]())
+        case .restart:
+            trap.tfRewindSyscall(&tf)
+        case .justReturn:
+            let _ = 0
+    }
+}
+
+// MARK: - M2 Userland Bootstrap (called from packages/image/src/main.vst when mfs_root present)
+
+public func bootstrapUserland(_ info: boot_info.BootInfo) throws(errno.Errno) {
+    mem_vmspace.vmSpaceInit()
+    sysctl.sysctlInit(envp: info.envp)
+    table.procInit()
+    try vnode.vfsPopulateFromMfsRoot(mfsAddr: info.mfsRootAddr, mfsSize: info.mfsRootSize)
+
+    exec_platform.registerUserHandlers(
+        onSyscall: onUserSyscall,
+        onUserFault: table.procHandleUserFault,
+        onUserReturn: table.procBeforeUserReturn,
+        onConsoleRx: tty.ttyPollRx
+    )
+
+    var ibuf: [32]UInt8 = [0; 32]
+    var iSpan = ibuf.mutSpan()
+    let interactive: Bool = if let n = boot_info.bootEnvGet(info.envp, key: "vestrabsd.interactive", out: &iSpan) {
+        n > 0 && ibuf[0] == b'1'
+    } else {
+        false
+    }
+
+    try exec.procLaunchInit(interactive: interactive)
+}

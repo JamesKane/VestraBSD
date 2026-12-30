@@ -4,11 +4,15 @@
 
 from __future__ import annotations
 
+import difflib
+import io
 import os
+import select
 import shutil
 import signal
 import subprocess
 import sys
+import tarfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -197,7 +201,7 @@ def run_qemu_until(
         while time.monotonic() < deadline:
             exited = proc.poll() is not None
             if serial_path.is_file():
-                content = serial_path.read_text(errors="replace")
+                content = serial_path.read_bytes().decode("utf-8", errors="replace")
                 if sentinel in content:
                     found = True
                     break
@@ -253,7 +257,9 @@ def boot_one_isa(ws: WorkspaceEnv, isa: str) -> int:
     print(f"==> booting VestraBSD on {isa} via FreeBSD loader.efi{' (cached)' if fb.is_shared_cache else ''}")
     timeout = 60 if isa == "amd64" else 120
     ok, serial = run_qemu_until(ws, isa, work, f"read-only=on,file=fat:{esp}", "VB_BOOT_OK", timeout)
-    pos = serial.find("VestraBSD M1")
+    pos = serial.find("VestraBSD M2")
+    if pos < 0:
+        pos = serial.find("VestraBSD M1")
     if pos < 0:
         pos = serial.find("VestraBSD M0")
     print((serial[pos:] if pos >= 0 else serial).strip())
@@ -382,3 +388,333 @@ def run_oracle_one(ws: WorkspaceEnv, isa: str, script_path: Path) -> Optional[Tu
         print(f"error: failed to parse oracle transcript on {isa}", file=sys.stderr)
         return None
     return parsed
+
+
+RESCUE_LINKS: Tuple[str, ...] = (
+    "init", "sh", "sed", "ls", "cat", "id", "sleep", "kill", "echo", "test", "[",
+    "cp", "rm", "mv", "mkdir", "rmdir", "ln", "chmod", "stty", "dd", "head", "tail",
+    "ps", "sync", "halt", "reboot", "pwd", "expr", "realpath", "chown", "df",
+    "hostname", "date", "kenv", "sysctl", "tee", "chgrp",
+)
+
+DYNAMIC_USER_FILES: Tuple[Tuple[str, int], ...] = (
+    ("libexec/ld-elf.so.1", 0o755),
+    ("lib/libc.so.7", 0o644),
+    ("lib/libsys.so.7", 0o644),
+    ("usr/lib/libregex.so.1", 0o644),
+    ("usr/bin/uname", 0o755),
+    ("usr/bin/grep", 0o755),
+)
+
+
+def _pack_m2_rootfs_tar(fb: FreeBSDPaths, tar_path: Path, script_path: Optional[Path]) -> bool:
+    root = fb.oracle_dir / "root"
+    rescue_bin = root / "rescue" / "rescue"
+    shells_file = root / "etc" / "shells"
+    if not rescue_bin.is_file() or not shells_file.is_file():
+        print(f"error: missing FreeBSD /rescue/rescue or /etc/shells in {root}", file=sys.stderr)
+        return False
+
+    with tarfile.open(tar_path, "w", format=tarfile.USTAR_FORMAT) as tf:
+        def _add_dir(name: str, mode: int = 0o755) -> None:
+            ti = tarfile.TarInfo(name=name)
+            ti.type = tarfile.DIRTYPE
+            ti.mode = mode
+            tf.addfile(ti)
+
+        def _add_bytes(name: str, data: bytes, mode: int) -> None:
+            ti = tarfile.TarInfo(name=name)
+            ti.type = tarfile.REGTYPE
+            ti.mode = mode
+            ti.size = len(data)
+            tf.addfile(ti, io.BytesIO(data))
+
+        def _add_file(arcname: str, src: Path, mode: int) -> None:
+            data = src.read_bytes()
+            _add_bytes(arcname, data, mode)
+
+        for d in ("rescue", "bin", "sbin", "etc", "dev", "tmp", "mnt", "vb", "libexec", "lib", "usr", "usr/lib", "usr/bin"):
+            _add_dir(d, 0o1777 if d == "tmp" else 0o755)
+
+        _add_file("rescue/rescue", rescue_bin, 0o755)
+        for name in RESCUE_LINKS:
+            ti = tarfile.TarInfo(name=f"rescue/{name}")
+            ti.type = tarfile.LNKTYPE
+            ti.linkname = "rescue/rescue"
+            ti.mode = 0o755
+            tf.addfile(ti)
+
+        for rel, mode in DYNAMIC_USER_FILES:
+            src = root / rel
+            if not src.is_file():
+                print(f"error: missing FreeBSD file {src}", file=sys.stderr)
+                return False
+            _add_file(rel, src, mode)
+
+        ti_sh = tarfile.TarInfo(name="bin/sh")
+        ti_sh.type = tarfile.SYMTYPE
+        ti_sh.linkname = "/rescue/sh"
+        ti_sh.mode = 0o777
+        tf.addfile(ti_sh)
+
+        _add_file("etc/shells", shells_file, 0o644)
+
+        if script_path is not None:
+            _add_bytes("vb/script", script_path.read_bytes(), 0o644)
+            rc_body = (
+                "#!/rescue/sh\n"
+                "export PATH=/rescue:/sbin:/bin:/usr/sbin:/usr/bin\n"
+                "printf '===VB_BEGIN===\\n'\n"
+                "/rescue/sh /vb/script 2>&1\n"
+                "rc=$?\n"
+                "printf '===VB_END %d===\\n' \"$rc\"\n"
+                "exit 0\n"
+            ).encode()
+            _add_bytes("etc/rc", rc_body, 0o755)
+
+    return True
+
+
+def _build_m2_esp_image(
+    ws: WorkspaceEnv,
+    isa: str,
+    fb: FreeBSDPaths,
+    kernel_path: Path,
+    work: Path,
+    script_path: Optional[Path],
+    interactive: bool,
+) -> Optional[Path]:
+    esp = work / "esp"
+    (esp / "EFI" / "BOOT").mkdir(parents=True, exist_ok=True)
+    (esp / "boot" / "kernel").mkdir(parents=True, exist_ok=True)
+
+    shutil.copy2(fb.loader_dir / "loader.efi", esp / "EFI" / "BOOT" / EFI_BOOT_FILENAME[isa])
+    shutil.copytree(fb.loader_dir / "boot", esp / "boot", dirs_exist_ok=True)
+    shutil.copy2(kernel_path, esp / "boot" / "kernel" / "kernel")
+
+    rootfs_tar = esp / "boot" / "rootfs.tar"
+    if not _pack_m2_rootfs_tar(fb, rootfs_tar, script_path):
+        return None
+
+    extra = 'vestrabsd.interactive="1"\n' if interactive else ""
+    (esp / "boot" / "loader.conf").write_text(
+        'autoboot_delay="-1"\n'
+        'beastie_disable="YES"\n'
+        'loader_color="NO"\n'
+        'boot_serial="YES"\n'
+        'mfsroot_load="YES"\n'
+        'mfsroot_type="mfs_root"\n'
+        'mfsroot_name="/boot/rootfs.tar"\n'
+        + extra
+    )
+
+    makefs = fb.host_tools_dir / "makefs"
+    disk_img = work / "esp.img"
+    if makefs.is_file():
+        img_log = work / "esp.log"
+        with img_log.open("wb") as logf:
+            rc = subprocess.run(
+                [str(makefs), "-t", "msdos", "-o", "fat_type=32,sectors_per_cluster=1", "-s", "64m", str(disk_img), str(esp)],
+                stdout=logf,
+                stderr=subprocess.STDOUT,
+            ).returncode
+        if rc != 0:
+            print(f"error: makefs failed building M2 ESP image (see {img_log})", file=sys.stderr)
+            return None
+        return disk_img
+
+    return esp
+
+
+def run_vestrabsd_script(ws: WorkspaceEnv, isa: str, script_path: Path) -> Optional[Tuple[str, int]]:
+    kernel_path = build_kernel_isa(ws, isa)
+    if kernel_path is None:
+        return None
+    fb = resolve_freebsd_paths(ws, isa)
+    if fb is None:
+        return None
+
+    work = (ws.root / "build" / isa / "qemu" / "vestrabsd").resolve()
+    if work.exists():
+        shutil.rmtree(work)
+    work.mkdir(parents=True, exist_ok=True)
+
+    disk_or_esp = _build_m2_esp_image(ws, isa, fb, kernel_path, work, script_path=script_path, interactive=False)
+    if disk_or_esp is None:
+        return None
+    drive_opt = f"read-only=on,file={disk_or_esp}" if disk_or_esp.is_file() else f"read-only=on,file=fat:{disk_or_esp}"
+
+    print(f"==> running VestraBSD ({isa}) on {script_path}{' (cached)' if fb.is_shared_cache else ''}")
+    timeout = 90 if isa == "amd64" else 180
+    ok, serial = run_qemu_until(ws, isa, work, drive_opt, "===VB_END ", timeout)
+    if not ok:
+        pos = serial.find("VestraBSD M")
+        print((serial[pos:] if pos >= 0 else serial)[-4000:], file=sys.stderr)
+        return None
+    parsed = _extract_transcript(serial)
+    if parsed is None:
+        print(f"error: failed to parse VestraBSD transcript on {isa}", file=sys.stderr)
+        return None
+    return parsed
+
+
+def compare_one_isa(ws: WorkspaceEnv, isa: str, script_path: Path) -> int:
+    vb_res = run_vestrabsd_script(ws, isa, script_path)
+    if vb_res is None:
+        return 1
+    ora_res = run_oracle_one(ws, isa, script_path)
+    if ora_res is None:
+        return 1
+
+    vb_body, vb_status = vb_res
+    ora_body, ora_status = ora_res
+
+    if vb_status != ora_status or vb_body != ora_body:
+        print(f"FAIL: compare mismatch on {isa} for {script_path}", file=sys.stderr)
+        print(f"  status: VestraBSD={vb_status} vs FreeBSD oracle={ora_status}", file=sys.stderr)
+        diff = difflib.unified_diff(
+            ora_body.splitlines(keepends=True),
+            vb_body.splitlines(keepends=True),
+            fromfile=f"oracle-{isa}",
+            tofile=f"vestrabsd-{isa}",
+        )
+        sys.stderr.writelines(diff)
+        return 1
+
+    print(f"  [OK] compare ({isa}) {script_path.name}: EXACT MATCH (exit {vb_status}, {len(vb_body.splitlines())} lines)")
+    return 0
+
+
+def interactive_one_isa(ws: WorkspaceEnv, isa: str) -> int:
+    kernel_path = build_kernel_isa(ws, isa)
+    if kernel_path is None:
+        return 1
+    fb = resolve_freebsd_paths(ws, isa)
+    if fb is None:
+        return 1
+    qtool = ws.qemu[isa]
+    if not qtool.found:
+        print(f"error: {qtool.name} not found", file=sys.stderr)
+        return 1
+
+    work = (ws.root / "build" / isa / "qemu" / "interactive").resolve()
+    if work.exists():
+        shutil.rmtree(work)
+    work.mkdir(parents=True, exist_ok=True)
+
+    disk_or_esp = _build_m2_esp_image(ws, isa, fb, kernel_path, work, script_path=None, interactive=True)
+    if disk_or_esp is None:
+        return 1
+    drive_opt = f"read-only=on,file={disk_or_esp}" if disk_or_esp.is_file() else f"read-only=on,file=fat:{disk_or_esp}"
+
+    flash = prepare_edk2_flash(ws, isa, work)
+    if flash is None:
+        return 1
+    code_fd, vars_fd = flash
+
+    if isa == "amd64":
+        mach_args = ["-machine", "q35", "-cpu", "max"]
+        if not ws.host.is_macos and Path("/dev/kvm").exists():
+            mach_args = ["-machine", "q35", "-accel", "kvm", "-accel", "tcg", "-cpu", "max"]
+        elif ws.host.is_macos:
+            mach_args = ["-machine", "q35", "-accel", "tcg", "-cpu", "max"]
+    elif isa == "arm64":
+        mach_args = ["-machine", "virt,gic-version=3", "-cpu", "neoverse-n1"]
+    else:
+        mach_args = ["-machine", "virt,acpi=off", "-cpu", "max", "-boot", "menu=on,splash-time=0"]
+
+    argv = [
+        str(qtool.path),
+        *mach_args,
+        "-smp", "4",
+        "-m", "2G",
+        "-display", "none",
+        "-monitor", "none",
+        "-no-reboot",
+        "-net", "none",
+        "-drive", f"if=pflash,format=raw,readonly=on,file={code_fd}",
+        "-drive", f"if=pflash,format=raw,file={vars_fd}",
+        "-drive", f"if=none,id=disk,format=raw,{drive_opt}",
+        "-device", "virtio-blk-pci,drive=disk,bootindex=0",
+        "-device", "virtio-rng-pci",
+        "-serial", "stdio",
+    ]
+
+    print(f"==> running interactive typed session on VestraBSD ({isa})")
+    qlog = work / "qemu.log"
+    with qlog.open("wb") as qerr:
+        proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=qerr, bufsize=0)
+
+    assert proc.stdin is not None and proc.stdout is not None
+    log_buf = bytearray()
+
+    def _wait_for(needle: str, start_pos: int, timeout_s: float) -> bool:
+        deadline = time.monotonic() + timeout_s
+        nbytes = needle.encode()
+        while time.monotonic() < deadline:
+            if nbytes in log_buf[start_pos:]:
+                return True
+            if proc.poll() is not None:
+                break
+            r, _, _ = select.select([proc.stdout], [], [], 0.05)
+            if r:
+                chunk = os.read(proc.stdout.fileno(), 4096)
+                if not chunk:
+                    break
+                log_buf.extend(chunk)
+        return nbytes in log_buf[start_pos:]
+
+    ok = False
+    try:
+        boot_to = 60.0 if isa == "amd64" else 120.0
+        if not _wait_for("Enter full pathname of shell", 0, boot_to):
+            print(f"interactive ({isa}): did not see init single-user prompt", file=sys.stderr)
+        else:
+            mark = len(log_buf)
+            proc.stdin.write(b"\n")
+            proc.stdin.flush()
+            if not _wait_for("# ", mark, 30.0):
+                print(f"interactive ({isa}): did not see # shell prompt", file=sys.stderr)
+            else:
+                time.sleep(0.08)
+                mark = len(log_buf)
+                proc.stdin.write(b'echo "OK:$(uname -s):$((21 * 2))"\n')
+                proc.stdin.flush()
+                if not (_wait_for("OK:FreeBSD:42", mark, 20.0) and _wait_for("# ", mark, 20.0)):
+                    print(f"interactive ({isa}): command 1 failed", file=sys.stderr)
+                else:
+                    time.sleep(0.08)
+                    mark = len(log_buf)
+                    proc.stdin.write(b"echo heX\x7fllo\n")
+                    proc.stdin.flush()
+                    if not (_wait_for("\nhello", mark, 20.0) and _wait_for("# ", mark, 20.0)):
+                        print(f"interactive ({isa}): backspace editing failed", file=sys.stderr)
+                    else:
+                        time.sleep(0.08)
+                        mark = len(log_buf)
+                        proc.stdin.write(b"sleep 30\n")
+                        proc.stdin.flush()
+                        time.sleep(0.6)
+                        proc.stdin.write(b"\x03")
+                        proc.stdin.flush()
+                        if not (_wait_for("^C", mark, 20.0) and _wait_for("# ", mark, 20.0)):
+                            print(f"interactive ({isa}): Ctrl-C SIGINT did not interrupt sleep", file=sys.stderr)
+                        else:
+                            mark = len(log_buf)
+                            proc.stdin.write(b"echo AFTER_SIGINT_OK\n")
+                            proc.stdin.flush()
+                            if _wait_for("AFTER_SIGINT_OK", mark, 20.0):
+                                ok = True
+                                print(f"  [OK] interactive ({isa}): PASSED (init -s, /rescue/sh prompt, echo, backspace, Ctrl-C SIGINT)")
+                            else:
+                                print(f"interactive ({isa}): post-SIGINT command failed", file=sys.stderr)
+    finally:
+        if proc.poll() is None:
+            proc.send_signal(signal.SIGKILL)
+            proc.wait()
+
+    slog = work / "session.log"
+    slog.write_bytes(bytes(log_buf))
+    if not ok:
+        print(f"--- interactive {isa} session log ---\n{log_buf.decode(errors='replace')[-4000:]}", file=sys.stderr)
+    return 0 if ok else 1

@@ -1,0 +1,630 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Zero-unsafe ELF64 loader (static ET_EXEC, PIE ET_DYN, dynamic PT_INTERP
+// /libexec/ld-elf.so.1, #! shebang scripts) and FreeBSD initial user stack /
+// auxv / ps_strings builder (docs/lld/process-lifecycle.md).
+
+module proc.exec
+forbid RawMemory, Mmio, Asm, Extern
+
+import arch.address_map
+import arch.trap
+import core.exec_platform
+import core.exec_sched
+import core.mem_vmobj
+import core.mem_vmspace
+import elf
+import foundation.errno
+import foundation.log
+import maps
+import proc.table
+import vfs.fd
+import vfs.vnode
+
+public const MAX_EXEC_ARGS: Int = 32
+public const MAX_EXEC_STR_BYTES: Int = 1024
+
+const PIE_LOAD_BASE: UInt64 = 0x0000_0000_0040_0000
+const INTERP_LOAD_BASE: UInt64 = 0x0000_0000_4000_0000
+const USER_STACK_SIZE: UInt64 = 8 * 1024 * 1024
+
+// FreeBSD Elf64_Auxinfo types (sys/elf_common.h)
+const AT_NULL: UInt64 = 0
+const AT_PHDR: UInt64 = 3
+const AT_PHENT: UInt64 = 4
+const AT_PHNUM: UInt64 = 5
+const AT_PAGESZ: UInt64 = 6
+const AT_BASE: UInt64 = 7
+const AT_FLAGS: UInt64 = 8
+const AT_ENTRY: UInt64 = 9
+const AT_EXECPATH: UInt64 = 15
+const AT_CANARY: UInt64 = 16
+const AT_CANARYLEN: UInt64 = 17
+const AT_OSRELDATE: UInt64 = 18
+const AT_NCPUS: UInt64 = 19
+const AT_PAGESIZES: UInt64 = 20
+const AT_PAGESIZESLEN: UInt64 = 21
+const AT_TIMEKEEP: UInt64 = 22
+const AT_STACKPROT: UInt64 = 23
+const AT_HWCAP: UInt64 = 25
+const AT_HWCAP2: UInt64 = 26
+const AT_PS_STRINGS: UInt64 = 32
+
+public struct StringVec {
+    public var data: [1024]UInt8
+    public var offsets: [32]UInt16
+    public var lengths: [32]UInt16
+    public var count: Int
+    public var used: Int
+
+    public comptime static func empty() -> StringVec {
+        StringVec(data: [0; 1024], offsets: [0; 32], lengths: [0; 32], count: 0, used: 0)
+    }
+
+    public inout func pushBytes(_ src: Span[UInt8], len: Int) -> Bool {
+        if self.count >= MAX_EXEC_ARGS || len < 0 || self.used &+ len &+ 1 > MAX_EXEC_STR_BYTES {
+            return false
+        }
+        let off = self.used
+        var i: Int = 0
+        while i < len {
+            self.data[off &+ i] = src.get(i) ?? 0
+            i = i &+ 1
+        }
+        self.data[off &+ len] = 0
+        self.offsets[self.count] = off.toWrapping[UInt16]()
+        self.lengths[self.count] = len.toWrapping[UInt16]()
+        self.count = self.count &+ 1
+        self.used = off &+ len &+ 1
+        true
+    }
+
+    public inout func pushStr(_ s: Str) -> Bool {
+        var tmp: [256]UInt8 = [0; 256]
+        var n: Int = 0
+        for b in s.bytes() {
+            if n < 255 {
+                tmp[n] = b
+                n = n &+ 1
+            }
+        }
+        self.pushBytes(tmp.span(), len: n)
+    }
+}
+
+func expectedElfMachine() -> UInt16 {
+    comptime if cfg.arch == .x86_64 {
+        elf.EM_X86_64
+    } else if cfg.arch == .aarch64 {
+        elf.EM_AARCH64
+    } else {
+        elf.EM_RISCV
+    }
+}
+
+func elfFlagsToProt(_ flags: UInt32) -> UInt8 {
+    var p: UInt8 = 0
+    if (flags & elf.PF_R) != 0 { p = p | maps.PROT_READ }
+    if (flags & elf.PF_W) != 0 { p = p | maps.PROT_WRITE }
+    if (flags & elf.PF_X) != 0 { p = p | maps.PROT_EXEC }
+    if p == 0 { p = maps.PROT_READ }
+    p
+}
+
+func putLE32(_ buf: inout [32]UInt8, _ off: Int, _ v: UInt32) {
+    buf[off] = (v & 0xff).toWrapping[UInt8]()
+    buf[off &+ 1] = ((v >> 8) & 0xff).toWrapping[UInt8]()
+    buf[off &+ 2] = ((v >> 16) & 0xff).toWrapping[UInt8]()
+    buf[off &+ 3] = ((v >> 24) & 0xff).toWrapping[UInt8]()
+}
+
+func putLE64(_ buf: inout [32]UInt8, _ off: Int, _ v: UInt64) {
+    putLE32(&buf, off, (v & 0xffff_ffff).toWrapping[UInt32]())
+    putLE32(&buf, off &+ 4, (v >> 32).toWrapping[UInt32]())
+}
+
+func writeU64ToSpace(_ vmId: UInt32, _ va: UInt64, _ v: UInt64) -> Bool {
+    var buf: [32]UInt8 = [0; 32]
+    putLE64(&buf, 0, v)
+    mem_vmspace.vmSpaceWriteBytes(vmId, va: va, src: buf.span(), len: 8)
+}
+
+func mapElfImage(
+    vmId: UInt32,
+    vid: UInt32,
+    info: elf.ElfInfo,
+    loadBias: UInt64
+) throws(errno.Errno) -> (UInt64, UInt64) {
+    // Track highest mapped VA (for brk) and computed AT_PHDR VA.
+    var maxEnd: UInt64 = 0
+    var phdrVa: UInt64 = if info.hasPhdrVaddr { info.phdrVaddr &+ loadBias } else { 0 }
+    var chunkBuf: [512]UInt8 = [0; 512]
+
+    var i: Int = 0
+    while i < info.loadCount {
+        let seg = info.loads[i]
+        let vstart = seg.vaddr &+ loadBias
+        let vend = vstart &+ seg.memsz
+        let mapStart = vstart & ~4095
+        let mapEnd = (vend &+ 4095) & ~4095
+        if mapEnd > maxEnd {
+            maxEnd = mapEnd
+        }
+        if phdrVa == 0 && seg.offset <= info.phdrOff && info.phdrOff < seg.offset &+ seg.filesz {
+            phdrVa = vstart &+ (info.phdrOff &- seg.offset)
+        }
+
+        let prot = elfFlagsToProt(seg.flags)
+        let _ = try mem_vmspace.vmSpaceMmap(
+            vmId,
+            vaHint: mapStart,
+            len: mapEnd &- mapStart,
+            prot: prot,
+            maxProt: maps.PROT_READ | maps.PROT_WRITE | maps.PROT_EXEC,
+            isShared: false,
+            fixed: true,
+            objId: mem_vmobj.VM_OBJ_NONE,
+            offset: 0,
+            isStack: false
+        )
+
+        // Copy p_filesz bytes from vnode into the mapped segment pages (BSS tail is demand-zero!).
+        var copied: UInt64 = 0
+        while copied < seg.filesz {
+            let rem = seg.filesz &- copied
+            let step: Int = if rem < 512 { rem.to[Int]() } else { 512 }
+            var cSpan = chunkBuf.mutSpan()
+            let got = vnode.vfsReadReg(vid, offset: seg.offset &+ copied, dst: &cSpan, len: step)
+            if got <= 0 {
+                break
+            }
+            if !mem_vmspace.vmSpaceWriteBytes(vmId, va: vstart &+ copied, src: chunkBuf.span(), len: got) {
+                throw errno.ENOMEM
+            }
+            copied = copied &+ got.to[UInt64]()
+        }
+        i = i &+ 1
+    }
+    (maxEnd, phdrVa)
+}
+
+func buildInitialStack(
+    vmId: UInt32,
+    execPath: Span[UInt8],
+    execPathLen: Int,
+    argv: StringVec,
+    envp: StringVec,
+    phdrVa: UInt64,
+    phentSize: UInt16,
+    phnum: UInt16,
+    mainEntry: UInt64,
+    interpBase: UInt64
+) throws(errno.Errno) -> UInt64 {
+    let stackTop = address_map.userStackTop()
+    let stackBase = stackTop &- USER_STACK_SIZE
+    let _ = try mem_vmspace.vmSpaceMmap(
+        vmId,
+        vaHint: stackBase,
+        len: USER_STACK_SIZE,
+        prot: maps.PROT_READ | maps.PROT_WRITE,
+        maxProt: maps.PROT_READ | maps.PROT_WRITE,
+        isShared: false,
+        fixed: true,
+        objId: mem_vmobj.VM_OBJ_NONE,
+        offset: 0,
+        isStack: true
+    )
+
+    var sp = stackTop
+
+    // 1. Reserve 32 bytes for `struct ps_strings` at the very top of user stack.
+    sp = sp &- 32
+    let psStringsVa = sp
+
+    // 2. Write 64-byte stack-protector canary (non-zero bytes).
+    sp = sp &- 64
+    let canaryVa = sp
+    var canary: [64]UInt8 = [0; 64]
+    var ci: Int = 0
+    while ci < 64 {
+        canary[ci] = (0x5a ^ (ci * 17 &+ 3)).toWrapping[UInt8]()
+        ci = ci &+ 1
+    }
+    if !mem_vmspace.vmSpaceWriteBytes(vmId, va: canaryVa, src: canary.span(), len: 64) {
+        throw errno.ENOMEM
+    }
+
+    // 3. Write pagesizes[1] = { 4096 }
+    sp = sp &- 8
+    let pagesizesVa = sp
+    if !writeU64ToSpace(vmId, pagesizesVa, 4096) {
+        throw errno.ENOMEM
+    }
+
+    // 4. Write execpath string
+    let epTotal = (execPathLen &+ 1).to[UInt64]()
+    sp = sp &- epTotal
+    let execPathVa = sp
+    var epBuf: [256]UInt8 = [0; 256]
+    let epCopy = if execPathLen < 255 { execPathLen } else { 255 }
+    var ei: Int = 0
+    while ei < epCopy {
+        epBuf[ei] = execPath.get(ei) ?? 0
+        ei = ei &+ 1
+    }
+    epBuf[epCopy] = 0
+    if !mem_vmspace.vmSpaceWriteBytes(vmId, va: execPathVa, src: epBuf.span(), len: epCopy &+ 1) {
+        throw errno.ENOMEM
+    }
+
+    // 5. Push envp strings and record their user VAs
+    var envVas: [32]UInt64 = [0; 32]
+    var i = envp.count
+    while i > 0 {
+        i = i &- 1
+        let slen = envp.lengths[i].to[Int]()
+        let soff = envp.offsets[i].to[Int]()
+        sp = sp &- (slen &+ 1).to[UInt64]()
+        envVas[i] = sp
+        let sub = envp.data.span().slice(from: soff, to: soff &+ slen &+ 1) ?? envp.data.span()
+        if !mem_vmspace.vmSpaceWriteBytes(vmId, va: sp, src: sub, len: slen &+ 1) {
+            throw errno.ENOMEM
+        }
+    }
+
+    // 6. Push argv strings and record their user VAs
+    var argVas: [32]UInt64 = [0; 32]
+    i = argv.count
+    while i > 0 {
+        i = i &- 1
+        let slen = argv.lengths[i].to[Int]()
+        let soff = argv.offsets[i].to[Int]()
+        sp = sp &- (slen &+ 1).to[UInt64]()
+        argVas[i] = sp
+        let sub = argv.data.span().slice(from: soff, to: soff &+ slen &+ 1) ?? argv.data.span()
+        if !mem_vmspace.vmSpaceWriteBytes(vmId, va: sp, src: sub, len: slen &+ 1) {
+            throw errno.ENOMEM
+        }
+    }
+
+    // Align down to 16 bytes before auxiliary vector + pointer tables.
+    sp = sp & ~15
+
+    let ncpus = exec_platform.onlineCpuCount().to[UInt64]()
+    let auxKeys: [19]UInt64 = [
+        AT_PHDR, AT_PHENT, AT_PHNUM, AT_PAGESZ, AT_FLAGS, AT_ENTRY, AT_BASE,
+        AT_EXECPATH, AT_CANARY, AT_CANARYLEN, AT_OSRELDATE, AT_NCPUS,
+        AT_PAGESIZES, AT_PAGESIZESLEN, AT_TIMEKEEP, AT_STACKPROT,
+        AT_HWCAP, AT_PS_STRINGS, AT_NULL,
+    ]
+    let auxVals: [19]UInt64 = [
+        phdrVa, phentSize.to[UInt64](), phnum.to[UInt64](), 4096, 0, mainEntry, interpBase,
+        execPathVa, canaryVa, 64, 1600000, ncpus,
+        pagesizesVa, 8, address_map.userSharedPageVa(), 3,
+        0, psStringsVa, 0,
+    ]
+
+    // Total pointer-table size: 1 (argc) + (argv.count + 1) + (envp.count + 1) + 19*2 (auxv) qwords
+    let totalWords = 1 &+ (argv.count &+ 1) &+ (envp.count &+ 1) &+ (19 * 2)
+    let tableBytes = (totalWords * 8).to[UInt64]()
+    sp = (sp &- tableBytes) & ~15
+    let initialSp = sp
+
+    var cur = initialSp
+    // argc
+    if !writeU64ToSpace(vmId, cur, argv.count.to[UInt64]()) { throw errno.ENOMEM }
+    cur = cur &+ 8
+
+    // argv[0..argc-1], NULL
+    let argvTableVa = cur
+    i = 0
+    while i < argv.count {
+        if !writeU64ToSpace(vmId, cur, argVas[i]) { throw errno.ENOMEM }
+        cur = cur &+ 8
+        i = i &+ 1
+    }
+    if !writeU64ToSpace(vmId, cur, 0) { throw errno.ENOMEM }
+    cur = cur &+ 8
+
+    // envp[0..envc-1], NULL
+    let envpTableVa = cur
+    i = 0
+    while i < envp.count {
+        if !writeU64ToSpace(vmId, cur, envVas[i]) { throw errno.ENOMEM }
+        cur = cur &+ 8
+        i = i &+ 1
+    }
+    if !writeU64ToSpace(vmId, cur, 0) { throw errno.ENOMEM }
+    cur = cur &+ 8
+
+    // auxv pairs
+    i = 0
+    while i < 19 {
+        if !writeU64ToSpace(vmId, cur, auxKeys[i]) { throw errno.ENOMEM }
+        if !writeU64ToSpace(vmId, cur &+ 8, auxVals[i]) { throw errno.ENOMEM }
+        cur = cur &+ 16
+        i = i &+ 1
+    }
+
+    // Populate `struct ps_strings` at psStringsVa (32 bytes):
+    //   [0..7]   ps_argvstr = argvTableVa
+    //   [8..11]  ps_nargvstr = argc
+    //   [16..23] ps_envstr = envpTableVa
+    //   [24..27] ps_nenvstr = envc
+    var psBuf: [32]UInt8 = [0; 32]
+    putLE64(&psBuf, 0, argvTableVa)
+    putLE32(&psBuf, 8, argv.count.toWrapping[UInt32]())
+    putLE64(&psBuf, 16, envpTableVa)
+    putLE32(&psBuf, 24, envp.count.toWrapping[UInt32]())
+    if !mem_vmspace.vmSpaceWriteBytes(vmId, va: psStringsVa, src: psBuf.span(), len: 32) {
+        throw errno.ENOMEM
+    }
+
+    initialSp
+}
+
+func loadInterpreter(vmId: UInt32, mainVid: UInt32, interpOff: UInt64, interpLen: UInt64) throws(errno.Errno) -> UInt64 {
+    var interpPath: [256]UInt8 = [0; 256]
+    var ipSpan = interpPath.mutSpan()
+    let got = vnode.vfsReadReg(mainVid, offset: interpOff, dst: &ipSpan, len: interpLen.to[Int]())
+    var iLen = got
+    while iLen > 0 && interpPath[iLen &- 1] == 0 {
+        iLen = iLen &- 1
+    }
+    let ivid = try vnode.vfsLookup(startDir: vnode.vfsRootId(), path: interpPath.span(), pathLen: iLen, followLast: true)
+    let ist = try vnode.vfsStat(ivid)
+    var ihdr: [1024]UInt8 = [0; 1024]
+    var ihSpan = ihdr.mutSpan()
+    let igot = vnode.vfsReadReg(ivid, offset: 0, dst: &ihSpan, len: 1024)
+    var iInfo = elf.ElfInfo.empty()
+    let iRo = ihdr.span().slice(from: 0, to: igot) ?? ihdr.span()
+    try elf.parseElf64(iRo, fileSize: ist.size, expectedMachine: expectedElfMachine(), out: &iInfo)
+    let ibase: UInt64 = if iInfo.isDyn { INTERP_LOAD_BASE } else { 0 }
+    let _ = try mapElfImage(vmId: vmId, vid: ivid, info: iInfo, loadBias: ibase)
+    iInfo.entry &+ ibase
+}
+
+func rewriteShebangArgv(
+    sb: elf.ShebangInfo,
+    curPath: Span[UInt8],
+    curPathLen: Int,
+    argvIn: inout StringVec
+) throws(errno.Errno) {
+    var newArgv = StringVec.empty()
+    let e2big = errno.Errno(code: 7)
+    if !newArgv.pushBytes(sb.interp.span(), len: sb.interpLen) { throw e2big }
+    if sb.hasArg {
+        if !newArgv.pushBytes(sb.arg.span(), len: sb.argLen) { throw e2big }
+    }
+    if !newArgv.pushBytes(curPath, len: curPathLen) { throw e2big }
+    var ai: Int = 1
+    while ai < argvIn.count {
+        let off = argvIn.offsets[ai].to[Int]()
+        let alen = argvIn.lengths[ai].to[Int]()
+        let sub = argvIn.data.span().slice(from: off, to: off &+ alen) ?? argvIn.data.span()
+        if !newArgv.pushBytes(sub, len: alen) { throw e2big }
+        ai = ai &+ 1
+    }
+    argvIn = copy newArgv
+}
+
+func buildExecImage(
+    startDir: UInt32,
+    pathIn: Span[UInt8],
+    pathLenIn: Int,
+    argvIn: inout StringVec,
+    envpIn: StringVec
+) throws(errno.Errno) -> (UInt32, UInt64, UInt64, UInt64) {
+    var curPath: [256]UInt8 = [0; 256]
+    var curPathLen = if pathLenIn < 255 { pathLenIn } else { 255 }
+    var pi: Int = 0
+    while pi < curPathLen {
+        curPath[pi] = pathIn.get(pi) ?? 0
+        pi = pi &+ 1
+    }
+    curPath[curPathLen] = 0
+
+    var vid = vnode.VNODE_NONE
+    var hdrBuf: [1024]UInt8 = [0; 1024]
+    var hdrGot: Int = 0
+    var fileSize: UInt64 = 0
+
+    // Resolve `#!` shebang scripts up to depth 4.
+    var depth: Int = 0
+    while depth < 4 {
+        vid = try vnode.vfsLookup(startDir: startDir, path: curPath.span(), pathLen: curPathLen, followLast: true)
+        let st = try vnode.vfsStat(vid)
+        if st.kind != vnode.VREG {
+            throw errno.EACCES
+        }
+        if (st.mode & 0o111) == 0 {
+            throw errno.EACCES
+        }
+        fileSize = st.size
+        var hSpan = hdrBuf.mutSpan()
+        hdrGot = vnode.vfsReadReg(vid, offset: 0, dst: &hSpan, len: 1024)
+        if hdrGot < 4 {
+            throw errno.ENOEXEC
+        }
+        var sb = elf.ShebangInfo.empty()
+        let hRo = hdrBuf.span().slice(from: 0, to: hdrGot) ?? hdrBuf.span()
+        if elf.parseShebang(hRo, out: &sb) {
+            try rewriteShebangArgv(sb: sb, curPath: curPath.span(), curPathLen: curPathLen, argvIn: &argvIn)
+            var k: Int = 0
+            while k < sb.interpLen {
+                curPath[k] = sb.interp[k]
+                k = k &+ 1
+            }
+            curPath[sb.interpLen] = 0
+            curPathLen = sb.interpLen
+            depth = depth &+ 1
+            continue
+        }
+        break
+    }
+
+    var mainInfo = elf.ElfInfo.empty()
+    let hRo = hdrBuf.span().slice(from: 0, to: hdrGot) ?? hdrBuf.span()
+    try elf.parseElf64(hRo, fileSize: fileSize, expectedMachine: expectedElfMachine(), out: &mainInfo)
+
+    let vmId = mem_vmspace.vmSpaceCreate()
+    if vmId == mem_vmspace.VMSPACE_NONE {
+        throw errno.ENOMEM
+    }
+
+    let loadBias: UInt64 = if mainInfo.isDyn { PIE_LOAD_BASE } else { 0 }
+    let (loadOk, mainMaxEnd, mainPhdrVa, loadErr): (Bool, UInt64, UInt64, errno.Errno) = do {
+        let (maxEnd, phdrVa) = try mapElfImage(vmId: vmId, vid: vid, info: mainInfo, loadBias: loadBias)
+        (true, maxEnd, phdrVa, errno.OK)
+    } catch let e {
+        (false, 0, 0, e)
+    }
+    if !loadOk {
+        mem_vmspace.vmSpaceRelease(vmId)
+        throw loadErr
+    }
+    let mainEntry = mainInfo.entry &+ loadBias
+
+    var entryPc = mainEntry
+    var interpBase: UInt64 = 0
+
+    if mainInfo.hasInterp {
+        let (interpOk, interpEntry, interpErr): (Bool, UInt64, errno.Errno) = do {
+            let ep = try loadInterpreter(vmId: vmId, mainVid: vid, interpOff: mainInfo.interpOff, interpLen: mainInfo.interpLen)
+            (true, ep, errno.OK)
+        } catch let e {
+            (false, 0, e)
+        }
+        if !interpOk {
+            mem_vmspace.vmSpaceRelease(vmId)
+            throw interpErr
+        }
+        interpBase = INTERP_LOAD_BASE
+        entryPc = interpEntry
+    }
+
+    let (stackOk, initialSp, stackErr): (Bool, UInt64, errno.Errno) = do {
+        let sp = try buildInitialStack(
+            vmId: vmId,
+            execPath: curPath.span(),
+            execPathLen: curPathLen,
+            argv: argvIn,
+            envp: envpIn,
+            phdrVa: mainPhdrVa,
+            phentSize: mainInfo.phentSize,
+            phnum: mainInfo.phnum,
+            mainEntry: mainEntry,
+            interpBase: interpBase
+        )
+        (true, sp, errno.OK)
+    } catch let e {
+        (false, 0, e)
+    }
+    if !stackOk {
+        mem_vmspace.vmSpaceRelease(vmId)
+        throw stackErr
+    }
+
+    (vmId, entryPc, initialSp, mainMaxEnd)
+}
+
+public func procExecve(
+    path: Span[UInt8],
+    pathLen: Int,
+    argv: inout StringVec,
+    envp: StringVec,
+    tf: inout trap.TrapFrame
+) throws(errno.Errno) {
+    let cwd = table.procGetCwd()
+    let (newVm, entryPc, initialSp, newBrk) = try buildExecImage(
+        startDir: cwd,
+        pathIn: path,
+        pathLenIn: pathLen,
+        argvIn: &argv,
+        envpIn: envp
+    )
+
+    // Extract basename for proc.comm
+    var baseStart: Int = 0
+    var i: Int = 0
+    while i < pathLen {
+        if (path.get(i) ?? 0) == b'/' {
+            baseStart = i &+ 1
+        }
+        i = i &+ 1
+    }
+    let commSlice = path.slice(from: baseStart, to: pathLen) ?? path
+    let oldVm = table.procSwapAfterExec(
+        newVmSpace: newVm,
+        newBrk: newBrk,
+        commName: commSlice,
+        commLen: pathLen &- baseStart
+    )
+    if oldVm != mem_vmspace.VMSPACE_NONE {
+        mem_vmspace.vmSpaceRelease(oldVm)
+    }
+
+    tf = trap.tfInitUser(entryPc: entryPc, userSp: initialSp, arg0: initialSp)
+}
+
+public func procLaunchInit(interactive: Bool) throws(errno.Errno) {
+    let root = vnode.vfsRootId()
+    let consPath = "/dev/console"
+    var cbuf: [32]UInt8 = [0; 32]
+    var clen: Int = 0
+    for b in consPath.bytes() {
+        cbuf[clen] = b
+        clen = clen &+ 1
+    }
+    let consVid = try vnode.vfsLookup(startDir: root, path: cbuf.span(), pathLen: clen, followLast: true)
+    let consFile = try fd.fileAlloc(kind: fd.FILE_TTY, vnodeId: consVid, pipeId: 0, flags: fd.O_RDWR)
+
+    let initStr = "/rescue/init"
+    var ibuf: [32]UInt8 = [0; 32]
+    var ilen: Int = 0
+    for b in initStr.bytes() {
+        ibuf[ilen] = b
+        ilen = ilen &+ 1
+    }
+
+    var argv = StringVec.empty()
+    let _ = argv.pushStr("/rescue/init")
+    if interactive {
+        let _ = argv.pushStr("-s")
+    }
+    var envp = StringVec.empty()
+    let _ = envp.pushStr("PATH=/rescue:/sbin:/bin:/usr/sbin:/usr/bin")
+    let _ = envp.pushStr("TERM=vt100")
+
+    let (vmId, entryPc, initialSp, brkAddr) = try buildExecImage(
+        startDir: root,
+        pathIn: ibuf.span(),
+        pathLenIn: ilen,
+        argvIn: &argv,
+        envpIn: envp
+    )
+    let initTf = trap.tfInitUser(entryPc: entryPc, userSp: initialSp, arg0: initialSp)
+    let pid = try table.procAllocInitSlot(
+        vmSpaceId: vmId,
+        brkAddr: brkAddr,
+        initTf: copy initTf,
+        cwdId: root,
+        consFileId: consFile
+    )
+    let _ = try exec_sched.threadSpawnUser(
+        name: "init",
+        procId: pid,
+        vmSpaceId: vmId,
+        tlsBase: 0,
+        entry: table.userThreadStart,
+        arg: pid.to[UInt64]()
+    )
+
+    var lb = log.LogBuf.empty()
+    lb.appendStr("  init: launched PID 1 /rescue/init entry=")
+    lb.appendHex(entryPc)
+    lb.appendStr(" sp=")
+    lb.appendHex(initialSp)
+    lb.flush()
+}

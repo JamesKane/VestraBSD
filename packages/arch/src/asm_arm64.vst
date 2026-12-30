@@ -168,6 +168,35 @@ asm {
         add sp, sp, #288
         eret
 
+    .globl vb_arch_enter_user
+    .type vb_arch_enter_user, %function
+    vb_arch_enter_user:
+        msr daifset, #0xf
+        and x1, x1, #~15
+        sub x1, x1, #288
+        mov x2, x1
+        mov x3, #36
+    3:
+        ldr x4, [x0], #8
+        str x4, [x2], #8
+        subs x3, x3, #1
+        b.ne 3b
+        mov sp, x1
+        b arm64_trap_return
+    .size vb_arch_enter_user, . - vb_arch_enter_user
+
+    .globl vb_arch_user_table_switch
+    .type vb_arch_user_table_switch, %function
+    vb_arch_user_table_switch:
+        dsb ish
+        msr ttbr0_el1, x0
+        isb
+        tlbi vmalle1
+        dsb nsh
+        isb
+        ret
+    .size vb_arch_user_table_switch, . - vb_arch_user_table_switch
+
     /* ---------------- Break-before-make TTBR1 switch ---------------- */
     .section .text.start_page, "ax", %progbits
     .balign 4096
@@ -291,6 +320,33 @@ asm {
     .balign 8
         .quad .Lprobe_load
         .quad .Lprobe_fail
+
+    .section .text.probe, "ax", %progbits
+    .globl vb_arch_copy_user
+    .type vb_arch_copy_user, %function
+    vb_arch_copy_user:
+        cbz x2, .Lcopy_ok
+    .Lcopy_loop:
+    .Lcopy_ld:
+        ldrb w3, [x1], #1
+    .Lcopy_st:
+        strb w3, [x0], #1
+        subs x2, x2, #1
+        b.ne .Lcopy_loop
+    .Lcopy_ok:
+        mov w0, #0
+        ret
+    .Lcopy_fail:
+        mov w0, #1
+        ret
+    .size vb_arch_copy_user, . - vb_arch_copy_user
+
+    .section .fixups, "a", %progbits
+    .balign 8
+        .quad .Lcopy_ld
+        .quad .Lcopy_fail
+        .quad .Lcopy_st
+        .quad .Lcopy_fail
 
     /* ---------------- PSCI secondary CPU entry (in .text.boot) ---------------- */
     .set AP_SCTLR_OFF_EL1, 0x30d00800

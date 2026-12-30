@@ -17,12 +17,15 @@ import foundation.errno
 // Global WITNESS lock-order rank table (docs/lld/threads.md).
 public const RANK_SLEEP_DEFAULT: UInt8 = 1
 public const RANK_KSPACE: UInt8 = 10
+public const RANK_VMSPACE: UInt8 = 14
+public const RANK_VMOBJ: UInt8 = 16
 public const RANK_PT: UInt8 = 20
 public const RANK_DEFAULT: UInt8 = 30
 public const RANK_ZONE: UInt8 = 40
 public const RANK_MAG: UInt8 = 46
 public const RANK_FRAMES: UInt8 = 50
 public const RANK_LENDING: UInt8 = 60
+public const RANK_WCHAN: UInt8 = 65
 public const RANK_TIMERS: UInt8 = 70
 public const RANK_RUNQ: UInt8 = 80
 public const RANK_THREADS: UInt8 = 90

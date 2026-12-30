@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: BSD-2-Clause
+# Copyright (c) 2026, James R Kane
+#
+# Native host unit tests for M2 zero-unsafe libraries: lib/maps, lib/elf,
+# lib/archive, and lib/signals.
+
+[package]
+name = "host_m2"
+targets = ["x86_64-linux", "aarch64-macos"]
+
+[dependencies]
+platform   = { path = "../../packages/platform" }
+foundation = { path = "../../packages/foundation" }
+maps       = { path = "../../packages/lib/maps" }
+elf        = { path = "../../packages/lib/elf" }
+archive    = { path = "../../packages/lib/archive" }
+signals    = { path = "../../packages/lib/signals" }
+std        = { toolchain = true }
+
+[modules]
+"host_m2" = ["src/main.vst"]
+
+[[image]]
+name = "test_m2"
+kind = "program"
+main = "host_m2.main"
+panic = "abort"
