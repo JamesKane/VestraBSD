@@ -398,6 +398,29 @@ def _find_packages(root: Path) -> List[Path]:
     return pkgs
 
 
+def _find_package_roots(packages: List[Path]) -> List[Path]:
+    """Return packages that are not depended on by any other package in `packages`.
+
+    `vestrac check --all-targets --package <root>` transitively checks all
+    dependencies of `<root>`, so checking only the DAG roots avoids re-scanning
+    shared upstream packages N times.
+    """
+    dep_re = re.compile(r'path\s*=\s*"([^"]+)"')
+    referenced: set[Path] = set()
+    pkg_set = {p.resolve() for p in packages}
+    for pkg in packages:
+        manifest = pkg / "Vestra.toml"
+        if not manifest.is_file():
+            continue
+        text = manifest.read_text(errors="replace")
+        for m in dep_re.finditer(text):
+            dep_path = (pkg / m.group(1)).resolve()
+            if dep_path in pkg_set and dep_path != pkg.resolve():
+                referenced.add(dep_path)
+    roots = [p for p in packages if p.resolve() not in referenced]
+    return roots if roots else list(packages)
+
+
 def _check_markdown_links(root: Path) -> List[str]:
     errors: List[str] = []
     link_re = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
@@ -509,6 +532,7 @@ def _summarize_audit(ws: WorkspaceEnv) -> Optional[str]:
 
 def cmd_check(ws: WorkspaceEnv, args: Sequence[str]) -> int:
     update_audit = "--update-audit" in args
+    all_packages = "--all-packages" in args
     print("==> checking VestraBSD workspace invariants")
     errors: List[str] = []
     errors.extend(_check_spdx(ws.root))
@@ -527,14 +551,18 @@ def cmd_check(ws: WorkspaceEnv, args: Sequence[str]) -> int:
             print(f"  ERROR: {e}", file=sys.stderr)
         return 1
 
-    print(f"  [OK] SPDX headers, .S placement, doc links, and {len(packages)} package manifest(s)")
+    check_pkgs = packages if all_packages else _find_package_roots(packages)
+    print(
+        f"  [OK] SPDX headers, .S placement, doc links, and {len(packages)} package manifest(s) "
+        f"({len(check_pkgs)} root(s))"
+    )
 
-    if packages:
+    if check_pkgs:
         if not ws.vestrac.found:
             print("error: packages exist but vestrac is not built (`./vb vestrac build`)", file=sys.stderr)
             return 1
         env = child_env(ws)
-        for pkg in packages:
+        for pkg in check_pkgs:
             rel = pkg.relative_to(ws.root)
             print(f"==> vestrac check --all-targets --package {rel}")
             rc = _run_stream([str(ws.vestrac.path), "check", "--all-targets", "--package", str(pkg)], cwd=ws.root, env=env)
