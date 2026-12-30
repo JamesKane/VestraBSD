@@ -1,7 +1,7 @@
 # Milestone M2 Retrospective: First Program
 
 - **Date:** 2026-12-30
-- **Vestra commit:** **`b45aef0`** (`vestrac 0.5.0-phase5`, release build, including `e4fcccf` M0 fixes and `9eba882` build-in-place)
+- **Vestra commit:** **`b45aef0`** (authoring) → verified on **`2224998`** (`vestrac 0.5.0-phase5`, release build, including `e4fcccf` M0 fixes, `9eba882` build-in-place, and `802f4fb` M1 fixes)
 - **Host environment(s):** Fedora Linux 45 `x86_64` (Swift 6.3.1 via swiftly, LLVM/Clang 23.1.8, LLD 23.1.8, QEMU 11.1.3)
 - **Kernel targets verified:** `vestrabsd-amd64`, `vestrabsd-arm64`, `vestrabsd-riscv64` (4-CPU SMP booting unmodified FreeBSD 16.0-CURRENT `/rescue/init`, `/rescue/sh`, and dynamic `/libexec/ld-elf.so.1` + `libc.so.7` + `libsys.so.7` + `/usr/bin/{uname,grep}` under stock `loader.efi` in QEMU)
 - **VestraBSD packages built:** 16 kernel packages (`platform`, `abi`, `foundation`, `lib/{mmu,mem,maps,elf,archive,signals}`, `machine`, `arch`, `core`, `services/{vfs,proc}`, `contract/syscall`, `image`), zero-unsafe stateless model checker (`check/`, 9 models / 12 planted bugs), and 3 native host unit test suites (`host_foundation`, `host_m1`, `host_m2`) — **27,483 lines of pure Vestra (+10,761 LOC in M2), 0 `.S` assembly files**
@@ -35,8 +35,8 @@ M2 scaled VestraBSD from an internal 4-CPU SMP core kernel (16.7k LOC) to a live
 | ID | Host / Target | Phase | Summary | Minimal Repro | Workaround | Upstream Status |
 |---|---|---|---|---|---|---|
 | `BUG-M2-01` | All / All 3 ISAs | Codegen (`VestraLLVM` IR lowering) | **No `llvm.lifetime.start` / `llvm.lifetime.end` emitted for block-scoped local arrays/structs**, so LLVM cannot stack-slot-color mutually-exclusive `if`/`else` branches or sequential inlined calls — summing every branch's locals into one giant prologue (`dispatchSyscall` ballooned to **5,992 B**, `runEarlyBoot` to **12.2 KiB**, `vb_kernel_main` to **9.5 KiB**, overflowing 16 KiB kernel stacks!) | 10 mutually-exclusive `if n == k { var buf: [256]UInt8 = [0; 256]; use(buf) }` branches allocate `10 × 256 = 2560 B` instead of `256 B` on the stack | Extracted branch locals into separate helper functions, shrank `StringVec`, moved boot tar scratch into `SpinLock[TarPopulateScratch]`, and used indirect `fn() -> Bool` dispatch in `vb_kernel_main` (`VB-WORKAROUND-06`) | Open |
-| `BUG-M1-01` | All / `vestrabsd-amd64` | Sema (`asm` checker) | Carried over from M1: numeric local label `1:` rejected even when `.att_syntax prefix` is active | `.att_syntax prefix` block with `1:` | Renumbered to `3:`/`4:` (`VB-WORKAROUND-04`) | Open |
-| `BUG-M1-02` | All / 3 ISAs | Audit (`vestrac audit`) | Carried over from M1: `vestrac audit --target` counts discharges in untaken `comptime if` branches | `comptime if cfg.arch == ...` audited for another target | Accepted uniform per-ISA counts in `unsafe-audit.tsv` | Open |
+| `BUG-M1-01` | All / `vestrabsd-amd64` | Sema (`asm` checker) | Carried over from M1: numeric local label `1:` rejected even when `.att_syntax prefix` is active | `.att_syntax prefix` block with `1:` | `VB-WORKAROUND-04` **deleted** on `2224998` (`1:` restored in `asm_amd64.vst`) | **Fixed & Verified** (`802f4fb`) |
+| `BUG-M1-02` | All / 3 ISAs | Audit (`vestrac audit`) | Carried over from M1: `vestrac audit --target` counts discharges in untaken `comptime if` branches | `comptime if cfg.arch == ...` audited for another target | `unsafe-audit.tsv` re-locked with exact per-ISA counts (`platform_hw.vst`: 34→6/20/10 asm; `debug.vst`: 3→1/1/1 asm) | **Fixed & Verified** (`802f4fb`) |
 
 ### Detailed codegen note: `BUG-M2-01` (Missing `llvm.lifetime.start`/`end` & stack-slot coloring)
 
@@ -79,9 +79,10 @@ This was by far the single most important compiler finding of M2, because freest
 
 | Workaround ID | Location(s) | Reason | Removal Trigger |
 |---|---|---|---|
-| `VB-WORKAROUND-04` | `packages/arch/src/asm_amd64.vst` | `BUG-M1-01`: `1:` local label rejected under `.att_syntax prefix` | Exempt `.att_syntax prefix` blocks from Intel binary-literal label check |
 | `VB-WORKAROUND-05` | `packages/lib/{mmu,mem,maps,elf,archive,signals}/Vestra.toml`, `packages/contract/syscall/Vestra.toml` | `ERG-M1-05` / `ERG-M2-05`: single-segment package names | Optional dotted package namespaces in `Vestra.toml` |
 | `VB-WORKAROUND-06` | `packages/image/src/main.vst` (`gPostSmpStage`), `packages/services/vfs/src/vnode.vst` (`gTarScratch`), `packages/contract/syscall/src/io_ops.vst` | `BUG-M2-01` & `ERG-M2-01`: missing `llvm.lifetime.start`/`end` & no `@noinline` caused 6–12 KiB stack frames to overflow 16 KiB kernel stacks | Emit `llvm.lifetime.start`/`end` for lexical-scope `alloca`s in `VestraLLVM` and/or add `@noinline` |
+
+*(Deleted on `2224998`: `VB-WORKAROUND-04` removed after `802f4fb` fixed AT&T `1:` local labels in `packages/arch/src/asm_amd64.vst`.)*
 
 ---
 
@@ -93,8 +94,8 @@ This was by far the single most important compiler finding of M2, because freest
 ### P1 — High-impact codegen, tooling & build performance (no spec freeze impact)
 1. **Emit `llvm.lifetime.start` / `llvm.lifetime.end` for lexical-scope locals (`BUG-M2-01`):** Top recommendation from M2! Directly unlocks LLVM `StackColoring` for `if`/`match` branch buffers and inlined calls, cutting kernel stack usage by 5×–10× and eliminating guard-page stack overflows on 16 KiB kernel stacks.
 2. **Workspace-level checked-package caching & symbolic `[v; N]` repeat literals (`ERG-M2-03`):** Cutting `./vb check` from ~50s back down to < 10s will keep the M3/M4 edit-compile-test loop snappy as we cross 25+ packages and 50k+ LOC.
-3. **Prune untaken `comptime if` branches in `vestrac audit --target` (`BUG-M1-02`):** Keeps per-ISA `unsafe-audit.tsv` exact.
-4. **Skip x86-64 Intel-syntax `1:` label check under `.att_syntax prefix` (`BUG-M1-01`).**
+3. ~~Prune untaken `comptime if` branches in `vestrac audit --target` (`BUG-M1-02`)~~ — **Fixed & verified in `802f4fb` (`2224998`)!**
+4. ~~Skip x86-64 Intel-syntax `1:` label check under `.att_syntax prefix` (`BUG-M1-01`)~~ — **Fixed & verified in `802f4fb` (`2224998`)!**
 
 ### P2 — Language / Spec RFD candidates (for post-freeze review)
 1. **`@noinline` / `@inline(never)` attribute (`ERG-M2-01`)** and optional max-frame-size warning for freestanding kernels.

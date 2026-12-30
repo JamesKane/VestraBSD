@@ -36,8 +36,8 @@ M1 scaled VestraBSD from a 1,500-line M0 bring-up stub to a full 4-CPU SMP core 
 
 | ID | Host / Target | Phase | Summary | Minimal Repro | Workaround | Upstream Status |
 |---|---|---|---|---|---|---|
-| `BUG-M1-01` | All / `vestrabsd-amd64` | Sema (`asm` checker) | `vestrac` rejects numeric local label `1:` (`1f`/`1b`) on `x86_64` as ambiguous with Intel-syntax binary literals **even when `.att_syntax prefix` is explicitly active** inside module-level `asm` | Module-level `asm` starting with `.att_syntax prefix` containing `1:` / `jmp 1b` | Renumbered local labels to `3:`/`4:` in `packages/arch/src/asm_amd64.vst` | Open |
-| `BUG-M1-02` | All / 3 ISAs | Audit (`vestrac audit`) | Amplified from `ERG-M0-03`: `vestrac audit --target <T>` counts `with` and `asm` blocks inside **untaken** `comptime if cfg.arch == ...` branches, inflating per-ISA audit counts (e.g., `platform_hw.vst` reports `34 asm / 44 unsafe` on all 3 ISAs instead of ~11 per ISA) | `comptime if cfg.arch == .x86_64 { with Asm { ... } }` audited with `--target vestrabsd-arm64` | Accepted identical per-ISA counts in `unsafe-audit.tsv`; tracked as audit noise | Open |
+| `BUG-M1-01` | All / `vestrabsd-amd64` | Sema (`asm` checker) | `vestrac` rejects numeric local label `1:` (`1f`/`1b`) on `x86_64` as ambiguous with Intel-syntax binary literals **even when `.att_syntax prefix` is explicitly active** inside module-level `asm` | Module-level `asm` starting with `.att_syntax prefix` containing `1:` / `jmp 1b` | Renumbered local labels to `3:`/`4:` (deleted on `2224998`) | **Fixed & Verified** (`802f4fb`) |
+| `BUG-M1-02` | All / 3 ISAs | Audit (`vestrac audit`) | Amplified from `ERG-M0-03`: `vestrac audit --target <T>` counts `with` and `asm` blocks inside **untaken** `comptime if cfg.arch == ...` branches, inflating per-ISA audit counts (e.g., `platform_hw.vst` reports `34 asm / 44 unsafe` on all 3 ISAs instead of ~11 per ISA) | `comptime if cfg.arch == .x86_64 { with Asm { ... } }` audited with `--target vestrabsd-arm64` | Accepted identical per-ISA counts (re-locked exact per-ISA counts on `2224998`) | **Fixed & Verified** (`802f4fb`) |
 
 ### Detailed bug notes
 
