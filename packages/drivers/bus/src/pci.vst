@@ -1,0 +1,224 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Layer 4 Zero-Unsafe PCIe ECAM Bus Enumerator (docs/design/08-drivers.md).
+// Scans bus 0 and downstream bridge buses via lease-granted LiveRegs, probes
+// 32/64-bit BARs, and attaches virtio-blk and virtio-rng drivers. Zero unsafe!
+
+module drivers.pci
+forbid RawMemory, Mmio, Asm, Extern
+
+import core.exec_platform
+import core.exec_sched
+import core.lease
+import drivers.pci_types
+import drivers.virtio_blk
+import drivers.virtio_rng
+import foundation.errno
+import foundation.log
+import foundation.mmio
+import foundation.sync
+import foundation.types
+
+const PCI_MAX_DEVS: Int = 32
+
+struct PciBusState {
+    var busLeaseId: UInt32
+    var devCount: Int
+    var devs: [32]pci_types.PciDev
+
+    comptime static func empty() -> PciBusState {
+        PciBusState(busLeaseId: lease.LEASE_NONE, devCount: 0, devs: [pci_types.PciDev.empty(); 32])
+    }
+}
+
+static gPciBus: sync.SpinLock[PciBusState] = sync.SpinLock[PciBusState].make(PciBusState.empty())
+
+func probeBars(_ d: inout pci_types.PciDev) {
+    let savedCmd = pci_types.pciCfgRead16(d, off: 0x04)
+    pci_types.pciCfgWrite16(d, off: 0x04, val: savedCmd & ~0x0003)
+
+    var b: Int = 0
+    while b < 6 {
+        let off: UInt = (0x10 &+ b * 4).to[UInt]()
+        let orig = pci_types.pciCfgRead32(d, off: off)
+        if (orig & 1) != 0 {
+            d.barIsIo[b] = true
+            d.barPa[b] = (orig & ~3).to[UInt64]()
+            b = b &+ 1
+            continue
+        }
+        let is64 = ((orig >> 1) & 3) == 2 && (b &+ 1 < 6)
+        let origHi: UInt32 = if is64 { pci_types.pciCfgRead32(d, off: off &+ 4) } else { 0 }
+
+        pci_types.pciCfgWrite32(d, off: off, val: 0xffff_ffff)
+        if is64 {
+            pci_types.pciCfgWrite32(d, off: off &+ 4, val: 0xffff_ffff)
+        }
+        let szLo = pci_types.pciCfgRead32(d, off: off) & ~0xf
+        let szHi: UInt32 = if is64 { pci_types.pciCfgRead32(d, off: off &+ 4) } else { 0xffff_ffff }
+
+        pci_types.pciCfgWrite32(d, off: off, val: orig)
+        if is64 {
+            pci_types.pciCfgWrite32(d, off: off &+ 4, val: origHi)
+        }
+
+        let pa = (origHi.to[UInt64]() << 32) | (orig & ~0xf).to[UInt64]()
+        let mask = (szHi.to[UInt64]() << 32) | szLo.to[UInt64]()
+        let sz: UInt64 = if mask != 0 { (~mask) &+ 1 } else { 0 }
+        d.barIsIo[b] = false
+        d.barPa[b] = pa
+        d.barSize[b] = sz
+        b = if is64 { b &+ 2 } else { b &+ 1 }
+    }
+    // Enable Memory Space (bit 1) + Bus Master Enable (bit 2).
+    pci_types.pciCfgWrite16(d, off: 0x04, val: savedCmd | 0x0006)
+}
+
+func scanBus(
+    bus: UInt8,
+    ecamRegs: mmio.RegHandle,
+    busLeaseId: UInt32,
+    maxBus: UInt8,
+    visited: inout UInt16
+) {
+    if bus >= maxBus || bus >= 16 || (visited & (1 << bus.to[UInt16]())) != 0 {
+        return
+    }
+    visited = visited | (1 << bus.to[UInt16]())
+
+    var childBuses: [8]UInt8 = [0; 8]
+    var childCnt: Int = 0
+
+    var dev: UInt8 = 0
+    while dev < 32 {
+        var funcNum: UInt8 = 0
+        while funcNum < 8 {
+            let fnOff: UInt = ((bus.to[UInt64]() << 20) | (dev.to[UInt64]() << 15) | (funcNum.to[UInt64]() << 12)).to[UInt]()
+            let fnRegs = ecamRegs.subRange(offset: fnOff, size: 4096)
+            if !fnRegs.isValid() {
+                break
+            }
+            let live = fnRegs.live()
+            let vid = live.read16(mmio.RegRO16(offset: 0x00))
+            if vid == 0xffff || vid == 0x0000 {
+                if funcNum == 0 { break }
+                funcNum = funcNum &+ 1
+                continue
+            }
+            let did = live.read16(mmio.RegRO16(offset: 0x02))
+            let hdrType = live.read8(mmio.RegRO8(offset: 0x0e))
+            let classCode = live.read8(mmio.RegRO8(offset: 0x0b))
+            let subClass = live.read8(mmio.RegRO8(offset: 0x0a))
+            let progIf = live.read8(mmio.RegRO8(offset: 0x09))
+            let irqPin = live.read8(mmio.RegRO8(offset: 0x3d))
+
+            if classCode == 0x06 && subClass == 0x04 {
+                // PCI-to-PCI bridge: queue secondary bus scan
+                let secBus = live.read8(mmio.RegRO8(offset: 0x19))
+                if secBus != 0 && secBus != bus && childCnt < 8 {
+                    childBuses[childCnt] = secBus
+                    childCnt = childCnt &+ 1
+                }
+            } else {
+                var pd = pci_types.PciDev.empty()
+                pd.inUse = true
+                pd.bus = bus
+                pd.dev = dev
+                pd.funcNum = funcNum
+                pd.vendorId = vid
+                pd.deviceId = did
+                pd.classCode = classCode
+                pd.subClass = subClass
+                pd.progIf = progIf
+                pd.irqPin = irqPin
+                pd.busLeaseId = busLeaseId
+                pd.cfgRegs = fnRegs
+                probeBars(&pd)
+                gPciBus.withLock({ st =>
+                    if st.devCount < PCI_MAX_DEVS {
+                        st.devs[st.devCount] = pd
+                        st.devCount = st.devCount &+ 1
+                    }
+                })
+            }
+
+            if funcNum == 0 && (hdrType & 0x80) == 0 {
+                break
+            }
+            funcNum = funcNum &+ 1
+        }
+        dev = dev &+ 1
+    }
+
+    var ci: Int = 0
+    while ci < childCnt {
+        scanBus(bus: childBuses[ci], ecamRegs: ecamRegs, busLeaseId: busLeaseId, maxBus: maxBus, visited: &visited)
+        ci = ci &+ 1
+    }
+}
+
+public func pciDeviceCount() -> Int {
+    gPciBus.withLock({ st => st.devCount })
+}
+
+@inline(.never)
+public func pciProbeAll() using exec_sched.Sleepable throws(errno.Errno) {
+    let (ecamPa, ecamSize) = exec_platform.busPciEcamRange()
+    if ecamPa == 0 || ecamSize == 0 {
+        log.logLine("  pci: no PCIe ECAM window in machine graph")
+        return
+    }
+    // Map first 8 buses (8 MiB max) so ECAM fits comfortably in kmapDevice dynamic VA.
+    let mapSize: UInt64 = if ecamSize > 8 * 1024 * 1024 { 8 * 1024 * 1024 } else { ecamSize }
+    let maxBus = (mapSize / (1024 * 1024)).toWrapping[UInt8]()
+
+    let busLeaseId = try lease.leaseCreate(
+        name: "pci-host",
+        parentId: lease.LEASE_NONE,
+        ops: lease.LeaseOps.empty(),
+        drvCtx: 0,
+        busCtx: 0
+    )
+    let ecamRegs = try lease.leaseGrantRegs(busLeaseId, pa: types.PhysAddr(raw: ecamPa), size: mapSize)
+    lease.leaseMarkLive(busLeaseId)
+    gPciBus.withLock({ st => st.busLeaseId = busLeaseId })
+
+    var visited: UInt16 = 0
+    scanBus(bus: 0, ecamRegs: ecamRegs, busLeaseId: busLeaseId, maxBus: maxBus, visited: &visited)
+
+    let count = pciDeviceCount()
+    var lb = log.LogBuf.empty()
+    lb.appendStr("  pci: ECAM @ ")
+    lb.appendHex(ecamPa)
+    lb.appendStr(" enumerated ")
+    lb.appendDec(count.to[UInt64]())
+    lb.appendStr(" device(s)")
+    lb.flush()
+
+    // Attach matched drivers (virtio-blk & virtio-rng).
+    var i: Int = 0
+    while i < count {
+        let pd: pci_types.PciDev = gPciBus.withLock({ st => st.devs[i].clone() })
+        if pd.vendorId == 0x1af4 {
+            if pd.deviceId == 0x1001 || pd.deviceId == 0x1042 {
+                let _ = do {
+                    try virtio_blk.virtioBlkAttach(pd)
+                    true
+                } catch _ {
+                    log.logLine("  pci: virtio-blk attach failed")
+                    false
+                }
+            } else if pd.deviceId == 0x1005 || pd.deviceId == 0x1044 {
+                let _ = do {
+                    try virtio_rng.virtioRngAttach(pd)
+                    true
+                } catch _ {
+                    log.logLine("  pci: virtio-rng attach failed")
+                    false
+                }
+            }
+        }
+        i = i &+ 1
+    }
+}

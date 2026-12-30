@@ -20,6 +20,7 @@ from commands import (
     cmd_check,
     cmd_clean,
     cmd_compare,
+    cmd_disktest,
     cmd_doctor,
     cmd_dump,
     cmd_fmt,
@@ -53,6 +54,7 @@ def print_help() -> None:
         "  ./vb oracle [script] [isa...]    Run script on stock FreeBSD GENERIC oracle in QEMU (M0.3)\n"
         "  ./vb compare [script] [isa...]   Compare script output against stock FreeBSD oracle (M2)\n"
         "  ./vb interactive [isa...]        Run interactive typed /rescue/sh TTY session in QEMU (M2)\n"
+        "  ./vb disktest [isa...]           Run M3 storage, unbind, UFS2/ESP round-trip & power-cut suite\n"
         "  ./vb measure [--local] [isa...]  Trace stock FreeBSD contract with DTrace in QEMU (M0.4)\n"
         "  ./vb dump <file>                 Decode a VestraBSD structured crash dump (M1)\n"
         "  ./vb test                        Run checks, compiler probes, and host tests\n"
@@ -75,6 +77,7 @@ COMMANDS: Dict[str, Callable[[WorkspaceEnv, Sequence[str]], int]] = {
     "oracle": cmd_oracle,
     "compare": cmd_compare,
     "interactive": cmd_interactive,
+    "disktest": cmd_disktest,
     "measure": cmd_measure,
     "dump": cmd_dump,
     "test": cmd_test,

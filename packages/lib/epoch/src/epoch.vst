@@ -1,0 +1,163 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Pure zero-unsafe Epoch-Based Safe Memory Reclamation (EBR / SMR)
+// (docs/lld/reclamation.md). Runs identically in kernel, host tests, and check/.
+
+module epoch_smr
+forbid RawMemory, Mmio, Asm, Extern
+
+public const EPOCH_MAX_CPUS: Int = 64
+public const EPOCH_MAX_RETIRED: Int = 256
+
+public struct RetiredItem {
+    public var inUse: Bool
+    public var retireEpoch: UInt64
+    public var tag: UInt32
+    public var slotId: UInt32
+
+    public comptime static func empty() -> RetiredItem {
+        RetiredItem(inUse: false, retireEpoch: 0, tag: 0, slotId: 0)
+    }
+}
+
+public struct EpochCpu {
+    // bit 0 = in_read_section, bits 63..1 = observed global epoch
+    public var activeEpoch: Atomic[UInt64]
+
+    public comptime static func empty() -> EpochCpu {
+        EpochCpu(activeEpoch: Atomic(0))
+    }
+}
+
+// Linear reader token so every enter() pairs with exit().
+public linear struct EpochToken {
+    public let cpuIdx: UInt32
+
+    public static func mint(cpuIdx: UInt32) -> EpochToken {
+        EpochToken(cpuIdx: cpuIdx)
+    }
+
+    public sink func consume() -> UInt32 {
+        let EpochToken(cpuIdx: c) = self
+        c
+    }
+}
+
+public struct EpochCore {
+    public var globalEpoch: Atomic[UInt64]
+    public var cpuCount: Int
+    public var cpus: [64]EpochCpu
+    public var retired: [256]RetiredItem
+    public var pendingCount: Int
+
+    public comptime static func make(cpuCount: Int) -> EpochCore {
+        EpochCore(
+            globalEpoch: Atomic(1),
+            cpuCount: cpuCount,
+            cpus: [EpochCpu.empty(); 64],
+            retired: [RetiredItem.empty(); 256],
+            pendingCount: 0
+        )
+    }
+
+    public inout func reset(cpuCount: Int) {
+        self.globalEpoch.store(1, order: .seqCst)
+        self.cpuCount = if cpuCount > 0 && cpuCount <= EPOCH_MAX_CPUS { cpuCount } else { 1 }
+        var i: Int = 0
+        while i < EPOCH_MAX_CPUS {
+            self.cpus[i].activeEpoch.store(0, order: .seqCst)
+            i = i &+ 1
+        }
+        i = 0
+        while i < EPOCH_MAX_RETIRED {
+            self.retired[i] = RetiredItem.empty()
+            i = i &+ 1
+        }
+        self.pendingCount = 0
+    }
+
+    // Hot-path lock-free reader enter: observes globalEpoch (seqCst) and publishes
+    // (e << 1) | 1 in this CPU's slot (seqCst). Caller pins preemption.
+    public func enter(cpu: UInt32) -> UInt32 {
+        let idx = cpu.to[Int]() % EPOCH_MAX_CPUS
+        let e = self.globalEpoch.load(order: .seqCst)
+        self.cpus[idx].activeEpoch.store((e << 1) | 1, order: .seqCst)
+        idx.toWrapping[UInt32]()
+    }
+
+    // Hot-path lock-free reader exit: clears active flag with release ordering.
+    public func exit(cpuIdx: UInt32) {
+        let idx = cpuIdx.to[Int]() % EPOCH_MAX_CPUS
+        self.cpus[idx].activeEpoch.store(0, order: .release)
+    }
+
+    // Computes minimum active epoch across all CPUs currently inside a read section.
+    // Returns UInt64.max if no CPU is currently in a read section.
+    public func minActiveEpoch() -> UInt64 {
+        var n = self.cpuCount
+        if n <= 0 || n > EPOCH_MAX_CPUS {
+            n = EPOCH_MAX_CPUS
+        }
+        var minE = UInt64.max
+        var i: Int = 0
+        while i < n {
+            let v = self.cpus[i].activeEpoch.load(order: .seqCst)
+            if (v & 1) != 0 {
+                let e = v >> 1
+                if e < minE {
+                    minE = e
+                }
+            }
+            i = i &+ 1
+        }
+        minE
+    }
+
+    // Stamps a retired slot with the pre-increment epoch and advances globalEpoch
+    // atomically (seqCst). Must be called under the epoch retire lock AFTER the
+    // item has been unlinked from lock-free readers with release ordering.
+    public inout func retire(tag: UInt32, slotId: UInt32) -> Bool {
+        let stamp = self.globalEpoch.fetchAdd(1, order: .seqCst)
+        var i: Int = 0
+        while i < EPOCH_MAX_RETIRED {
+            if !self.retired[i].inUse {
+                self.retired[i] = RetiredItem(
+                    inUse: true,
+                    retireEpoch: stamp,
+                    tag: tag,
+                    slotId: slotId
+                )
+                self.pendingCount = self.pendingCount &+ 1
+                return true
+            }
+            i = i &+ 1
+        }
+        false
+    }
+
+    // Reclaims every retired item with `retireEpoch < minActive` (strict `<`!).
+    // Invokes `onReclaim(tag, slotId)` for each reclaimed slot and returns count.
+    public inout func poll(_ onReclaim: nonescaping (UInt32, UInt32) -> Unit) -> Int {
+        if self.pendingCount == 0 {
+            return 0
+        }
+        let minActive = self.minActiveEpoch()
+        var freed: Int = 0
+        var i: Int = 0
+        while i < EPOCH_MAX_RETIRED {
+            if self.retired[i].inUse && self.retired[i].retireEpoch < minActive {
+                let tag = self.retired[i].tag
+                let sid = self.retired[i].slotId
+                self.retired[i] = RetiredItem.empty()
+                if self.pendingCount > 0 {
+                    self.pendingCount = self.pendingCount &- 1
+                }
+                onReclaim(tag, sid)
+                freed = freed &+ 1
+            }
+            i = i &+ 1
+        }
+        freed
+    }
+}

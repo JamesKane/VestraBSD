@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: BSD-2-Clause
 # Copyright (c) 2026, James R Kane
 #
-# Layer 3 Core Kernel package: memory, execution, SMP, and debugging
-# (docs/lld/kernel-memory.md, docs/lld/threads.md).
+# Layer 3 Core Kernel package: memory, execution, SMP, leases, DMA, epoch/SMR,
+# page cache, and debugging (docs/lld/kernel-memory.md, threads.md, leases.md,
+# device-memory.md, page-cache.md, reclamation.md).
 
 [package]
 name = "core"
@@ -15,6 +16,8 @@ abi        = { path = "../contract/abi" }
 mmu        = { path = "../lib/mmu" }
 memlib     = { path = "../lib/mem" }
 maps       = { path = "../lib/maps" }
+lease_core = { path = "../lib/lease" }
+epoch_smr  = { path = "../lib/epoch" }
 machine    = { path = "../machine" }
 arch       = { path = "../arch" }
 
@@ -29,6 +32,10 @@ arch       = { path = "../arch" }
 "core.exec_rank"     = ["src/exec_rank.vst"]
 "core.exec_sched"    = ["src/exec_sched.vst"]
 "core.exec_platform" = ["src/exec_platform.vst"]
+"core.epoch"         = ["src/epoch.vst"]
+"core.lease"         = ["src/lease.vst"]
+"core.dma"           = ["src/dma.vst"]
+"core.page_cache"    = ["src/page_cache.vst"]
 "core.m1_selftest"   = ["src/selftest.vst"]
 
 [build]

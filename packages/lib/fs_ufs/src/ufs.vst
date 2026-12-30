@@ -1,0 +1,1365 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Pure zero-unsafe FreeBSD 16 UFS2 format, CRC32C check-hash, cylinder-group
+// allocator, DIRBLKSIZ=512 directory mutator, and SU+J journal parser
+// (docs/lld/ufs.md). Derived from ModernBSD lib/src/ufs.c & FreeBSD sys/ufs (BSD-2-Clause).
+
+module fs_ufs
+forbid RawMemory, Mmio, Asm, Extern
+
+import foundation.errno
+
+public const UFS2_MAGIC: UInt32 = 0x1954_0119
+public const UFS_CG_MAGIC: UInt32 = 0x0902_55
+public const UFS_SBLOCK_UFS2: UInt64 = 65536
+public const UFS_SBLOCK_PIGGY: UInt64 = 262144
+public const UFS_SBLOCK_SIZE: Int = 8192
+public const UFS_SBLOCK_STRUCT_SIZE: Int = 1376
+public const UFS2_DINODE_SIZE: Int = 256
+public const UFS_NDADDR: Int = 12
+public const UFS_NIADDR: Int = 3
+public const UFS_DIRBLKSIZ: Int = 512
+public const UFS_ROOTINO: UInt32 = 2
+
+// fs_flags bits (FreeBSD sys/ufs/ffs/fs.h)
+public const UFS_FLAG_UNCLEAN: UInt32 = 0x0001
+public const UFS_FLAG_DOSOFTDEP: UInt32 = 0x0002
+public const UFS_FLAG_NEEDSFSCK: UInt32 = 0x0004
+public const UFS_FLAG_SUJ: UInt32 = 0x0008
+public const UFS_FLAG_METACKHASH: UInt32 = 0x0200
+
+// fs_metackhash bits
+public const UFS_CK_SUPERBLOCK: UInt32 = 0x0001
+public const UFS_CK_CYLGRP: UInt32 = 0x0002
+public const UFS_CK_INODE: UInt32 = 0x0004
+
+// Directory entry types (DT_*)
+public const UFS_DT_UNKNOWN: UInt8 = 0
+public const UFS_DT_FIFO: UInt8 = 1
+public const UFS_DT_CHR: UInt8 = 2
+public const UFS_DT_DIR: UInt8 = 4
+public const UFS_DT_BLK: UInt8 = 6
+public const UFS_DT_REG: UInt8 = 8
+public const UFS_DT_LNK: UInt8 = 10
+public const UFS_DT_SOCK: UInt8 = 12
+
+// SU+J record constants
+public const UFS_JREC_SIZE: Int = 32
+public const UFS_JOP_ADDREF: UInt32 = 1
+public const UFS_JOP_REMREF: UInt32 = 2
+public const UFS_JOP_MVREF: UInt32 = 3
+public const UFS_JOP_NEWBLK: UInt32 = 4
+public const UFS_JOP_FREEBLK: UInt32 = 5
+public const UFS_JOP_TRUNC: UInt32 = 6
+public const UFS_JOP_SYNC: UInt32 = 7
+
+public struct UfsCsumTotal {
+    public var ndir: Int64
+    public var nbfree: Int64
+    public var nifree: Int64
+    public var nffree: Int64
+    public var numclusters: Int64
+
+    public comptime static func empty() -> UfsCsumTotal {
+        UfsCsumTotal(ndir: 0, nbfree: 0, nifree: 0, nffree: 0, numclusters: 0)
+    }
+}
+
+public struct UfsCsum32 {
+    public var ndir: Int32
+    public var nbfree: Int32
+    public var nifree: Int32
+    public var nffree: Int32
+
+    public comptime static func empty() -> UfsCsum32 {
+        UfsCsum32(ndir: 0, nbfree: 0, nifree: 0, nffree: 0)
+    }
+}
+
+public struct UfsSuperblock {
+    public var magic: UInt32
+    public var sblkno: Int32
+    public var cblkno: Int32
+    public var iblkno: Int32
+    public var dblkno: Int32
+    public var ncg: UInt32
+    public var bsize: Int32
+    public var fsize: Int32
+    public var frag: Int32
+    public var bshift: Int32
+    public var fshift: Int32
+    public var fragshift: Int32
+    public var fsbtodb: Int32
+    public var sbsize: Int32
+    public var nindir: Int32
+    public var inopb: UInt32
+    public var cssize: Int32
+    public var cgsize: Int32
+    public var ipg: UInt32
+    public var fpg: Int32
+    public var fmod: Int8
+    public var clean: Int8
+    public var ronly: Int8
+    public var oldFlags: UInt8
+    public var volname: [32]UInt8
+    public var unrefs: Int64
+    public var metaspace: Int64
+    public var sblockloc: Int64
+    public var cstotal: UfsCsumTotal
+    public var time: Int64
+    public var size: Int64
+    public var dsize: Int64
+    public var csaddr: Int64
+    public var mtime: Int64
+    public var sujfree: Int32
+    public var ckhash: UInt32
+    public var metackhash: UInt32
+    public var flags: UInt32
+    public var contigsumsize: Int32
+    public var maxsymlinklen: Int32
+    public var maxfilesize: UInt64
+    public var state: Int32
+
+    public comptime static func empty() -> UfsSuperblock {
+        UfsSuperblock(
+            magic: 0, sblkno: 0, cblkno: 0, iblkno: 0, dblkno: 0,
+            ncg: 0, bsize: 0, fsize: 0, frag: 0,
+            bshift: 0, fshift: 0, fragshift: 0, fsbtodb: 0,
+            sbsize: 0, nindir: 0, inopb: 0, cssize: 0, cgsize: 0,
+            ipg: 0, fpg: 0, fmod: 0, clean: 0, ronly: 0, oldFlags: 0,
+            volname: [0; 32], unrefs: 0, metaspace: 0, sblockloc: 0,
+            cstotal: UfsCsumTotal.empty(), time: 0, size: 0, dsize: 0,
+            csaddr: 0, mtime: 0, sujfree: 0, ckhash: 0, metackhash: 0,
+            flags: 0, contigsumsize: 0, maxsymlinklen: 0, maxfilesize: 0, state: 0
+        )
+    }
+}
+
+public struct UfsCgHdr {
+    public var cgx: UInt32
+    public var ndblk: UInt32
+    public var cs: UfsCsum32
+    public var rotor: UInt32
+    public var frotor: UInt32
+    public var irotor: UInt32
+    public var frsum: [8]UInt32
+    public var iusedoff: UInt32
+    public var freeoff: UInt32
+    public var nextfreeoff: UInt32
+    public var clustersumoff: UInt32
+    public var clusteroff: UInt32
+    public var nclusterblks: UInt32
+    public var niblk: UInt32
+    public var initediblk: UInt32
+    public var unrefs: UInt32
+    public var ckhash: UInt32
+    public var time: Int64
+
+    public comptime static func empty() -> UfsCgHdr {
+        UfsCgHdr(
+            cgx: 0, ndblk: 0, cs: UfsCsum32.empty(),
+            rotor: 0, frotor: 0, irotor: 0, frsum: [0; 8],
+            iusedoff: 0, freeoff: 0, nextfreeoff: 0,
+            clustersumoff: 0, clusteroff: 0, nclusterblks: 0,
+            niblk: 0, initediblk: 0, unrefs: 0, ckhash: 0, time: 0
+        )
+    }
+}
+
+public struct Ufs2Dinode {
+    public var mode: UInt16
+    public var nlink: UInt16
+    public var uid: UInt32
+    public var gid: UInt32
+    public var blksize: UInt32
+    public var size: UInt64
+    public var blocks: UInt64
+    public var atime: Int64
+    public var mtime: Int64
+    public var ctime: Int64
+    public var birthtime: Int64
+    public var mtimensec: Int32
+    public var atimensec: Int32
+    public var ctimensec: Int32
+    public var birthnsec: Int32
+    public var gen: UInt32
+    public var kernflags: UInt32
+    public var flags: UInt32
+    public var extsize: UInt32
+    public var extb: [2]Int64
+    public var db: [12]Int64
+    public var ib: [3]Int64
+    public var shortlink: [120]UInt8
+    public var modrev: UInt64
+    public var freelink: UInt32
+    public var ckhash: UInt32
+
+    public comptime static func empty() -> Ufs2Dinode {
+        Ufs2Dinode(
+            mode: 0, nlink: 0, uid: 0, gid: 0, blksize: 0,
+            size: 0, blocks: 0, atime: 0, mtime: 0, ctime: 0, birthtime: 0,
+            mtimensec: 0, atimensec: 0, ctimensec: 0, birthnsec: 0,
+            gen: 0, kernflags: 0, flags: 0, extsize: 0,
+            extb: [0; 2], db: [0; 12], ib: [0; 3],
+            shortlink: [0; 120], modrev: 0, freelink: 0, ckhash: 0
+        )
+    }
+}
+
+derive(Clone) for Ufs2Dinode
+
+public struct UfsDirent {
+    public var ino: UInt32
+    public var reclen: UInt16
+    public var dtype: UInt8
+    public var namlen: UInt8
+    public var name: [256]UInt8
+
+    public comptime static func empty() -> UfsDirent {
+        UfsDirent(ino: 0, reclen: 0, dtype: 0, namlen: 0, name: [0; 256])
+    }
+}
+
+public struct UfsJseg {
+    public var seq: UInt64
+    public var oldest: UInt64
+    public var cnt: UInt16
+    public var blocks: UInt16
+    public var crc: UInt32
+    public var time: Int64
+
+    public comptime static func empty() -> UfsJseg {
+        UfsJseg(seq: 0, oldest: 0, cnt: 0, blocks: 0, crc: 0, time: 0)
+    }
+}
+
+public struct UfsJrec {
+    public var op: UInt32
+    public var ino: UInt32
+    public var parent: UInt32
+    public var nlink: UInt16
+    public var mode: UInt16
+    public var diroff: Int64
+    public var blkno: Int64
+    public var lbn: Int64
+    public var frags: UInt16
+    public var truncSize: Int64
+
+    public comptime static func empty() -> UfsJrec {
+        UfsJrec(op: 0, ino: 0, parent: 0, nlink: 0, mode: 0, diroff: 0, blkno: 0, lbn: 0, frags: 0, truncSize: 0)
+    }
+}
+
+// MARK: - Little-Endian Helpers & Castagnoli CRC32C
+
+func rd16(_ s: Span[UInt8], at off: Int) -> UInt16 {
+    (s.get(off) ?? 0).to[UInt16]() | ((s.get(off &+ 1) ?? 0).to[UInt16]() << 8)
+}
+
+func rd32(_ s: Span[UInt8], at off: Int) -> UInt32 {
+    (s.get(off) ?? 0).to[UInt32]()
+        | ((s.get(off &+ 1) ?? 0).to[UInt32]() << 8)
+        | ((s.get(off &+ 2) ?? 0).to[UInt32]() << 16)
+        | ((s.get(off &+ 3) ?? 0).to[UInt32]() << 24)
+}
+
+func rd64(_ s: Span[UInt8], at off: Int) -> UInt64 {
+    rd32(s, at: off).to[UInt64]() | (rd32(s, at: off &+ 4).to[UInt64]() << 32)
+}
+
+func wr16(_ dst: inout MutSpan[UInt8], at off: Int, _ v: UInt16) {
+    dst[off] = (v & 0xff).toWrapping[UInt8]()
+    dst[off &+ 1] = ((v >> 8) & 0xff).toWrapping[UInt8]()
+}
+
+func wr32(_ dst: inout MutSpan[UInt8], at off: Int, _ v: UInt32) {
+    dst[off] = (v & 0xff).toWrapping[UInt8]()
+    dst[off &+ 1] = ((v >> 8) & 0xff).toWrapping[UInt8]()
+    dst[off &+ 2] = ((v >> 16) & 0xff).toWrapping[UInt8]()
+    dst[off &+ 3] = ((v >> 24) & 0xff).toWrapping[UInt8]()
+}
+
+func wr64(_ dst: inout MutSpan[UInt8], at off: Int, _ v: UInt64) {
+    wr32(&dst, at: off, (v & 0xffff_ffff).toWrapping[UInt32]())
+    wr32(&dst, at: off &+ 4, ((v >> 32) & 0xffff_ffff).toWrapping[UInt32]())
+}
+
+// Reflected Castagnoli CRC32C (0x82f63b78), matching FreeBSD calculate_crc32c().
+public func crc32cRaw(_ initVal: UInt32, _ data: Span[UInt8], off: Int, len: Int) -> UInt32 {
+    var crc = initVal
+    var i: Int = 0
+    while i < len {
+        crc = crc ^ (data.get(off &+ i) ?? 0).to[UInt32]()
+        var b: Int = 0
+        while b < 8 {
+            let mask: UInt32 = if (crc & 1) != 0 { 0x82f6_3b78 } else { 0 }
+            crc = (crc >> 1) ^ mask
+            b = b &+ 1
+        }
+        i = i &+ 1
+    }
+    crc
+}
+
+func crc32cRawMut(_ initVal: UInt32, _ data: MutSpan[UInt8], off: Int, len: Int) -> UInt32 {
+    var crc = initVal
+    var i: Int = 0
+    while i < len {
+        crc = crc ^ data[off &+ i].to[UInt32]()
+        var b: Int = 0
+        while b < 8 {
+            let mask: UInt32 = if (crc & 1) != 0 { 0x82f6_3b78 } else { 0 }
+            crc = (crc >> 1) ^ mask
+            b = b &+ 1
+        }
+        i = i &+ 1
+    }
+    crc
+}
+
+// MARK: - Geometry Helpers
+
+public func ufsCgBase(_ sb: UfsSuperblock, cgx: UInt32) -> Int64 {
+    cgx.to[Int64]() * sb.fpg.to[Int64]()
+}
+
+public func ufsCgStart(_ sb: UfsSuperblock, cgx: UInt32) -> Int64 {
+    ufsCgBase(sb, cgx: cgx) &+ sb.cblkno.to[Int64]()
+}
+
+public func ufsInoToCg(_ sb: UfsSuperblock, ino: UInt32) -> UInt32 {
+    ino / sb.ipg
+}
+
+public func ufsInoToFsba(_ sb: UfsSuperblock, ino: UInt32) -> Int64 {
+    let cg = ufsInoToCg(sb, ino: ino)
+    let local = ino % sb.ipg
+    let blkIdx = (local / sb.inopb).to[Int64]()
+    ufsCgBase(sb, cgx: cg) &+ sb.iblkno.to[Int64]() &+ blkIdx * sb.frag.to[Int64]()
+}
+
+public func ufsInoToFsbo(_ sb: UfsSuperblock, ino: UInt32) -> Int {
+    (ino % sb.inopb).to[Int]()
+}
+
+public func ufsFsbToBytes(_ sb: UfsSuperblock, fsb: Int64) -> UInt64 {
+    fsb.toWrapping[UInt64]() * sb.fsize.to[UInt64]()
+}
+
+// MARK: - Superblock Parse & Encode
+
+public func ufsSbCalcCkhash(_ raw: Span[UInt8], sbsize: Int) -> UInt32 {
+    if sbsize < UFS_SBLOCK_STRUCT_SIZE || sbsize > UFS_SBLOCK_SIZE || raw.count < sbsize {
+        return 0
+    }
+    let zeros: [4]UInt8 = [0, 0, 0, 0]
+    var crc = crc32cRaw(0xffff_ffff, raw, off: 0, len: 1304)
+    crc = crc32cRaw(crc, zeros.span(), off: 0, len: 4)
+    crc32cRaw(crc, raw, off: 1308, len: sbsize &- 1308)
+}
+
+func ufsSbCalcCkhashMut(_ raw: MutSpan[UInt8], sbsize: Int) -> UInt32 {
+    if sbsize < UFS_SBLOCK_STRUCT_SIZE || sbsize > UFS_SBLOCK_SIZE || raw.count < sbsize {
+        return 0
+    }
+    let zeros: [4]UInt8 = [0, 0, 0, 0]
+    var crc = crc32cRawMut(0xffff_ffff, raw, off: 0, len: 1304)
+    crc = crc32cRaw(crc, zeros.span(), off: 0, len: 4)
+    crc32cRawMut(crc, raw, off: 1308, len: sbsize &- 1308)
+}
+
+public func ufsSbParse(_ raw: Span[UInt8], out: inout UfsSuperblock) throws(errno.Errno) {
+    out = UfsSuperblock.empty()
+    if raw.count < UFS_SBLOCK_STRUCT_SIZE {
+        throw errno.EINVAL
+    }
+    let magic = rd32(raw, at: 1372)
+    if magic != UFS2_MAGIC {
+        throw errno.ENOENT
+    }
+    out.magic = magic
+    out.sblkno = rd32(raw, at: 8).toWrapping[Int32]()
+    out.cblkno = rd32(raw, at: 12).toWrapping[Int32]()
+    out.iblkno = rd32(raw, at: 16).toWrapping[Int32]()
+    out.dblkno = rd32(raw, at: 20).toWrapping[Int32]()
+    out.ncg = rd32(raw, at: 44)
+    out.bsize = rd32(raw, at: 48).toWrapping[Int32]()
+    out.fsize = rd32(raw, at: 52).toWrapping[Int32]()
+    out.frag = rd32(raw, at: 56).toWrapping[Int32]()
+    out.bshift = rd32(raw, at: 80).toWrapping[Int32]()
+    out.fshift = rd32(raw, at: 84).toWrapping[Int32]()
+    out.fragshift = rd32(raw, at: 96).toWrapping[Int32]()
+    out.fsbtodb = rd32(raw, at: 100).toWrapping[Int32]()
+    out.sbsize = rd32(raw, at: 104).toWrapping[Int32]()
+    out.nindir = rd32(raw, at: 116).toWrapping[Int32]()
+    out.inopb = rd32(raw, at: 120)
+    out.cssize = rd32(raw, at: 156).toWrapping[Int32]()
+    out.cgsize = rd32(raw, at: 160).toWrapping[Int32]()
+    out.ipg = rd32(raw, at: 184)
+    out.fpg = rd32(raw, at: 188).toWrapping[Int32]()
+    out.fmod = (raw.get(208) ?? 0).toWrapping[Int8]()
+    out.clean = (raw.get(209) ?? 0).toWrapping[Int8]()
+    out.ronly = (raw.get(210) ?? 0).toWrapping[Int8]()
+    out.oldFlags = raw.get(211) ?? 0
+    var vi: Int = 0
+    while vi < 31 {
+        out.volname[vi] = raw.get(680 &+ vi) ?? 0
+        vi = vi &+ 1
+    }
+    out.volname[31] = 0
+    out.unrefs = rd64(raw, at: 864).toWrapping[Int64]()
+    out.metaspace = rd64(raw, at: 880).toWrapping[Int64]()
+    out.sblockloc = rd64(raw, at: 1000).toWrapping[Int64]()
+    out.cstotal.ndir = rd64(raw, at: 1008).toWrapping[Int64]()
+    out.cstotal.nbfree = rd64(raw, at: 1016).toWrapping[Int64]()
+    out.cstotal.nifree = rd64(raw, at: 1024).toWrapping[Int64]()
+    out.cstotal.nffree = rd64(raw, at: 1032).toWrapping[Int64]()
+    out.cstotal.numclusters = rd64(raw, at: 1040).toWrapping[Int64]()
+    out.time = rd64(raw, at: 1072).toWrapping[Int64]()
+    out.size = rd64(raw, at: 1080).toWrapping[Int64]()
+    out.dsize = rd64(raw, at: 1088).toWrapping[Int64]()
+    out.csaddr = rd64(raw, at: 1096).toWrapping[Int64]()
+    out.mtime = rd64(raw, at: 1208).toWrapping[Int64]()
+    out.sujfree = rd32(raw, at: 1216).toWrapping[Int32]()
+    out.ckhash = rd32(raw, at: 1304)
+    out.metackhash = rd32(raw, at: 1308)
+    out.flags = rd32(raw, at: 1312)
+    out.contigsumsize = rd32(raw, at: 1316).toWrapping[Int32]()
+    out.maxsymlinklen = rd32(raw, at: 1320).toWrapping[Int32]()
+    out.maxfilesize = rd64(raw, at: 1328)
+    out.state = rd32(raw, at: 1352).toWrapping[Int32]()
+
+    if out.bsize < 4096 || out.bsize > 65536 || (out.bsize & (out.bsize &- 1)) != 0 {
+        throw errno.EINVAL
+    }
+    if out.fsize < 512 || out.fsize > out.bsize || (out.fsize & (out.fsize &- 1)) != 0 {
+        throw errno.EINVAL
+    }
+    if out.frag < 1 || out.frag > 8 || out.fsize * out.frag != out.bsize {
+        throw errno.EINVAL
+    }
+    if out.sbsize.to[Int]() < UFS_SBLOCK_STRUCT_SIZE
+        || out.sbsize.to[Int]() > UFS_SBLOCK_SIZE
+        || out.sbsize.to[Int]() > raw.count
+    {
+        throw errno.EINVAL
+    }
+    if out.ncg == 0 || out.ipg == 0 || out.fpg <= 0 || out.inopb == 0
+        || out.nindir <= 0 || out.cgsize <= 0 || out.cgsize > out.bsize
+    {
+        throw errno.EINVAL
+    }
+    if out.size <= 0 || out.dblkno <= out.iblkno || out.iblkno <= out.cblkno
+        || out.cblkno < 0 || out.dblkno >= out.fpg
+    {
+        throw errno.EINVAL
+    }
+    if out.inopb != (out.bsize.to[Int]() / UFS2_DINODE_SIZE).toWrapping[UInt32]() {
+        throw errno.EINVAL
+    }
+    if out.nindir != out.bsize / 8 {
+        throw errno.EINVAL
+    }
+    if out.csaddr < 0 || out.cssize < 0 {
+        throw errno.EINVAL
+    }
+    if (out.flags & UFS_FLAG_METACKHASH) != 0 && (out.metackhash & UFS_CK_SUPERBLOCK) != 0 {
+        let calc = ufsSbCalcCkhash(raw, sbsize: out.sbsize.to[Int]())
+        if calc != out.ckhash {
+            throw errno.EINVAL
+        }
+    }
+}
+
+public func ufsSbEncode(_ sb: UfsSuperblock, _ raw: inout MutSpan[UInt8]) {
+    let sbSz = sb.sbsize.to[Int]()
+    if raw.count < sbSz || sbSz < UFS_SBLOCK_STRUCT_SIZE {
+        return
+    }
+    // Clear in-core pointer field before writing (matches FreeBSD ffs_sbput).
+    wr64(&raw, at: 848, 0)
+    raw[208] = sb.fmod.toWrapping[UInt8]()
+    raw[209] = sb.clean.toWrapping[UInt8]()
+    raw[210] = sb.ronly.toWrapping[UInt8]()
+    wr64(&raw, at: 864, sb.unrefs.toWrapping[UInt64]())
+    wr64(&raw, at: 1008, sb.cstotal.ndir.toWrapping[UInt64]())
+    wr64(&raw, at: 1016, sb.cstotal.nbfree.toWrapping[UInt64]())
+    wr64(&raw, at: 1024, sb.cstotal.nifree.toWrapping[UInt64]())
+    wr64(&raw, at: 1032, sb.cstotal.nffree.toWrapping[UInt64]())
+    wr64(&raw, at: 1040, sb.cstotal.numclusters.toWrapping[UInt64]())
+    wr64(&raw, at: 1072, sb.time.toWrapping[UInt64]())
+    wr64(&raw, at: 1208, sb.mtime.toWrapping[UInt64]())
+    wr32(&raw, at: 1216, sb.sujfree.toWrapping[UInt32]())
+    wr32(&raw, at: 1308, sb.metackhash)
+    wr32(&raw, at: 1312, sb.flags)
+    wr32(&raw, at: 1352, sb.state.toWrapping[UInt32]())
+    if (sb.flags & UFS_FLAG_METACKHASH) != 0 && (sb.metackhash & UFS_CK_SUPERBLOCK) != 0 {
+        let ck = ufsSbCalcCkhashMut(raw, sbsize: sbSz)
+        wr32(&raw, at: 1304, ck)
+    }
+}
+
+// MARK: - Cylinder Group Parse, Encode, & Exact Block/Frag/Inode Allocation
+
+public func ufsCgParse(_ sb: UfsSuperblock, _ raw: Span[UInt8], out: inout UfsCgHdr) throws(errno.Errno) {
+    out = UfsCgHdr.empty()
+    let cgSz = sb.cgsize.to[Int]()
+    if raw.count < 168 || cgSz > raw.count || cgSz < 168 {
+        throw errno.EINVAL
+    }
+    if rd32(raw, at: 4) != UFS_CG_MAGIC {
+        throw errno.EINVAL
+    }
+    out.cgx = rd32(raw, at: 12)
+    out.ndblk = rd32(raw, at: 20)
+    out.cs.ndir = rd32(raw, at: 24).toWrapping[Int32]()
+    out.cs.nbfree = rd32(raw, at: 28).toWrapping[Int32]()
+    out.cs.nifree = rd32(raw, at: 32).toWrapping[Int32]()
+    out.cs.nffree = rd32(raw, at: 36).toWrapping[Int32]()
+    out.rotor = rd32(raw, at: 40)
+    out.frotor = rd32(raw, at: 44)
+    out.irotor = rd32(raw, at: 48)
+    var i: Int = 0
+    while i < 8 {
+        out.frsum[i] = rd32(raw, at: 52 &+ i * 4)
+        i = i &+ 1
+    }
+    out.iusedoff = rd32(raw, at: 92)
+    out.freeoff = rd32(raw, at: 96)
+    out.nextfreeoff = rd32(raw, at: 100)
+    out.clustersumoff = rd32(raw, at: 104)
+    out.clusteroff = rd32(raw, at: 108)
+    out.nclusterblks = rd32(raw, at: 112)
+    out.niblk = rd32(raw, at: 116)
+    out.initediblk = rd32(raw, at: 120)
+    out.unrefs = rd32(raw, at: 124)
+    out.ckhash = rd32(raw, at: 132)
+    out.time = rd64(raw, at: 136).toWrapping[Int64]()
+
+    let iusedBytes = (sb.ipg.to[Int]() &+ 7) / 8
+    let freeBytes = (sb.fpg.to[Int]() &+ 7) / 8
+    if out.cgx >= sb.ncg || out.iusedoff < 168 || out.freeoff < 168
+        || out.iusedoff.to[Int]() &+ iusedBytes > cgSz
+        || out.freeoff.to[Int]() &+ freeBytes > cgSz
+    {
+        throw errno.EINVAL
+    }
+    if (sb.flags & UFS_FLAG_METACKHASH) != 0 && (sb.metackhash & UFS_CK_CYLGRP) != 0 {
+        let zeros: [4]UInt8 = [0, 0, 0, 0]
+        var crc = crc32cRaw(0xffff_ffff, raw, off: 0, len: 132)
+        crc = crc32cRaw(crc, zeros.span(), off: 0, len: 4)
+        crc = crc32cRaw(crc, raw, off: 136, len: cgSz &- 136)
+        if crc != out.ckhash {
+            throw errno.EINVAL
+        }
+    }
+}
+
+public func ufsCgUpdateCkhash(_ sb: UfsSuperblock, _ raw: inout MutSpan[UInt8]) {
+    let cgSz = sb.cgsize.to[Int]()
+    if raw.count < cgSz || cgSz < 168 {
+        return
+    }
+    if (sb.flags & UFS_FLAG_METACKHASH) != 0 && (sb.metackhash & UFS_CK_CYLGRP) != 0 {
+        wr32(&raw, at: 132, 0)
+        let crc = crc32cRawMut(0xffff_ffff, raw, off: 0, len: cgSz)
+        wr32(&raw, at: 132, crc)
+    }
+}
+
+public func ufsCgEncodeHdr(_ sb: UfsSuperblock, _ hdr: UfsCgHdr, _ raw: inout MutSpan[UInt8]) {
+    let cgSz = sb.cgsize.to[Int]()
+    if raw.count < cgSz || cgSz < 168 {
+        return
+    }
+    wr32(&raw, at: 24, hdr.cs.ndir.toWrapping[UInt32]())
+    wr32(&raw, at: 28, hdr.cs.nbfree.toWrapping[UInt32]())
+    wr32(&raw, at: 32, hdr.cs.nifree.toWrapping[UInt32]())
+    wr32(&raw, at: 36, hdr.cs.nffree.toWrapping[UInt32]())
+    wr32(&raw, at: 40, hdr.rotor)
+    wr32(&raw, at: 44, hdr.frotor)
+    wr32(&raw, at: 48, hdr.irotor)
+    var i: Int = 0
+    while i < 8 {
+        wr32(&raw, at: 52 &+ i * 4, hdr.frsum[i])
+        i = i &+ 1
+    }
+    wr32(&raw, at: 120, hdr.initediblk)
+    wr32(&raw, at: 124, hdr.unrefs)
+    wr64(&raw, at: 136, hdr.time.toWrapping[UInt64]())
+    ufsCgUpdateCkhash(sb, &raw)
+}
+
+func cgRecomputeBlockSummaries(_ sb: UfsSuperblock, _ hdr: inout UfsCgHdr, _ raw: inout MutSpan[UInt8]) {
+    let freeOff = hdr.freeoff.to[Int]()
+    let frag = sb.frag.to[UInt32]()
+    let totalFrags = hdr.ndblk
+    let totalBlks = totalFrags / frag
+
+    var nbfree: Int32 = 0
+    var nffree: Int32 = 0
+    var fi: Int = 0
+    while fi < 8 {
+        hdr.frsum[fi] = 0
+        fi = fi &+ 1
+    }
+
+    let clOff = hdr.clusteroff.to[Int]()
+    let clSumOff = hdr.clustersumoff.to[Int]()
+    let clBytes = (hdr.nclusterblks.to[Int]() &+ 7) / 8
+    let hasClusters = sb.contigsumsize > 0
+        && hdr.clusteroff >= 168
+        && hdr.clustersumoff >= 168
+        && hdr.nclusterblks > 0
+        && clOff &+ clBytes <= raw.count
+        && clSumOff &+ (sb.contigsumsize.to[Int]() &+ 1) * 4 <= raw.count
+
+    if hasClusters {
+        var ci: Int = 0
+        while ci < clBytes {
+            raw[clOff &+ ci] = 0
+            ci = ci &+ 1
+        }
+        // FreeBSD cg_clustersum[] is 1-indexed (1..contigsumsize); index 0 overlaps
+        // the final 4 bytes of cg_blksfree. Never zero +0..+3!
+        var si: Int = 1
+        while si <= sb.contigsumsize.to[Int]() {
+            wr32(&raw, at: clSumOff &+ si * 4, 0)
+            si = si &+ 1
+        }
+    }
+
+    var run: UInt32 = 0
+    var blk: UInt32 = 0
+    while blk < totalBlks {
+        let base = blk * frag
+        var allFree = true
+        var f: UInt32 = 0
+        while f < frag {
+            let bit = base &+ f
+            let byteVal = raw[freeOff &+ (bit / 8).to[Int]()]
+            if (byteVal & (1 << (bit % 8)).toWrapping[UInt8]()) == 0 {
+                allFree = false
+                break
+            }
+            f = f &+ 1
+        }
+        if allFree {
+            nbfree = nbfree &+ 1
+            if hasClusters && blk < hdr.nclusterblks {
+                let bi = clOff &+ (blk / 8).to[Int]()
+                raw[bi] = raw[bi] | (1 << (blk % 8)).toWrapping[UInt8]()
+                run = run &+ 1
+            }
+        } else {
+            if hasClusters && run > 0 {
+                let cap = sb.contigsumsize.to[UInt32]()
+                let idx = if run > cap { cap } else { run }
+                let off = clSumOff &+ idx.to[Int]() * 4
+                let cur = raw[off].to[UInt32]()
+                    | (raw[off &+ 1].to[UInt32]() << 8)
+                    | (raw[off &+ 2].to[UInt32]() << 16)
+                    | (raw[off &+ 3].to[UInt32]() << 24)
+                wr32(&raw, at: off, cur &+ 1)
+                run = 0
+            }
+            var frun: UInt32 = 0
+            f = 0
+            while f < frag {
+                let bit = base &+ f
+                let byteVal = raw[freeOff &+ (bit / 8).to[Int]()]
+                if (byteVal & (1 << (bit % 8)).toWrapping[UInt8]()) != 0 {
+                    frun = frun &+ 1
+                    nffree = nffree &+ 1
+                } else if frun > 0 {
+                    hdr.frsum[frun.to[Int]()] = hdr.frsum[frun.to[Int]()] &+ 1
+                    frun = 0
+                }
+                f = f &+ 1
+            }
+            if frun > 0 {
+                hdr.frsum[frun.to[Int]()] = hdr.frsum[frun.to[Int]()] &+ 1
+            }
+        }
+        blk = blk &+ 1
+    }
+    if hasClusters && run > 0 {
+        let cap = sb.contigsumsize.to[UInt32]()
+        let idx = if run > cap { cap } else { run }
+        let off = clSumOff &+ idx.to[Int]() * 4
+        let cur = raw[off].to[UInt32]()
+            | (raw[off &+ 1].to[UInt32]() << 8)
+            | (raw[off &+ 2].to[UInt32]() << 16)
+            | (raw[off &+ 3].to[UInt32]() << 24)
+        wr32(&raw, at: off, cur &+ 1)
+    }
+
+    let remStart = totalBlks * frag
+    if remStart < totalFrags {
+        var frun: UInt32 = 0
+        var bit = remStart
+        while bit < totalFrags {
+            let byteVal = raw[freeOff &+ (bit / 8).to[Int]()]
+            if (byteVal & (1 << (bit % 8)).toWrapping[UInt8]()) != 0 {
+                frun = frun &+ 1
+                nffree = nffree &+ 1
+            } else if frun > 0 {
+                hdr.frsum[frun.to[Int]()] = hdr.frsum[frun.to[Int]()] &+ 1
+                frun = 0
+            }
+            bit = bit &+ 1
+        }
+        if frun > 0 {
+            hdr.frsum[frun.to[Int]()] = hdr.frsum[frun.to[Int]()] &+ 1
+        }
+    }
+
+    hdr.cs.nbfree = nbfree
+    hdr.cs.nffree = nffree
+}
+
+public func ufsCgAllocInode(
+    _ sb: UfsSuperblock,
+    _ hdr: inout UfsCgHdr,
+    _ raw: inout MutSpan[UInt8],
+    isDir: Bool
+) -> (UInt32, Bool)? {
+    if hdr.cs.nifree <= 0 || raw.count < sb.cgsize.to[Int]() {
+        return nil
+    }
+    let iusedOff = hdr.iusedoff.to[Int]()
+    let start: UInt32 = if hdr.cgx == 0 { 3 } else { 0 }
+    var i = start
+    while i < sb.ipg {
+        let bi = iusedOff &+ (i / 8).to[Int]()
+        let mask: UInt8 = (1 << (i % 8)).toWrapping[UInt8]()
+        if (raw[bi] & mask) == 0 {
+            raw[bi] = raw[bi] | mask
+            hdr.cs.nifree = hdr.cs.nifree &- 1
+            if isDir {
+                hdr.cs.ndir = hdr.cs.ndir &+ 1
+            }
+            hdr.irotor = i
+            var needZero = false
+            if i >= hdr.initediblk {
+                var nextInit = ((i / sb.inopb) &+ 1) * sb.inopb
+                if nextInit > sb.ipg {
+                    nextInit = sb.ipg
+                }
+                hdr.initediblk = nextInit
+                needZero = true
+            }
+            let ino = hdr.cgx * sb.ipg &+ i
+            ufsCgEncodeHdr(sb, hdr, &raw)
+            return (ino, needZero)
+        }
+        i = i &+ 1
+    }
+    nil
+}
+
+public func ufsCgFreeInode(
+    _ sb: UfsSuperblock,
+    _ hdr: inout UfsCgHdr,
+    _ raw: inout MutSpan[UInt8],
+    ino: UInt32,
+    isDir: Bool
+) -> Bool {
+    if raw.count < sb.cgsize.to[Int]() || (ino / sb.ipg) != hdr.cgx {
+        return false
+    }
+    let local = ino % sb.ipg
+    if hdr.cgx == 0 && local < 3 {
+        return false
+    }
+    let bi = hdr.iusedoff.to[Int]() &+ (local / 8).to[Int]()
+    let mask: UInt8 = (1 << (local % 8)).toWrapping[UInt8]()
+    if (raw[bi] & mask) == 0 {
+        return false
+    }
+    raw[bi] = raw[bi] & ~mask
+    hdr.cs.nifree = hdr.cs.nifree &+ 1
+    if isDir && hdr.cs.ndir > 0 {
+        hdr.cs.ndir = hdr.cs.ndir &- 1
+    }
+    ufsCgEncodeHdr(sb, hdr, &raw)
+    true
+}
+
+public func ufsCgAllocBlock(
+    _ sb: UfsSuperblock,
+    _ hdr: inout UfsCgHdr,
+    _ raw: inout MutSpan[UInt8]
+) -> Int64? {
+    if hdr.cs.nbfree <= 0 || raw.count < sb.cgsize.to[Int]() {
+        return nil
+    }
+    let freeOff = hdr.freeoff.to[Int]()
+    let frag = sb.frag.to[UInt32]()
+    let minBlk = ((sb.dblkno &+ sb.frag &- 1) / sb.frag).to[UInt32]()
+    let maxBlk = hdr.ndblk / frag
+    var blk = minBlk
+    while blk < maxBlk {
+        let base = blk * frag
+        var ok = true
+        var f: UInt32 = 0
+        while f < frag {
+            let bit = base &+ f
+            if (raw[freeOff &+ (bit / 8).to[Int]()] & (1 << (bit % 8)).toWrapping[UInt8]()) == 0 {
+                ok = false
+                break
+            }
+            f = f &+ 1
+        }
+        if ok {
+            f = 0
+            while f < frag {
+                let bit = base &+ f
+                let bi = freeOff &+ (bit / 8).to[Int]()
+                raw[bi] = raw[bi] & ~(1 << (bit % 8)).toWrapping[UInt8]()
+                f = f &+ 1
+            }
+            hdr.rotor = base
+            cgRecomputeBlockSummaries(sb, &hdr, &raw)
+            ufsCgEncodeHdr(sb, hdr, &raw)
+            return ufsCgBase(sb, cgx: hdr.cgx) &+ base.to[Int64]()
+        }
+        blk = blk &+ 1
+    }
+    nil
+}
+
+public func ufsCgAllocFrags(
+    _ sb: UfsSuperblock,
+    _ hdr: inout UfsCgHdr,
+    _ raw: inout MutSpan[UInt8],
+    nfrags: UInt32
+) -> Int64? {
+    let frag = sb.frag.to[UInt32]()
+    if raw.count < sb.cgsize.to[Int]() || nfrags == 0 || nfrags > frag {
+        return nil
+    }
+    if nfrags == frag {
+        return ufsCgAllocBlock(sb, &hdr, &raw)
+    }
+    let freeOff = hdr.freeoff.to[Int]()
+    let minBlk = ((sb.dblkno &+ sb.frag &- 1) / sb.frag).to[UInt32]()
+    let maxBlk = hdr.ndblk / frag
+
+    // Pass 1: reuse free fragments inside a partially allocated block.
+    if hdr.cs.nffree >= nfrags.to[Int32]() {
+        var blk = minBlk
+        while blk < maxBlk {
+            let base = blk * frag
+            var freeInBlk: UInt32 = 0
+            var f: UInt32 = 0
+            while f < frag {
+                let bit = base &+ f
+                if (raw[freeOff &+ (bit / 8).to[Int]()] & (1 << (bit % 8)).toWrapping[UInt8]()) != 0 {
+                    freeInBlk = freeInBlk &+ 1
+                }
+                f = f &+ 1
+            }
+            if freeInBlk > 0 && freeInBlk < frag && freeInBlk >= nfrags {
+                var run: UInt32 = 0
+                f = 0
+                while f < frag {
+                    let bit = base &+ f
+                    if (raw[freeOff &+ (bit / 8).to[Int]()] & (1 << (bit % 8)).toWrapping[UInt8]()) != 0 {
+                        run = run &+ 1
+                        if run == nfrags {
+                            let start = base &+ f &+ 1 &- nfrags
+                            var k: UInt32 = 0
+                            while k < nfrags {
+                                let b = start &+ k
+                                let bi = freeOff &+ (b / 8).to[Int]()
+                                raw[bi] = raw[bi] & ~(1 << (b % 8)).toWrapping[UInt8]()
+                                k = k &+ 1
+                            }
+                            hdr.rotor = start
+                            cgRecomputeBlockSummaries(sb, &hdr, &raw)
+                            ufsCgEncodeHdr(sb, hdr, &raw)
+                            return ufsCgBase(sb, cgx: hdr.cgx) &+ start.to[Int64]()
+                        }
+                    } else {
+                        run = 0
+                    }
+                    f = f &+ 1
+                }
+            }
+            blk = blk &+ 1
+        }
+    }
+
+    // Pass 2: split a free full block, leaving tail fragments free.
+    if hdr.cs.nbfree <= 0 {
+        return nil
+    }
+    var blk = minBlk
+    while blk < maxBlk {
+        let base = blk * frag
+        var allFree = true
+        var f: UInt32 = 0
+        while f < frag {
+            let bit = base &+ f
+            if (raw[freeOff &+ (bit / 8).to[Int]()] & (1 << (bit % 8)).toWrapping[UInt8]()) == 0 {
+                allFree = false
+                break
+            }
+            f = f &+ 1
+        }
+        if allFree {
+            f = 0
+            while f < nfrags {
+                let bit = base &+ f
+                let bi = freeOff &+ (bit / 8).to[Int]()
+                raw[bi] = raw[bi] & ~(1 << (bit % 8)).toWrapping[UInt8]()
+                f = f &+ 1
+            }
+            hdr.rotor = base
+            cgRecomputeBlockSummaries(sb, &hdr, &raw)
+            ufsCgEncodeHdr(sb, hdr, &raw)
+            return ufsCgBase(sb, cgx: hdr.cgx) &+ base.to[Int64]()
+        }
+        blk = blk &+ 1
+    }
+    nil
+}
+
+public func ufsCgFreeFrags(
+    _ sb: UfsSuperblock,
+    _ hdr: inout UfsCgHdr,
+    _ raw: inout MutSpan[UInt8],
+    fsb: Int64,
+    nfrags: UInt32
+) -> Bool {
+    if raw.count < sb.cgsize.to[Int]() || fsb < 0 || nfrags == 0 || nfrags > sb.frag.to[UInt32]() {
+        return false
+    }
+    let cg = (fsb / sb.fpg.to[Int64]()).toWrapping[UInt32]()
+    if cg != hdr.cgx {
+        return false
+    }
+    let local = (fsb % sb.fpg.to[Int64]()).toWrapping[UInt32]()
+    if local < sb.dblkno.to[UInt32]() || local &+ nfrags > hdr.ndblk {
+        return false
+    }
+    let freeOff = hdr.freeoff.to[Int]()
+    var f: UInt32 = 0
+    while f < nfrags {
+        let bit = local &+ f
+        let bi = freeOff &+ (bit / 8).to[Int]()
+        raw[bi] = raw[bi] | (1 << (bit % 8)).toWrapping[UInt8]()
+        f = f &+ 1
+    }
+    cgRecomputeBlockSummaries(sb, &hdr, &raw)
+    ufsCgEncodeHdr(sb, hdr, &raw)
+    true
+}
+
+// MARK: - UFS2 Dinode Parse & Encode
+
+public func ufs2DinodeParse(_ sb: UfsSuperblock, _ raw: Span[UInt8], out: inout Ufs2Dinode) throws(errno.Errno) {
+    out = Ufs2Dinode.empty()
+    if raw.count < UFS2_DINODE_SIZE {
+        throw errno.EINVAL
+    }
+    out.mode = rd16(raw, at: 0)
+    out.nlink = rd16(raw, at: 2)
+    out.uid = rd32(raw, at: 4)
+    out.gid = rd32(raw, at: 8)
+    out.blksize = rd32(raw, at: 12)
+    out.size = rd64(raw, at: 16)
+    out.blocks = rd64(raw, at: 24)
+    out.atime = rd64(raw, at: 32).toWrapping[Int64]()
+    out.mtime = rd64(raw, at: 40).toWrapping[Int64]()
+    out.ctime = rd64(raw, at: 48).toWrapping[Int64]()
+    out.birthtime = rd64(raw, at: 56).toWrapping[Int64]()
+    out.mtimensec = rd32(raw, at: 64).toWrapping[Int32]()
+    out.atimensec = rd32(raw, at: 68).toWrapping[Int32]()
+    out.ctimensec = rd32(raw, at: 72).toWrapping[Int32]()
+    out.birthnsec = rd32(raw, at: 76).toWrapping[Int32]()
+    out.gen = rd32(raw, at: 80)
+    out.kernflags = rd32(raw, at: 84)
+    out.flags = rd32(raw, at: 88)
+    out.extsize = rd32(raw, at: 92)
+    out.extb[0] = rd64(raw, at: 96).toWrapping[Int64]()
+    out.extb[1] = rd64(raw, at: 104).toWrapping[Int64]()
+    var i: Int = 0
+    while i < UFS_NDADDR {
+        out.db[i] = rd64(raw, at: 112 &+ i * 8).toWrapping[Int64]()
+        i = i &+ 1
+    }
+    i = 0
+    while i < UFS_NIADDR {
+        out.ib[i] = rd64(raw, at: 208 &+ i * 8).toWrapping[Int64]()
+        i = i &+ 1
+    }
+    i = 0
+    while i < 120 {
+        out.shortlink[i] = raw.get(112 &+ i) ?? 0
+        i = i &+ 1
+    }
+    out.modrev = rd64(raw, at: 232)
+    out.freelink = rd32(raw, at: 240)
+    out.ckhash = rd32(raw, at: 244)
+
+    if (sb.flags & UFS_FLAG_METACKHASH) != 0 && (sb.metackhash & UFS_CK_INODE) != 0 && out.mode != 0 {
+        let zeros: [4]UInt8 = [0, 0, 0, 0]
+        var crc = crc32cRaw(0xffff_ffff, raw, off: 0, len: 244)
+        crc = crc32cRaw(crc, zeros.span(), off: 0, len: 4)
+        crc = crc32cRaw(crc, raw, off: 248, len: 8)
+        if crc != out.ckhash {
+            throw errno.EINVAL
+        }
+    }
+}
+
+public func ufs2DinodeEncode(_ sb: UfsSuperblock, _ ino: Ufs2Dinode, _ raw: inout MutSpan[UInt8]) {
+    if raw.count < UFS2_DINODE_SIZE {
+        return
+    }
+    var z: Int = 0
+    while z < UFS2_DINODE_SIZE {
+        raw[z] = 0
+        z = z &+ 1
+    }
+    wr16(&raw, at: 0, ino.mode)
+    wr16(&raw, at: 2, ino.nlink)
+    wr32(&raw, at: 4, ino.uid)
+    wr32(&raw, at: 8, ino.gid)
+    wr32(&raw, at: 12, ino.blksize)
+    wr64(&raw, at: 16, ino.size)
+    wr64(&raw, at: 24, ino.blocks)
+    wr64(&raw, at: 32, ino.atime.toWrapping[UInt64]())
+    wr64(&raw, at: 40, ino.mtime.toWrapping[UInt64]())
+    wr64(&raw, at: 48, ino.ctime.toWrapping[UInt64]())
+    wr64(&raw, at: 56, ino.birthtime.toWrapping[UInt64]())
+    wr32(&raw, at: 64, ino.mtimensec.toWrapping[UInt32]())
+    wr32(&raw, at: 68, ino.atimensec.toWrapping[UInt32]())
+    wr32(&raw, at: 72, ino.ctimensec.toWrapping[UInt32]())
+    wr32(&raw, at: 76, ino.birthnsec.toWrapping[UInt32]())
+    wr32(&raw, at: 80, ino.gen)
+    wr32(&raw, at: 84, ino.kernflags)
+    wr32(&raw, at: 88, ino.flags)
+    wr32(&raw, at: 92, ino.extsize)
+    wr64(&raw, at: 96, ino.extb[0].toWrapping[UInt64]())
+    wr64(&raw, at: 104, ino.extb[1].toWrapping[UInt64]())
+    let isFastLink = (ino.mode & 0o170000) == 0o120000
+        && ino.blocks == 0
+        && ino.size <= sb.maxsymlinklen.to[UInt64]()
+        && ino.size <= 120
+    if isFastLink {
+        var i: Int = 0
+        while i < ino.size.to[Int]() {
+            raw[112 &+ i] = ino.shortlink[i]
+            i = i &+ 1
+        }
+    } else {
+        var i: Int = 0
+        while i < UFS_NDADDR {
+            wr64(&raw, at: 112 &+ i * 8, ino.db[i].toWrapping[UInt64]())
+            i = i &+ 1
+        }
+        i = 0
+        while i < UFS_NIADDR {
+            wr64(&raw, at: 208 &+ i * 8, ino.ib[i].toWrapping[UInt64]())
+            i = i &+ 1
+        }
+    }
+    wr64(&raw, at: 232, ino.modrev)
+    wr32(&raw, at: 240, ino.freelink)
+    if (sb.flags & UFS_FLAG_METACKHASH) != 0 && (sb.metackhash & UFS_CK_INODE) != 0 {
+        wr32(&raw, at: 244, 0)
+        let ck = crc32cRawMut(0xffff_ffff, raw, off: 0, len: UFS2_DINODE_SIZE)
+        wr32(&raw, at: 244, ck)
+    }
+}
+
+// MARK: - DIRBLKSIZ=512 Directory Parser & Mutator
+
+func ufsDirectMinSize(_ namlen: Int) -> Int {
+    (8 &+ namlen &+ 1 &+ 3) & ~3
+}
+
+public func ufsDirNext(
+    _ dirData: Span[UInt8],
+    ioOffset: inout Int,
+    out: inout UfsDirent
+) throws(errno.Errno) {
+    var off = ioOffset
+    while off &+ 8 <= dirData.count {
+        var chunkEnd = ((off / UFS_DIRBLKSIZ) &+ 1) * UFS_DIRBLKSIZ
+        if chunkEnd > dirData.count {
+            chunkEnd = dirData.count
+        }
+        let ino = rd32(dirData, at: off)
+        let reclen = rd16(dirData, at: off &+ 4)
+        let dtype = dirData.get(off &+ 6) ?? 0
+        let namlen = dirData.get(off &+ 7) ?? 0
+        if reclen < 8 || (reclen & 3) != 0 || off &+ reclen.to[Int]() > chunkEnd {
+            throw errno.EINVAL
+        }
+        let entOff = off
+        off = off &+ reclen.to[Int]()
+        if ino == 0 {
+            continue
+        }
+        if 8 &+ namlen.to[Int]() > reclen.to[Int]() {
+            throw errno.EINVAL
+        }
+        out = UfsDirent.empty()
+        out.ino = ino
+        out.reclen = reclen
+        out.dtype = dtype
+        out.namlen = namlen
+        var i: Int = 0
+        while i < namlen.to[Int]() {
+            out.name[i] = dirData.get(entOff &+ 8 &+ i) ?? 0
+            i = i &+ 1
+        }
+        out.name[namlen.to[Int]()] = 0
+        ioOffset = off
+        return
+    }
+    ioOffset = dirData.count
+    throw errno.ENOENT
+}
+
+public func ufsDirFind(
+    _ dirData: Span[UInt8],
+    name: Span[UInt8],
+    nameOff: Int,
+    nameLen: Int,
+    out: inout UfsDirent
+) throws(errno.Errno) {
+    if nameLen <= 0 || nameLen > 255 {
+        throw errno.EINVAL
+    }
+    var off: Int = 0
+    while true {
+        try ufsDirNext(dirData, ioOffset: &off, out: &out)
+        if out.namlen.to[Int]() == nameLen {
+            var eq = true
+            var i: Int = 0
+            while i < nameLen {
+                if out.name[i] != (name.get(nameOff &+ i) ?? 0) {
+                    eq = false
+                    break
+                }
+                i = i &+ 1
+            }
+            if eq {
+                return
+            }
+        }
+    }
+}
+
+public func ufsDirInitEmpty(_ block512: inout MutSpan[UInt8], selfIno: UInt32, parentIno: UInt32) {
+    var i: Int = 0
+    while i < UFS_DIRBLKSIZ && i < block512.count {
+        block512[i] = 0
+        i = i &+ 1
+    }
+    wr32(&block512, at: 0, selfIno)
+    wr16(&block512, at: 4, 12)
+    block512[6] = UFS_DT_DIR
+    block512[7] = 1
+    block512[8] = b'.'
+    block512[9] = 0
+    wr32(&block512, at: 12, parentIno)
+    wr16(&block512, at: 16, (UFS_DIRBLKSIZ &- 12).toWrapping[UInt16]())
+    block512[18] = UFS_DT_DIR
+    block512[19] = 2
+    block512[20] = b'.'
+    block512[21] = b'.'
+    block512[22] = 0
+}
+
+public func ufsDirInitBlankChunk(_ chunk512: inout MutSpan[UInt8], at base: Int) {
+    var i: Int = 0
+    while i < UFS_DIRBLKSIZ && base &+ i < chunk512.count {
+        chunk512[base &+ i] = 0
+        i = i &+ 1
+    }
+    wr32(&chunk512, at: base, 0)
+    wr16(&chunk512, at: base &+ 4, UFS_DIRBLKSIZ.toWrapping[UInt16]())
+}
+
+public func ufsDirInsert(
+    _ dirData: inout MutSpan[UInt8],
+    dirLen: Int,
+    ino: UInt32,
+    dtype: UInt8,
+    name: Span[UInt8],
+    nameOff: Int,
+    nameLen: Int
+) -> Bool {
+    if nameLen <= 0 || nameLen > 255 || dirLen > dirData.count {
+        return false
+    }
+    let need = ufsDirectMinSize(nameLen)
+    var chunk: Int = 0
+    while chunk &+ UFS_DIRBLKSIZ <= dirLen {
+        var off = chunk
+        let end = chunk &+ UFS_DIRBLKSIZ
+        while off &+ 8 <= end {
+            let curIno = dirData[off].to[UInt32]()
+                | (dirData[off &+ 1].to[UInt32]() << 8)
+                | (dirData[off &+ 2].to[UInt32]() << 16)
+                | (dirData[off &+ 3].to[UInt32]() << 24)
+            let reclen = (dirData[off &+ 4].to[UInt16]() | (dirData[off &+ 5].to[UInt16]() << 8)).to[Int]()
+            let curNamlen = dirData[off &+ 7].to[Int]()
+            if reclen < 8 || (reclen & 3) != 0 || off &+ reclen > end {
+                break
+            }
+            if curIno == 0 {
+                if reclen >= need {
+                    wr32(&dirData, at: off, ino)
+                    wr16(&dirData, at: off &+ 4, reclen.toWrapping[UInt16]())
+                    dirData[off &+ 6] = dtype
+                    dirData[off &+ 7] = nameLen.toWrapping[UInt8]()
+                    var k: Int = 0
+                    while k < nameLen {
+                        dirData[off &+ 8 &+ k] = name.get(nameOff &+ k) ?? 0
+                        k = k &+ 1
+                    }
+                    while 8 &+ k < reclen {
+                        dirData[off &+ 8 &+ k] = 0
+                        k = k &+ 1
+                    }
+                    return true
+                }
+            } else {
+                let used = ufsDirectMinSize(curNamlen)
+                if reclen >= used &+ need {
+                    let rem = reclen &- used
+                    wr16(&dirData, at: off &+ 4, used.toWrapping[UInt16]())
+                    let np = off &+ used
+                    wr32(&dirData, at: np, ino)
+                    wr16(&dirData, at: np &+ 4, rem.toWrapping[UInt16]())
+                    dirData[np &+ 6] = dtype
+                    dirData[np &+ 7] = nameLen.toWrapping[UInt8]()
+                    var k: Int = 0
+                    while k < nameLen {
+                        dirData[np &+ 8 &+ k] = name.get(nameOff &+ k) ?? 0
+                        k = k &+ 1
+                    }
+                    while 8 &+ k < rem {
+                        dirData[np &+ 8 &+ k] = 0
+                        k = k &+ 1
+                    }
+                    return true
+                }
+            }
+            off = off &+ reclen
+        }
+        chunk = chunk &+ UFS_DIRBLKSIZ
+    }
+    false
+}
+
+public func ufsDirRemove(
+    _ dirData: inout MutSpan[UInt8],
+    dirLen: Int,
+    name: Span[UInt8],
+    nameOff: Int,
+    nameLen: Int
+) -> UInt32? {
+    if nameLen <= 0 || nameLen > 255 || dirLen > dirData.count {
+        return nil
+    }
+    var chunk: Int = 0
+    while chunk &+ UFS_DIRBLKSIZ <= dirLen {
+        var off = chunk
+        let end = chunk &+ UFS_DIRBLKSIZ
+        var prevOff: Int = -1
+        while off &+ 8 <= end {
+            let curIno = dirData[off].to[UInt32]()
+                | (dirData[off &+ 1].to[UInt32]() << 8)
+                | (dirData[off &+ 2].to[UInt32]() << 16)
+                | (dirData[off &+ 3].to[UInt32]() << 24)
+            let reclen = (dirData[off &+ 4].to[UInt16]() | (dirData[off &+ 5].to[UInt16]() << 8)).to[Int]()
+            let curNamlen = dirData[off &+ 7].to[Int]()
+            if reclen < 8 || (reclen & 3) != 0 || off &+ reclen > end {
+                break
+            }
+            if curIno != 0 && curNamlen == nameLen && 8 &+ nameLen <= reclen {
+                var eq = true
+                var k: Int = 0
+                while k < nameLen {
+                    if dirData[off &+ 8 &+ k] != (name.get(nameOff &+ k) ?? 0) {
+                        eq = false
+                        break
+                    }
+                    k = k &+ 1
+                }
+                if eq {
+                    if prevOff >= 0 {
+                        let prevLen = (dirData[prevOff &+ 4].to[UInt16]() | (dirData[prevOff &+ 5].to[UInt16]() << 8)).to[Int]()
+                        wr16(&dirData, at: prevOff &+ 4, (prevLen &+ reclen).toWrapping[UInt16]())
+                    } else {
+                        wr32(&dirData, at: off, 0)
+                    }
+                    return curIno
+                }
+            }
+            prevOff = off
+            off = off &+ reclen
+        }
+        chunk = chunk &+ UFS_DIRBLKSIZ
+    }
+    nil
+}
+
+// MARK: - SU+J Journal Segment & Record Parser
+
+public func ufsSujParseSeg(_ segBlock: Span[UInt8], out: inout UfsJseg) throws(errno.Errno) {
+    out = UfsJseg.empty()
+    if segBlock.count < UFS_JREC_SIZE {
+        throw errno.EINVAL
+    }
+    out.seq = rd64(segBlock, at: 0)
+    out.oldest = rd64(segBlock, at: 8)
+    out.cnt = rd16(segBlock, at: 16)
+    out.blocks = rd16(segBlock, at: 18)
+    out.crc = rd32(segBlock, at: 20)
+    out.time = rd64(segBlock, at: 24).toWrapping[Int64]()
+    if out.seq == 0 || out.oldest == 0 || out.oldest > out.seq || out.blocks == 0 {
+        throw errno.ENOENT
+    }
+    let maxRecs = segBlock.count / UFS_JREC_SIZE
+    if maxRecs == 0 || out.cnt.to[Int]() > maxRecs &- 1 {
+        throw errno.EINVAL
+    }
+}
+
+public func ufsSujParseRec(_ rec32: Span[UInt8], at off: Int, out: inout UfsJrec) throws(errno.Errno) {
+    out = UfsJrec.empty()
+    if off < 0 || off &+ UFS_JREC_SIZE > rec32.count {
+        throw errno.EINVAL
+    }
+    let op = rd32(rec32, at: off)
+    if op == 0 || op > UFS_JOP_SYNC {
+        throw errno.EINVAL
+    }
+    out.op = op
+    out.ino = rd32(rec32, at: off &+ 4)
+    if op == UFS_JOP_ADDREF || op == UFS_JOP_REMREF {
+        out.parent = rd32(rec32, at: off &+ 8)
+        out.nlink = rd16(rec32, at: off &+ 12)
+        out.mode = rd16(rec32, at: off &+ 14)
+        out.diroff = rd64(rec32, at: off &+ 16).toWrapping[Int64]()
+    } else if op == UFS_JOP_MVREF {
+        out.parent = rd32(rec32, at: off &+ 8)
+        out.diroff = rd64(rec32, at: off &+ 24).toWrapping[Int64]()
+    } else if op == UFS_JOP_NEWBLK || op == UFS_JOP_FREEBLK {
+        out.blkno = rd64(rec32, at: off &+ 8).toWrapping[Int64]()
+        out.lbn = rd64(rec32, at: off &+ 16).toWrapping[Int64]()
+        out.frags = rd16(rec32, at: off &+ 24)
+    } else if op == UFS_JOP_TRUNC || op == UFS_JOP_SYNC {
+        out.truncSize = rd64(rec32, at: off &+ 8).toWrapping[Int64]()
+    }
+}

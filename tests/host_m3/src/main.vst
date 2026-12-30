@@ -1,0 +1,499 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Host unit tests & 100k+ mutation fuzzers for M3 zero-unsafe libraries:
+// lease_core, epoch_smr, geom_part (GPT/MBR), fs_ufs (UFS2/CRC32C/CG/Dir/SU+J),
+// and fs_msdos (FAT12/16/32 BPB/FAT/LFN).
+
+module host_m3
+
+import epoch_smr
+import foundation.errno
+import fs_msdos
+import fs_ufs
+import geom_part
+import lease_core
+import std.io
+
+// Host platform stubs for foundation.sync & foundation.log
+@extern("C") @symbol("vb_platform_irq_save") public func stubIrqSave() -> UInt64 { 0 }
+@extern("C") @symbol("vb_platform_irq_restore") public func stubIrqRestore(_ s: UInt64) { let _ = s }
+@extern("C") @symbol("vb_platform_cpu_relax") public func stubCpuRelax() {}
+@extern("C") @symbol("vb_platform_lock_check_acquire") public func stubLockAcq(_ r: UInt8) { let _ = r }
+@extern("C") @symbol("vb_platform_lock_check_release") public func stubLockRel(_ r: UInt8) { let _ = r }
+@extern("C") @symbol("vb_platform_post_irq_enable") public func stubPostIrq() {}
+@extern("C") @symbol("vb_platform_log_write") public func stubLogWrite(_ ptr: UInt64, _ len: UInt64) {
+    let _ = ptr
+    let _ = len
+}
+
+// MARK: - Test 1: lease_core (Gate, Ledger, [Brand], 10-step ending)
+
+struct MockLeaseWorld {
+    var order: [10]UInt8
+    var count: Int
+    var drainOk: Bool
+    var isoOk: Bool
+    var leaked: Int
+}
+
+extension MockLeaseWorld: lease_core.LeaseWorld {
+    public inout func step1EndChildrenAndClose(_ leaseId: UInt32, _ cause: lease_core.EndCause) {
+        let _ = leaseId; let _ = cause; self.order[self.count] = 1; self.count = self.count &+ 1
+    }
+    public inout func step2StopDriver(_ leaseId: UInt32, _ cause: lease_core.EndCause) {
+        let _ = leaseId; let _ = cause; self.order[self.count] = 2; self.count = self.count &+ 1
+    }
+    public inout func step3RevokeUserMaps(_ leaseId: UInt32) {
+        let _ = leaseId; self.order[self.count] = 3; self.count = self.count &+ 1
+    }
+    public inout func step4StopEvents(_ leaseId: UInt32) {
+        let _ = leaseId; self.order[self.count] = 4; self.count = self.count &+ 1
+    }
+    public inout func step5IsolateHardware(_ leaseId: UInt32) -> Bool {
+        let _ = leaseId; self.order[self.count] = 5; self.count = self.count &+ 1; self.isoOk
+    }
+    public inout func step6SettleDma(_ leaseId: UInt32, isolated: Bool) {
+        let _ = leaseId; let _ = isolated; self.order[self.count] = 6; self.count = self.count &+ 1
+    }
+    public inout func step7FailInflight(_ leaseId: UInt32, err: errno.Errno) {
+        let _ = leaseId; let _ = err; self.order[self.count] = 7; self.count = self.count &+ 1
+    }
+    public inout func step8DrainGate(_ leaseId: UInt32) -> Bool {
+        let _ = leaseId; self.order[self.count] = 8; self.count = self.count &+ 1; self.drainOk
+    }
+    public inout func step9DestroyAndDropPower(_ leaseId: UInt32) {
+        let _ = leaseId; self.order[self.count] = 9; self.count = self.count &+ 1
+    }
+    public inout func step10CloseLedger(_ leaseId: UInt32) -> Int {
+        let _ = leaseId; self.order[self.count] = 10; self.count = self.count &+ 1; self.leaked
+    }
+}
+
+func testLeaseCore() -> Bool {
+    // 1. Gate enter / leave / close / drain
+    var gate = lease_core.Gate.make()
+    let c0: UInt32 = do { try gate.enter(cpu: 0) } catch _ { return false }
+    let c1: UInt32 = do { try gate.enter(cpu: 1) } catch _ { return false }
+    if gate.isDrained(cpuCount: 4) { return false }
+    gate.close()
+    let rejected: Bool = do { let _ = try gate.enter(cpu: 2); false } catch _ { true }
+    if !rejected { return false }
+    if !gate.leave(cpuIdx: c0) { return false }
+    if gate.isDrained(cpuCount: 4) { return false }
+    if !gate.leave(cpuIdx: c1) { return false }
+    if !gate.isDrained(cpuCount: 4) { return false }
+
+    // 2. Rank-2 generative branding ([Brand])
+    let brandOk = lease_core.withBrandedLease(42, { [B] bl =>
+        let q = lease_core.brandQueue(bl, index: 0)
+        lease_core.checkBrandedQueue(bl, q)
+    })
+    if !brandOk { return false }
+
+    // 3. Ledger add/remove/count
+    var led = lease_core.Ledger.empty()
+    let g1: UInt32 = do { try led.add(kind: .regs, arg0: 0x1000, arg1: 4096, arg2: 0) } catch _ { return false }
+    let g2: UInt32 = do { try led.add(kind: .dma, arg0: 0x2000, arg1: 4096, arg2: 0) } catch _ { return false }
+    if led.activeCount != 2 || led.countKind(.dma) != 1 { return false }
+    if !led.remove(id: g1) || !led.remove(id: g2) || led.activeCount != 0 { return false }
+
+    // 4. Ten-step ending exact order (clean + stuck)
+    var w = MockLeaseWorld(order: [0; 10], count: 0, drainOk: true, isoOk: true, leaked: 0)
+    let rep = lease_core.runTenStepEnding(&w, leaseId: 1, cause: .asked)
+    if w.count != 10 || rep.leakedGrants != 0 || !rep.isolated { return false }
+    match rep.finalState {
+        case .ended: {}
+        case _: { return false }
+    }
+    var i: Int = 0
+    while i < 10 {
+        if w.order[i] != (i &+ 1).toWrapping[UInt8]() { return false }
+        i = i &+ 1
+    }
+
+    var wStuck = MockLeaseWorld(order: [0; 10], count: 0, drainOk: false, isoOk: false, leaked: 0)
+    let repStuck = lease_core.runTenStepEnding(&wStuck, leaseId: 2, cause: .gone)
+    if wStuck.count != 8 { return false }
+    match repStuck.finalState {
+        case .stuck: {}
+        case _: { return false }
+    }
+    true
+}
+
+// MARK: - Test 2: epoch_smr
+
+func testEpochSmr() -> Bool {
+    var ep = epoch_smr.EpochCore.make(cpuCount: 4)
+    let c0 = ep.enter(cpu: 0)
+    if !ep.retire(tag: 1, slotId: 10) { return false }
+    if !ep.retire(tag: 1, slotId: 11) { return false }
+
+    // CPU 0 pinned at epoch 1 -> retireEpoch=1 is NOT < 1, retireEpoch=2 is NOT < 1 -> 0 freed!
+    var freedCount: Int = 0
+    let f0 = ep.poll({ _, _ => freedCount = freedCount &+ 1 })
+    if f0 != 0 || freedCount != 0 || ep.pendingCount != 2 { return false }
+
+    // CPU 1 enters at epoch 3 while CPU 0 exits -> minActive becomes 3 -> items at epoch 1 & 2 (< 3) free!
+    let c1 = ep.enter(cpu: 1)
+    ep.exit(cpuIdx: c0)
+    let f1 = ep.poll({ _, _ => freedCount = freedCount &+ 1 })
+    if f1 != 2 || freedCount != 2 || ep.pendingCount != 0 { return false }
+
+    // Retire at epoch 3 while CPU 1 holds epoch 3 -> must NOT free until CPU 1 exits
+    if !ep.retire(tag: 2, slotId: 99) { return false }
+    if ep.poll({ _, _ => freedCount = freedCount &+ 1 }) != 0 { return false }
+    ep.exit(cpuIdx: c1)
+    let f2 = ep.poll({ _, _ => freedCount = freedCount &+ 1 })
+    if f2 != 1 || freedCount != 3 || ep.pendingCount != 0 { return false }
+    true
+}
+
+// MARK: - Test 3: geom_part (GPT + MBR + CRC32 + fuzz)
+
+func wr16(_ b: inout [18432]UInt8, _ off: Int, _ v: UInt16) {
+    b[off] = (v & 0xff).toWrapping[UInt8]()
+    b[off &+ 1] = ((v >> 8) & 0xff).toWrapping[UInt8]()
+}
+
+func wr32(_ b: inout [18432]UInt8, _ off: Int, _ v: UInt32) {
+    b[off] = (v & 0xff).toWrapping[UInt8]()
+    b[off &+ 1] = ((v >> 8) & 0xff).toWrapping[UInt8]()
+    b[off &+ 2] = ((v >> 16) & 0xff).toWrapping[UInt8]()
+    b[off &+ 3] = ((v >> 24) & 0xff).toWrapping[UInt8]()
+}
+
+func wr64(_ b: inout [18432]UInt8, _ off: Int, _ v: UInt64) {
+    wr32(&b, off, (v & 0xffff_ffff).toWrapping[UInt32]())
+    wr32(&b, off &+ 4, ((v >> 32) & 0xffff_ffff).toWrapping[UInt32]())
+}
+
+func buildValidGpt(_ img: inout [18432]UInt8) {
+    var i: Int = 0
+    while i < 18432 { img[i] = 0; i = i &+ 1 }
+    // Protective MBR at LBA 0
+    img[446 &+ 4] = 0xee
+    wr32(&img, 446 &+ 8, 1)
+    wr32(&img, 446 &+ 12, 65535)
+    img[510] = 0x55
+    img[511] = 0xaa
+
+    // Entry 0 at LBA 2 (offset 1024): EFI
+    let efiGuid: [16]UInt8 = [0x28, 0x73, 0x2a, 0xc1, 0x1f, 0xf8, 0xd2, 0x11, 0xba, 0x4b, 0x00, 0xa0, 0xc9, 0x3e, 0xc9, 0x3b]
+    let ufsGuid: [16]UInt8 = [0xb6, 0x7c, 0x6e, 0x51, 0xcf, 0x6e, 0xd6, 0x11, 0x8f, 0xf8, 0x00, 0x02, 0x2d, 0x09, 0x71, 0x2b]
+    i = 0
+    while i < 16 {
+        img[1024 &+ i] = efiGuid[i]
+        img[1024 &+ 128 &+ i] = ufsGuid[i]
+        i = i &+ 1
+    }
+    wr64(&img, 1024 &+ 32, 34)
+    wr64(&img, 1024 &+ 40, 2081)
+    wr64(&img, 1024 &+ 128 &+ 32, 2082)
+    wr64(&img, 1024 &+ 128 &+ 40, 65000)
+    // Label "rootfs" in UTF-16LE
+    let lbl = "rootfs".bytes()
+    i = 0
+    while i < lbl.count {
+        wr16(&img, 1024 &+ 128 &+ 56 &+ i * 2, (lbl.get(i) ?? 0).to[UInt16]())
+        i = i &+ 1
+    }
+    let arrCrc = geom_part.crc32Ieee(img.span(), off: 1024, len: 128 * 128)
+
+    // GPT header at LBA 1 (offset 512)
+    let sig = "EFI PART".bytes()
+    i = 0
+    while i < 8 { img[512 &+ i] = sig.get(i) ?? 0; i = i &+ 1 }
+    wr32(&img, 512 &+ 12, 92)
+    wr64(&img, 512 &+ 40, 34)
+    wr64(&img, 512 &+ 48, 65500)
+    wr64(&img, 512 &+ 72, 2)
+    wr32(&img, 512 &+ 80, 128)
+    wr32(&img, 512 &+ 84, 128)
+    wr32(&img, 512 &+ 88, arrCrc)
+    let hdrCrc = geom_part.crc32Ieee(img.span(), off: 512, len: 92)
+    wr32(&img, 512 &+ 16, hdrCrc)
+}
+
+func testGeomPart() -> Bool {
+    var img: [18432]UInt8 = [0; 18432]
+    buildValidGpt(&img)
+    var tbl = geom_part.PartTable.empty()
+    let ok: Bool = do {
+        try geom_part.parsePartTable(img.span(), sectorSize: 512, totalSectors: 65536, out: &tbl)
+        true
+    } catch _ { false }
+    if !ok || tbl.count != 2 { return false }
+    match tbl.scheme { case .gpt: {}; case _: { return false } }
+    match tbl.entries[0].kind { case .efi: {}; case _: { return false } }
+    match tbl.entries[1].kind { case .freebsdUfs: {}; case _: { return false } }
+    if tbl.entries[1].labelLen != 6 || tbl.entries[1].label[0] != b'r' { return false }
+
+    // Corrupt header CRC -> must fail
+    img[512 &+ 16] = img[512 &+ 16] ^ 0xff
+    let badCrc: Bool = do {
+        try geom_part.parsePartTable(img.span(), sectorSize: 512, totalSectors: 65536, out: &tbl)
+        false
+    } catch _ { true }
+    if !badCrc { return false }
+
+    // Classic MBR
+    var mbr: [1024]UInt8 = [0; 1024]
+    mbr[446 &+ 4] = 0xa5
+    mbr[446 &+ 8] = 63
+    mbr[446 &+ 12] = 0x00
+    mbr[446 &+ 13] = 0x10
+    mbr[510] = 0x55
+    mbr[511] = 0xaa
+    let mbrOk: Bool = do {
+        try geom_part.parsePartTable(mbr.span(), sectorSize: 512, totalSectors: 65536, out: &tbl)
+        true
+    } catch _ { false }
+    if !mbrOk || tbl.count != 1 || tbl.entries[0].startLba != 63 { return false }
+    match tbl.scheme { case .mbr: {}; case _: { return false } }
+    true
+}
+
+// MARK: - Test 4: fs_ufs (CRC32C, Superblock, CG, Dinode, Dir, SU+J)
+
+func wr32s(_ b: inout MutSpan[UInt8], _ off: Int, _ v: UInt32) {
+    b[off] = (v & 0xff).toWrapping[UInt8]()
+    b[off &+ 1] = ((v >> 8) & 0xff).toWrapping[UInt8]()
+    b[off &+ 2] = ((v >> 16) & 0xff).toWrapping[UInt8]()
+    b[off &+ 3] = ((v >> 24) & 0xff).toWrapping[UInt8]()
+}
+
+func wr64s(_ b: inout MutSpan[UInt8], _ off: Int, _ v: UInt64) {
+    wr32s(&b, off, (v & 0xffff_ffff).toWrapping[UInt32]())
+    wr32s(&b, off &+ 4, ((v >> 32) & 0xffff_ffff).toWrapping[UInt32]())
+}
+
+func buildTestSb(_ buf: inout [8192]UInt8) {
+    var i: Int = 0
+    while i < 8192 { buf[i] = 0; i = i &+ 1 }
+    var ms = buf.mutSpan()
+    wr32s(&ms, 8, 16)         // sblkno
+    wr32s(&ms, 12, 24)        // cblkno
+    wr32s(&ms, 16, 32)        // iblkno
+    wr32s(&ms, 20, 64)        // dblkno
+    wr32s(&ms, 44, 1)         // ncg
+    wr32s(&ms, 48, 32768)     // bsize
+    wr32s(&ms, 52, 4096)      // fsize
+    wr32s(&ms, 56, 8)         // frag
+    wr32s(&ms, 80, 15)        // bshift
+    wr32s(&ms, 84, 12)        // fshift
+    wr32s(&ms, 96, 3)         // fragshift
+    wr32s(&ms, 100, 3)        // fsbtodb
+    wr32s(&ms, 104, 2048)     // sbsize
+    wr32s(&ms, 116, 4096)     // nindir (32768/8)
+    wr32s(&ms, 120, 128)      // inopb (32768/256)
+    wr32s(&ms, 156, 4096)     // cssize
+    wr32s(&ms, 160, 4096)     // cgsize
+    wr32s(&ms, 184, 512)      // ipg
+    wr32s(&ms, 188, 1024)     // fpg
+    ms[209] = 1               // clean
+    wr64s(&ms, 1080, 1024)    // size
+    wr64s(&ms, 1088, 960)     // dsize
+    wr64s(&ms, 1096, 64)      // csaddr
+    wr32s(&ms, 1308, fs_ufs.UFS_CK_SUPERBLOCK | fs_ufs.UFS_CK_CYLGRP | fs_ufs.UFS_CK_INODE)
+    wr32s(&ms, 1312, fs_ufs.UFS_FLAG_METACKHASH)
+    wr32s(&ms, 1320, 120)     // maxsymlinklen
+    wr32s(&ms, 1372, fs_ufs.UFS2_MAGIC)
+    let ck = fs_ufs.ufsSbCalcCkhash(buf.span(), sbsize: 2048)
+    var ms2 = buf.mutSpan()
+    wr32s(&ms2, 1304, ck)
+}
+
+func testFsUfs() -> Bool {
+    var sbBuf: [8192]UInt8 = [0; 8192]
+    buildTestSb(&sbBuf)
+    var sb = fs_ufs.UfsSuperblock.empty()
+    let ok: Bool = do { try fs_ufs.ufsSbParse(sbBuf.span(), out: &sb); true } catch _ { false }
+    if !ok || sb.bsize != 32768 || sb.fsize != 4096 || sb.ncg != 1 { return false }
+
+    // Corrupt a byte -> check-hash must fail!
+    sbBuf[100] = sbBuf[100] ^ 1
+    let bad: Bool = do { try fs_ufs.ufsSbParse(sbBuf.span(), out: &sb); false } catch _ { true }
+    if !bad { return false }
+    sbBuf[100] = sbBuf[100] ^ 1
+
+    // Cylinder group: alloc inode, alloc frags, alloc full block, free frags, verify cg_ckhash
+    var cgBuf: [4096]UInt8 = [0; 4096]
+    var cgm = cgBuf.mutSpan()
+    wr32s(&cgm, 4, fs_ufs.UFS_CG_MAGIC)
+    wr32s(&cgm, 12, 0)       // cgx
+    wr32s(&cgm, 20, 1024)    // ndblk
+    wr32s(&cgm, 28, 120)     // nbfree
+    wr32s(&cgm, 32, 509)     // nifree
+    wr32s(&cgm, 92, 168)     // iusedoff
+    wr32s(&cgm, 96, 256)     // freeoff
+    wr32s(&cgm, 120, 128)    // initediblk
+    // Mark frags 64..1023 free
+    var bit: Int = 64
+    while bit < 1024 {
+        cgm[256 &+ bit / 8] = cgm[256 &+ bit / 8] | (1 << (bit % 8)).toWrapping[UInt8]()
+        bit = bit &+ 1
+    }
+    fs_ufs.ufsCgUpdateCkhash(sb, &cgm)
+
+    var cg = fs_ufs.UfsCgHdr.empty()
+    let cgOk: Bool = do { try fs_ufs.ufsCgParse(sb, cgBuf.span(), out: &cg); true } catch _ { false }
+    if !cgOk { return false }
+
+    var cgm2 = cgBuf.mutSpan()
+    let (ino, _) = if let pair = fs_ufs.ufsCgAllocInode(sb, &cg, &cgm2, isDir: false) { pair } else { return false }
+    if ino != 3 { return false }
+    let f1 = if let fsb = fs_ufs.ufsCgAllocFrags(sb, &cg, &cgm2, nfrags: 2) { fsb } else { return false }
+    let f2 = if let fsb = fs_ufs.ufsCgAllocFrags(sb, &cg, &cgm2, nfrags: 3) { fsb } else { return false }
+    if f2 != f1 &+ 2 { return false } // reused tail frags in same partial block!
+    if !fs_ufs.ufsCgFreeFrags(sb, &cg, &cgm2, fsb: f1, nfrags: 2) { return false }
+    if !fs_ufs.ufsCgFreeFrags(sb, &cg, &cgm2, fsb: f2, nfrags: 3) { return false }
+    if cg.cs.nbfree != 120 || cg.cs.nffree != 0 { return false }
+    // Re-parse CG to verify check-hash after mutations
+    let cgOk2: Bool = do { try fs_ufs.ufsCgParse(sb, cgBuf.span(), out: &cg); true } catch _ { false }
+    if !cgOk2 { return false }
+
+    // Dinode encode/parse with inode CRC32C check-hash
+    var di = fs_ufs.Ufs2Dinode.empty()
+    di.mode = 0o100644
+    di.nlink = 1
+    di.size = 4096
+    di.blocks = 8
+    di.db[0] = 64
+    var diRaw: [256]UInt8 = [0; 256]
+    var diMut = diRaw.mutSpan()
+    fs_ufs.ufs2DinodeEncode(sb, di, &diMut)
+    var di2 = fs_ufs.Ufs2Dinode.empty()
+    let diOk: Bool = do { try fs_ufs.ufs2DinodeParse(sb, diRaw.span(), out: &di2); true } catch _ { false }
+    if !diOk || di2.size != 4096 || di2.db[0] != 64 { return false }
+
+    // Directory init, insert, find, remove
+    var dirBlk: [512]UInt8 = [0; 512]
+    var dm = dirBlk.mutSpan()
+    fs_ufs.ufsDirInitEmpty(&dm, selfIno: 2, parentIno: 2)
+    let nm = "hello.txt".bytes()
+    if !fs_ufs.ufsDirInsert(&dm, dirLen: 512, ino: 42, dtype: fs_ufs.UFS_DT_REG, name: nm, nameOff: 0, nameLen: nm.count) {
+        return false
+    }
+    var found = fs_ufs.UfsDirent.empty()
+    let fOk: Bool = do { try fs_ufs.ufsDirFind(dirBlk.span(), name: nm, nameOff: 0, nameLen: nm.count, out: &found); true } catch _ { false }
+    if !fOk || found.ino != 42 { return false }
+    var dm2 = dirBlk.mutSpan()
+    let rem = fs_ufs.ufsDirRemove(&dm2, dirLen: 512, name: nm, nameOff: 0, nameLen: nm.count)
+    if (rem ?? 0) != 42 { return false }
+
+    // SU+J segment & record parse
+    var jblk: [64]UInt8 = [0; 64]
+    var jm = jblk.mutSpan()
+    wr64s(&jm, 0, 10)   // seq
+    wr64s(&jm, 8, 8)    // oldest
+    jm[16] = 1          // cnt
+    jm[18] = 1          // blocks
+    wr32s(&jm, 32, fs_ufs.UFS_JOP_NEWBLK)
+    wr32s(&jm, 36, 42)
+    wr64s(&jm, 40, 128)
+    var jseg = fs_ufs.UfsJseg.empty()
+    var jrec = fs_ufs.UfsJrec.empty()
+    let jOk: Bool = do {
+        try fs_ufs.ufsSujParseSeg(jblk.span(), out: &jseg)
+        try fs_ufs.ufsSujParseRec(jblk.span(), at: 32, out: &jrec)
+        true
+    } catch _ { false }
+    if !jOk || jseg.seq != 10 || jrec.ino != 42 || jrec.blkno != 128 { return false }
+    true
+}
+
+// MARK: - Test 5: fs_msdos (FAT16/32 BPB, FAT chain, 8.3 + LFN)
+
+func testFsMsdos() -> Bool {
+    var bpbSec: [512]UInt8 = [0; 512]
+    bpbSec[11] = 0x00; bpbSec[12] = 0x02 // 512 bps
+    bpbSec[13] = 1                       // 1 sec/clus
+    bpbSec[14] = 4; bpbSec[15] = 0       // 4 rsvd
+    bpbSec[16] = 2                       // 2 FATs
+    bpbSec[17] = 0x00; bpbSec[18] = 0x02 // 512 root entries
+    bpbSec[19] = 0x00; bpbSec[20] = 0x40 // 16384 sectors (FAT16)
+    bpbSec[22] = 64; bpbSec[23] = 0      // 64 sec/FAT
+    bpbSec[510] = 0x55; bpbSec[511] = 0xaa
+
+    var bpb = fs_msdos.MsdosBpb.empty()
+    let ok: Bool = do { try fs_msdos.msdosParseBpb(bpbSec.span(), out: &bpb); true } catch _ { false }
+    if !ok || bpb.bytesPerSec != 512 { return false }
+    match bpb.fatType { case .fat16: {}; case _: { return false } }
+
+    var fat: [128]UInt8 = [0; 128]
+    var fm = fat.mutSpan()
+    if !fs_msdos.msdosFatSet(bpb, &fm, clus: 2, val: 3) { return false }
+    if !fs_msdos.msdosFatSet(bpb, &fm, clus: 3, val: fs_msdos.msdosEocValue(bpb)) { return false }
+    if fs_msdos.msdosFatGet(bpb, fat.span(), clus: 2) != 3 { return false }
+    if !fs_msdos.msdosIsEoc(bpb, val: fs_msdos.msdosFatGet(bpb, fat.span(), clus: 3)) { return false }
+
+    var s11: [11]UInt8 = [0; 11]
+    let fname = "loader.efi".bytes()
+    if !fs_msdos.msdosFormatShortName(fname, off: 0, len: fname.count, &s11) { return false }
+    if s11[0] != b'L' || s11[8] != b'E' || s11[10] != b'I' { return false }
+    true
+}
+
+// MARK: - Test 6: Deterministic Mutation Fuzzing (100,000+ iterations across all M3 parsers)
+
+func xorshift64(_ s: inout UInt64) -> UInt64 {
+    var x = s
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    s = x
+    x
+}
+
+func runParserFuzzers() -> Bool {
+    var rng: UInt64 = 0x5645_5354_5241_4d33
+    var buf: [2048]UInt8 = [0; 2048]
+    var tbl = geom_part.PartTable.empty()
+    var sb = fs_ufs.UfsSuperblock.empty()
+    var de = fs_ufs.UfsDirent.empty()
+    var jseg = fs_ufs.UfsJseg.empty()
+    var jrec = fs_ufs.UfsJrec.empty()
+    var bpb = fs_msdos.MsdosBpb.empty()
+    var mde = fs_msdos.MsdosDirent.empty()
+
+    // 25,000 iterations x 4 parser families = 100,000 fuzz executions
+    var iter: Int = 0
+    while iter < 25000 {
+        // Mutate 16 random bytes per iteration
+        var m: Int = 0
+        while m < 16 {
+            let r = xorshift64(&rng)
+            let idx = (r & 2047).to[Int]()
+            buf[idx] = ((r >> 16) & 0xff).toWrapping[UInt8]()
+            m = m &+ 1
+        }
+        let sp = buf.span()
+        // 1. GPT/MBR parser
+        let _ = do { try geom_part.parsePartTable(sp, sectorSize: 512, totalSectors: 65536, out: &tbl); true } catch _ { false }
+        // 2. UFS2 superblock + dir + SU+J parsers
+        let _ = do { try fs_ufs.ufsSbParse(sp, out: &sb); true } catch _ { false }
+        var doff: Int = 0
+        let _ = do { try fs_ufs.ufsDirNext(sp, ioOffset: &doff, out: &de); true } catch _ { false }
+        let _ = do { try fs_ufs.ufsSujParseSeg(sp, out: &jseg); true } catch _ { false }
+        let _ = do { try fs_ufs.ufsSujParseRec(sp, at: 0, out: &jrec); true } catch _ { false }
+        // 3. FAT BPB + dir parser
+        let _ = do { try fs_msdos.msdosParseBpb(sp, out: &bpb); true } catch _ { false }
+        var moff: Int = 0
+        let _ = do { try fs_msdos.msdosDirNext(sp, ioOffset: &moff, out: &mde); true } catch _ { false }
+        iter = iter &+ 1
+    }
+    true
+}
+
+public func main() -> Int32 {
+    if !testLeaseCore() { io.printError("FAIL: lease_core"); return 1 }
+    if !testEpochSmr() { io.printError("FAIL: epoch_smr"); return 2 }
+    if !testGeomPart() { io.printError("FAIL: geom_part"); return 3 }
+    if !testFsUfs() { io.printError("FAIL: fs_ufs"); return 4 }
+    if !testFsMsdos() { io.printError("FAIL: fs_msdos"); return 5 }
+    if !runParserFuzzers() { io.printError("FAIL: parser fuzzers"); return 6 }
+    io.print("HOST_M3_TESTS_OK (lease_core + epoch_smr + geom_part + fs_ufs + fs_msdos + 100k parser fuzz)")
+    0
+}

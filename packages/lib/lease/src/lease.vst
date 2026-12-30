@@ -1,0 +1,346 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Zero-unsafe hot-path Gate, linear nonescaping GateGuard, rank-2 [Brand]
+// branded handles, fixed-capacity grant ledger, and ten-step ending engine
+// (docs/lld/leases.md).
+
+module lease_core
+forbid RawMemory, Mmio, Asm, Extern
+
+import foundation.errno
+
+public const GATE_MAX_CPUS: Int = 64
+public const LEASE_MAX_GRANTS: Int = 64
+public const GRANT_NONE: UInt32 = 0
+
+public enum LeaseState: UInt8 {
+    case making   = 0
+    case starting = 1
+    case live     = 2
+    case ending   = 3
+    case ended    = 4
+    case stuck    = 5
+}
+
+public enum EndCause: UInt8 {
+    case asked    = 0
+    case gone     = 1
+    case failed   = 2
+    case parent   = 3
+    case shutdown = 4
+}
+
+public enum GrantKind: UInt8 {
+    case none  = 0
+    case regs  = 1
+    case irq   = 2
+    case timer = 3
+    case work  = 4
+    case dma   = 5
+    case child = 6
+    case pub   = 7
+}
+derive(Eq) for GrantKind
+
+// MARK: - Rank-2 Generative Branding ([Brand], SPEC.md §7.4)
+
+public struct BrandedLease[Brand] {
+    public let leaseId: UInt32
+}
+
+public struct BrandedQueue[Brand] {
+    public let leaseId: UInt32
+    public let queueIndex: UInt16
+}
+
+public func withBrandedLease[R: Escapable](
+    _ leaseId: UInt32,
+    _ body: sink nonescaping linear [Brand](BrandedLease[Brand]) -> R
+) -> R {
+    body(BrandedLease(leaseId: leaseId))
+}
+
+public func brandQueue[Brand](_ lease: BrandedLease[Brand], index: UInt16) -> BrandedQueue[Brand] {
+    BrandedQueue[Brand](leaseId: lease.leaseId, queueIndex: index)
+}
+
+public func checkBrandedQueue[Brand](
+    _ lease: BrandedLease[Brand],
+    _ queue: BrandedQueue[Brand]
+) -> Bool {
+    lease.leaseId == queue.leaseId
+}
+
+// MARK: - Hot-Path Per-CPU Gate
+
+public struct GateCpuSlot {
+    public var entered: Atomic[UInt64]
+    public var left: Atomic[UInt64]
+
+    public comptime static func empty() -> GateCpuSlot {
+        GateCpuSlot(entered: Atomic(0), left: Atomic(0))
+    }
+}
+
+public struct Gate {
+    public var closing: Atomic[UInt32]
+    public var slots: [64]GateCpuSlot
+
+    public comptime static func make() -> Gate {
+        Gate(closing: Atomic(0), slots: [GateCpuSlot.empty(); 64])
+    }
+
+    public inout func reset() {
+        self.closing.store(0, order: .seqCst)
+        var i: Int = 0
+        while i < GATE_MAX_CPUS {
+            self.slots[i].entered.store(0, order: .relaxed)
+            self.slots[i].left.store(0, order: .relaxed)
+            i = i &+ 1
+        }
+    }
+
+    public func isClosing() -> Bool {
+        self.closing.load(order: .seqCst) != 0
+    }
+
+    // Hot-path enter: increments per-CPU entered counter with seqCst, then checks
+    // closing with seqCst. If closing, immediately increments left and throws ENXIO.
+    public func enter(cpu: UInt32) throws(errno.Errno) -> UInt32 {
+        let idx = (cpu.to[Int]() % GATE_MAX_CPUS)
+        let _ = self.slots[idx].entered.fetchAdd(1, order: .seqCst)
+        if self.closing.load(order: .seqCst) != 0 {
+            let _ = self.slots[idx].left.fetchAdd(1, order: .seqCst)
+            throw errno.ENXIO
+        }
+        idx.toWrapping[UInt32]()
+    }
+
+    // Hot-path leave: increments per-CPU left counter with seqCst, returns true
+    // if closing is set (caller should wake drain waiters).
+    public func leave(cpuIdx: UInt32) -> Bool {
+        let idx = (cpuIdx.to[Int]() % GATE_MAX_CPUS)
+        let _ = self.slots[idx].left.fetchAdd(1, order: .seqCst)
+        self.closing.load(order: .seqCst) != 0
+    }
+
+    public func close() {
+        self.closing.store(1, order: .seqCst)
+    }
+
+    // Drain invariant: MUST sum `left` strictly BEFORE `entered` (both seqCst)
+    // so a concurrent enter+leave pair cannot be observed as left > entered or
+    // falsely equal while an entrant is still inside the critical section.
+    public func isDrained(cpuCount: Int) -> Bool {
+        var n = cpuCount
+        if n <= 0 || n > GATE_MAX_CPUS {
+            n = GATE_MAX_CPUS
+        }
+        var sumLeft: UInt64 = 0
+        var i: Int = 0
+        while i < n {
+            sumLeft = sumLeft &+ self.slots[i].left.load(order: .seqCst)
+            i = i &+ 1
+        }
+        var sumEntered: UInt64 = 0
+        i = 0
+        while i < n {
+            sumEntered = sumEntered &+ self.slots[i].entered.load(order: .seqCst)
+            i = i &+ 1
+        }
+        sumLeft == sumEntered
+    }
+}
+
+// Linear token returned by gate acquisition; compiler rejects
+// dropping it unretired on any branch or `try` error path.
+public linear struct GateToken {
+    public let cpuIdx: UInt32
+    public let leaseId: UInt32
+
+    public static func mint(leaseId: UInt32, cpuIdx: UInt32) -> GateToken {
+        GateToken(cpuIdx: cpuIdx, leaseId: leaseId)
+    }
+
+    public sink func consume() -> (UInt32, UInt32) {
+        let GateToken(cpuIdx: c, leaseId: l) = self
+        (l, c)
+    }
+}
+
+// MARK: - Fixed-Capacity Lease Ledger
+
+public struct GrantEntry {
+    public var inUse: Bool
+    public var id: UInt32
+    public var kind: GrantKind
+    public var arg0: UInt64
+    public var arg1: UInt64
+    public var arg2: UInt64
+
+    public comptime static func empty() -> GrantEntry {
+        GrantEntry(inUse: false, id: GRANT_NONE, kind: .none, arg0: 0, arg1: 0, arg2: 0)
+    }
+}
+
+public struct Ledger {
+    public var entries: [64]GrantEntry
+    public var activeCount: Int
+    public var nextId: UInt32
+
+    public comptime static func empty() -> Ledger {
+        Ledger(entries: [GrantEntry.empty(); 64], activeCount: 0, nextId: 1)
+    }
+
+    public inout func reset() {
+        var i: Int = 0
+        while i < LEASE_MAX_GRANTS {
+            self.entries[i] = GrantEntry.empty()
+            i = i &+ 1
+        }
+        self.activeCount = 0
+        self.nextId = 1
+    }
+
+    public inout func add(kind: GrantKind, arg0: UInt64, arg1: UInt64, arg2: UInt64) throws(errno.Errno) -> UInt32 {
+        var i: Int = 0
+        while i < LEASE_MAX_GRANTS {
+            if !self.entries[i].inUse {
+                let id = self.nextId
+                self.nextId = self.nextId &+ 1
+                if self.nextId == 0 { self.nextId = 1 }
+                self.entries[i] = GrantEntry(
+                    inUse: true,
+                    id: id,
+                    kind: kind,
+                    arg0: arg0,
+                    arg1: arg1,
+                    arg2: arg2
+                )
+                self.activeCount = self.activeCount &+ 1
+                return id
+            }
+            i = i &+ 1
+        }
+        throw errno.ENOMEM
+    }
+
+    public inout func remove(id: UInt32) -> Bool {
+        if id == GRANT_NONE {
+            return false
+        }
+        var i: Int = 0
+        while i < LEASE_MAX_GRANTS {
+            if self.entries[i].inUse && self.entries[i].id == id {
+                self.entries[i] = GrantEntry.empty()
+                if self.activeCount > 0 {
+                    self.activeCount = self.activeCount &- 1
+                }
+                return true
+            }
+            i = i &+ 1
+        }
+        false
+    }
+
+    public func countKind(_ kind: GrantKind) -> Int {
+        var c: Int = 0
+        var i: Int = 0
+        while i < LEASE_MAX_GRANTS {
+            if self.entries[i].inUse && self.entries[i].kind == kind {
+                c = c &+ 1
+            }
+            i = i &+ 1
+        }
+        c
+    }
+}
+
+// MARK: - Ten-Step Ending Protocol & Engine
+
+public protocol LeaseWorld {
+    inout func step1EndChildrenAndClose(_ leaseId: UInt32, _ cause: EndCause)
+    inout func step2StopDriver(_ leaseId: UInt32, _ cause: EndCause)
+    inout func step3RevokeUserMaps(_ leaseId: UInt32)
+    inout func step4StopEvents(_ leaseId: UInt32)
+    inout func step5IsolateHardware(_ leaseId: UInt32) -> Bool
+    inout func step6SettleDma(_ leaseId: UInt32, isolated: Bool)
+    inout func step7FailInflight(_ leaseId: UInt32, err: errno.Errno)
+    inout func step8DrainGate(_ leaseId: UInt32) -> Bool
+    inout func step9DestroyAndDropPower(_ leaseId: UInt32)
+    inout func step10CloseLedger(_ leaseId: UInt32) -> Int
+}
+
+public struct EndingReport {
+    public var finalState: LeaseState
+    public var isolated: Bool
+    public var leakedGrants: Int
+    public var stepsMask: UInt32
+}
+
+// Executes the canonical 10-step lease ending sequence in strict order.
+// Step 6 (DMA settlement) strictly precedes Step 7 (failing caller requests)
+// so callers never observe completion while DMA can still touch their buffers.
+public func runTenStepEnding[W: LeaseWorld](
+    _ world: inout W,
+    leaseId: UInt32,
+    cause: EndCause
+) -> EndingReport {
+    var mask: UInt32 = 0
+
+    // Step 1: End children depth-first, close gate, wake sleepers with ENXIO.
+    world.step1EndChildrenAndClose(leaseId, cause)
+    mask = mask | (1 << 1)
+
+    // Step 2: Notify driver stop() under bounded deadline.
+    world.step2StopDriver(leaseId, cause)
+    mask = mask | (1 << 2)
+
+    // Step 3: Revoke userland device mappings.
+    world.step3RevokeUserMaps(leaseId)
+    mask = mask | (1 << 3)
+
+    // Step 4: Mask IRQs, drain IRQ handlers, cancel/drain timers & work.
+    world.step4StopEvents(leaseId)
+    mask = mask | (1 << 4)
+
+    // Step 5: Isolate hardware (clear PCI BME/MEM, disable INTx, detach IOMMU).
+    let isolated = world.step5IsolateHardware(leaseId)
+    mask = mask | (1 << 5)
+
+    // Step 6: Settle all remaining DMA ledger grants (FREE if isolated else QUARANTINED).
+    world.step6SettleDma(leaseId, isolated: isolated)
+    mask = mask | (1 << 6)
+
+    // Step 7: Fail remaining in-flight service requests strictly AFTER Step 6.
+    world.step7FailInflight(leaseId, err: errno.ENXIO)
+    mask = mask | (1 << 7)
+
+    // Step 8: Drain gate until sum(left) == sum(entered). If stuck, pin state.
+    let drained = world.step8DrainGate(leaseId)
+    mask = mask | (1 << 8)
+    if !drained {
+        return EndingReport(
+            finalState: .stuck,
+            isolated: isolated,
+            leakedGrants: -1,
+            stepsMask: mask
+        )
+    }
+
+    // Step 9: Unmap MMIO regions, destroy driver state, release power hold.
+    world.step9DestroyAndDropPower(leaseId)
+    mask = mask | (1 << 9)
+
+    // Step 10: Assert ledger empty.
+    let leaked = world.step10CloseLedger(leaseId)
+    mask = mask | (1 << 10)
+
+    EndingReport(
+        finalState: .ended,
+        isolated: isolated,
+        leakedGrants: leaked,
+        stepsMask: mask
+    )
+}

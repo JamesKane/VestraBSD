@@ -1,0 +1,173 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Layer 3 Kernel Epoch/SMR Safe Memory Reclamation (docs/lld/reclamation.md).
+// Wraps zero-unsafe `epoch_smr.EpochCore` with CPU preemption pinning and a
+// global reclamation callback registry for lock-free upper-layer tables.
+
+module core.epoch
+
+import arch.percpu
+import core.exec_platform
+import core.exec_sched
+import epoch_smr
+import foundation.sync
+
+const MAX_EPOCH_TAGS: Int = 8
+
+static gEpochCore: sync.StaticCell[epoch_smr.EpochCore] = sync.StaticCell[epoch_smr.EpochCore].make(
+    epoch_smr.EpochCore.make(cpuCount: 1)
+)
+static gEpochLock: sync.RawSpinLock = sync.RawSpinLock.make(rank: sync.RANK_EPOCH)
+static gTagHandlers: sync.StaticCell[[8](fn(UInt32) -> Unit)?] = sync.StaticCell[[8](fn(UInt32) -> Unit)?].make([nil; 8])
+
+public func epochInit() {
+    let cpus = exec_platform.onlineCpuCount().to[Int]()
+    gEpochLock.lock()
+    // Safety: gEpochLock serializes reset during boot.
+    with RawMemory {
+        var view = MutSpan.raw(gEpochCore.ptr(), count: 1)
+        view[0].reset(cpuCount: cpus)
+    }
+    gEpochLock.unlock()
+}
+
+public func epochRegisterTag(tag: UInt32, onReclaim: fn(UInt32) -> Unit) {
+    let idx = tag.to[Int]()
+    if idx <= 0 || idx >= MAX_EPOCH_TAGS {
+        return
+    }
+    gEpochLock.lock()
+    // Safety: gEpochLock serializes handler table updates.
+    with RawMemory {
+        var sp = MutSpan.raw(gTagHandlers.ptr(), count: 1)
+        sp[0][idx] = onReclaim
+    }
+    gEpochLock.unlock()
+}
+
+// Enters a lock-free epoch read section: pins thread to current CPU and publishes
+// observed globalEpoch in this CPU's slot. Returns a linear EpochToken that MUST
+// be passed to `epochExit`.
+public func epochEnter() -> epoch_smr.EpochToken {
+    exec_sched.pin()
+    let cid = percpu.archCpuId()
+    // Safety: lock-free per-CPU write to `cpus[cid].activeEpoch` (no shared lock).
+    let slot: UInt32 = with RawMemory {
+        let sp = Span.raw(gEpochCore.ptr(), count: 1)
+        sp[0].enter(cpu: cid)
+    }
+    epoch_smr.EpochToken.mint(cpuIdx: slot)
+}
+
+public func epochExit(_ tok: sink epoch_smr.EpochToken) {
+    let slot = tok.consume()
+    // Safety: lock-free release clear of `cpus[slot].activeEpoch`.
+    with RawMemory {
+        let sp = Span.raw(gEpochCore.ptr(), count: 1)
+        sp[0].exit(cpuIdx: slot)
+    }
+    exec_sched.unpin()
+}
+
+// Scoped helper guaranteeing epochExit runs on every return and `try` error path.
+public func withEpoch[R: Escapable, using C, throws E: Escapable](
+    _ body: sink nonescaping linear () using C throws(E) -> R
+) using C throws(E) -> R {
+    let tok = epochEnter()
+    defer { epochExit(tok) }
+    try body()
+}
+
+func invokeTagReclaim(_ tag: UInt32, _ slotId: UInt32) {
+    let idx = tag.to[Int]()
+    if idx <= 0 || idx >= MAX_EPOCH_TAGS {
+        return
+    }
+    // Safety: tag handler pointers are registered once during subsystem init.
+    let handler: (fn(UInt32) -> Unit)? = with RawMemory {
+        let sp = Span.raw(gTagHandlers.ptr(), count: 1)
+        sp[0][idx]
+    }
+    if let fnPtr = handler {
+        fnPtr(slotId)
+    }
+}
+
+public func epochRetire(tag: UInt32, slotId: UInt32) -> Bool {
+    // Poll first if retire ring is filling up.
+    let _ = epochPoll()
+    gEpochLock.lock()
+    // Safety: gEpochLock serializes retire ring append.
+    let ok: Bool = with RawMemory {
+        var view = MutSpan.raw(gEpochCore.ptr(), count: 1)
+        let cpus = exec_platform.onlineCpuCount().to[Int]()
+        if cpus > view[0].cpuCount {
+            view[0].cpuCount = cpus
+        }
+        view[0].retire(tag: tag, slotId: slotId)
+    }
+    gEpochLock.unlock()
+    ok
+}
+
+public func epochPoll() -> Int {
+    var batchTags: [32]UInt32 = [0; 32]
+    var batchSlots: [32]UInt32 = [0; 32]
+    var count: Int = 0
+
+    gEpochLock.lock()
+    // Safety: gEpochLock serializes retire ring poll; callbacks run AFTER unlock.
+    with RawMemory {
+        var view = MutSpan.raw(gEpochCore.ptr(), count: 1)
+        let cpus = exec_platform.onlineCpuCount().to[Int]()
+        if cpus > view[0].cpuCount {
+            view[0].cpuCount = cpus
+        }
+        let minActive = view[0].minActiveEpoch()
+        var i: Int = 0
+        while i < epoch_smr.EPOCH_MAX_RETIRED && count < 32 {
+            if view[0].retired[i].inUse && view[0].retired[i].retireEpoch < minActive {
+                batchTags[count] = view[0].retired[i].tag
+                batchSlots[count] = view[0].retired[i].slotId
+                view[0].retired[i] = epoch_smr.RetiredItem.empty()
+                if view[0].pendingCount > 0 {
+                    view[0].pendingCount = view[0].pendingCount &- 1
+                }
+                count = count &+ 1
+            }
+            i = i &+ 1
+        }
+    }
+    gEpochLock.unlock()
+
+    var k: Int = 0
+    while k < count {
+        invokeTagReclaim(batchTags[k], batchSlots[k])
+        k = k &+ 1
+    }
+    count
+}
+
+public func epochPendingCount() -> Int {
+    gEpochLock.lock()
+    // Safety: reads pendingCount under gEpochLock.
+    let n: Int = with RawMemory {
+        let view = Span.raw(gEpochCore.ptr(), count: 1)
+        view[0].pendingCount
+    }
+    gEpochLock.unlock()
+    n
+}
+
+public func epochDrain() using exec_sched.Sleepable {
+    var tries: Int = 0
+    while epochPendingCount() > 0 && tries < 200 {
+        let _ = epochPoll()
+        if epochPendingCount() == 0 {
+            break
+        }
+        exec_sched.sleepMs(1)
+        tries = tries &+ 1
+    }
+}

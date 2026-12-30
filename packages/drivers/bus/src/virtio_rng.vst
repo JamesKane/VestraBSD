@@ -1,0 +1,310 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Layer 4 Zero-Unsafe Virtio 1.0 Modern PCI Entropy Driver (vtrng0).
+// Uses L3 Leases, LiveRegs, and linear struct DmaLoan. Zero unsafe!
+
+module drivers.virtio_rng
+forbid RawMemory, Mmio, Asm, Extern
+
+import core.dma
+import core.exec_sched
+import core.lease
+import drivers.pci_types
+import drivers.rng
+import foundation.errno
+import foundation.log
+import foundation.mmio
+import foundation.sync
+import foundation.types
+import lease_core
+
+const RNG_VQ_SIZE: UInt16 = 16
+const RNG_DESC_F_WRITE: UInt16 = 2
+const RNG_AVAIL_OFF: Int = 1024
+const RNG_USED_OFF: Int = 2048
+const VRNG_WCHAN: UInt64 = 0x5642_5652_4e47_0001
+
+struct VirtioRngState {
+    var inUse: Bool
+    var pci: pci_types.PciDev
+    var leaseId: UInt32
+    var view: dma.MemView
+    var commonCfg: mmio.RegHandle
+    var notifyCfg: mmio.RegHandle
+    var isrCfg: mmio.RegHandle
+    var notifyOffMult: UInt32
+    var queueNotifyOff: UInt16
+    var qsz: UInt16
+    var isMsix: Bool
+    var vqDma: dma.DmaCoherentHandle
+    var availIdx: UInt16
+    var lastUsedIdx: UInt16
+    var busy: Bool
+    var done: Bool
+    var stopped: Bool
+
+    comptime static func empty() -> VirtioRngState {
+        VirtioRngState(
+            inUse: false,
+            pci: pci_types.PciDev.empty(),
+            leaseId: lease.LEASE_NONE,
+            view: dma.MemView(busOffset: 0, maxAddr: UInt64.max, cacheCoherent: true, hasIommu: false),
+            commonCfg: mmio.RegHandle.empty(),
+            notifyCfg: mmio.RegHandle.empty(),
+            isrCfg: mmio.RegHandle.empty(),
+            notifyOffMult: 0,
+            queueNotifyOff: 0,
+            qsz: RNG_VQ_SIZE,
+            isMsix: false,
+            vqDma: dma.DmaCoherentHandle.empty(),
+            availIdx: 0,
+            lastUsedIdx: 0,
+            busy: false,
+            done: false,
+            stopped: false
+        )
+    }
+}
+
+static gVrng: sync.SpinLock[VirtioRngState] = sync.SpinLock[VirtioRngState].make(VirtioRngState.empty())
+
+func vrngPubRevoke(_ ctx: UInt64) {
+    rng.rngUnregister(ctx: ctx)
+}
+
+func vrngStop(_ leaseId: UInt32, _ ctx: UInt64, _ cause: lease_core.EndCause) {
+    let _ = leaseId; let _ = ctx; let _ = cause
+    let cCfg = gVrng.withLock({ r => r.commonCfg })
+    if cCfg.isValid() {
+        cCfg.live().write8(mmio.RegRW8(offset: 0x14), 0)
+    }
+}
+
+func vrngBusIsolate(_ ctx: UInt64) -> Bool {
+    let _ = ctx
+    let d = gVrng.withLock({ r => r.pci.clone() })
+    pci_types.pciIsolateConfig(d)
+}
+
+func vrngFail(_ leaseId: UInt32, _ ctx: UInt64, _ err: errno.Errno) {
+    let _ = leaseId; let _ = ctx; let _ = err
+    gVrng.withLock({ r =>
+        r.stopped = true
+        r.done = true
+    })
+    exec_sched.wchanWakeAll(key: VRNG_WCHAN)
+}
+
+func vrngDestroy(_ ctx: UInt64) {
+    let _ = ctx
+    gVrng.withLock({ r => r = VirtioRngState.empty() })
+}
+
+func vrngIrqHandler(_ ctx: UInt64) -> Bool {
+    let _ = ctx
+    let (valid, isMsix, isrCfg, vqDma): (Bool, Bool, mmio.RegHandle, dma.DmaCoherentHandle) = gVrng.withLock({ r =>
+        (r.inUse, r.isMsix, r.isrCfg, r.vqDma)
+    })
+    if !valid || !vqDma.isValid() { return false }
+    if !isMsix {
+        let isr = isrCfg.live().read8(mmio.RegRO8(offset: 0))
+        if (isr & 1) == 0 { return false }
+    }
+    dma.dmaFence()
+    let woke: Bool = gVrng.withLock({ r =>
+        let uidx = dma.dmaReadU16(vqDma, at: RNG_USED_OFF &+ 2)
+        if uidx != r.lastUsedIdx {
+            r.lastUsedIdx = uidx
+            r.done = true
+            true
+        } else {
+            false
+        }
+    })
+    if woke {
+        exec_sched.wchanWakeAll(key: VRNG_WCHAN)
+    }
+    true
+}
+
+func vrngRead(_ ctx: UInt64, dst: inout MutSpan[UInt8], len: Int) using exec_sched.Sleepable -> errno.Errno? {
+    let _ = ctx
+    if len <= 0 || len > 4096 || len > dst.count { return errno.EINVAL }
+
+    let (valid, lid, view): (Bool, UInt32, dma.MemView) = gVrng.withLock({ r =>
+        (r.inUse && !r.stopped, r.leaseId, r.view)
+    })
+    if !valid || lid == lease.LEASE_NONE { return errno.ENXIO }
+
+    let gateTokOpt: lease_core.GateToken? = do { try lease.leaseEnter(lid) } catch _ { nil }
+    let gateTok = if let g = sink gateTokOpt { g } else { return errno.ENXIO }
+    defer { lease.leaseLeave(gateTok) }
+
+    let loanOpt: dma.DmaLoan? = do {
+        try dma.dmaAllocLoan(leaseId: lid, view: view, byteLen: len, dir: .fromDevice)
+    } catch _ { nil }
+    let loan = if let l = sink loanOpt { l } else { return errno.ENOMEM }
+
+    // Wait for exclusive access to RNG queue
+    while true {
+        let (acquired, stopped, notifyCfg, notifyOff): (Bool, Bool, mmio.RegHandle, UInt) = gVrng.withLock({ r =>
+            if !r.inUse || r.stopped { return (false, true, mmio.RegHandle.empty(), 0) }
+            if r.busy { return (false, false, mmio.RegHandle.empty(), 0) }
+            r.busy = true
+            r.done = false
+            let vq = r.vqDma
+            dma.dmaWriteU64(vq, at: 0, loan.deviceAddress().raw)
+            dma.dmaWriteU32(vq, at: 8, len.toWrapping[UInt32]())
+            dma.dmaWriteU16(vq, at: 12, RNG_DESC_F_WRITE)
+            dma.dmaWriteU16(vq, at: 14, 0)
+            let ringOff = RNG_AVAIL_OFF &+ 4 &+ (r.availIdx % r.qsz).to[Int]() * 2
+            dma.dmaWriteU16(vq, at: ringOff, 0)
+            dma.dmaFence()
+            r.availIdx = r.availIdx &+ 1
+            dma.dmaWriteU16(vq, at: RNG_AVAIL_OFF &+ 2, r.availIdx)
+            dma.dmaFence()
+            let nOff = (r.queueNotifyOff.to[UInt32]() * r.notifyOffMult).to[UInt]()
+            (true, false, r.notifyCfg, nOff)
+        })
+        if stopped {
+            loan.retire(isolated: true)
+            return errno.ENXIO
+        }
+        if acquired {
+            if notifyCfg.isValid() {
+                notifyCfg.live().write16(mmio.RegRW16(offset: notifyOff), 0)
+            }
+            break
+        }
+        exec_sched.wchanSleep(key: VRNG_WCHAN, timeoutMs: 2)
+    }
+
+    var polls: Int = 0
+    while true {
+        let (isDone, stopped): (Bool, Bool) = gVrng.withLock({ r =>
+            if !r.inUse || r.stopped {
+                r.busy = false
+                return (true, true)
+            }
+            if r.done {
+                r.busy = false
+                return (true, false)
+            }
+            (false, false)
+        })
+        if isDone {
+            exec_sched.wchanWakeAll(key: VRNG_WCHAN)
+            if stopped {
+                loan.retire(isolated: true)
+                return errno.ENXIO
+            }
+            loan.retireInto(&dst, offset: 0, len: len, isolated: true)
+            return nil
+        }
+        exec_sched.wchanSleep(key: VRNG_WCHAN, timeoutMs: 5)
+        let _ = vrngIrqHandler(1)
+        polls = polls &+ 1
+        if polls > 400 {
+            gVrng.withLock({ r => r.busy = false })
+            loan.retire(isolated: true)
+            return errno.EIO
+        }
+    }
+}
+
+@inline(.never)
+public func virtioRngAttach(_ d: pci_types.PciDev) using exec_sched.Sleepable throws(errno.Errno) {
+    let already = gVrng.withLock({ r => r.inUse })
+    if already { return }
+
+    let cCap = if let c = pci_types.pciFindVirtioCap(d, cfgType: 1) { c } else { throw errno.ENOENT }
+    let nCap = if let c = pci_types.pciFindVirtioCap(d, cfgType: 2) { c } else { throw errno.ENOENT }
+    let iCap = if let c = pci_types.pciFindVirtioCap(d, cfgType: 3) { c } else { throw errno.ENOENT }
+
+    let ops = lease.LeaseOps(
+        stop: vrngStop,
+        failInflight: vrngFail,
+        destroy: vrngDestroy,
+        busIsolate: vrngBusIsolate
+    )
+    let lid = try lease.leaseCreate(
+        name: "virtio-rng",
+        parentId: d.busLeaseId,
+        ops: ops,
+        drvCtx: 1,
+        busCtx: 1
+    )
+
+    let ok: Bool = do {
+        let commonCfg = try lease.leaseGrantRegs(lid, pa: types.PhysAddr(raw: d.barPa[cCap.bar] &+ cCap.offset.to[UInt64]()), size: 64)
+        let notifyCfg = try lease.leaseGrantRegs(lid, pa: types.PhysAddr(raw: d.barPa[nCap.bar] &+ nCap.offset.to[UInt64]()), size: 64)
+        let isrCfg = try lease.leaseGrantRegs(lid, pa: types.PhysAddr(raw: d.barPa[iCap.bar] &+ iCap.offset.to[UInt64]()), size: 4)
+        let view = dma.MemView.default64()
+        let vqDma = try dma.dmaAllocCoherent(leaseId: lid, view: view, byteLen: 4096)
+
+        let cl = commonCfg.live()
+        cl.write8(mmio.RegRW8(offset: 0x14), 0)
+        cl.write8(mmio.RegRW8(offset: 0x14), 1 | 2)
+        cl.write32(mmio.RegRW32(offset: 0x08), 0)
+        cl.write32(mmio.RegRW32(offset: 0x0c), 0)
+        cl.write32(mmio.RegRW32(offset: 0x08), 1)
+        cl.write32(mmio.RegRW32(offset: 0x0c), 1)
+        cl.write8(mmio.RegRW8(offset: 0x14), 1 | 2 | 8)
+        if (cl.readRW8(mmio.RegRW8(offset: 0x14)) & 8) == 0 {
+            throw errno.EIO
+        }
+
+        cl.write16(mmio.RegRW16(offset: 0x16), 0)
+        var hwQsz = cl.readRW16(mmio.RegRW16(offset: 0x18))
+        if hwQsz == 0 || hwQsz > RNG_VQ_SIZE { hwQsz = RNG_VQ_SIZE }
+        cl.write16(mmio.RegRW16(offset: 0x18), hwQsz)
+        let qNotifyOff = cl.read16(mmio.RegRO16(offset: 0x1e))
+
+        gVrng.withLock({ r =>
+            r = VirtioRngState.empty()
+            r.inUse = true
+            r.pci = d.clone()
+            r.leaseId = lid
+            r.view = view
+            r.commonCfg = commonCfg
+            r.notifyCfg = notifyCfg
+            r.isrCfg = isrCfg
+            r.notifyOffMult = nCap.notifyMult
+            r.queueNotifyOff = qNotifyOff
+            r.qsz = hwQsz
+            r.vqDma = vqDma
+        })
+
+        let isMsix = try pci_types.pciSetupIrq(d, leaseId: lid, handler: vrngIrqHandler, ctx: 1)
+        gVrng.withLock({ r => r.isMsix = isMsix })
+        if isMsix {
+            cl.write16(mmio.RegRW16(offset: 0x10), 0)
+            cl.write16(mmio.RegRW16(offset: 0x1a), 0)
+        }
+
+        let descBus = vqDma.busAddr
+        let availBus = vqDma.busAddr &+ RNG_AVAIL_OFF.to[UInt64]()
+        let usedBus = vqDma.busAddr &+ RNG_USED_OFF.to[UInt64]()
+        cl.write32(mmio.RegRW32(offset: 0x20), (descBus & 0xffff_ffff).toWrapping[UInt32]())
+        cl.write32(mmio.RegRW32(offset: 0x24), (descBus >> 32).toWrapping[UInt32]())
+        cl.write32(mmio.RegRW32(offset: 0x28), (availBus & 0xffff_ffff).toWrapping[UInt32]())
+        cl.write32(mmio.RegRW32(offset: 0x2c), (availBus >> 32).toWrapping[UInt32]())
+        cl.write32(mmio.RegRW32(offset: 0x30), (usedBus & 0xffff_ffff).toWrapping[UInt32]())
+        cl.write32(mmio.RegRW32(offset: 0x34), (usedBus >> 32).toWrapping[UInt32]())
+        cl.write16(mmio.RegRW16(offset: 0x1c), 1)
+        cl.write8(mmio.RegRW8(offset: 0x14), 1 | 2 | 8 | 4)
+
+        let _ = try lease.leaseGrantPublish(lid, onRevoke: vrngPubRevoke, ctx: 1)
+        lease.leaseMarkLive(lid)
+        rng.rngRegister(ctx: 1, readFn: vrngRead)
+        log.logLine(if isMsix { "  vtrng0: virtio-rng online (msi-x)" } else { "  vtrng0: virtio-rng online (intx)" })
+        true
+    } catch _ {
+        false
+    }
+    if !ok {
+        let _ = lease.leaseEnd(lid, cause: .failed)
+        throw errno.EIO
+    }
+}

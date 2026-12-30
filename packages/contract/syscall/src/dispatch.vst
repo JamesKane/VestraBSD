@@ -14,11 +14,14 @@ import arch.console
 import arch.trap
 import arch.uaccess
 import contract_syscall.io_ops
+import contract_syscall.m3_selftest
 import contract_syscall.sysctl
+import core.epoch
 import core.exec_platform
 import core.exec_sched
 import core.mem_vmobj
 import core.mem_vmspace
+import drivers.pci
 import foundation.errno
 import foundation.log
 import foundation.sync
@@ -26,6 +29,7 @@ import maps
 import proc.exec
 import proc.table
 import signals
+import svc_geom.graph
 import vfs.fd
 import vfs.tty
 import vfs.vnode
@@ -132,7 +136,7 @@ func copyInUserStringVec(_ arrPtr: UInt64, out: inout exec.StringVec) throws(err
     }
 }
 
-func handleExecve(_ pathPtr: UInt64, _ argvPtr: UInt64, _ envpPtr: UInt64, _ tf: inout trap.TrapFrame) throws(errno.Errno) {
+func handleExecve(_ pathPtr: UInt64, _ argvPtr: UInt64, _ envpPtr: UInt64, _ tf: inout trap.TrapFrame) using exec_sched.Sleepable throws(errno.Errno) {
     var pbuf: [256]UInt8 = [0; 256]
     var pSpan = pbuf.mutSpan()
     let plen = try uaccess.archCopyInStr(pathPtr, dst: &pSpan, maxLen: 256)
@@ -143,10 +147,10 @@ func handleExecve(_ pathPtr: UInt64, _ argvPtr: UInt64, _ envpPtr: UInt64, _ tf:
     if argv.count == 0 {
         let _ = argv.pushBytes(pbuf.span(), len: plen)
     }
-    try exec.procExecve(path: pbuf.span(), pathLen: plen, argv: &argv, envp: envp, tf: &tf)
+    try exec.procExecve(path: pbuf.span(), pathLen: plen, argv: &argv, envp: &envp, tf: &tf)
 }
 
-func handleMmap(addr: UInt64, len: UInt64, protRaw: UInt64, flags: UInt64, fdRaw: Int32, pos: UInt64) throws(errno.Errno) -> UInt64 {
+func handleMmap(addr: UInt64, len: UInt64, protRaw: UInt64, flags: UInt64, fdRaw: Int32, pos: UInt64) using exec_sched.Sleepable throws(errno.Errno) -> UInt64 {
     let vmId = table.procGetVmSpace()
     if vmId == mem_vmspace.VMSPACE_NONE || len == 0 {
         throw errno.EINVAL
@@ -577,8 +581,26 @@ func dispatchSyscall(_ req: SyscallReq, _ tf: inout trap.TrapFrame) using exec_s
         }
         if n == 33 || n == 376 { try io_ops.sysAccessAt(dfd: io_ops.AT_FDCWD, pathPtr: a0, amode: a1.toWrapping[UInt32]()); return .val(0) }
         if n == 489 { try io_ops.sysAccessAt(dfd: a0.toWrapping[Int32](), pathPtr: a1, amode: a2.toWrapping[UInt32]()); return .val(0) }
-        if n == 36 || n == 95 || n == 56 || n == 546 || n == 547 {
-            // sync / fsync / revoke / futimens / utimensat
+        if n == 36 {
+            try vnode.vfsSyncAll()
+            return .val(0)
+        }
+        if n == 95 || n == 550 {
+            // fsync / fdatasync
+            let fid = try table.procFdLookup(a0.to[Int](), requiring: 0)
+            let f = if let desc = fd.fileGet(fid) { desc } else { throw errno.EBADF }
+            if f.kind == fd.FILE_VNODE {
+                try vnode.vfsFsync(f.vnodeId)
+            }
+            return .val(0)
+        }
+        if n == 22 {
+            // unmount
+            try vnode.vfsSyncAll()
+            return .val(0)
+        }
+        if n == 56 || n == 546 || n == 547 {
+            // revoke / futimens / utimensat
             return .val(0)
         }
         if n == 191 || n == 192 || n == 513 {
@@ -708,8 +730,9 @@ func dispatchSyscall(_ req: SyscallReq, _ tf: inout trap.TrapFrame) using exec_s
             return .val(0)
         }
         if n == 55 {
-            // reboot
-            console.earlyPuts("VestraBSD halting via reboot(2)\n")
+            // reboot(2): cleanly flush & unmount persistent filesystems (marks UFS2 fs_clean=1)
+            vnode.vfsUnmountAll()
+            console.earlyPuts("VestraBSD halting via reboot(2)\nVB_BOOT_OK\n")
             console.haltForever()
         }
     } catch let e {
@@ -743,13 +766,75 @@ public func onUserSyscall(_ tf: inout trap.TrapFrame) using exec_sched.Sleepable
     }
 }
 
-// MARK: - M2 Userland Bootstrap (called from packages/image/src/main.vst when mfs_root present)
+// MARK: - M2/M3 Storage & Userland Bootstrap
 
-public func bootstrapUserland(_ info: boot_info.BootInfo) throws(errno.Errno) {
+public const BOOT_MODE_M1_SELFTEST: UInt8 = 0
+public const BOOT_MODE_USERLAND: UInt8 = 1
+public const BOOT_MODE_DONE_OK: UInt8 = 2
+public const BOOT_MODE_DONE_FAIL: UInt8 = 3
+
+func bufMatches(_ b: [32]UInt8, _ len: Int, _ s: Str) -> Bool {
+    let sb = s.bytes()
+    if len != sb.count { return false }
+    var i: Int = 0
+    while i < len {
+        if b[i] != (sb.get(i) ?? 0) { return false }
+        i = i &+ 1
+    }
+    true
+}
+
+@inline(.never)
+public func bootstrapSystem(_ info: boot_info.BootInfo) using exec_sched.Sleepable throws(errno.Errno) -> UInt8 {
+    // Always bring up Epoch/SMR, GEOM, VFS, and PCIe drivers (virtio-blk, virtio-rng).
+    epoch.epochInit()
+    graph.geomInit()
+    vnode.vfsInit()
+    let _ = do { try pci.pciProbeAll(); true } catch _ { false }
+
+    // Check explicit loader.conf test mode (`vestrabsd.mode`).
+    var mbuf: [32]UInt8 = [0; 32]
+    var mSpan = mbuf.mutSpan()
+    if let n = boot_info.bootEnvGet(info.envp, key: "vestrabsd.mode", out: &mSpan) {
+        if bufMatches(mbuf, n, "m3_unbind") {
+            let ok = m3_selftest.runM3UnbindSelfTest()
+            return if ok { BOOT_MODE_DONE_OK } else { BOOT_MODE_DONE_FAIL }
+        }
+        if bufMatches(mbuf, n, "m1") {
+            return BOOT_MODE_M1_SELFTEST
+        }
+    }
+
+    // Check whether we have mfs_root OR a persistent UFS2 root partition on virtio-blk.
+    let hasMfs = info.hasMfsRoot && info.mfsRootAddr != 0 && info.mfsRootSize > 0
+    let ufsRootPid: UInt32 = if !hasMfs {
+        let byLbl = graph.geomFindByName("gpt/rootfs")
+        if byLbl != graph.GEOM_NONE { byLbl } else { graph.geomFindFirstUfsPartition() }
+    } else {
+        graph.GEOM_NONE
+    }
+
+    if !hasMfs && ufsRootPid == graph.GEOM_NONE {
+        return BOOT_MODE_M1_SELFTEST
+    }
+
     mem_vmspace.vmSpaceInit()
     sysctl.sysctlInit(envp: info.envp)
     table.procInit()
-    try vnode.vfsPopulateFromMfsRoot(mfsAddr: info.mfsRootAddr, mfsSize: info.mfsRootSize)
+
+    if hasMfs {
+        try vnode.vfsPopulateFromMfsRoot(mfsAddr: info.mfsRootAddr, mfsSize: info.mfsRootSize)
+    } else {
+        try vnode.vfsMountRootUfs(ufsRootPid)
+        // Mount EFI System Partition (msdosfs) at /boot/efi if present.
+        let efiPid = graph.geomFindFirstEfiPartition()
+        if efiPid != graph.GEOM_NONE {
+            let _ = do {
+                try vnode.vfsMountMsdosAt(mountPath: "/boot/efi", providerId: efiPid)
+                true
+            } catch _ { false }
+        }
+    }
 
     exec_platform.registerUserHandlers(
         onSyscall: onUserSyscall,
@@ -767,4 +852,5 @@ public func bootstrapUserland(_ info: boot_info.BootInfo) throws(errno.Errno) {
     }
 
     try exec.procLaunchInit(interactive: interactive)
+    BOOT_MODE_USERLAND
 }

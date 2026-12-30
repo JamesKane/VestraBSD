@@ -480,3 +480,105 @@ public func frameFreeOrder(_ pa: types.PhysAddr, order: UInt32, expectedUse: UIn
 public func frameFree(_ pa: types.PhysAddr, expectedUse: UInt8) {
     frameFreeOrder(pa, order: 0, expectedUse: expectedUse)
 }
+
+// MARK: - DMA Frame Lending & Quarantine (docs/lld/device-memory.md)
+
+static gQuarantinedFrames: Atomic[UInt64] = Atomic(0)
+static gLentFrames: Atomic[UInt64] = Atomic(0)
+
+public func dmaQuarantinedFrames() -> UInt64 {
+    gQuarantinedFrames.load(order: .acquire)
+}
+
+public func dmaLentFrames() -> UInt64 {
+    gLentFrames.load(order: .acquire)
+}
+
+// Allocates 2^order physically contiguous frames directly in FRAME_LENT state
+// tagged with `leaseId`. Frames in FRAME_LENT cannot return to buddy free lists
+// until retired via `frameReturnLent`.
+public func frameLend(order: UInt32, leaseId: UInt32) -> types.PhysAddr? {
+    if gFramesVa.load(order: .acquire) == 0 || order > buddy.BUDDY_MAX_ORDER {
+        return nil
+    }
+    if allocShouldFail() {
+        return nil
+    }
+    gFrameLock.lock()
+    // Safety: guarded by gFrameLock (rank 50).
+    let got: UInt32? = with RawMemory {
+        if let idx = buddyAllocLocked(order) {
+            let count: UInt64 = 1 << order.to[UInt64]()
+            let newState = framePackState(kind: FRAME_LENT, sub: leaseId)
+            frameStateCas(idx.to[UInt64](), expectedKind: FRAME_FREE, newState: newState, checkExact: false, exactExpected: 0)
+            var i: UInt64 = 1
+            while i < count {
+                frameStoreState(idx.to[UInt64]() &+ i, newState)
+                i = i &+ 1
+            }
+            let _ = gLentFrames.fetchAdd(count, order: .relaxed)
+            idx
+        } else {
+            nil
+        }
+    }
+    gFrameLock.unlock()
+
+    if let idx = got {
+        types.PhysAddr(raw: gMinRam.load(order: .acquire) &+ idx.to[UInt64]() * 4096)
+    } else {
+        nil
+    }
+}
+
+// Retires 2^order lent frames. If `isolated` is true, returns them to FRAME_FREE;
+// otherwise transitions them permanently to FRAME_QUARANTINED so rogue DMA can
+// never corrupt freed kernel or user memory.
+public func frameReturnLent(_ pa: types.PhysAddr, order: UInt32, leaseId: UInt32, isolated: Bool) {
+    let minRam = gMinRam.load(order: .acquire)
+    let fCount = gFrameCount.load(order: .acquire)
+    if gFramesVa.load(order: .acquire) == 0 || pa.raw < minRam || (pa.raw & 4095) != 0 {
+        debug.corePanic("frameReturnLent: invalid physical address")
+    }
+    let idx = (pa.raw &- minRam) / 4096
+    let count: UInt64 = 1 << order.to[UInt64]()
+    if idx &+ count > fCount {
+        debug.corePanic("frameReturnLent: frame index out of range")
+    }
+    let exp = framePackState(kind: FRAME_LENT, sub: leaseId)
+
+    gFrameLock.lock()
+    // Safety: guarded by gFrameLock (rank 50).
+    with RawMemory {
+        let _ = gLentFrames.fetchSub(count, order: .relaxed)
+        if isolated {
+            var i: UInt64 = 0
+            while i < count {
+                frameStateCas(
+                    idx &+ i,
+                    expectedKind: FRAME_LENT,
+                    newState: framePackState(kind: FRAME_RESERVED, sub: 0),
+                    checkExact: true,
+                    exactExpected: exp
+                )
+                i = i &+ 1
+            }
+            buddyFreeLocked(idx.toWrapping[UInt32](), order)
+        } else {
+            let qState = framePackState(kind: FRAME_QUARANTINED, sub: leaseId)
+            var i: UInt64 = 0
+            while i < count {
+                frameStateCas(
+                    idx &+ i,
+                    expectedKind: FRAME_LENT,
+                    newState: qState,
+                    checkExact: true,
+                    exactExpected: exp
+                )
+                i = i &+ 1
+            }
+            let _ = gQuarantinedFrames.fetchAdd(count, order: .relaxed)
+        }
+    }
+    gFrameLock.unlock()
+}

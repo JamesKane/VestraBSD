@@ -1,0 +1,509 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Layer 5 Zero-Unsafe FAT12/16/32 (msdosfs) Kernel Filesystem Driver
+// for EFI System Partitions (docs/lld/ufs.md).
+
+module svc_msdos.msdos_fs
+forbid RawMemory, Mmio, Asm, Extern
+
+import core.exec_sched
+import foundation.errno
+import foundation.sync
+import fs_msdos
+import svc_geom.graph
+
+public const MSDOS_MAX_FAT_BYTES: Int = 65536
+public const MSDOS_MAX_DIR_BYTES: Int = 16384
+
+public struct MsdosNodeInfo {
+    public var isDir: Bool
+    public var firstClus: UInt32
+    public var fileSize: UInt32
+    public var dirOff: Int
+    public var parentClus: UInt32
+}
+
+struct MsdosMount {
+    var mounted: Bool
+    var providerId: UInt32
+    var bpb: fs_msdos.MsdosBpb
+    var fatLen: Int
+    var fatBuf: [65536]UInt8
+    var dirBuf: [16384]UInt8
+    var secBuf: [4096]UInt8
+
+    comptime static func empty() -> MsdosMount {
+        MsdosMount(
+            mounted: false,
+            providerId: graph.GEOM_NONE,
+            bpb: fs_msdos.MsdosBpb.empty(),
+            fatLen: 0,
+            fatBuf: [0; 65536],
+            dirBuf: [0; 16384],
+            secBuf: [0; 4096]
+        )
+    }
+}
+
+static gMsdos: sync.SpinLock[MsdosMount] = sync.SpinLock[MsdosMount].make(MsdosMount.empty())
+
+public func msdosIsMounted() -> Bool {
+    gMsdos.withLock({ m => m.mounted })
+}
+
+public func msdosMount(_ providerId: UInt32) using exec_sched.Sleepable throws(errno.Errno) {
+    var sec0: [512]UInt8 = [0; 512]
+    var sm = sec0.mutSpan()
+    try graph.geomRead(providerId, offset: 0, dst: &sm, len: 512)
+
+    var bpb = fs_msdos.MsdosBpb.empty()
+    try fs_msdos.msdosParseBpb(sec0.span(), out: &bpb)
+
+    var fatBytes = bpb.fatSzSec.to[Int]() * bpb.bytesPerSec.to[Int]()
+    if fatBytes > MSDOS_MAX_FAT_BYTES {
+        fatBytes = MSDOS_MAX_FAT_BYTES
+    }
+    let fatOff = bpb.rsvdSecCnt.to[UInt64]() * bpb.bytesPerSec.to[UInt64]()
+
+    // Stream FAT table in 512-byte stack chunks into gMsdos.fatBuf.
+    var chunk: [512]UInt8 = [0; 512]
+    var off: Int = 0
+    while off < fatBytes {
+        let want = if fatBytes &- off > 512 { 512 } else { fatBytes &- off }
+        var cm = chunk.mutSpan()
+        try graph.geomRead(providerId, offset: fatOff &+ off.to[UInt64](), dst: &cm, len: want)
+        gMsdos.withLock({ m =>
+            var k: Int = 0
+            while k < want {
+                m.fatBuf[off &+ k] = chunk[k]
+                k = k &+ 1
+            }
+        })
+        off = off &+ want
+    }
+
+    gMsdos.withLock({ m =>
+        m.mounted = true
+        m.providerId = providerId
+        m.bpb = bpb
+        m.fatLen = fatBytes
+    })
+}
+
+public func msdosUnmount() using exec_sched.Sleepable {
+    let pid = gMsdos.withLock({ m =>
+        let p = m.providerId
+        m.mounted = false
+        m.providerId = graph.GEOM_NONE
+        p
+    })
+    if pid != graph.GEOM_NONE {
+        let _ = do { try graph.geomFlush(pid); true } catch _ { false }
+    }
+}
+
+func loadDirIntoBuf(dirClus: UInt32) using exec_sched.Sleepable throws(errno.Errno) -> Int {
+    let (mounted, pid, bpb): (Bool, UInt32, fs_msdos.MsdosBpb) = gMsdos.withLock({ m =>
+        (m.mounted, m.providerId, m.bpb)
+    })
+    if !mounted { throw errno.ENXIO }
+
+    let isFat32: Bool = match bpb.fatType { case .fat32: true; case _: false }
+    var chunk: [512]UInt8 = [0; 512]
+
+    if dirClus == 0 && !isFat32 {
+        // Fixed root directory on FAT12/FAT16
+        var total = bpb.rootDirCnt.to[Int]() * bpb.bytesPerSec.to[Int]()
+        if total > MSDOS_MAX_DIR_BYTES { total = MSDOS_MAX_DIR_BYTES }
+        let baseOff = bpb.rootDirSec.to[UInt64]() * bpb.bytesPerSec.to[UInt64]()
+        var off: Int = 0
+        while off < total {
+            let want = if total &- off > 512 { 512 } else { total &- off }
+            var cm = chunk.mutSpan()
+            try graph.geomRead(pid, offset: baseOff &+ off.to[UInt64](), dst: &cm, len: want)
+            gMsdos.withLock({ m =>
+                var k: Int = 0
+                while k < want { m.dirBuf[off &+ k] = chunk[k]; k = k &+ 1 }
+            })
+            off = off &+ want
+        }
+        return total
+    }
+
+    var cur = if dirClus == 0 { bpb.rootClus } else { dirClus }
+    let clusSz = bpb.bytesPerClus.to[Int]()
+    var off: Int = 0
+    var hops: Int = 0
+    while cur >= 2 && !fs_msdos.msdosIsEoc(bpb, val: cur) && off &+ clusSz <= MSDOS_MAX_DIR_BYTES && hops < 64 {
+        let baseOff = fs_msdos.msdosClusToByte(bpb, clus: cur)
+        var done: Int = 0
+        while done < clusSz {
+            let want = if clusSz &- done > 512 { 512 } else { clusSz &- done }
+            var cm = chunk.mutSpan()
+            try graph.geomRead(pid, offset: baseOff &+ done.to[UInt64](), dst: &cm, len: want)
+            gMsdos.withLock({ m =>
+                var k: Int = 0
+                while k < want { m.dirBuf[off &+ done &+ k] = chunk[k]; k = k &+ 1 }
+            })
+            done = done &+ want
+        }
+        off = off &+ clusSz
+        cur = gMsdos.withLock({ m => fs_msdos.msdosFatGet(m.bpb, m.fatBuf.span(), clus: cur) })
+        hops = hops &+ 1
+    }
+    off
+}
+
+public func msdosLookup(dirClus: UInt32, name: Span[UInt8], nameOff: Int, nameLen: Int) using exec_sched.Sleepable throws(errno.Errno) -> MsdosNodeInfo {
+    let dlen = try loadDirIntoBuf(dirClus: dirClus)
+    let res: MsdosNodeInfo? = gMsdos.withLock({ m =>
+        let sp = if let s = m.dirBuf.span().slice(from: 0, to: dlen) { s } else { return nil }
+        var off: Int = 0
+        var de = fs_msdos.MsdosDirent.empty()
+        while true {
+            let ok: Bool = do {
+                try fs_msdos.msdosDirNext(sp, ioOffset: &off, out: &de)
+                true
+            } catch _ { false }
+            if !ok { break }
+            if fs_msdos.msdosNameEqCi(de.name.span(), aLen: de.nameLen, name, bOff: nameOff, bLen: nameLen) {
+                return MsdosNodeInfo(
+                    isDir: (de.attr & fs_msdos.FAT_ATTR_DIR) != 0,
+                    firstClus: de.firstClus,
+                    fileSize: de.fileSize,
+                    dirOff: de.entryOffset,
+                    parentClus: dirClus
+                )
+            }
+        }
+        nil
+    })
+    if let r = res { r } else { throw errno.ENOENT }
+}
+
+public func msdosReadFile(
+    firstClus: UInt32,
+    fileSize: UInt32,
+    offset: UInt64,
+    dst: inout MutSpan[UInt8],
+    len: Int
+) using exec_sched.Sleepable throws(errno.Errno) -> Int {
+    if offset >= fileSize.to[UInt64]() || len <= 0 || len > dst.count {
+        return 0
+    }
+    let (mounted, pid, bpb): (Bool, UInt32, fs_msdos.MsdosBpb) = gMsdos.withLock({ m =>
+        (m.mounted, m.providerId, m.bpb)
+    })
+    if !mounted { throw errno.ENXIO }
+
+    let remFile = fileSize.to[UInt64]() &- offset
+    let toRead: Int = if remFile < len.to[UInt64]() { remFile.to[Int]() } else { len }
+    let clusSz = bpb.bytesPerClus.to[UInt64]()
+    if clusSz == 0 || firstClus < 2 { return 0 }
+
+    var skipClus = offset / clusSz
+    var cur = firstClus
+    while skipClus > 0 && cur >= 2 && !fs_msdos.msdosIsEoc(bpb, val: cur) {
+        cur = gMsdos.withLock({ m => fs_msdos.msdosFatGet(m.bpb, m.fatBuf.span(), clus: cur) })
+        skipClus = skipClus &- 1
+    }
+
+    var inClusOff = (offset % clusSz).to[Int]()
+    var done: Int = 0
+    var secBuf: [512]UInt8 = [0; 512]
+    while done < toRead && cur >= 2 && !fs_msdos.msdosIsEoc(bpb, val: cur) {
+        let clusByte = fs_msdos.msdosClusToByte(bpb, clus: cur)
+        while inClusOff < clusSz.to[Int]() && done < toRead {
+            let secIdx = inClusOff / 512
+            let secOff = inClusOff % 512
+            let want = if 512 &- secOff < toRead &- done { 512 &- secOff } else { toRead &- done }
+            var sm = secBuf.mutSpan()
+            try graph.geomRead(pid, offset: clusByte &+ (secIdx * 512).to[UInt64](), dst: &sm, len: 512)
+            var k: Int = 0
+            while k < want {
+                dst[done &+ k] = secBuf[secOff &+ k]
+                k = k &+ 1
+            }
+            done = done &+ want
+            inClusOff = inClusOff &+ want
+        }
+        inClusOff = 0
+        cur = gMsdos.withLock({ m => fs_msdos.msdosFatGet(m.bpb, m.fatBuf.span(), clus: cur) })
+    }
+    done
+}
+
+func flushFatTable() using exec_sched.Sleepable throws(errno.Errno) {
+    let (pid, bpb, fatLen): (UInt32, fs_msdos.MsdosBpb, Int) = gMsdos.withLock({ m =>
+        (m.providerId, m.bpb, m.fatLen)
+    })
+    var chunk: [512]UInt8 = [0; 512]
+    var f: UInt8 = 0
+    while f < bpb.numFats {
+        let baseOff = (bpb.rsvdSecCnt.to[UInt64]() &+ f.to[UInt64]() * bpb.fatSzSec.to[UInt64]()) * bpb.bytesPerSec.to[UInt64]()
+        var off: Int = 0
+        while off < fatLen {
+            let want = if fatLen &- off > 512 { 512 } else { fatLen &- off }
+            gMsdos.withLock({ m =>
+                var k: Int = 0
+                while k < want { chunk[k] = m.fatBuf[off &+ k]; k = k &+ 1 }
+            })
+            try graph.geomWrite(pid, offset: baseOff &+ off.to[UInt64](), src: chunk.span(), len: want)
+            off = off &+ want
+        }
+        f = f &+ 1
+    }
+}
+
+func allocFreeCluster() throws(errno.Errno) -> UInt32 {
+    let clus: UInt32 = gMsdos.withLock({ m =>
+        let maxC = m.bpb.clusterCount &+ 2
+        var c: UInt32 = 2
+        while c < maxC {
+            if fs_msdos.msdosFatGet(m.bpb, m.fatBuf.span(), clus: c) == 0 {
+                let eoc = fs_msdos.msdosEocValue(m.bpb)
+                var fm = m.fatBuf.mutSpan()
+                if fs_msdos.msdosFatSet(m.bpb, &fm, clus: c, val: eoc) {
+                    return c
+                }
+            }
+            c = c &+ 1
+        }
+        0
+    })
+    if clus == 0 { throw errno.ENOSPC }
+    clus
+}
+
+// Writes (or creates) a short 8.3 file in a directory (supports ESP /boot/loader.conf & test files).
+public func msdosWriteFileInDir(
+    dirClus: UInt32,
+    name: Span[UInt8],
+    nameOff: Int,
+    nameLen: Int,
+    data: Span[UInt8],
+    dataLen: Int
+) using exec_sched.Sleepable throws(errno.Errno) -> MsdosNodeInfo {
+    var short11: [11]UInt8 = [0; 11]
+    if !fs_msdos.msdosFormatShortName(name, off: nameOff, len: nameLen, &short11) {
+        throw errno.EINVAL
+    }
+    let (mounted, pid, bpb): (Bool, UInt32, fs_msdos.MsdosBpb) = gMsdos.withLock({ m =>
+        (m.mounted, m.providerId, m.bpb)
+    })
+    if !mounted { throw errno.ENXIO }
+
+    // Allocate cluster chain for payload
+    let clusSz = bpb.bytesPerClus.to[Int]()
+    var firstClus: UInt32 = 0
+    var prevClus: UInt32 = 0
+    var written: Int = 0
+    var secBuf: [512]UInt8 = [0; 512]
+
+    while written < dataLen {
+        let c = try allocFreeCluster()
+        if firstClus == 0 {
+            firstClus = c
+        } else {
+            gMsdos.withLock({ m =>
+                var fm = m.fatBuf.mutSpan()
+                let _ = fs_msdos.msdosFatSet(m.bpb, &fm, clus: prevClus, val: c)
+            })
+        }
+        prevClus = c
+        let cOff = fs_msdos.msdosClusToByte(bpb, clus: c)
+        var inC: Int = 0
+        while inC < clusSz {
+            var k: Int = 0
+            while k < 512 {
+                secBuf[k] = if written &+ k < dataLen { data.get(written &+ k) ?? 0 } else { 0 }
+                k = k &+ 1
+            }
+            try graph.geomWrite(pid, offset: cOff &+ inC.to[UInt64](), src: secBuf.span(), len: 512)
+            written = written &+ 512
+            inC = inC &+ 512
+        }
+    }
+    try flushFatTable()
+
+    // Find existing entry or free 32-byte slot in directory
+    let dlen = try loadDirIntoBuf(dirClus: dirClus)
+    let slotOff: Int = gMsdos.withLock({ m =>
+        let sp = if let s = m.dirBuf.span().slice(from: 0, to: dlen) { s } else { return -1 }
+        var off: Int = 0
+        var de = fs_msdos.MsdosDirent.empty()
+        while true {
+            let ok: Bool = do {
+                try fs_msdos.msdosDirNext(sp, ioOffset: &off, out: &de)
+                true
+            } catch _ { false }
+            if !ok { break }
+            if fs_msdos.msdosNameEqCi(de.name.span(), aLen: de.nameLen, name, bOff: nameOff, bLen: nameLen) {
+                return de.entryOffset
+            }
+        }
+        // Find first free (0x00 or 0xe5) slot
+        var p: Int = 0
+        while p &+ 32 <= dlen {
+            let b0 = m.dirBuf[p]
+            if b0 == 0x00 || b0 == 0xe5 {
+                return p
+            }
+            p = p &+ 32
+        }
+        -1
+    })
+    if slotOff < 0 { throw errno.ENOSPC }
+
+    // Write 32-byte 8.3 entry in dirBuf and flush its 512-byte sector to disk.
+    let secAligned = slotOff & ~511
+    gMsdos.withLock({ m =>
+        var k: Int = 0
+        while k < 32 { m.dirBuf[slotOff &+ k] = 0; k = k &+ 1 }
+        k = 0
+        while k < 11 { m.dirBuf[slotOff &+ k] = short11[k]; k = k &+ 1 }
+        m.dirBuf[slotOff &+ 11] = fs_msdos.FAT_ATTR_ARCHIVE
+        m.dirBuf[slotOff &+ 20] = ((firstClus >> 16) & 0xff).toWrapping[UInt8]()
+        m.dirBuf[slotOff &+ 21] = ((firstClus >> 24) & 0xff).toWrapping[UInt8]()
+        m.dirBuf[slotOff &+ 26] = (firstClus & 0xff).toWrapping[UInt8]()
+        m.dirBuf[slotOff &+ 27] = ((firstClus >> 8) & 0xff).toWrapping[UInt8]()
+        let sz = dataLen.toWrapping[UInt32]()
+        m.dirBuf[slotOff &+ 28] = (sz & 0xff).toWrapping[UInt8]()
+        m.dirBuf[slotOff &+ 29] = ((sz >> 8) & 0xff).toWrapping[UInt8]()
+        m.dirBuf[slotOff &+ 30] = ((sz >> 16) & 0xff).toWrapping[UInt8]()
+        m.dirBuf[slotOff &+ 31] = ((sz >> 24) & 0xff).toWrapping[UInt8]()
+        k = 0
+        while k < 512 { secBuf[k] = m.dirBuf[secAligned &+ k]; k = k &+ 1 }
+    })
+
+    let isFat32: Bool = match bpb.fatType { case .fat32: true; case _: false }
+    let diskOff: UInt64 = if dirClus == 0 && !isFat32 {
+        bpb.rootDirSec.to[UInt64]() * bpb.bytesPerSec.to[UInt64]() &+ secAligned.to[UInt64]()
+    } else {
+        let targetClus = if dirClus == 0 { bpb.rootClus } else { dirClus }
+        fs_msdos.msdosClusToByte(bpb, clus: targetClus) &+ secAligned.to[UInt64]()
+    }
+    try graph.geomWrite(pid, offset: diskOff, src: secBuf.span(), len: 512)
+    try graph.geomFlush(pid)
+
+    MsdosNodeInfo(
+        isDir: false,
+        firstClus: firstClus,
+        fileSize: dataLen.toWrapping[UInt32](),
+        dirOff: slotOff,
+        parentClus: dirClus
+    )
+}
+
+// Writes bytes into an existing msdosfs file at `offset`, extending clusters & updating its 32-byte dir entry.
+public func msdosWriteAt(
+    dirClus: UInt32,
+    dirOff: Int,
+    firstClus: inout UInt32,
+    fileSize: inout UInt32,
+    offset: UInt64,
+    src: Span[UInt8],
+    len: Int
+) using exec_sched.Sleepable throws(errno.Errno) -> Int {
+    if len <= 0 || len > src.count || dirOff < 0 { return 0 }
+    let (mounted, pid, bpb): (Bool, UInt32, fs_msdos.MsdosBpb) = gMsdos.withLock({ m =>
+        (m.mounted, m.providerId, m.bpb)
+    })
+    if !mounted { throw errno.ENXIO }
+    let clusSz = bpb.bytesPerClus.to[UInt64]()
+    if clusSz == 0 { throw errno.EIO }
+
+    var curClus = firstClus
+    if curClus < 2 {
+        curClus = try allocFreeCluster()
+        firstClus = curClus
+    }
+
+    var targetIdx = offset / clusSz
+    var c = curClus
+    while targetIdx > 0 {
+        let nxt = gMsdos.withLock({ m => fs_msdos.msdosFatGet(m.bpb, m.fatBuf.span(), clus: c) })
+        if nxt >= 2 && !fs_msdos.msdosIsEoc(bpb, val: nxt) {
+            c = nxt
+        } else {
+            let nc = try allocFreeCluster()
+            gMsdos.withLock({ m =>
+                var fm = m.fatBuf.mutSpan()
+                let _ = fs_msdos.msdosFatSet(m.bpb, &fm, clus: c, val: nc)
+            })
+            c = nc
+        }
+        targetIdx = targetIdx &- 1
+    }
+
+    var inClusOff = (offset % clusSz).to[Int]()
+    var done: Int = 0
+    var secBuf: [512]UInt8 = [0; 512]
+    while done < len {
+        let clusByte = fs_msdos.msdosClusToByte(bpb, clus: c)
+        while inClusOff < clusSz.to[Int]() && done < len {
+            let secIdx = inClusOff / 512
+            let secIn = inClusOff % 512
+            let chunk = if 512 &- secIn < len &- done { 512 &- secIn } else { len &- done }
+            if secIn != 0 || chunk < 512 {
+                var sm = secBuf.mutSpan()
+                try graph.geomRead(pid, offset: clusByte &+ (secIdx * 512).to[UInt64](), dst: &sm, len: 512)
+            }
+            var k: Int = 0
+            while k < chunk {
+                secBuf[secIn &+ k] = src.get(done &+ k) ?? 0
+                k = k &+ 1
+            }
+            try graph.geomWrite(pid, offset: clusByte &+ (secIdx * 512).to[UInt64](), src: secBuf.span(), len: 512)
+            done = done &+ chunk
+            inClusOff = inClusOff &+ chunk
+        }
+        inClusOff = 0
+        if done < len {
+            let nxt = gMsdos.withLock({ m => fs_msdos.msdosFatGet(m.bpb, m.fatBuf.span(), clus: c) })
+            if nxt >= 2 && !fs_msdos.msdosIsEoc(bpb, val: nxt) {
+                c = nxt
+            } else {
+                let nc = try allocFreeCluster()
+                gMsdos.withLock({ m =>
+                    var fm = m.fatBuf.mutSpan()
+                    let _ = fs_msdos.msdosFatSet(m.bpb, &fm, clus: c, val: nc)
+                })
+                c = nc
+            }
+        }
+    }
+
+    try flushFatTable()
+    let endPos = (offset &+ done.to[UInt64]()).toWrapping[UInt32]()
+    if endPos > fileSize { fileSize = endPos }
+
+    // Update firstClus + fileSize in the directory entry on disk.
+    let _ = try loadDirIntoBuf(dirClus: dirClus)
+    let secAligned = dirOff & ~511
+    let fc = firstClus
+    let fs = fileSize
+    gMsdos.withLock({ m =>
+        m.dirBuf[dirOff &+ 20] = ((fc >> 16) & 0xff).toWrapping[UInt8]()
+        m.dirBuf[dirOff &+ 21] = ((fc >> 24) & 0xff).toWrapping[UInt8]()
+        m.dirBuf[dirOff &+ 26] = (fc & 0xff).toWrapping[UInt8]()
+        m.dirBuf[dirOff &+ 27] = ((fc >> 8) & 0xff).toWrapping[UInt8]()
+        m.dirBuf[dirOff &+ 28] = (fs & 0xff).toWrapping[UInt8]()
+        m.dirBuf[dirOff &+ 29] = ((fs >> 8) & 0xff).toWrapping[UInt8]()
+        m.dirBuf[dirOff &+ 30] = ((fs >> 16) & 0xff).toWrapping[UInt8]()
+        m.dirBuf[dirOff &+ 31] = ((fs >> 24) & 0xff).toWrapping[UInt8]()
+        var k: Int = 0
+        while k < 512 { secBuf[k] = m.dirBuf[secAligned &+ k]; k = k &+ 1 }
+    })
+    let isFat32: Bool = match bpb.fatType { case .fat32: true; case _: false }
+    let diskOff: UInt64 = if dirClus == 0 && !isFat32 {
+        bpb.rootDirSec.to[UInt64]() * bpb.bytesPerSec.to[UInt64]() &+ secAligned.to[UInt64]()
+    } else {
+        let targetClus = if dirClus == 0 { bpb.rootClus } else { dirClus }
+        fs_msdos.msdosClusToByte(bpb, clus: targetClus) &+ secAligned.to[UInt64]()
+    }
+    try graph.geomWrite(pid, offset: diskOff, src: secBuf.span(), len: 512)
+    try graph.geomFlush(pid)
+    done
+}

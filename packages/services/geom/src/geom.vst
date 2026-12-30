@@ -1,0 +1,840 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Layer 5 Zero-Unsafe GEOM Storage Graph: DISK/MD/PART/LABEL/DEV classes,
+// linear struct BioRequest, GPT/MBR tasting, orphan/spoil teardown over Gate,
+// and kern.geom.confxml projection (docs/lld/storage-graph.md).
+
+module svc_geom.graph
+forbid RawMemory, Mmio, Asm, Extern
+
+import core.exec_platform
+import core.exec_sched
+import core.mem_vmobj
+import drivers.block
+import foundation.errno
+import foundation.log
+import foundation.sync
+import geom_part
+import lease_core
+
+public const GEOM_NONE: UInt32 = 0
+public const MAX_PROVIDERS: Int = 32
+
+public const CLASS_DISK: UInt8 = 1
+public const CLASS_MD: UInt8 = 2
+public const CLASS_PART: UInt8 = 3
+public const CLASS_LABEL: UInt8 = 4
+
+public enum BioCmd: UInt8 {
+    case read  = 0
+    case write = 1
+    case flush = 2
+}
+
+// Linear I/O request token: compiler enforces every BIO is completed exactly once!
+public linear struct BioRequest {
+    public let providerId: UInt32
+    public let cmd: BioCmd
+    public let offset: UInt64
+    public let length: Int
+
+    public static func start(providerId: UInt32, cmd: BioCmd, offset: UInt64, length: Int) -> BioRequest {
+        BioRequest(providerId: providerId, cmd: cmd, offset: offset, length: length)
+    }
+
+    public sink func complete(_ err: errno.Errno?) -> errno.Errno? {
+        let BioRequest(providerId: _, cmd: _, offset: _, length: _) = self
+        err
+    }
+}
+
+public struct ProviderInfo {
+    public var id: UInt32
+    public var cls: UInt8
+    public var parentId: UInt32
+    public var blockDevId: UInt32
+    public var mdObjId: UInt32
+    public var partOffset: UInt64
+    public var mediaSize: UInt64
+    public var sectorSize: UInt32
+    public var partIndex: UInt32
+    public var partKind: geom_part.PartKind
+    public var readOnly: Bool
+    public var name: [48]UInt8
+    public var nameLen: Int
+
+    public comptime static func empty() -> ProviderInfo {
+        ProviderInfo(
+            id: GEOM_NONE,
+            cls: 0,
+            parentId: GEOM_NONE,
+            blockDevId: 0,
+            mdObjId: mem_vmobj.VM_OBJ_NONE,
+            partOffset: 0,
+            mediaSize: 0,
+            sectorSize: 512,
+            partIndex: 0,
+            partKind: .unknown,
+            readOnly: false,
+            name: [0; 48],
+            nameLen: 0
+        )
+    }
+}
+derive(Clone) for ProviderInfo
+
+struct ProviderSlot {
+    var inUse: Bool
+    var orphaned: Bool
+    var info: ProviderInfo
+    var gate: lease_core.Gate
+
+    comptime static func empty() -> ProviderSlot {
+        ProviderSlot(
+            inUse: false,
+            orphaned: false,
+            info: ProviderInfo.empty(),
+            gate: lease_core.Gate.make()
+        )
+    }
+}
+
+struct GeomState {
+    var providers: [32]ProviderSlot
+    var mdNextUnit: UInt32
+    var onPublish: (fn(UInt32, Span[UInt8], Int) -> Unit)?
+    var onUnpublish: (fn(UInt32) -> Unit)?
+
+    comptime static func empty() -> GeomState {
+        GeomState(
+            providers: [ProviderSlot.empty(); 32],
+            mdNextUnit: 0,
+            onPublish: nil,
+            onUnpublish: nil
+        )
+    }
+}
+
+// Separate 18 KiB taste buffer in static lock (kept off the 16 KiB kernel stack!).
+struct TasteScratch {
+    var buf: [18432]UInt8
+    var tbl: geom_part.PartTable
+
+    comptime static func empty() -> TasteScratch {
+        TasteScratch(buf: [0; 18432], tbl: geom_part.PartTable.empty())
+    }
+}
+
+static gGeom: sync.SpinLock[GeomState] = sync.SpinLock[GeomState].make(GeomState.empty())
+static gTasteLock: sync.SpinLock[TasteScratch] = sync.SpinLock[TasteScratch].make(TasteScratch.empty())
+
+public func geomSetDevHooks(
+    onPublish: fn(UInt32, Span[UInt8], Int) -> Unit,
+    onUnpublish: fn(UInt32) -> Unit
+) {
+    gGeom.withLock({ st =>
+        st.onPublish = onPublish
+        st.onUnpublish = onUnpublish
+    })
+    // Notify already-existing providers (if devfs registered after PCI probe).
+    var i: Int = 0
+    while i < MAX_PROVIDERS {
+        let infoOpt = geomGetProvider((i &+ 1).toWrapping[UInt32]())
+        if let info = infoOpt {
+            onPublish(info.id, info.name.span(), info.nameLen)
+        }
+        i = i &+ 1
+    }
+}
+
+func notifyDevPublish(_ id: UInt32, _ name: [48]UInt8, _ nameLen: Int) {
+    let fnOpt = gGeom.withLock({ st => st.onPublish })
+    if let f = fnOpt {
+        f(id, name.span(), nameLen)
+    }
+}
+
+func notifyDevUnpublish(_ id: UInt32) {
+    let fnOpt = gGeom.withLock({ st => st.onUnpublish })
+    if let f = fnOpt {
+        f(id)
+    }
+}
+
+func allocProvider(info: ProviderInfo) throws(errno.Errno) -> UInt32 {
+    let id: UInt32 = gGeom.withLock({ st =>
+        var i: Int = 0
+        while i < MAX_PROVIDERS {
+            if !st.providers[i].inUse {
+                let pid = (i &+ 1).toWrapping[UInt32]()
+                st.providers[i] = ProviderSlot.empty()
+                st.providers[i].inUse = true
+                st.providers[i].info = info.clone()
+                st.providers[i].info.id = pid
+                return pid
+            }
+            i = i &+ 1
+        }
+        GEOM_NONE
+    })
+    if id == GEOM_NONE {
+        throw errno.ENOMEM
+    }
+    notifyDevPublish(id, info.name, info.nameLen)
+    id
+}
+
+public func geomGetProvider(_ id: UInt32) -> ProviderInfo? {
+    if id == GEOM_NONE || id.to[Int]() > MAX_PROVIDERS { return nil }
+    gGeom.withLock({ st =>
+        let idx = (id &- 1).to[Int]()
+        if st.providers[idx].inUse && !st.providers[idx].orphaned {
+            st.providers[idx].info.clone()
+        } else {
+            nil
+        }
+    })
+}
+
+public func geomFindByName(_ name: Str) -> UInt32 {
+    let nb = name.bytes()
+    gGeom.withLock({ st =>
+        var i: Int = 0
+        while i < MAX_PROVIDERS {
+            if st.providers[i].inUse && !st.providers[i].orphaned && st.providers[i].info.nameLen == nb.count {
+                var eq = true
+                var k: Int = 0
+                while k < nb.count {
+                    if st.providers[i].info.name[k] != (nb.get(k) ?? 0) {
+                        eq = false
+                        break
+                    }
+                    k = k &+ 1
+                }
+                if eq {
+                    return st.providers[i].info.id
+                }
+            }
+            i = i &+ 1
+        }
+        GEOM_NONE
+    })
+}
+
+public func geomFindFirstUfsPartition() -> UInt32 {
+    gGeom.withLock({ st =>
+        var i: Int = 0
+        while i < MAX_PROVIDERS {
+            if st.providers[i].inUse && !st.providers[i].orphaned && st.providers[i].info.cls == CLASS_PART {
+                let isUfs: Bool = match st.providers[i].info.partKind {
+                    case .freebsdUfs: true
+                    case _: false
+                }
+                if isUfs {
+                    return st.providers[i].info.id
+                }
+            }
+            i = i &+ 1
+        }
+        GEOM_NONE
+    })
+}
+
+public func geomFindFirstEfiPartition() -> UInt32 {
+    gGeom.withLock({ st =>
+        var i: Int = 0
+        while i < MAX_PROVIDERS {
+            if st.providers[i].inUse && !st.providers[i].orphaned && st.providers[i].info.cls == CLASS_PART {
+                let isEfi: Bool = match st.providers[i].info.partKind {
+                    case .efi: true
+                    case _: false
+                }
+                if isEfi {
+                    return st.providers[i].info.id
+                }
+            }
+            i = i &+ 1
+        }
+        GEOM_NONE
+    })
+}
+
+// MARK: - Hot-Path Provider Gate & Linear BioRequest I/O
+
+func enterProvider(_ id: UInt32) throws(errno.Errno) -> (lease_core.GateToken, ProviderInfo) {
+    if id == GEOM_NONE || id.to[Int]() > MAX_PROVIDERS {
+        throw errno.ENXIO
+    }
+    let idx = (id &- 1).to[Int]()
+    let res: (UInt32, ProviderInfo)? = gGeom.withLock({ st =>
+        if !st.providers[idx].inUse || st.providers[idx].orphaned {
+            return nil
+        }
+        let cpuOpt: UInt32? = do { try st.providers[idx].gate.enter(cpu: 0) } catch _ { nil }
+        if let c = cpuOpt {
+            (c, st.providers[idx].info.clone())
+        } else {
+            nil
+        }
+    })
+    if let (cpuIdx, info) = sink res {
+        (lease_core.GateToken.mint(leaseId: id, cpuIdx: cpuIdx), info)
+    } else {
+        throw errno.ENXIO
+    }
+}
+
+func leaveProvider(_ tok: sink lease_core.GateToken) {
+    let (id, cpuIdx) = tok.consume()
+    if id == GEOM_NONE || id.to[Int]() > MAX_PROVIDERS { return }
+    let idx = (id &- 1).to[Int]()
+    gGeom.withLock({ st =>
+        let _ = st.providers[idx].gate.leave(cpuIdx: cpuIdx)
+    })
+}
+
+func resolveRoot(_ startInfo: ProviderInfo, relOff: UInt64, len: UInt64) throws(errno.Errno) -> (ProviderInfo, UInt64) {
+    var cur = startInfo.clone()
+    var off = relOff
+    if off &+ len > cur.mediaSize {
+        throw errno.EINVAL
+    }
+    var hops: Int = 0
+    while cur.parentId != GEOM_NONE && hops < 8 {
+        off = off &+ cur.partOffset
+        if let parent = geomGetProvider(cur.parentId) {
+            cur = parent
+        } else {
+            throw errno.ENXIO
+        }
+        hops = hops &+ 1
+    }
+    (cur, off)
+}
+
+public func geomRead(
+    _ providerId: UInt32,
+    offset: UInt64,
+    dst: inout MutSpan[UInt8],
+    len: Int
+) using exec_sched.Sleepable throws(errno.Errno) {
+    let bio = BioRequest.start(providerId: providerId, cmd: .read, offset: offset, length: len)
+    if len <= 0 || len > dst.count {
+        let _ = bio.complete(errno.EINVAL)
+        throw errno.EINVAL
+    }
+    let entered: (lease_core.GateToken, ProviderInfo)? = do {
+        try enterProvider(providerId)
+    } catch _ { nil }
+    let (tok, info) = if let pair = sink entered { pair } else {
+        let _ = bio.complete(errno.ENXIO)
+        throw errno.ENXIO
+    }
+    defer { leaveProvider(tok) }
+
+    let resolved: (ProviderInfo, UInt64)? = do {
+        try resolveRoot(info, relOff: offset, len: len.to[UInt64]())
+    } catch _ { nil }
+    let (root, absOff) = if let pair = sink resolved { pair } else {
+        let _ = bio.complete(errno.EINVAL)
+        throw errno.EINVAL
+    }
+
+    let errOpt: errno.Errno? = if root.cls == CLASS_MD {
+        let n = mem_vmobj.vmObjRead(root.mdObjId, offset: absOff, dst: &dst, len: len)
+        if n == len { nil } else { errno.EIO }
+    } else {
+        // Chunk reads in up to 64 KiB aligned block driver transfers
+        var done: Int = 0
+        var ioErr: errno.Errno? = nil
+        while done < len {
+            let chunk = if len &- done > 65536 { 65536 } else { len &- done }
+            if done == 0 && chunk == len {
+                let rErr: errno.Errno? = do {
+                    try block.blockRead(root.blockDevId, offset: absOff, dst: &dst, len: chunk)
+                    nil
+                } catch let e { e }
+                ioErr = rErr
+                break
+            } else {
+                var subOpt = dst.slice(from: done, to: done &+ chunk)
+                if let subVal = sink subOpt {
+                    var sub = subVal
+                    let rErr: errno.Errno? = do {
+                        try block.blockRead(root.blockDevId, offset: absOff &+ done.to[UInt64](), dst: &sub, len: chunk)
+                        nil
+                    } catch let e { e }
+                    if rErr != nil {
+                        ioErr = rErr
+                        break
+                    }
+                } else {
+                    ioErr = errno.EINVAL
+                    break
+                }
+                done = done &+ chunk
+            }
+        }
+        ioErr
+    }
+
+    if let e = bio.complete(errOpt) {
+        throw e
+    }
+}
+
+public func geomWrite(
+    _ providerId: UInt32,
+    offset: UInt64,
+    src: Span[UInt8],
+    len: Int
+) using exec_sched.Sleepable throws(errno.Errno) {
+    let bio = BioRequest.start(providerId: providerId, cmd: .write, offset: offset, length: len)
+    if len <= 0 || len > src.count {
+        let _ = bio.complete(errno.EINVAL)
+        throw errno.EINVAL
+    }
+    let entered: (lease_core.GateToken, ProviderInfo)? = do {
+        try enterProvider(providerId)
+    } catch _ { nil }
+    let (tok, info) = if let pair = sink entered { pair } else {
+        let _ = bio.complete(errno.ENXIO)
+        throw errno.ENXIO
+    }
+    defer { leaveProvider(tok) }
+
+    if info.readOnly {
+        let _ = bio.complete(errno.EROFS)
+        throw errno.EROFS
+    }
+
+    let resolved: (ProviderInfo, UInt64)? = do {
+        try resolveRoot(info, relOff: offset, len: len.to[UInt64]())
+    } catch _ { nil }
+    let (root, absOff) = if let pair = sink resolved { pair } else {
+        let _ = bio.complete(errno.EINVAL)
+        throw errno.EINVAL
+    }
+
+    let errOpt: errno.Errno? = if root.cls == CLASS_MD {
+        let n = mem_vmobj.vmObjWrite(root.mdObjId, offset: absOff, src: src, len: len)
+        if n == len { nil } else { errno.EIO }
+    } else {
+        var done: Int = 0
+        var ioErr: errno.Errno? = nil
+        while done < len {
+            let chunk = if len &- done > 65536 { 65536 } else { len &- done }
+            if let sub = src.slice(from: done, to: done &+ chunk) {
+                let wErr: errno.Errno? = do {
+                    try block.blockWrite(root.blockDevId, offset: absOff &+ done.to[UInt64](), src: sub, len: chunk)
+                    nil
+                } catch let e { e }
+                if wErr != nil {
+                    ioErr = wErr
+                    break
+                }
+            } else {
+                ioErr = errno.EINVAL
+                break
+            }
+            done = done &+ chunk
+        }
+        ioErr
+    }
+
+    if let e = bio.complete(errOpt) {
+        throw e
+    }
+}
+
+public func geomFlush(_ providerId: UInt32) using exec_sched.Sleepable throws(errno.Errno) {
+    let bio = BioRequest.start(providerId: providerId, cmd: .flush, offset: 0, length: 0)
+    let entered: (lease_core.GateToken, ProviderInfo)? = do {
+        try enterProvider(providerId)
+    } catch _ { nil }
+    let (tok, info) = if let pair = sink entered { pair } else {
+        let _ = bio.complete(errno.ENXIO)
+        throw errno.ENXIO
+    }
+    defer { leaveProvider(tok) }
+
+    let resolved: (ProviderInfo, UInt64)? = do {
+        try resolveRoot(info, relOff: 0, len: 0)
+    } catch _ { nil }
+    let (root, _) = if let pair = sink resolved { pair } else {
+        let _ = bio.complete(errno.ENXIO)
+        throw errno.ENXIO
+    }
+
+    let errOpt: errno.Errno? = if root.cls == CLASS_MD {
+        nil
+    } else {
+        do {
+            try block.blockFlush(root.blockDevId)
+            nil
+        } catch let e { e }
+    }
+
+    if let e = bio.complete(errOpt) {
+        throw e
+    }
+}
+
+// MARK: - Tasting (PART GPT/MBR + LABEL gpt/<name>)
+
+func formatPartName(base: [48]UInt8, baseLen: Int, sep: UInt8, index: UInt32) -> ([48]UInt8, Int) {
+    var out: [48]UInt8 = [0; 48]
+    var n: Int = 0
+    while n < baseLen && n < 42 {
+        out[n] = base[n]
+        n = n &+ 1
+    }
+    out[n] = sep
+    n = n &+ 1
+    if index >= 10 {
+        out[n] = b'0' &+ ((index / 10) % 10).toWrapping[UInt8]()
+        n = n &+ 1
+    }
+    out[n] = b'0' &+ (index % 10).toWrapping[UInt8]()
+    n = n &+ 1
+    (out, n)
+}
+
+func formatGptLabelName(lbl: [40]UInt8, lblLen: Int) -> ([48]UInt8, Int) {
+    var out: [48]UInt8 = [0; 48]
+    out[0] = b'g'; out[1] = b'p'; out[2] = b't'; out[3] = b'/'
+    var n: Int = 4
+    var i: Int = 0
+    while i < lblLen && n < 47 {
+        out[n] = lbl[i]
+        n = n &+ 1
+        i = i &+ 1
+    }
+    (out, n)
+}
+
+@inline(.never)
+public func geomTaste(_ diskProviderId: UInt32) using exec_sched.Sleepable {
+    let diskInfo = if let d = geomGetProvider(diskProviderId) { d } else { return }
+    if diskInfo.mediaSize < 18432 || diskInfo.sectorSize < 512 {
+        return
+    }
+    let totalSectors = diskInfo.mediaSize / diskInfo.sectorSize.to[UInt64]()
+
+    // Read first 18 KiB (LBA 0..35) in 512-byte stack chunks into TasteScratch.
+    var chunk: [512]UInt8 = [0; 512]
+    var readOff: Int = 0
+    while readOff < 18432 {
+        let want = if 18432 &- readOff > 512 { 512 } else { 18432 &- readOff }
+        var cm = chunk.mutSpan()
+        let ok: Bool = do {
+            try geomRead(diskProviderId, offset: readOff.to[UInt64](), dst: &cm, len: want)
+            true
+        } catch _ { false }
+        if !ok {
+            return
+        }
+        gTasteLock.withLock({ sc =>
+            var k: Int = 0
+            while k < want {
+                sc.buf[readOff &+ k] = chunk[k]
+                k = k &+ 1
+            }
+        })
+        readOff = readOff &+ want
+    }
+
+    let (parsed, partCount, isGpt): (Bool, Int, Bool) = gTasteLock.withLock({ sc =>
+        let ok: Bool = do {
+            try geom_part.parsePartTable(sc.buf.span(), sectorSize: diskInfo.sectorSize, totalSectors: totalSectors, out: &sc.tbl)
+            true
+        } catch _ { false }
+        if !ok { return (false, 0, false) }
+        let gpt: Bool = match sc.tbl.scheme { case .gpt: true; case _: false }
+        (true, sc.tbl.count, gpt)
+    })
+    if !parsed {
+        return
+    }
+
+    let sep: UInt8 = if isGpt { b'p' } else { b's' }
+    var i: Int = 0
+    while i < partCount {
+        let ent: geom_part.PartEntry = gTasteLock.withLock({ sc =>
+            // Copy fields without moving out of dynamic index
+            let e = geom_part.PartEntry(
+                index: sc.tbl.entries[i].index,
+                startLba: sc.tbl.entries[i].startLba,
+                sectorCount: sc.tbl.entries[i].sectorCount,
+                kind: sc.tbl.entries[i].kind,
+                typeGuid: sc.tbl.entries[i].typeGuid,
+                partGuid: sc.tbl.entries[i].partGuid,
+                label: sc.tbl.entries[i].label,
+                labelLen: sc.tbl.entries[i].labelLen
+            )
+            e
+        })
+        let (pname, plen) = formatPartName(base: diskInfo.name, baseLen: diskInfo.nameLen, sep: sep, index: ent.index)
+        var pInfo = ProviderInfo.empty()
+        pInfo.cls = CLASS_PART
+        pInfo.parentId = diskProviderId
+        pInfo.partOffset = ent.startLba * diskInfo.sectorSize.to[UInt64]()
+        pInfo.mediaSize = ent.sectorCount * diskInfo.sectorSize.to[UInt64]()
+        pInfo.sectorSize = diskInfo.sectorSize
+        pInfo.partIndex = ent.index
+        pInfo.partKind = ent.kind
+        pInfo.readOnly = diskInfo.readOnly
+        pInfo.name = pname
+        pInfo.nameLen = plen
+
+        let partPidOpt: UInt32? = do { try allocProvider(info: pInfo) } catch _ { nil }
+        if let partPid = partPidOpt {
+            var lb = log.LogBuf.empty()
+            lb.appendStr("  geom: ")
+            var k: Int = 0
+            while k < plen { lb.appendByte(pname[k]); k = k &+ 1 }
+            lb.appendStr(" (")
+            lb.appendStr(geom_part.partKindName(ent.kind))
+            lb.appendStr(", ")
+            lb.appendDec(pInfo.mediaSize / 1024)
+            lb.appendStr(" KiB)")
+            if isGpt && ent.labelLen > 0 {
+                lb.appendStr(" label=")
+                k = 0
+                while k < ent.labelLen { lb.appendByte(ent.label[k]); k = k &+ 1 }
+            }
+            lb.flush()
+
+            // Create LABEL alias provider `gpt/<label>` if GPT label is non-empty
+            if isGpt && ent.labelLen > 0 {
+                let (lname, llen) = formatGptLabelName(lbl: ent.label, lblLen: ent.labelLen)
+                var lInfo = ProviderInfo.empty()
+                lInfo.cls = CLASS_LABEL
+                lInfo.parentId = partPid
+                lInfo.partOffset = 0
+                lInfo.mediaSize = pInfo.mediaSize
+                lInfo.sectorSize = diskInfo.sectorSize
+                lInfo.partIndex = ent.index
+                lInfo.partKind = ent.kind
+                lInfo.readOnly = diskInfo.readOnly
+                lInfo.name = lname
+                lInfo.nameLen = llen
+                let _ = do { let _ = try allocProvider(info: lInfo); true } catch _ { false }
+            }
+        }
+        i = i &+ 1
+    }
+}
+
+// MARK: - Orphan Cascade & Spoil
+
+public func geomOrphan(_ providerId: UInt32) {
+    if providerId == GEOM_NONE || providerId.to[Int]() > MAX_PROVIDERS { return }
+    let idx = (providerId &- 1).to[Int]()
+
+    // 1. Collect all direct children and close this provider's Gate first.
+    var children: [16]UInt32 = [0; 16]
+    var childCnt: Int = 0
+    let wasActive: Bool = gGeom.withLock({ st =>
+        if !st.providers[idx].inUse || st.providers[idx].orphaned {
+            return false
+        }
+        st.providers[idx].orphaned = true
+        st.providers[idx].gate.close()
+        var i: Int = 0
+        while i < MAX_PROVIDERS && childCnt < 16 {
+            if st.providers[i].inUse && !st.providers[i].orphaned && st.providers[i].info.parentId == providerId {
+                children[childCnt] = st.providers[i].info.id
+                childCnt = childCnt &+ 1
+            }
+            i = i &+ 1
+        }
+        true
+    })
+    if !wasActive {
+        return
+    }
+
+    // 2. Recursively orphan all children (PART -> LABEL).
+    var ci: Int = 0
+    while ci < childCnt {
+        geomOrphan(children[ci])
+        ci = ci &+ 1
+    }
+
+    // 3. Unpublish /dev node.
+    notifyDevUnpublish(providerId)
+
+    // 4. Drain in-flight BIOs on Gate.
+    let cpus = exec_platform.onlineCpuCount().to[Int]()
+    var spins: Int = 0
+    while spins < 10000 {
+        let drained = gGeom.withLock({ st => st.providers[idx].gate.isDrained(cpuCount: cpus) })
+        if drained { break }
+        exec_sched.yield()
+        spins = spins &+ 1
+    }
+
+    // 5. Release provider slot (and md VmObject if MD class).
+    let mdObj: UInt32 = gGeom.withLock({ st =>
+        let obj = if st.providers[idx].info.cls == CLASS_MD { st.providers[idx].info.mdObjId } else { mem_vmobj.VM_OBJ_NONE }
+        st.providers[idx] = ProviderSlot.empty()
+        obj
+    })
+    if mdObj != mem_vmobj.VM_OBJ_NONE {
+        mem_vmobj.vmObjRelease(mdObj)
+    }
+}
+
+// MARK: - Block Driver Attach/Detach & Memory Disks (md0)
+
+func onBlockAttach(_ devId: UInt32) using exec_sched.Sleepable {
+    let bInfo = if let d = block.blockGetInfo(devId) { d } else { return }
+    var pInfo = ProviderInfo.empty()
+    pInfo.cls = CLASS_DISK
+    pInfo.blockDevId = devId
+    pInfo.mediaSize = bInfo.mediaSize
+    pInfo.sectorSize = bInfo.sectorSize
+    pInfo.readOnly = bInfo.readOnly
+    var k: Int = 0
+    while k < bInfo.nameLen && k < 47 {
+        pInfo.name[k] = bInfo.name[k]
+        k = k &+ 1
+    }
+    pInfo.nameLen = k
+
+    let pidOpt: UInt32? = do { try allocProvider(info: pInfo) } catch _ { nil }
+    if let pid = pidOpt {
+        geomTaste(pid)
+    }
+}
+
+func onBlockDetach(_ devId: UInt32) {
+    let pid: UInt32 = gGeom.withLock({ st =>
+        var i: Int = 0
+        while i < MAX_PROVIDERS {
+            if st.providers[i].inUse && st.providers[i].info.cls == CLASS_DISK && st.providers[i].info.blockDevId == devId {
+                return st.providers[i].info.id
+            }
+            i = i &+ 1
+        }
+        GEOM_NONE
+    })
+    if pid != GEOM_NONE {
+        geomOrphan(pid)
+    }
+}
+
+public func geomInit() {
+    block.blockSetHooks(onAttach: onBlockAttach, onDetach: onBlockDetach)
+}
+
+public func geomCreateMd(sizeBytes: UInt64) using exec_sched.Sleepable throws(errno.Errno) -> UInt32 {
+    if sizeBytes < 4096 || (sizeBytes & 511) != 0 {
+        throw errno.EINVAL
+    }
+    let objId = mem_vmobj.vmObjCreate(initialBytes: sizeBytes, backing: mem_vmobj.VM_OBJ_NONE)
+    if objId == mem_vmobj.VM_OBJ_NONE {
+        throw errno.ENOMEM
+    }
+    let unit: UInt32 = gGeom.withLock({ st =>
+        let u = st.mdNextUnit
+        st.mdNextUnit = st.mdNextUnit &+ 1
+        u
+    })
+    var pInfo = ProviderInfo.empty()
+    pInfo.cls = CLASS_MD
+    pInfo.mdObjId = objId
+    pInfo.mediaSize = sizeBytes
+    pInfo.sectorSize = 512
+    pInfo.name[0] = b'm'; pInfo.name[1] = b'd'
+    pInfo.name[2] = b'0' &+ (unit % 10).toWrapping[UInt8]()
+    pInfo.nameLen = 3
+
+    let pid = try allocProvider(info: pInfo)
+    geomTaste(pid)
+    pid
+}
+
+// MARK: - kern.geom.confxml Projection
+
+func xmlAppendStr(_ dst: inout MutSpan[UInt8], _ pos: inout Int, _ s: Str) {
+    for b in s.bytes() {
+        if pos >= dst.count { return }
+        dst[pos] = b
+        pos = pos &+ 1
+    }
+}
+
+func xmlAppendBytes(_ dst: inout MutSpan[UInt8], _ pos: inout Int, _ arr: [48]UInt8, _ len: Int) {
+    var i: Int = 0
+    while i < len && pos < dst.count {
+        dst[pos] = arr[i]
+        pos = pos &+ 1
+        i = i &+ 1
+    }
+}
+
+func xmlAppendDec(_ dst: inout MutSpan[UInt8], _ pos: inout Int, _ val: UInt64) {
+    if val == 0 {
+        if pos < dst.count { dst[pos] = b'0'; pos = pos &+ 1 }
+        return
+    }
+    var tmp: [24]UInt8 = [0; 24]
+    var n: Int = 0
+    var v = val
+    while v > 0 && n < 24 {
+        tmp[n] = b'0' &+ (v % 10).toWrapping[UInt8]()
+        v = v / 10
+        n = n &+ 1
+    }
+    while n > 0 && pos < dst.count {
+        n = n &- 1
+        dst[pos] = tmp[n]
+        pos = pos &+ 1
+    }
+}
+
+func classXmlName(_ cls: UInt8) -> Str {
+    if cls == CLASS_DISK { return "DISK" }
+    if cls == CLASS_MD { return "MD" }
+    if cls == CLASS_PART { return "PART" }
+    if cls == CLASS_LABEL { return "LABEL" }
+    "DEV"
+}
+
+public func geomRenderConfXml(_ dst: inout MutSpan[UInt8]) -> Int {
+    var pos: Int = 0
+    xmlAppendStr(&dst, &pos, "<mesh>\n")
+    let classes: [4]UInt8 = [CLASS_DISK, CLASS_MD, CLASS_PART, CLASS_LABEL]
+    var ci: Int = 0
+    while ci < 4 {
+        let cls = classes[ci]
+        xmlAppendStr(&dst, &pos, "  <class><name>")
+        xmlAppendStr(&dst, &pos, classXmlName(cls))
+        xmlAppendStr(&dst, &pos, "</name>\n")
+        var i: Int = 0
+        while i < MAX_PROVIDERS {
+            let pOpt = geomGetProvider((i &+ 1).toWrapping[UInt32]())
+            if let p = pOpt {
+                if p.cls == cls {
+                    xmlAppendStr(&dst, &pos, "    <geom><name>")
+                    xmlAppendBytes(&dst, &pos, p.name, p.nameLen)
+                    xmlAppendStr(&dst, &pos, "</name><provider><name>")
+                    xmlAppendBytes(&dst, &pos, p.name, p.nameLen)
+                    xmlAppendStr(&dst, &pos, "</name><mediasize>")
+                    xmlAppendDec(&dst, &pos, p.mediaSize)
+                    xmlAppendStr(&dst, &pos, "</mediasize><sectorsize>")
+                    xmlAppendDec(&dst, &pos, p.sectorSize.to[UInt64]())
+                    xmlAppendStr(&dst, &pos, "</sectorsize></provider></geom>\n")
+                }
+            }
+            i = i &+ 1
+        }
+        xmlAppendStr(&dst, &pos, "  </class>\n")
+        ci = ci &+ 1
+    }
+    xmlAppendStr(&dst, &pos, "</mesh>\n")
+    pos
+}

@@ -1,0 +1,302 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Layer 3 Device Memory Views, linear struct DmaLoan, linear struct DmaCoherent,
+// bounce buffers, cache sync, and lease-tracked DMA lifetime enforcement
+// (docs/lld/device-memory.md).
+
+module core.dma
+
+import arch.address_map
+import arch.platform_hw
+import core.lease
+import core.mem_frames
+import foundation.errno
+import foundation.types
+
+public enum DmaDir: UInt8 {
+    case toDevice      = 0
+    case fromDevice    = 1
+    case bidirectional = 2
+}
+
+public struct MemView {
+    public let busOffset: UInt64
+    public let maxAddr: UInt64
+    public let cacheCoherent: Bool
+    public let hasIommu: Bool
+
+    public static func default64() -> MemView {
+        MemView(busOffset: 0, maxAddr: UInt64.max, cacheCoherent: true, hasIommu: false)
+    }
+}
+
+func orderForBytes(_ byteLen: Int) -> UInt32? {
+    if byteLen <= 0 || byteLen > 65536 {
+        return nil
+    }
+    let pages = (byteLen &+ 4095) / 4096
+    var ord: UInt32 = 0
+    while (1 << ord.to[Int]()) < pages {
+        ord = ord &+ 1
+    }
+    ord
+}
+
+func zeroLentPages(_ pa: types.PhysAddr, order: UInt32) {
+    let bytes = (1 << order.to[Int]()) * 4096
+    let va = address_map.physToDirect(pa).raw
+    // Safety: zeroes freshly lent physically contiguous DMA frames via direct map.
+    with RawMemory {
+        let p = MutPtr[UInt64].fromAddress(va.toWrapping[UInt]())
+        let qwords = bytes / 8
+        var i: Int = 0
+        while i < qwords {
+            p.offset(by: i).store(0)
+            i = i &+ 1
+        }
+    }
+}
+
+// MARK: - Linear Single-Transfer Bounce DMA Loan (cannot be dropped unretired!)
+
+public linear struct DmaLoan {
+    private let leaseId: UInt32
+    private let grantId: UInt32
+    private let physAddr: types.PhysAddr
+    private let busAddr: types.BusAddr
+    private let order: UInt32
+    private let byteLen: Int
+    private let dir: DmaDir
+    private let coherent: Bool
+
+    public func deviceAddress() -> types.BusAddr { self.busAddr }
+    public func length() -> Int { self.byteLen }
+
+    // Copies caller bytes into the lent DMA bounce buffer and syncs caches before HW start.
+    public func writeFrom(_ src: Span[UInt8], offset: Int, len: Int) {
+        let n = if len < self.byteLen { len } else { self.byteLen }
+        if n <= 0 || offset < 0 || offset &+ n > src.count {
+            return
+        }
+        let va = address_map.physToDirect(self.physAddr).raw
+        // Safety: writes caller payload into lease-owned lent DMA bounce frames via direct map.
+        with RawMemory {
+            let dst = MutPtr[UInt8].fromAddress(va.toWrapping[UInt]())
+            var i: Int = 0
+            while i < n {
+                dst.byteOffset(by: i).store(src.get(offset &+ i) ?? 0)
+                i = i &+ 1
+            }
+        }
+        platform_hw.archDmaCacheSync(va: va, len: self.byteLen, coherent: self.coherent)
+    }
+
+    // Syncs cache, copies DMA results into `dst`, removes DMA grant from lease, and
+    // returns (or quarantines) the lent frames.
+    public sink func retireInto(_ dst: inout MutSpan[UInt8], offset: Int, len: Int, isolated: Bool) {
+        let DmaLoan(
+            leaseId: lid,
+            grantId: gid,
+            physAddr: pa,
+            busAddr: _,
+            order: ord,
+            byteLen: blen,
+            dir: _,
+            coherent: coh
+        ) = self
+        let va = address_map.physToDirect(pa).raw
+        platform_hw.archDmaCacheSync(va: va, len: blen, coherent: coh)
+        let n = if len < blen { len } else { blen }
+        if n > 0 && offset >= 0 && offset &+ n <= dst.count {
+            // Safety: copies completed DMA bytes out of lent bounce frames before returning them.
+            with RawMemory {
+                let src = Ptr[UInt8].fromAddress(va.toWrapping[UInt]())
+                var i: Int = 0
+                while i < n {
+                    dst[offset &+ i] = src.byteOffset(by: i).load()
+                    i = i &+ 1
+                }
+            }
+        }
+        if lease.leaseLedgerRemoveDma(lid, grantId: gid) {
+            mem_frames.frameReturnLent(pa, order: ord, leaseId: lid, isolated: isolated)
+        }
+    }
+
+    public sink func retire(isolated: Bool) {
+        let DmaLoan(
+            leaseId: lid,
+            grantId: gid,
+            physAddr: pa,
+            busAddr: _,
+            order: ord,
+            byteLen: blen,
+            dir: _,
+            coherent: coh
+        ) = self
+        let va = address_map.physToDirect(pa).raw
+        platform_hw.archDmaCacheSync(va: va, len: blen, coherent: coh)
+        if lease.leaseLedgerRemoveDma(lid, grantId: gid) {
+            mem_frames.frameReturnLent(pa, order: ord, leaseId: lid, isolated: isolated)
+        }
+    }
+}
+
+public func dmaAllocLoan(
+    leaseId: UInt32,
+    view: MemView,
+    byteLen: Int,
+    dir: DmaDir
+) throws(errno.Errno) -> DmaLoan {
+    let ord = if let o = orderForBytes(byteLen) { o } else { throw errno.EINVAL }
+    let pa = if let p = mem_frames.frameLend(order: ord, leaseId: leaseId) { p } else { throw errno.ENOMEM }
+    let bus = pa.raw &+ view.busOffset
+    if bus &+ byteLen.to[UInt64]() &- 1 > view.maxAddr {
+        mem_frames.frameReturnLent(pa, order: ord, leaseId: leaseId, isolated: true)
+        throw errno.ENOMEM
+    }
+    let gid: UInt32 = do {
+        try lease.leaseLedgerAddDma(leaseId, pa: pa.raw, order: ord)
+    } catch let e {
+        mem_frames.frameReturnLent(pa, order: ord, leaseId: leaseId, isolated: true)
+        throw e
+    }
+    zeroLentPages(pa, order: ord)
+    DmaLoan(
+        leaseId: leaseId,
+        grantId: gid,
+        physAddr: pa,
+        busAddr: types.BusAddr(raw: bus),
+        order: ord,
+        byteLen: byteLen,
+        dir: dir,
+        coherent: view.cacheCoherent
+    )
+}
+
+// MARK: - Coherent DMA Allocation (virtqueues & request metadata rings)
+
+// Indexed handle (stored in static driver slot tables; backed by L3 lent frames + lease ledger).
+public struct DmaCoherentHandle {
+    public let leaseId: UInt32
+    public let grantId: UInt32
+    public let physAddr: UInt64
+    public let busAddr: UInt64
+    public let order: UInt32
+    public let byteLen: Int
+
+    public comptime static func empty() -> DmaCoherentHandle {
+        DmaCoherentHandle(leaseId: 0, grantId: 0, physAddr: 0, busAddr: 0, order: 0, byteLen: 0)
+    }
+
+    public func isValid() -> Bool {
+        self.physAddr != 0 && self.byteLen > 0
+    }
+}
+
+public func dmaAllocCoherent(
+    leaseId: UInt32,
+    view: MemView,
+    byteLen: Int
+) throws(errno.Errno) -> DmaCoherentHandle {
+    let ord = if let o = orderForBytes(byteLen) { o } else { throw errno.EINVAL }
+    let pa = if let p = mem_frames.frameLend(order: ord, leaseId: leaseId) { p } else { throw errno.ENOMEM }
+    let bus = pa.raw &+ view.busOffset
+    if bus &+ byteLen.to[UInt64]() &- 1 > view.maxAddr {
+        mem_frames.frameReturnLent(pa, order: ord, leaseId: leaseId, isolated: true)
+        throw errno.ENOMEM
+    }
+    let gid: UInt32 = do {
+        try lease.leaseLedgerAddDma(leaseId, pa: pa.raw, order: ord)
+    } catch let e {
+        mem_frames.frameReturnLent(pa, order: ord, leaseId: leaseId, isolated: true)
+        throw e
+    }
+    zeroLentPages(pa, order: ord)
+    DmaCoherentHandle(
+        leaseId: leaseId,
+        grantId: gid,
+        physAddr: pa.raw,
+        busAddr: bus,
+        order: ord,
+        byteLen: byteLen
+    )
+}
+
+public func dmaFreeCoherent(_ h: DmaCoherentHandle, isolated: Bool) {
+    if !h.isValid() {
+        return
+    }
+    if lease.leaseLedgerRemoveDma(h.leaseId, grantId: h.grantId) {
+        mem_frames.frameReturnLent(types.PhysAddr(raw: h.physAddr), order: h.order, leaseId: h.leaseId, isolated: isolated)
+    }
+}
+
+// Safe bounds-checked volatile/ordered accessors over coherent DMA rings for zero-unsafe L4 drivers.
+public func dmaReadU8(_ h: DmaCoherentHandle, at off: Int) -> UInt8 {
+    if !h.isValid() || off < 0 || off &+ 1 > h.byteLen { return 0 }
+    let va = address_map.physToDirect(types.PhysAddr(raw: h.physAddr)).raw &+ off.to[UInt64]()
+    // Safety: bounds-checked volatile read from coherent DMA allocation.
+    with RawMemory, Mmio {
+        volatileLoad(Ptr[UInt8].fromAddress(va.toWrapping[UInt]()))
+    }
+}
+
+public func dmaReadU16(_ h: DmaCoherentHandle, at off: Int) -> UInt16 {
+    if !h.isValid() || off < 0 || off &+ 2 > h.byteLen { return 0 }
+    let va = address_map.physToDirect(types.PhysAddr(raw: h.physAddr)).raw &+ off.to[UInt64]()
+    // Safety: bounds-checked volatile read from coherent DMA allocation.
+    with RawMemory, Mmio {
+        volatileLoad(Ptr[UInt16].fromAddress(va.toWrapping[UInt]()))
+    }
+}
+
+public func dmaReadU32(_ h: DmaCoherentHandle, at off: Int) -> UInt32 {
+    if !h.isValid() || off < 0 || off &+ 4 > h.byteLen { return 0 }
+    let va = address_map.physToDirect(types.PhysAddr(raw: h.physAddr)).raw &+ off.to[UInt64]()
+    // Safety: bounds-checked volatile read from coherent DMA allocation.
+    with RawMemory, Mmio {
+        volatileLoad(Ptr[UInt32].fromAddress(va.toWrapping[UInt]()))
+    }
+}
+
+public func dmaWriteU8(_ h: DmaCoherentHandle, at off: Int, _ val: UInt8) {
+    if !h.isValid() || off < 0 || off &+ 1 > h.byteLen { return }
+    let va = address_map.physToDirect(types.PhysAddr(raw: h.physAddr)).raw &+ off.to[UInt64]()
+    // Safety: bounds-checked volatile write into coherent DMA allocation.
+    with RawMemory, Mmio {
+        volatileStore(MutPtr[UInt8].fromAddress(va.toWrapping[UInt]()), val)
+    }
+}
+
+public func dmaWriteU16(_ h: DmaCoherentHandle, at off: Int, _ val: UInt16) {
+    if !h.isValid() || off < 0 || off &+ 2 > h.byteLen { return }
+    let va = address_map.physToDirect(types.PhysAddr(raw: h.physAddr)).raw &+ off.to[UInt64]()
+    // Safety: bounds-checked volatile write into coherent DMA allocation.
+    with RawMemory, Mmio {
+        volatileStore(MutPtr[UInt16].fromAddress(va.toWrapping[UInt]()), val)
+    }
+}
+
+public func dmaWriteU32(_ h: DmaCoherentHandle, at off: Int, _ val: UInt32) {
+    if !h.isValid() || off < 0 || off &+ 4 > h.byteLen { return }
+    let va = address_map.physToDirect(types.PhysAddr(raw: h.physAddr)).raw &+ off.to[UInt64]()
+    // Safety: bounds-checked volatile write into coherent DMA allocation.
+    with RawMemory, Mmio {
+        volatileStore(MutPtr[UInt32].fromAddress(va.toWrapping[UInt]()), val)
+    }
+}
+
+public func dmaWriteU64(_ h: DmaCoherentHandle, at off: Int, _ val: UInt64) {
+    if !h.isValid() || off < 0 || off &+ 8 > h.byteLen { return }
+    let va = address_map.physToDirect(types.PhysAddr(raw: h.physAddr)).raw &+ off.to[UInt64]()
+    // Safety: bounds-checked volatile write into coherent DMA allocation.
+    with RawMemory, Mmio {
+        volatileStore(MutPtr[UInt64].fromAddress(va.toWrapping[UInt]()), val)
+    }
+}
+
+public func dmaFence() {
+    atomicFence(.seqCst)
+}

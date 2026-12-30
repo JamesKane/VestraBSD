@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: BSD-2-Clause
+# Copyright (c) 2026, James R Kane
+#
+# Zero-unsafe FAT12/16/32 BPB, FAT table, and VFAT LFN/8.3 library
+# (docs/lld/ufs.md).
+
+[package]
+name = "fs_msdos"
+targets = ["vestrabsd-amd64", "vestrabsd-arm64", "vestrabsd-riscv64"]
+forbid = ["RawMemory", "Mmio", "Asm", "Extern"]
+
+[dependencies]
+platform = { path = "../../platform" }
+foundation = { path = "../../foundation" }
+
+[modules]
+"fs_msdos" = ["src/msdos.vst"]
+
+[build]
+nofp = true

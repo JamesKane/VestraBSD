@@ -1,0 +1,197 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Layer 4 Zero-Unsafe PCI Device Descriptor & Config Space Accessors
+// (shared by pci, virtio_blk, and virtio_rng with zero circular deps).
+
+module drivers.pci_types
+forbid RawMemory, Mmio, Asm, Extern
+
+import core.exec_platform
+import core.lease
+import foundation.errno
+import foundation.mmio
+import foundation.types
+
+public struct PciDev {
+    public var inUse: Bool
+    public var bus: UInt8
+    public var dev: UInt8
+    public var funcNum: UInt8
+    public var vendorId: UInt16
+    public var deviceId: UInt16
+    public var classCode: UInt8
+    public var subClass: UInt8
+    public var progIf: UInt8
+    public var irqPin: UInt8
+    public var busLeaseId: UInt32
+    public var cfgRegs: mmio.RegHandle
+    public var barPa: [6]UInt64
+    public var barSize: [6]UInt64
+    public var barIsIo: [6]Bool
+
+    public comptime static func empty() -> PciDev {
+        PciDev(
+            inUse: false,
+            bus: 0,
+            dev: 0,
+            funcNum: 0,
+            vendorId: 0xffff,
+            deviceId: 0xffff,
+            classCode: 0,
+            subClass: 0,
+            progIf: 0,
+            irqPin: 0,
+            busLeaseId: lease.LEASE_NONE,
+            cfgRegs: mmio.RegHandle.empty(),
+            barPa: [0; 6],
+            barSize: [0; 6],
+            barIsIo: [false; 6]
+        )
+    }
+}
+derive(Clone) for PciDev
+
+public func pciCfgRead8(_ d: PciDev, off: UInt) -> UInt8 {
+    let live = d.cfgRegs.live()
+    live.read8(mmio.RegRO8(offset: off))
+}
+
+public func pciCfgRead16(_ d: PciDev, off: UInt) -> UInt16 {
+    let live = d.cfgRegs.live()
+    live.read16(mmio.RegRO16(offset: off))
+}
+
+public func pciCfgRead32(_ d: PciDev, off: UInt) -> UInt32 {
+    let live = d.cfgRegs.live()
+    live.read32(mmio.RegRO32(offset: off))
+}
+
+public func pciCfgWrite16(_ d: PciDev, off: UInt, val: UInt16) {
+    let live = d.cfgRegs.live()
+    live.write16(mmio.RegRW16(offset: off), val)
+}
+
+public func pciCfgWrite32(_ d: PciDev, off: UInt, val: UInt32) {
+    let live = d.cfgRegs.live()
+    live.write32(mmio.RegRW32(offset: off), val)
+}
+
+public func pciFindCap(_ d: PciDev, targetId: UInt8) -> UInt {
+    let status = pciCfgRead16(d, off: 0x06)
+    if (status & (1 << 4)) == 0 {
+        return 0
+    }
+    var ptr = (pciCfgRead8(d, off: 0x34) & 0xfc).to[UInt]()
+    var hops: Int = 0
+    while hops < 48 && ptr >= 0x40 {
+        let id = pciCfgRead8(d, off: ptr)
+        if id == targetId {
+            return ptr
+        }
+        ptr = (pciCfgRead8(d, off: ptr &+ 1) & 0xfc).to[UInt]()
+        hops = hops &+ 1
+    }
+    0
+}
+
+public struct VirtioCap {
+    public let bar: Int
+    public let offset: UInt32
+    public let length: UInt32
+    public let notifyMult: UInt32
+}
+
+public func pciFindVirtioCap(_ d: PciDev, cfgType: UInt8) -> VirtioCap? {
+    let status = pciCfgRead16(d, off: 0x06)
+    if (status & (1 << 4)) == 0 {
+        return nil
+    }
+    var ptr = (pciCfgRead8(d, off: 0x34) & 0xfc).to[UInt]()
+    var hops: Int = 0
+    while hops < 48 && ptr >= 0x40 {
+        let id = pciCfgRead8(d, off: ptr)
+        let next = (pciCfgRead8(d, off: ptr &+ 1) & 0xfc).to[UInt]()
+        if id == 0x09 {
+            let ctype = pciCfgRead8(d, off: ptr &+ 3)
+            let bar = pciCfgRead8(d, off: ptr &+ 4).to[Int]()
+            if ctype == cfgType && bar < 6 && !d.barIsIo[bar] && d.barPa[bar] != 0 {
+                let off = pciCfgRead32(d, off: ptr &+ 8)
+                let len = pciCfgRead32(d, off: ptr &+ 12)
+                let mult: UInt32 = if cfgType == 2 { pciCfgRead32(d, off: ptr &+ 16) } else { 0 }
+                return VirtioCap(bar: bar, offset: off, length: len, notifyMult: mult)
+            }
+        }
+        ptr = next
+        hops = hops &+ 1
+    }
+    nil
+}
+
+// Step 5 bus isolation: clear Bus Master Enable (bit 2) & Memory Space (bit 1),
+// disable INTx (bit 10). Guarantees hardware cannot issue further DMA transactions.
+public func pciIsolateConfig(_ d: PciDev) -> Bool {
+    if !d.cfgRegs.isValid() {
+        return false
+    }
+    let cmd = pciCfgRead16(d, off: 0x04)
+    let next: UInt16 = (cmd & ~0x0006) | 0x0400
+    pciCfgWrite16(d, off: 0x04, val: next)
+    true
+}
+
+// Configures MSI-X vector 0 if supported by platform (amd64 LAPIC), else falls back
+// cleanly to PCI INTx (GICv3 SPIs on arm64, PLIC IRQs on riscv64).
+public func pciSetupIrq(
+    _ d: PciDev,
+    leaseId: UInt32,
+    handler: fn(UInt64) -> Bool,
+    ctx: UInt64
+) throws(errno.Errno) -> Bool {
+    let msixCap = pciFindCap(d, targetId: 0x11)
+    if msixCap != 0 {
+        let tblInfo = pciCfgRead32(d, off: msixCap &+ 4)
+        let bir = (tblInfo & 0x7).to[Int]()
+        let tblOff = (tblInfo & ~0x7).to[UInt64]()
+        let devId: UInt32 = (d.bus.to[UInt32]() << 8) | (d.dev.to[UInt32]() << 3) | d.funcNum.to[UInt32]()
+        if bir < 6 && !d.barIsIo[bir] && d.barPa[bir] != 0 {
+            if let msi = exec_platform.busMsiAlloc(devId) {
+                let mRegsOpt: mmio.RegHandle? = do {
+                    try lease.leaseGrantRegs(leaseId, pa: types.PhysAddr(raw: d.barPa[bir] &+ tblOff), size: 4096)
+                } catch _ {
+                    nil
+                }
+                if let mRegs = mRegsOpt {
+                    let irqOk: Bool = do {
+                        let _ = try lease.leaseGrantIrq(leaseId, irqNum: msi.irqToken, handler: handler, ctx: ctx)
+                        true
+                    } catch _ {
+                        false
+                    }
+                    if irqOk {
+                        let live = mRegs.live()
+                        live.write32(mmio.RegRW32(offset: 0x00), (msi.msgAddr & 0xffff_ffff).toWrapping[UInt32]())
+                        live.write32(mmio.RegRW32(offset: 0x04), (msi.msgAddr >> 32).toWrapping[UInt32]())
+                        live.write32(mmio.RegRW32(offset: 0x08), msi.msgData)
+                        live.write32(mmio.RegRW32(offset: 0x0c), 0)
+
+                        let ctrl = pciCfgRead16(d, off: msixCap &+ 2)
+                        let nextCtrl: UInt16 = (ctrl & ~(1 << 14)) | (1 << 15)
+                        pciCfgWrite16(d, off: msixCap &+ 2, val: nextCtrl)
+
+                        let cmd = pciCfgRead16(d, off: 0x04)
+                        pciCfgWrite16(d, off: 0x04, val: cmd | 0x0400)
+                        return true
+                    }
+                }
+            }
+        }
+    }
+
+    // Fallback to PCI INTx
+    let cmd = pciCfgRead16(d, off: 0x04)
+    pciCfgWrite16(d, off: 0x04, val: cmd & ~0x0400)
+    let intxIrq = exec_platform.busPciIntxIrq(dev: d.dev, pin: d.irqPin)
+    let _ = try lease.leaseGrantIrq(leaseId, irqNum: intxIrq, handler: handler, ctx: ctx)
+    false
+}

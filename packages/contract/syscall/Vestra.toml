@@ -2,7 +2,8 @@
 # Copyright (c) 2026, James R Kane
 #
 # Layer 6 FreeBSD Contract: zero-unsafe syscall decode/dispatch, sysctl
-# projections, ioctl decoding, and PID 1 bootstrap (docs/lld/syscall-path.md).
+# projections (including kern.geom.confxml), ioctl decoding, M3 unbind test,
+# and PID 1 bootstrap (docs/lld/syscall-path.md).
 
 [package]
 name = "contract_syscall"
@@ -15,15 +16,21 @@ foundation = { path = "../../foundation" }
 abi        = { path = "../abi" }
 maps       = { path = "../../lib/maps" }
 signals    = { path = "../../lib/signals" }
+lease_core = { path = "../../lib/lease" }
 arch       = { path = "../../arch" }
 core       = { path = "../../core" }
+drivers    = { path = "../../drivers/bus" }
+svc_geom   = { path = "../../services/geom" }
+svc_ufs    = { path = "../../services/fs_ufs" }
+svc_msdos  = { path = "../../services/fs_msdos" }
 vfs        = { path = "../../services/vfs" }
 proc       = { path = "../../services/proc" }
 
 [modules]
-"contract_syscall.sysctl"   = ["src/sysctl.vst"]
-"contract_syscall.io_ops"   = ["src/io_ops.vst"]
-"contract_syscall.dispatch" = ["src/dispatch.vst"]
+"contract_syscall.sysctl"      = ["src/sysctl.vst"]
+"contract_syscall.io_ops"      = ["src/io_ops.vst"]
+"contract_syscall.m3_selftest" = ["src/m3_selftest.vst"]
+"contract_syscall.dispatch"    = ["src/dispatch.vst"]
 
 [build]
 nofp = true

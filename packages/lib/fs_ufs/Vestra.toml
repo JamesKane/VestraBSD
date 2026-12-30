@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: BSD-2-Clause
+# Copyright (c) 2026, James R Kane
+#
+# Zero-unsafe FreeBSD 16 UFS2 format, CRC32C check-hash, CG, directory, and
+# SU+J journal library (docs/lld/ufs.md).
+
+[package]
+name = "fs_ufs"
+targets = ["vestrabsd-amd64", "vestrabsd-arm64", "vestrabsd-riscv64"]
+forbid = ["RawMemory", "Mmio", "Asm", "Extern"]
+
+[dependencies]
+platform = { path = "../../platform" }
+foundation = { path = "../../foundation" }
+
+[modules]
+"fs_ufs" = ["src/ufs.vst"]
+
+[build]
+nofp = true

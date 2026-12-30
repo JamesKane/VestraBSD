@@ -1,0 +1,446 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Pure zero-unsafe FAT12/16/32 BPB, FAT table, and VFAT LFN/8.3 directory parser
+// (docs/lld/ufs.md). Derived from ModernBSD lib/src/msdos.c (BSD-2-Clause).
+
+module fs_msdos
+forbid RawMemory, Mmio, Asm, Extern
+
+import foundation.errno
+
+public const FAT_ATTR_RO: UInt8 = 0x01
+public const FAT_ATTR_HIDDEN: UInt8 = 0x02
+public const FAT_ATTR_SYS: UInt8 = 0x04
+public const FAT_ATTR_VOLID: UInt8 = 0x08
+public const FAT_ATTR_DIR: UInt8 = 0x10
+public const FAT_ATTR_ARCHIVE: UInt8 = 0x20
+public const FAT_ATTR_LFN: UInt8 = 0x0f
+
+public enum FatType: UInt8 {
+    case none  = 0
+    case fat12 = 1
+    case fat16 = 2
+    case fat32 = 3
+}
+
+public struct MsdosBpb {
+    public var fatType: FatType
+    public var bytesPerSec: UInt16
+    public var secPerClus: UInt8
+    public var rsvdSecCnt: UInt16
+    public var numFats: UInt8
+    public var rootEntCnt: UInt16
+    public var totalSec: UInt32
+    public var fatSzSec: UInt32
+    public var rootDirSec: UInt32
+    public var rootDirCnt: UInt32
+    public var firstDataSec: UInt32
+    public var dataSecCnt: UInt32
+    public var clusterCount: UInt32
+    public var bytesPerClus: UInt32
+    public var rootClus: UInt32
+    public var label: [12]UInt8
+
+    public comptime static func empty() -> MsdosBpb {
+        MsdosBpb(
+            fatType: .none, bytesPerSec: 512, secPerClus: 1, rsvdSecCnt: 0,
+            numFats: 0, rootEntCnt: 0, totalSec: 0, fatSzSec: 0,
+            rootDirSec: 0, rootDirCnt: 0, firstDataSec: 0, dataSecCnt: 0,
+            clusterCount: 0, bytesPerClus: 512, rootClus: 0, label: [0; 12]
+        )
+    }
+}
+
+public struct MsdosDirent {
+    public var name: [256]UInt8
+    public var nameLen: Int
+    public var attr: UInt8
+    public var firstClus: UInt32
+    public var fileSize: UInt32
+    public var entryOffset: Int
+
+    public comptime static func empty() -> MsdosDirent {
+        MsdosDirent(name: [0; 256], nameLen: 0, attr: 0, firstClus: 0, fileSize: 0, entryOffset: 0)
+    }
+}
+
+func rd16(_ s: Span[UInt8], at off: Int) -> UInt16 {
+    (s.get(off) ?? 0).to[UInt16]() | ((s.get(off &+ 1) ?? 0).to[UInt16]() << 8)
+}
+
+func rd32(_ s: Span[UInt8], at off: Int) -> UInt32 {
+    (s.get(off) ?? 0).to[UInt32]()
+        | ((s.get(off &+ 1) ?? 0).to[UInt32]() << 8)
+        | ((s.get(off &+ 2) ?? 0).to[UInt32]() << 16)
+        | ((s.get(off &+ 3) ?? 0).to[UInt32]() << 24)
+}
+
+func wr16(_ dst: inout MutSpan[UInt8], at off: Int, _ v: UInt16) {
+    dst[off] = (v & 0xff).toWrapping[UInt8]()
+    dst[off &+ 1] = ((v >> 8) & 0xff).toWrapping[UInt8]()
+}
+
+func wr32(_ dst: inout MutSpan[UInt8], at off: Int, _ v: UInt32) {
+    dst[off] = (v & 0xff).toWrapping[UInt8]()
+    dst[off &+ 1] = ((v >> 8) & 0xff).toWrapping[UInt8]()
+    dst[off &+ 2] = ((v >> 16) & 0xff).toWrapping[UInt8]()
+    dst[off &+ 3] = ((v >> 24) & 0xff).toWrapping[UInt8]()
+}
+
+public func msdosParseBpb(_ bootSec: Span[UInt8], out: inout MsdosBpb) throws(errno.Errno) {
+    out = MsdosBpb.empty()
+    if bootSec.count < 512 {
+        throw errno.EINVAL
+    }
+    if (bootSec.get(510) ?? 0) != 0x55 || (bootSec.get(511) ?? 0) != 0xaa {
+        throw errno.ENOENT
+    }
+    let bps = rd16(bootSec, at: 11)
+    let spc = bootSec.get(13) ?? 0
+    let rsvd = rd16(bootSec, at: 14)
+    let nfats = bootSec.get(16) ?? 0
+    let rootCnt = rd16(bootSec, at: 17)
+    let tot16 = rd16(bootSec, at: 19)
+    let fatsz16 = rd16(bootSec, at: 22)
+    let tot32 = rd32(bootSec, at: 32)
+    let fatsz32 = rd32(bootSec, at: 36)
+
+    if bps != 512 && bps != 1024 && bps != 2048 && bps != 4096 {
+        throw errno.EINVAL
+    }
+    if spc == 0 || (spc & (spc &- 1)) != 0 || rsvd == 0 || nfats == 0 || nfats > 4 {
+        throw errno.EINVAL
+    }
+    let tot: UInt32 = if tot16 != 0 { tot16.to[UInt32]() } else { tot32 }
+    let fatsz: UInt32 = if fatsz16 != 0 { fatsz16.to[UInt32]() } else { fatsz32 }
+    if tot == 0 || fatsz == 0 {
+        throw errno.EINVAL
+    }
+
+    let rootDirSecs = (rootCnt.to[UInt32]() * 32 &+ bps.to[UInt32]() &- 1) / bps.to[UInt32]()
+    let fatTotal = nfats.to[UInt64]() * fatsz.to[UInt64]()
+    let firstData = rsvd.to[UInt64]() &+ fatTotal &+ rootDirSecs.to[UInt64]()
+    if firstData >= tot.to[UInt64]() || firstData > 0xffff_ffff {
+        throw errno.EINVAL
+    }
+    let dataSecs = tot &- firstData.toWrapping[UInt32]()
+    let clusCnt = dataSecs / spc.to[UInt32]()
+    if clusCnt < 1 {
+        throw errno.EINVAL
+    }
+
+    out.bytesPerSec = bps
+    out.secPerClus = spc
+    out.rsvdSecCnt = rsvd
+    out.numFats = nfats
+    out.rootEntCnt = rootCnt
+    out.totalSec = tot
+    out.fatSzSec = fatsz
+    out.rootDirSec = (rsvd.to[UInt64]() &+ fatTotal).toWrapping[UInt32]()
+    out.rootDirCnt = rootDirSecs
+    out.firstDataSec = firstData.toWrapping[UInt32]()
+    out.dataSecCnt = dataSecs
+    out.clusterCount = clusCnt
+    out.bytesPerClus = bps.to[UInt32]() * spc.to[UInt32]()
+
+    if clusCnt < 4085 {
+        out.fatType = .fat12
+    } else if clusCnt < 65525 {
+        out.fatType = .fat16
+    } else {
+        out.fatType = .fat32
+        out.rootClus = rd32(bootSec, at: 44)
+        if out.rootClus < 2 || out.rootClus >= clusCnt &+ 2 {
+            throw errno.EINVAL
+        }
+    }
+
+    let lblOff: Int = match out.fatType {
+        case .fat32: 71
+        case _: 43
+    }
+    var i: Int = 0
+    while i < 11 {
+        out.label[i] = bootSec.get(lblOff &+ i) ?? 0
+        i = i &+ 1
+    }
+    out.label[11] = 0
+}
+
+public func msdosClusToByte(_ bpb: MsdosBpb, clus: UInt32) -> UInt64 {
+    if clus < 2 {
+        return 0
+    }
+    let sec = bpb.firstDataSec.to[UInt64]() &+ (clus &- 2).to[UInt64]() * bpb.secPerClus.to[UInt64]()
+    sec * bpb.bytesPerSec.to[UInt64]()
+}
+
+public func msdosIsEoc(_ bpb: MsdosBpb, val: UInt32) -> Bool {
+    match bpb.fatType {
+        case .fat12: val >= 0x0ff8
+        case .fat16: val >= 0xfff8
+        case .fat32: (val & 0x0fff_ffff) >= 0x0fff_fff8
+        case .none: true
+    }
+}
+
+public func msdosEocValue(_ bpb: MsdosBpb) -> UInt32 {
+    match bpb.fatType {
+        case .fat12: 0x0fff
+        case .fat16: 0xffff
+        case .fat32: 0x0fff_ffff
+        case .none: 0
+    }
+}
+
+public func msdosFatGet(_ bpb: MsdosBpb, _ fatBytes: Span[UInt8], clus: UInt32) -> UInt32 {
+    if clus < 2 || clus >= bpb.clusterCount &+ 2 {
+        return msdosEocValue(bpb)
+    }
+    match bpb.fatType {
+        case .fat12: {
+            let off = clus.to[Int]() &+ (clus.to[Int]() / 2)
+            if off &+ 2 > fatBytes.count { return 0x0fff }
+            let raw = rd16(fatBytes, at: off)
+            if (clus & 1) != 0 { (raw >> 4).to[UInt32]() } else { (raw & 0x0fff).to[UInt32]() }
+        }
+        case .fat16: {
+            let off = clus.to[Int]() * 2
+            if off &+ 2 > fatBytes.count { return 0xffff }
+            rd16(fatBytes, at: off).to[UInt32]()
+        }
+        case .fat32: {
+            let off = clus.to[Int]() * 4
+            if off &+ 4 > fatBytes.count { return 0x0fff_ffff }
+            rd32(fatBytes, at: off) & 0x0fff_ffff
+        }
+        case .none: 0
+    }
+}
+
+public func msdosFatSet(_ bpb: MsdosBpb, _ fatBytes: inout MutSpan[UInt8], clus: UInt32, val: UInt32) -> Bool {
+    if clus < 2 || clus >= bpb.clusterCount &+ 2 {
+        return false
+    }
+    match bpb.fatType {
+        case .fat12: {
+            let off = clus.to[Int]() &+ (clus.to[Int]() / 2)
+            if off &+ 2 > fatBytes.count { return false }
+            let cur = fatBytes[off].to[UInt16]() | (fatBytes[off &+ 1].to[UInt16]() << 8)
+            let next: UInt16 = if (clus & 1) != 0 {
+                (cur & 0x000f) | ((val & 0x0fff).toWrapping[UInt16]() << 4)
+            } else {
+                (cur & 0xf000) | (val & 0x0fff).toWrapping[UInt16]()
+            }
+            wr16(&fatBytes, at: off, next)
+            true
+        }
+        case .fat16: {
+            let off = clus.to[Int]() * 2
+            if off &+ 2 > fatBytes.count { return false }
+            wr16(&fatBytes, at: off, val.toWrapping[UInt16]())
+            true
+        }
+        case .fat32: {
+            let off = clus.to[Int]() * 4
+            if off &+ 4 > fatBytes.count { return false }
+            let hi = (fatBytes[off &+ 3].to[UInt32]() & 0xf0) << 24
+            wr32(&fatBytes, at: off, hi | (val & 0x0fff_ffff))
+            true
+        }
+        case .none: false
+    }
+}
+
+func lfnChecksum(_ s: Span[UInt8], at off: Int) -> UInt8 {
+    var sum: UInt8 = 0
+    var i: Int = 0
+    while i < 11 {
+        let rot: UInt8 = if (sum & 1) != 0 { 0x80 } else { 0 }
+        sum = rot &+ (sum >> 1) &+ (s.get(off &+ i) ?? 0)
+        i = i &+ 1
+    }
+    sum
+}
+
+func decodeShortName(_ s: Span[UInt8], at off: Int, _ out: inout [256]UInt8) -> Int {
+    var n: Int = 8
+    while n > 0 && (s.get(off &+ n &- 1) ?? 0) == b' ' {
+        n = n &- 1
+    }
+    var e: Int = 3
+    while e > 0 && (s.get(off &+ 8 &+ e &- 1) ?? 0) == b' ' {
+        e = e &- 1
+    }
+    var pos: Int = 0
+    var i: Int = 0
+    while i < n {
+        out[pos] = s.get(off &+ i) ?? 0
+        pos = pos &+ 1
+        i = i &+ 1
+    }
+    if e > 0 {
+        out[pos] = b'.'
+        pos = pos &+ 1
+        i = 0
+        while i < e {
+            out[pos] = s.get(off &+ 8 &+ i) ?? 0
+            pos = pos &+ 1
+            i = i &+ 1
+        }
+    }
+    out[pos] = 0
+    pos
+}
+
+public func msdosDirNext(
+    _ dirBytes: Span[UInt8],
+    ioOffset: inout Int,
+    out: inout MsdosDirent
+) throws(errno.Errno) {
+    var lfnBuf: [256]UInt8 = [0; 256]
+    var hasLfn = false
+    var lfnSum: UInt8 = 0
+    var lfnExpect: UInt8 = 0
+    let lfnOffs: [13]Int = [1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30]
+
+    var off = ioOffset
+    while off &+ 32 <= dirBytes.count {
+        let eOff = off
+        off = off &+ 32
+        let b0 = dirBytes.get(eOff) ?? 0
+        if b0 == 0x00 {
+            ioOffset = dirBytes.count
+            throw errno.ENOENT
+        }
+        if b0 == 0xe5 {
+            hasLfn = false
+            continue
+        }
+        let attr = dirBytes.get(eOff &+ 11) ?? 0
+        if attr == FAT_ATTR_LFN {
+            let isLast = (b0 & 0x40) != 0
+            let ord = b0 & 0x1f
+            if ord == 0 || ord > 20 {
+                hasLfn = false
+                continue
+            }
+            if isLast {
+                var zi: Int = 0
+                while zi < 256 {
+                    lfnBuf[zi] = 0
+                    zi = zi &+ 1
+                }
+                lfnSum = dirBytes.get(eOff &+ 13) ?? 0
+                lfnExpect = ord
+                hasLfn = true
+            } else if !hasLfn || ord != lfnExpect || (dirBytes.get(eOff &+ 13) ?? 0) != lfnSum {
+                hasLfn = false
+                continue
+            }
+            let base = (ord.to[Int]() &- 1) * 13
+            var ci: Int = 0
+            while ci < 13 && base &+ ci < 255 {
+                let ch = rd16(dirBytes, at: eOff &+ lfnOffs[ci])
+                if ch == 0 || ch == 0xffff {
+                    lfnBuf[base &+ ci] = 0
+                    break
+                }
+                lfnBuf[base &+ ci] = if ch < 0x80 { ch.toWrapping[UInt8]() } else { b'_' }
+                ci = ci &+ 1
+            }
+            lfnExpect = ord &- 1
+            continue
+        }
+        if (attr & FAT_ATTR_VOLID) != 0 {
+            hasLfn = false
+            continue
+        }
+        out = MsdosDirent.empty()
+        if hasLfn && lfnExpect == 0 && lfnChecksum(dirBytes, at: eOff) == lfnSum && lfnBuf[0] != 0 {
+            var n: Int = 0
+            while n < 255 && lfnBuf[n] != 0 {
+                out.name[n] = lfnBuf[n]
+                n = n &+ 1
+            }
+            out.name[n] = 0
+            out.nameLen = n
+        } else {
+            var tmp: [256]UInt8 = [0; 256]
+            let n = decodeShortName(dirBytes, at: eOff, &tmp)
+            out.name = tmp
+            out.nameLen = n
+        }
+        out.attr = attr
+        out.firstClus = (rd16(dirBytes, at: eOff &+ 20).to[UInt32]() << 16) | rd16(dirBytes, at: eOff &+ 26).to[UInt32]()
+        out.fileSize = rd32(dirBytes, at: eOff &+ 28)
+        out.entryOffset = eOff
+        ioOffset = off
+        return
+    }
+    ioOffset = dirBytes.count
+    throw errno.ENOENT
+}
+
+public func toUpperAscii(_ c: UInt8) -> UInt8 {
+    if c >= b'a' && c <= b'z' { c &- 32 } else { c }
+}
+
+public func msdosFormatShortName(_ name: Span[UInt8], off: Int, len: Int, _ out11: inout [11]UInt8) -> Bool {
+    var i: Int = 0
+    while i < 11 {
+        out11[i] = b' '
+        i = i &+ 1
+    }
+    if len <= 0 {
+        return false
+    }
+    if (len == 1 && (name.get(off) ?? 0) == b'.')
+        || (len == 2 && (name.get(off) ?? 0) == b'.' && (name.get(off &+ 1) ?? 0) == b'.')
+    {
+        return false
+    }
+    var dotPos: Int = -1
+    i = 0
+    while i < len {
+        if (name.get(off &+ i) ?? 0) == b'.' {
+            dotPos = i
+        }
+        i = i &+ 1
+    }
+    let baseLen = if dotPos >= 0 { dotPos } else { len }
+    let extLen = if dotPos >= 0 { len &- dotPos &- 1 } else { 0 }
+    if baseLen <= 0 || baseLen > 8 || extLen > 3 {
+        return false
+    }
+    i = 0
+    while i < baseLen {
+        let c = toUpperAscii(name.get(off &+ i) ?? 0)
+        if c == b'.' || c == b'/' || c == b' ' { return false }
+        out11[i] = c
+        i = i &+ 1
+    }
+    i = 0
+    while i < extLen {
+        let c = toUpperAscii(name.get(off &+ dotPos &+ 1 &+ i) ?? 0)
+        if c == b'.' || c == b'/' || c == b' ' { return false }
+        out11[8 &+ i] = c
+        i = i &+ 1
+    }
+    true
+}
+
+public func msdosNameEqCi(_ a: Span[UInt8], aLen: Int, _ b: Span[UInt8], bOff: Int, bLen: Int) -> Bool {
+    if aLen != bLen {
+        return false
+    }
+    var i: Int = 0
+    while i < aLen {
+        if toUpperAscii(a.get(i) ?? 0) != toUpperAscii(b.get(bOff &+ i) ?? 0) {
+            return false
+        }
+        i = i &+ 1
+    }
+    true
+}

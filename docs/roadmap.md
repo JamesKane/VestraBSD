@@ -2,7 +2,7 @@
 
 *Draft of 2026-12-30.* What is built, in what order, which low-level designs (LLDs) are written just-in-time before coding, and when each **Milestone Retrospective** is delivered to the Vestra language team. This is the single source of truth for milestone state.
 
-**Now: M3 (Disks and files). M2 (First program) completed on 2026-12-30:** 100% pure-Vestra Unix kernel (27,483 LOC across 16 kernel packages + `check/` + `tests/host_{foundation,m1,m2}`, zero `.S` assembly files, zero unsafe across all 12,960 LOC of `platform`/`abi`/`lib/{mmu,mem,maps,elf,archive,signals}`/`machine`/`services/{vfs,proc}`/`contract/syscall`/`check`) boots unmodified FreeBSD 16.0-CURRENT `/rescue/init`, `/rescue/sh`, and dynamically linked `/usr/bin/{uname,grep}` via `/libexec/ld-elf.so.1` + `libc.so.7` + `libsys.so.7` on `amd64`, `arm64`, and `riscv64` in 4-CPU SMP QEMU under stock `loader.efi`, passing `./vb compare tests/oracle/shell.sh` (exact match, 11 lines, 3 ISAs), `./vb compare tests/oracle/diff_calls.sh` (exact match, 24 lines, 3 ISAs: VFS errnos, hardlinks/symlinks/realpath, `#!` script, `trap USR1` + per-ISA `sigcode` + `sigreturn`, COW `fork` + 4-CPU jobs, pipelines), `./vb interactive` (typed `/rescue/init -s` -> `/rescue/sh` prompt, echo, backspace, `Ctrl-C` `SIGINT`, 3 ISAs), `./vb boot` (M1 4-CPU SMP self-tests, 3 ISAs), and `./vb test` (`unsafe-audit.tsv` locked, `./vb abi --check`, 12/12 probes, `host_foundation`, `host_m1`, `host_m2`, `check/` 9/9 clean models & 12/12 planted bugs caught, `test_dump.py`, 9/9 negative build gates); and [M2 Retrospective](retrospectives/m2-first-program.md) is published (Charter D17). VestraBSD mirrors [ModernBSD's](../../ModernBSD/docs/roadmap.md) milestone sequence (M0–M11 and Tracks C, G, H, K, Z).
+**Now: M4 (Multi-user). M3 (Disks and files) completed on 2026-12-30:** 100% pure-Vestra Unix kernel (37,604 LOC across 25 kernel packages + `check/`, 39,758 LOC including host tests & probes, zero `.S` assembly files, zero unsafe across all 22,083 LOC [58.7%] of `platform`/`abi`/all 11 `lib/*`/`machine`/`drivers/bus`/`services/{geom,fs_ufs,fs_msdos,vfs,proc}`/`contract/syscall`/`check`) boots unmodified FreeBSD 16.0-CURRENT userland directly from a **persistent GPT UFS2 root filesystem + FAT16/32 ESP (`msdosfs` at `/boot/efi`)** over **zero-unsafe PCIe ECAM `virtio-blk` + `virtio-rng`** on `amd64`, `arm64`, and `riscv64` in 4-CPU SMP QEMU under stock `loader.efi`, passing `./vb disktest` on all 3 ISAs (Stage 0: `tests/host_m3` + 100k parser fuzz & `check/` 12/12 clean / 18/18 bugs caught; Stage 1: 4-CPU forced `vtbd0` unbind with empty lease ledger `leaked_grants=0` + `ENXIO`, `virtio-rng`, `md0`, `kern.geom.confxml`, epoch/namecache/shrinker `VB_M3_UNBIND_OK`; Stage 2: bidirectional UFS2 + ESP `msdosfs` round-trip with stock FreeBSD 16.0-CURRENT `fsck_ffs -p` `FILE SYSTEM CLEAN` and `fsck_ffs -f -n` zero errors across all 5 phases; Stage 3: 3× random QEMU `SIGKILL` power cuts recovering cleanly under stock `fsck_ffs -p` + `fsck_ffs -f -n` with all `sync`'d commits intact), plus full M1/M2 regression parity (`./vb test`, `./vb boot`, `./vb compare tests/oracle/{shell,diff_calls}.sh`, `./vb interactive` on all 3 ISAs); and [M3 Retrospective](retrospectives/m3-disks-and-files.md) is published (Charter D17). VestraBSD mirrors [ModernBSD's](../../ModernBSD/docs/roadmap.md) milestone sequence (M0–M11 and Tracks C, G, H, K, Z).
 
 ## How to read this
 
@@ -137,22 +137,22 @@ D1–D5, D6 (first half: UFS2 first), D7 (native Vestra AML), D8–D12, D16 (out
 
 **Exit test.** *Passed on 2026-12-30:* `./vb test`, `./vb check`, `./vb boot` (3 ISAs), `./vb compare tests/oracle/shell.sh` (exact match, 11 lines, 3 ISAs), `./vb compare tests/oracle/diff_calls.sh` (exact match, 24 lines, 3 ISAs), `./vb interactive` (automated typed `/rescue/init -s` -> `/rescue/sh` TTY session on all 3 ISAs), `unsafe-audit.tsv` locked (0 unsafe across all 12,960 LOC of zero-unsafe layers, 0 `.S` files), and [`docs/retrospectives/m2-first-program.md`](retrospectives/m2-first-program.md) published.
 
-## M3: Disks and files
+## M3: Disks and files *(Complete — 2026-12-30)*
 
 **Goal.** First zero-unsafe (`forbid RawMemory, Mmio, Asm, Extern`) drivers under leases and a crash-consistent UFS2 root filesystem.
 
-| Work | LLD first? |
-|---|---|
-| Leases, `Gate`, ledger, `[Brand]` device handles, ten-step ending (built and model-checked before first driver) | ✎ **`leases`** (I, C) |
-| Device memory views, `linear struct DmaLoan`, bounce buffers, quarantine | ✎ **`device-memory`** (I, D) |
-| PCI, MSI/MSI-X + INTx fallback, `virtio-blk`, `virtio-rng` | — |
-| Storage graph (GEOM): tasting, GPT/MBR, labels, `md`, orphan/spoil, `kern.geom.confxml` | ✎ **`storage-graph`** (I, C) |
-| Page cache, read-ahead, write-back, `fsync`, page daemon shrinkers | ✎ **`page-cache`** (C, D) |
-| Epoch/SMR lock-free reclamation and name cache | ✎ **`reclamation`** (I, C) |
-| UFS2 (zero-unsafe `lib.ufs`, ordered metadata + CRC32C check-hashes + exact frags + SU+J) and `msdosfs` | ✎ **`ufs`** (D, P) |
-| M3 Retrospective (`docs/retrospectives/m3-disks-and-files.md`) | — |
+| Work | LLD first? | Status |
+|---|---|---|
+| Leases, `Gate`, `linear struct GateToken`, ledger, `[Brand]` device handles, ten-step ending (`packages/lib/lease`, `core.lease`) | ✎ [**`leases`**](lld/leases.md) (I, C) | **Done (2026-12-30)** |
+| Device memory views, `linear struct DmaLoan`, bounce buffers, coherent rings, frame quarantine (`core.dma`, `mem_frames`) | ✎ [**`device-memory`**](lld/device-memory.md) (I, D) | **Done (2026-12-30)** |
+| Zero-unsafe L4 PCIe ECAM bus, MSI-X + INTx fallback, `virtio-blk`, `virtio-rng` (`packages/drivers/bus`) | — | **Done (2026-12-30)** |
+| Zero-unsafe storage graph (GEOM): `linear struct BioRequest`, GPT/MBR tasting (`packages/lib/geom`), `gpt/<label>`, `md0`, orphan/spoil, `kern.geom.confxml` (`packages/services/geom`) | ✎ [**`storage-graph`**](lld/storage-graph.md) (I, C) | **Done (2026-12-30)** |
+| Unified L3 page cache, 4-page read-ahead, ascending write-back, sticky errors, `fsync`/`sync`, page daemon shrinkers (`core.page_cache`) | ✎ [**`page-cache`**](lld/page-cache.md) (C, D) | **Done (2026-12-30)** |
+| Lock-free Epoch/SMR reclamation (`packages/lib/epoch`, `core.epoch`) and epoch-backed VFS name cache (`vfs.namecache`) | ✎ [**`reclamation`**](lld/reclamation.md) (I, C) | **Done (2026-12-30)** |
+| Zero-unsafe FreeBSD 16 UFS2 (`packages/lib/fs_ufs`, `packages/services/fs_ufs`: CRC32C check-hashes, exact frags + promotion, single/double indirect, ordered metadata + `BIO_FLUSH`, SU+J recovery) and ESP `msdosfs` (`packages/lib/fs_msdos`, `packages/services/fs_msdos`) | ✎ [**`ufs`**](lld/ufs.md) (D, P) | **Done (2026-12-30)** |
+| M3 `check/` models (12/12 clean, 18/18 planted bugs caught), `tests/host_m3` (+ 100k parser fuzz), `./vb disktest`, and M3 Retrospective ([`docs/retrospectives/m3-disks-and-files.md`](retrospectives/m3-disks-and-files.md)) | — [Retrospectives](retrospectives/README.md) | **Done (2026-12-30)** |
 
-**Exit test.** UFS2 root on `virtio-blk` survives random QEMU power cuts and passes stock `fsck_ffs -f -n`; forced unbind under load empties lease ledger with zero leaks; parser fuzzers clean; M3 retrospective published.
+**Exit test.** *Passed on 2026-12-30:* `./vb test`, `./vb disktest` across all 3 ISAs (`amd64`, `arm64`, `riscv64` — forced 4-CPU `vtbd0` unbind `leaked_grants=0`, bidirectional UFS2 + ESP `msdosfs` round-trip with stock FreeBSD 16 `fsck_ffs -p` + `fsck_ffs -f -n`, and 3× random `SIGKILL` power-cut survival), full M1/M2 regression parity (`./vb boot`, `./vb compare`, `./vb interactive` on all 3 ISAs), `unsafe-audit.tsv` locked (0 unsafe across all 22,083 LOC of zero-unsafe layers including all L4 drivers and L5 storage/filesystems, 0 `.S` files), and [`docs/retrospectives/m3-disks-and-files.md`](retrospectives/m3-disks-and-files.md) published.
 
 ## M4: Multi-user
 

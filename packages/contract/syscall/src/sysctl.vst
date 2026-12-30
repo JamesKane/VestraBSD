@@ -11,9 +11,12 @@ import arch.address_map
 import arch.boot_info
 import arch.uaccess
 import core.exec_platform
+import core.exec_sched
+import drivers.rng
 import foundation.errno
 import foundation.sync
 import foundation.types
+import svc_geom.graph
 
 // Top-level FreeBSD CTL_* OIDs
 const CTL_SYSCTL: Int32 = 0
@@ -23,9 +26,13 @@ const CTL_HW: Int32 = 6
 const CTL_USER: Int32 = 8
 
 // CTL_SYSCTL sub-OIDs
+const CTL_SYSCTL_NAME: Int32 = 1
 const CTL_SYSCTL_NAME2OID: Int32 = 3
+const CTL_SYSCTL_OIDFMT: Int32 = 4
 
 // CTL_KERN sub-OIDs
+const KERN_GEOM: Int32 = 200
+const KERN_GEOM_CONFXML: Int32 = 1
 const KERN_OSTYPE: Int32 = 1
 const KERN_OSRELEASE: Int32 = 2
 const KERN_OSREV: Int32 = 3
@@ -88,7 +95,13 @@ public func sysctlInit(envp: types.KernVAddr) {
     })
 }
 
-public func fillRandomBytes(_ dst: inout MutSpan[UInt8], len: Int) {
+public func fillRandomBytes(_ dst: inout MutSpan[UInt8], len: Int) using exec_sched.Sleepable {
+    if rng.rngIsAvailable() {
+        let got: Int = do { try rng.rngReadBytes(dst: &dst, len: len) } catch _ { 0 }
+        if got == len {
+            return
+        }
+    }
     gSysctl.withLock({ st =>
         var i: Int = 0
         while i < len && i < dst.count {
@@ -201,6 +214,7 @@ func nameToOid(_ name: Span[UInt8], _ len: Int, out: inout [4]Int32) -> Int {
     if nameEquals(name, len, "kern.ps_strings") { out[0] = CTL_KERN; out[1] = KERN_PS_STRINGS; return 2 }
     if nameEquals(name, len, "kern.arandom") { out[0] = CTL_KERN; out[1] = KERN_ARND; return 2 }
     if nameEquals(name, len, "kern.iov_max") { out[0] = CTL_KERN; out[1] = KERN_IOV_MAX; return 2 }
+    if nameEquals(name, len, "kern.geom.confxml") { out[0] = CTL_KERN; out[1] = KERN_GEOM; out[2] = KERN_GEOM_CONFXML; return 3 }
     if nameEquals(name, len, "hw.machine") { out[0] = CTL_HW; out[1] = HW_MACHINE; return 2 }
     if nameEquals(name, len, "hw.model") { out[0] = CTL_HW; out[1] = HW_MODEL; return 2 }
     if nameEquals(name, len, "hw.ncpu") { out[0] = CTL_HW; out[1] = HW_NCPU; return 2 }
@@ -219,12 +233,37 @@ func dispatchMib(
     oldlenp: UInt64,
     newp: UInt64,
     newlen: UInt64
-) throws(errno.Errno) {
+) using exec_sched.Sleepable throws(errno.Errno) {
     if namelen < 2 {
         throw errno.ENOENT
     }
     let top = mib[0]
     let sub = mib[1]
+
+    if top == CTL_SYSCTL && sub == CTL_SYSCTL_NAME && namelen >= 4 {
+        let tTop = mib[2]
+        let tSub = mib[3]
+        if tTop == CTL_KERN {
+            if tSub == KERN_OSTYPE { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "kern.ostype"); return }
+            if tSub == KERN_OSRELEASE { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "kern.osrelease"); return }
+            if tSub == KERN_VERSION { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "kern.version"); return }
+            if tSub == KERN_HOSTNAME { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "kern.hostname"); return }
+            if tSub == KERN_GEOM && namelen >= 5 && mib[4] == KERN_GEOM_CONFXML {
+                try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "kern.geom.confxml")
+                return
+            }
+        } else if tTop == CTL_HW {
+            if tSub == HW_MACHINE { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "hw.machine"); return }
+            if tSub == HW_MACHINE_ARCH { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "hw.machine_arch"); return }
+            if tSub == HW_MODEL { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "hw.model"); return }
+            if tSub == HW_NCPU { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "hw.ncpu"); return }
+            if tSub == HW_PAGESIZE { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "hw.pagesize"); return }
+        } else if tTop == CTL_VM && tSub == VM_OVERCOMMIT {
+            try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "vm.overcommit")
+            return
+        }
+        throw errno.ENOENT
+    }
 
     if top == CTL_SYSCTL && sub == CTL_SYSCTL_NAME2OID {
         if newp == 0 || newlen == 0 || newlen > 127 {
@@ -256,11 +295,40 @@ func dispatchMib(
         return
     }
 
+    if top == CTL_SYSCTL && sub == CTL_SYSCTL_OIDFMT && namelen >= 4 {
+        // FreeBSD CTLTYPE_INT=2 ("I"), CTLTYPE_STRING=3 ("A"), CTLTYPE_QUAD=4 ("Q"), CTLFLAG_RD=0x80000000
+        let tTop = mib[2]
+        let tSub = mib[3]
+        var isStr = false
+        var isU64 = false
+        if tTop == CTL_KERN && (tSub == KERN_OSTYPE || tSub == KERN_OSRELEASE || tSub == KERN_VERSION || tSub == KERN_HOSTNAME || tSub == KERN_GEOM) {
+            isStr = true
+        } else if tTop == CTL_HW && (tSub == HW_MACHINE || tSub == HW_MACHINE_ARCH || tSub == HW_MODEL) {
+            isStr = true
+        } else if tTop == CTL_USER && tSub == 1 {
+            isStr = true
+        } else if (tTop == CTL_KERN && (tSub == KERN_USRSTACK || tSub == KERN_PS_STRINGS || tSub == KERN_HOSTID))
+            || (tTop == CTL_HW && (tSub == HW_PHYSMEM || tSub == HW_USERMEM))
+        {
+            isU64 = true
+        }
+        var fbuf: [8]UInt8 = [0; 8]
+        let kind: UInt32 = (if isStr { 3 } else if isU64 { 4 } else { 2 }) | 0x8000_0000
+        fbuf[0] = (kind & 0xff).toWrapping[UInt8]()
+        fbuf[1] = ((kind >> 8) & 0xff).toWrapping[UInt8]()
+        fbuf[2] = ((kind >> 16) & 0xff).toWrapping[UInt8]()
+        fbuf[3] = ((kind >> 24) & 0xff).toWrapping[UInt8]()
+        fbuf[4] = if isStr { b'A' } else if isU64 { b'Q' } else { b'I' }
+        fbuf[5] = 0
+        try writeOutBytes(oldp: oldp, oldlenp: oldlenp, data: fbuf.span(), dataLen: 6)
+        return
+    }
+
     if top == CTL_KERN {
         if sub == KERN_OSTYPE { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "FreeBSD"); return }
         if sub == KERN_OSRELEASE { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "16.0-CURRENT"); return }
         if sub == KERN_OSREV { try writeOutU32(oldp: oldp, oldlenp: oldlenp, val: 199506); return }
-        if sub == KERN_VERSION { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "FreeBSD 16.0-CURRENT VestraBSD M2"); return }
+        if sub == KERN_VERSION { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "FreeBSD 16.0-CURRENT VestraBSD M3"); return }
         if sub == KERN_OSRELDATE { try writeOutU32(oldp: oldp, oldlenp: oldlenp, val: 1600000); return }
         if sub == KERN_ARGMAX { try writeOutU32(oldp: oldp, oldlenp: oldlenp, val: 65536); return }
         if sub == KERN_NGROUPS { try writeOutU32(oldp: oldp, oldlenp: oldlenp, val: 64); return }
@@ -314,6 +382,14 @@ func dispatchMib(
             try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "/rescue/sh")
             return
         }
+        if sub == KERN_GEOM && namelen >= 3 && mib[2] == KERN_GEOM_CONFXML {
+            var xmlBuf: [2048]UInt8 = [0; 2048]
+            var xm = xmlBuf.mutSpan()
+            let xlen = graph.geomRenderConfXml(&xm)
+            if xlen < 2047 { xmlBuf[xlen] = 0 }
+            try writeOutBytes(oldp: oldp, oldlenp: oldlenp, data: xmlBuf.span(), dataLen: xlen &+ 1)
+            return
+        }
     } else if top == CTL_HW {
         if sub == HW_MACHINE { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: freebsdMachineStr()); return }
         if sub == HW_MACHINE_ARCH { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: freebsdMachineArchStr()); return }
@@ -337,7 +413,7 @@ public func sysSysctl(
     oldlenp: UInt64,
     newp: UInt64,
     newlen: UInt64
-) throws(errno.Errno) {
+) using exec_sched.Sleepable throws(errno.Errno) {
     let nlen = namelenU.to[Int]()
     if nlen <= 0 || nlen > 8 || namePtr == 0 {
         throw errno.EINVAL
@@ -359,7 +435,7 @@ public func sysSysctlByName(
     oldlenp: UInt64,
     newp: UInt64,
     newlen: UInt64
-) throws(errno.Errno) {
+) using exec_sched.Sleepable throws(errno.Errno) {
     let nlen = namelenU.to[Int]()
     if nlen <= 0 || nlen > 127 || namePtr == 0 {
         throw errno.EINVAL
@@ -372,7 +448,15 @@ public func sysSysctlByName(
     var cleanLen = nlen
     while cleanLen > 0 && nbuf[cleanLen &- 1] == 0 { cleanLen = cleanLen &- 1 }
 
-    // Direct string OIDs queried by FreeBSD init / libc / sh
+    // Direct string OIDs queried by FreeBSD init / libc / sh / geom tools
+    if nameEquals(nbuf.span(), cleanLen, "kern.geom.confxml") {
+        var xmlBuf: [2048]UInt8 = [0; 2048]
+        var xm = xmlBuf.mutSpan()
+        let xlen = graph.geomRenderConfXml(&xm)
+        if xlen < 2047 { xmlBuf[xlen] = 0 }
+        try writeOutBytes(oldp: oldp, oldlenp: oldlenp, data: xmlBuf.span(), dataLen: xlen &+ 1)
+        return
+    }
     if nameEquals(nbuf.span(), cleanLen, "kern.consmute") {
         try writeOutU32(oldp: oldp, oldlenp: oldlenp, val: 0)
         return

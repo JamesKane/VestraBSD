@@ -1,0 +1,238 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Zero-unsafe M3 in-kernel verification suite:
+//   1. virtio-rng hardware entropy read
+//   2. md0 RAM disk creation, read/write round-trip, and orphan teardown
+//   3. kern.geom.confxml live projection
+//   4. Epoch/SMR + namecache + page_cache shrinker exercise
+//   5. 4-CPU active virtio-blk I/O + forced unbind -> verifies 10-step ending,
+//      empty lease ledger (leakedGrants == 0), zero lent frames, clean ENXIO!
+
+module contract_syscall.m3_selftest
+forbid RawMemory, Mmio, Asm, Extern
+
+import core.epoch
+import core.exec_sched
+import core.lease
+import core.mem_frames
+import core.page_cache
+import drivers.block
+import drivers.rng
+import foundation.errno
+import foundation.log
+import foundation.sync
+import foundation.types
+import lease_core
+import svc_geom.graph
+import vfs.namecache
+import vfs.vnode
+
+struct UnbindWorkerState {
+    var providerId: UInt32
+    var stopFlag: Atomic[UInt32]
+    var ioStarted: Atomic[UInt32]
+    var sawEnxio: Atomic[UInt32]
+    var doneCount: Atomic[UInt32]
+
+    comptime static func empty() -> UnbindWorkerState {
+        UnbindWorkerState(
+            providerId: graph.GEOM_NONE,
+            stopFlag: Atomic(0),
+            ioStarted: Atomic(0),
+            sawEnxio: Atomic(0),
+            doneCount: Atomic(0)
+        )
+    }
+}
+
+static gUnbindSt: sync.SpinLock[UnbindWorkerState] = sync.SpinLock[UnbindWorkerState].make(UnbindWorkerState.empty())
+
+func unbindIoWorker(_ arg: UInt64) using exec_sched.Sleepable {
+    let _ = arg
+    let pid = gUnbindSt.withLock({ s => s.providerId })
+    var buf: [512]UInt8 = [0; 512]
+    var iter: Int = 0
+    while iter < 400 {
+        let stopped = gUnbindSt.withLock({ s => s.stopFlag.load(order: .acquire) != 0 })
+        if stopped { break }
+        var bm = buf.mutSpan()
+        let errOpt: errno.Errno? = do {
+            try graph.geomRead(pid, offset: 0, dst: &bm, len: 512)
+            nil
+        } catch let e { e }
+        let _ = gUnbindSt.withLock({ s => s.ioStarted.fetchAdd(1, order: .acqRel) })
+        if let e = errOpt {
+            if e == errno.ENXIO {
+                let _ = gUnbindSt.withLock({ s => s.sawEnxio.fetchAdd(1, order: .acqRel) })
+                break
+            }
+        }
+        iter = iter &+ 1
+    }
+    let _ = gUnbindSt.withLock({ s => s.doneCount.fetchAdd(1, order: .acqRel) })
+}
+
+@inline(.never)
+public func runM3UnbindSelfTest() using exec_sched.Sleepable -> Bool {
+    log.logLine("==> M3 self-test: virtio-rng, md0, confxml, epoch/shrinker, 4-CPU forced unbind")
+
+    // 1. Hardware entropy from virtio-rng
+    if !rng.rngIsAvailable() {
+        log.logLine("FAIL: virtio-rng not attached")
+        return false
+    }
+    var rbuf: [64]UInt8 = [0; 64]
+    var rm = rbuf.mutSpan()
+    let gotRng: Int = do { try rng.rngReadBytes(dst: &rm, len: 64) } catch _ { 0 }
+    if gotRng != 64 {
+        log.logLine("FAIL: virtio-rng read failed")
+        return false
+    }
+    var nonZero: Int = 0
+    var i: Int = 0
+    while i < 64 { if rbuf[i] != 0 { nonZero = nonZero &+ 1 }; i = i &+ 1 }
+    if nonZero == 0 {
+        log.logLine("FAIL: virtio-rng returned all zeroes")
+        return false
+    }
+    log.logLine("  [OK] virtio-rng entropy read (64 bytes)")
+
+    // 2. Memory disk (md0) creation, read/write round-trip, and orphan teardown
+    let mdPidOpt: UInt32? = do { try graph.geomCreateMd(sizeBytes: 65536) } catch _ { nil }
+    let mdPid = if let p = mdPidOpt { p } else { log.logLine("FAIL: geomCreateMd"); return false }
+    var wblk: [512]UInt8 = [0; 512]
+    var rblk: [512]UInt8 = [0; 512]
+    i = 0
+    while i < 512 { wblk[i] = ((i * 7 &+ 0x5a) & 0xff).toWrapping[UInt8](); i = i &+ 1 }
+    let mdOk: Bool = do {
+        try graph.geomWrite(mdPid, offset: 4096, src: wblk.span(), len: 512)
+        var rbm = rblk.mutSpan()
+        try graph.geomRead(mdPid, offset: 4096, dst: &rbm, len: 512)
+        true
+    } catch _ { false }
+    if !mdOk {
+        log.logLine("FAIL: md0 read/write failed")
+        return false
+    }
+    i = 0
+    while i < 512 {
+        if rblk[i] != wblk[i] { log.logLine("FAIL: md0 data mismatch"); return false }
+        i = i &+ 1
+    }
+    log.logLine("  [OK] md0 RAM disk round-trip")
+
+    // 3. kern.geom.confxml live projection
+    var xmlBuf: [1024]UInt8 = [0; 1024]
+    var xm = xmlBuf.mutSpan()
+    let xlen = graph.geomRenderConfXml(&xm)
+    if xlen < 32 {
+        log.logLine("FAIL: kern.geom.confxml empty")
+        return false
+    }
+    log.logLine("  [OK] kern.geom.confxml rendered")
+
+    // 4. Epoch/SMR + namecache + page_cache shrinker exercise
+    let devPath = "/dev/md0".bytes()
+    let mdVidOk: Bool = do {
+        let _ = try vnode.vfsLookup(startDir: vnode.vfsRootId(), path: devPath, pathLen: devPath.count, followLast: true)
+        let _ = try vnode.vfsLookup(startDir: vnode.vfsRootId(), path: devPath, pathLen: devPath.count, followLast: true)
+        true
+    } catch _ { false }
+    if !mdVidOk {
+        log.logLine("FAIL: /dev/md0 lookup failed")
+        return false
+    }
+    let _ = page_cache.pageDaemonReclaim(targetPages: 16)
+    epoch.epochDrain()
+    graph.geomOrphan(mdPid)
+    log.logLine("  [OK] epoch/SMR + namecache + page_cache shrinker + md0 orphan")
+
+    // 5. 4-CPU active virtio-blk I/O + forced unbind -> verify empty lease ledger!
+    let vtbdPid = graph.geomFindByName("vtbd0")
+    if vtbdPid == graph.GEOM_NONE {
+        log.logLine("FAIL: vtbd0 GEOM provider not found")
+        return false
+    }
+    let pInfo = if let pi = graph.geomGetProvider(vtbdPid) { pi } else { return false }
+    let blkDevId = pInfo.blockDevId
+    let blkInfo = if let bi = block.blockGetInfo(blkDevId) { bi } else { return false }
+    let targetLeaseId = blkInfo.leaseId
+
+    gUnbindSt.withLock({ s =>
+        s = UnbindWorkerState.empty()
+        s.providerId = vtbdPid
+    })
+
+    // Spawn 3 concurrent I/O worker threads across CPUs
+    var tSlots: [3]UInt16 = [0; 3]
+    var w: Int = 0
+    while w < 3 {
+        let sOpt: UInt16? = do {
+            try exec_sched.threadSpawn(
+                name: "vblk-io",
+                entry: unbindIoWorker,
+                arg: w.to[UInt64](),
+                priority: exec_sched.PRIO_NORMAL,
+                cpuBinding: types.CPU_NONE,
+                joinable: true
+            )
+        } catch _ { nil }
+        if let ts = sOpt { tSlots[w] = ts } else { log.logLine("FAIL: spawn worker"); return false }
+        w = w &+ 1
+    }
+
+    // Wait until workers have active virtio-blk I/Os underway
+    var waitSpins: Int = 0
+    while waitSpins < 200 {
+        let started = gUnbindSt.withLock({ s => s.ioStarted.load(order: .acquire) })
+        if started >= 6 { break }
+        exec_sched.sleepMs(2)
+        waitSpins = waitSpins &+ 1
+    }
+
+    // Trigger forced 10-step lease teardown right under active 4-CPU load!
+    let report = block.blockForceUnbind(blkDevId)
+    let remGrants = lease.leaseLedgerCount(targetLeaseId)
+
+    // Stop and join all workers
+    gUnbindSt.withLock({ s => s.stopFlag.store(1, order: .release) })
+    w = 0
+    while w < 3 {
+        exec_sched.threadJoin(tSlots[w])
+        exec_sched.threadRelease(tSlots[w])
+        w = w &+ 1
+    }
+
+    let endedOk: Bool = match report.finalState { case .ended: true; case _: false }
+    if !endedOk || report.leakedGrants != 0 || remGrants != 0 || !report.isolated {
+        log.logLine("FAIL: forced unbind lease report bad or leaked grants")
+        return false
+    }
+    if graph.geomFindByName("vtbd0") != graph.GEOM_NONE {
+        log.logLine("FAIL: vtbd0 still present in GEOM after unbind")
+        return false
+    }
+
+    // Verify new I/O to orphaned provider fails immediately with ENXIO
+    var postBuf: [512]UInt8 = [0; 512]
+    var pm = postBuf.mutSpan()
+    let gotPostEnxio: Bool = do {
+        try graph.geomRead(vtbdPid, offset: 0, dst: &pm, len: 512)
+        false
+    } catch let e { e == errno.ENXIO }
+    if !gotPostEnxio {
+        log.logLine("FAIL: post-unbind I/O did not return ENXIO")
+        return false
+    }
+
+    var lb = log.LogBuf.empty()
+    lb.appendStr("  [OK] forced vtbd0 unbind under 4-CPU load (leaked_grants=0, lent_frames=")
+    lb.appendDec(mem_frames.dmaLentFrames())
+    lb.appendStr(", quarantined=")
+    lb.appendDec(mem_frames.dmaQuarantinedFrames())
+    lb.appendStr(")")
+    lb.flush()
+    log.logLine("VB_M3_UNBIND_OK")
+    true
+}

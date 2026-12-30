@@ -1,0 +1,611 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Layer 4 Zero-Unsafe Virtio 1.0 Modern PCI Block Driver (vtbd0..vtbd7).
+// Uses L3 Leases (10-step ending + GateToken), linear struct DmaLoan per transfer,
+// LiveRegs typed MMIO, MSI-X with INTx fallback, and VIRTIO_BLK_T_FLUSH barriers.
+// Zero RawMemory, Mmio, Asm, or Extern!
+
+module drivers.virtio_blk
+forbid RawMemory, Mmio, Asm, Extern
+
+import core.dma
+import core.exec_sched
+import core.lease
+import drivers.block
+import drivers.pci_types
+import foundation.errno
+import foundation.log
+import foundation.mmio
+import foundation.sync
+import foundation.types
+import lease_core
+
+const VQ_SIZE: UInt16 = 64
+const VIRTQ_DESC_F_NEXT: UInt16 = 1
+const VIRTQ_DESC_F_WRITE: UInt16 = 2
+
+const VIRTIO_BLK_T_IN: UInt32 = 0
+const VIRTIO_BLK_T_OUT: UInt32 = 1
+const VIRTIO_BLK_T_FLUSH: UInt32 = 4
+
+const VIRTIO_STATUS_ACK: UInt8 = 1
+const VIRTIO_STATUS_DRIVER: UInt8 = 2
+const VIRTIO_STATUS_DRIVER_OK: UInt8 = 4
+const VIRTIO_STATUS_FEATURES_OK: UInt8 = 8
+
+// Packed inside one 4 KiB coherent DMA page:
+//   0..1024    : desc[64] (16 bytes each)
+//   1024..1158 : avail (flags u16, idx u16, ring[64] u16, used_event u16)
+//   2048..2566 : used  (flags u16, idx u16, ring[64] {id u32, len u32}, avail_event u16)
+const VQ_AVAIL_OFF: Int = 1024
+const VQ_USED_OFF: Int = 2048
+const BLK_MAX_SLOTS: Int = 16
+const MAX_VBLK_UNITS: Int = 4
+const VBLK_WCHAN_BASE: UInt64 = 0x5642_5642_4c4b_0000
+
+struct BlkSlot {
+    var inUse: Bool
+    var done: Bool
+    var errCode: Int32
+    var headDesc: UInt16
+
+    comptime static func empty() -> BlkSlot {
+        BlkSlot(inUse: false, done: false, errCode: 0, headDesc: 0)
+    }
+}
+
+struct VirtioBlkUnit {
+    var inUse: Bool
+    var unit: UInt32
+    var pci: pci_types.PciDev
+    var leaseId: UInt32
+    var blkDevId: UInt32
+    var view: dma.MemView
+    var commonCfg: mmio.RegHandle
+    var notifyCfg: mmio.RegHandle
+    var isrCfg: mmio.RegHandle
+    var deviceCfg: mmio.RegHandle
+    var notifyOffMult: UInt32
+    var queueNotifyOff: UInt16
+    var qsz: UInt16
+    var isMsix: Bool
+    var hasFlush: Bool
+    var mediaSize: UInt64
+
+    var vqDma: dma.DmaCoherentHandle
+    var metaDma: dma.DmaCoherentHandle
+    var availIdx: UInt16
+    var lastUsedIdx: UInt16
+    var stopped: Bool
+    var slots: [16]BlkSlot
+
+    comptime static func empty() -> VirtioBlkUnit {
+        VirtioBlkUnit(
+            inUse: false,
+            unit: 0,
+            pci: pci_types.PciDev.empty(),
+            leaseId: lease.LEASE_NONE,
+            blkDevId: 0,
+            view: dma.MemView(busOffset: 0, maxAddr: UInt64.max, cacheCoherent: true, hasIommu: false),
+            commonCfg: mmio.RegHandle.empty(),
+            notifyCfg: mmio.RegHandle.empty(),
+            isrCfg: mmio.RegHandle.empty(),
+            deviceCfg: mmio.RegHandle.empty(),
+            notifyOffMult: 0,
+            queueNotifyOff: 0,
+            qsz: VQ_SIZE,
+            isMsix: false,
+            hasFlush: false,
+            mediaSize: 0,
+            vqDma: dma.DmaCoherentHandle.empty(),
+            metaDma: dma.DmaCoherentHandle.empty(),
+            availIdx: 0,
+            lastUsedIdx: 0,
+            stopped: false,
+            slots: [BlkSlot.empty(); 16]
+        )
+    }
+}
+
+struct VirtioBlkTable {
+    var units: [4]VirtioBlkUnit
+    var nextUnit: UInt32
+
+    comptime static func empty() -> VirtioBlkTable {
+        VirtioBlkTable(units: [VirtioBlkUnit.empty(); 4], nextUnit: 0)
+    }
+}
+
+static gVblkLock: sync.SpinLock[VirtioBlkTable] = sync.SpinLock[VirtioBlkTable].make(VirtioBlkTable.empty())
+
+func vblkPubRevoke(_ ctx: UInt64) {
+    let u = ctx.to[Int]()
+    if u < 0 || u >= MAX_VBLK_UNITS { return }
+    let bdevId: UInt32 = gVblkLock.withLock({ tbl =>
+        let id = tbl.units[u].blkDevId
+        tbl.units[u].blkDevId = 0
+        id
+    })
+    if bdevId != 0 {
+        block.blockNotifyDetach(bdevId)
+    }
+}
+
+func vblkStop(_ leaseId: UInt32, _ ctx: UInt64, _ cause: lease_core.EndCause) {
+    let _ = leaseId
+    let _ = cause
+    let u = ctx.to[Int]()
+    if u < 0 || u >= MAX_VBLK_UNITS { return }
+    let cCfg: mmio.RegHandle = gVblkLock.withLock({ tbl =>
+        if tbl.units[u].inUse { tbl.units[u].commonCfg } else { mmio.RegHandle.empty() }
+    })
+    if cCfg.isValid() {
+        let live = cCfg.live()
+        live.write8(mmio.RegRW8(offset: 0x14), 0)
+    }
+}
+
+func vblkBusIsolate(_ ctx: UInt64) -> Bool {
+    let u = ctx.to[Int]()
+    if u < 0 || u >= MAX_VBLK_UNITS { return true }
+    let pciDev: pci_types.PciDev = gVblkLock.withLock({ tbl => tbl.units[u].pci.clone() })
+    pci_types.pciIsolateConfig(pciDev)
+}
+
+func vblkFailInflight(_ leaseId: UInt32, _ ctx: UInt64, _ err: errno.Errno) {
+    let _ = leaseId
+    let u = ctx.to[Int]()
+    if u < 0 || u >= MAX_VBLK_UNITS { return }
+    gVblkLock.withLock({ tbl =>
+        if tbl.units[u].inUse {
+            tbl.units[u].stopped = true
+            var s: Int = 0
+            while s < BLK_MAX_SLOTS {
+                if tbl.units[u].slots[s].inUse && !tbl.units[u].slots[s].done {
+                    tbl.units[u].slots[s].errCode = err.code
+                    tbl.units[u].slots[s].done = true
+                }
+                s = s &+ 1
+            }
+        }
+    })
+    exec_sched.wchanWakeAll(key: VBLK_WCHAN_BASE &+ ctx)
+}
+
+func vblkDestroy(_ ctx: UInt64) {
+    let u = ctx.to[Int]()
+    if u < 0 || u >= MAX_VBLK_UNITS { return }
+    gVblkLock.withLock({ tbl =>
+        tbl.units[u] = VirtioBlkUnit.empty()
+    })
+}
+
+func vblkIrqHandler(_ ctx: UInt64) -> Bool {
+    let u = ctx.to[Int]()
+    if u < 0 || u >= MAX_VBLK_UNITS { return false }
+
+    // Check ISR status if using shared PCI INTx (outside spinlock or quick MMIO read).
+    let (valid, isMsix, isrCfg, vqDma, metaDma): (Bool, Bool, mmio.RegHandle, dma.DmaCoherentHandle, dma.DmaCoherentHandle) =
+        gVblkLock.withLock({ tbl =>
+            if !tbl.units[u].inUse {
+                (false, false, mmio.RegHandle.empty(), dma.DmaCoherentHandle.empty(), dma.DmaCoherentHandle.empty())
+            } else {
+                (true, tbl.units[u].isMsix, tbl.units[u].isrCfg, tbl.units[u].vqDma, tbl.units[u].metaDma)
+            }
+        })
+    if !valid || !vqDma.isValid() || !metaDma.isValid() {
+        return false
+    }
+    if !isMsix {
+        let isr = isrCfg.live().read8(mmio.RegRO8(offset: 0))
+        if (isr & 1) == 0 {
+            return false
+        }
+    }
+
+    dma.dmaFence()
+    let woke: Bool = gVblkLock.withLock({ tbl =>
+        if !tbl.units[u].inUse { return false }
+        let qsz = tbl.units[u].qsz
+        let usedIdx = dma.dmaReadU16(vqDma, at: VQ_USED_OFF &+ 2)
+        var didWake = false
+        while tbl.units[u].lastUsedIdx != usedIdx {
+            let ringI = (tbl.units[u].lastUsedIdx % qsz).to[Int]()
+            let head = dma.dmaReadU32(vqDma, at: VQ_USED_OFF &+ 4 &+ ringI * 8).toWrapping[UInt16]()
+            tbl.units[u].lastUsedIdx = tbl.units[u].lastUsedIdx &+ 1
+            var s: Int = 0
+            while s < BLK_MAX_SLOTS {
+                if tbl.units[u].slots[s].inUse && !tbl.units[u].slots[s].done && tbl.units[u].slots[s].headDesc == head {
+                    let st = dma.dmaReadU8(metaDma, at: s * 32 &+ 16)
+                    tbl.units[u].slots[s].errCode = if st == 0 { 0 } else { errno.EIO.code }
+                    tbl.units[u].slots[s].done = true
+                    didWake = true
+                    break
+                }
+                s = s &+ 1
+            }
+        }
+        didWake
+    })
+    if woke {
+        exec_sched.wchanWakeAll(key: VBLK_WCHAN_BASE &+ ctx)
+    }
+    true
+}
+
+func vblkDoIo(
+    _ ctx: UInt64,
+    op: UInt8,
+    byteOff: UInt64,
+    dst: inout MutSpan[UInt8],
+    src: Span[UInt8],
+    len: Int
+) using exec_sched.Sleepable -> errno.Errno? {
+    let u = ctx.to[Int]()
+    if u < 0 || u >= MAX_VBLK_UNITS { return errno.ENXIO }
+
+    let (valid, lid, mediaSz, hasFlush, view): (Bool, UInt32, UInt64, Bool, dma.MemView) = gVblkLock.withLock({ tbl =>
+        if tbl.units[u].inUse {
+            (true, tbl.units[u].leaseId, tbl.units[u].mediaSize, tbl.units[u].hasFlush, tbl.units[u].view)
+        } else {
+            (false, lease.LEASE_NONE, 0, false, dma.MemView.default64())
+        }
+    })
+    if !valid || lid == lease.LEASE_NONE {
+        return errno.ENXIO
+    }
+    if op == block.BLK_OP_FLUSH && !hasFlush {
+        return nil
+    }
+    if op != block.BLK_OP_FLUSH {
+        if len <= 0 || len > 65536 || (byteOff & 511) != 0 || (len & 511) != 0
+            || byteOff &+ len.to[UInt64]() > mediaSz
+        {
+            return errno.EINVAL
+        }
+    }
+
+    // Enter lease Gate (linear GateToken MUST be consumed on every return path!).
+    let gateTokOpt: lease_core.GateToken? = do {
+        try lease.leaseEnter(lid)
+    } catch _ {
+        nil
+    }
+    let gateTok = if let g = sink gateTokOpt { g } else { return errno.ENXIO }
+    defer { lease.leaseLeave(gateTok) }
+
+    // For data transfers, allocate a linear DmaLoan bounce buffer so compiler proves zero DMA leaks!
+    if op != block.BLK_OP_FLUSH {
+        let dir: dma.DmaDir = if op == block.BLK_OP_WRITE { .toDevice } else { .fromDevice }
+        let loanOpt: dma.DmaLoan? = do {
+            try dma.dmaAllocLoan(leaseId: lid, view: view, byteLen: len, dir: dir)
+        } catch _ {
+            nil
+        }
+        let loan = if let l = sink loanOpt { l } else { return errno.ENOMEM }
+        if op == block.BLK_OP_WRITE {
+            loan.writeFrom(src, offset: 0, len: len)
+        }
+        let ioErr = vblkSubmitAndWait(u: u, ctx: ctx, op: op, byteOff: byteOff, dataBus: loan.deviceAddress().raw, dataLen: len)
+        if op == block.BLK_OP_READ && ioErr == nil {
+            loan.retireInto(&dst, offset: 0, len: len, isolated: true)
+        } else {
+            loan.retire(isolated: true)
+        }
+        return ioErr
+    }
+
+    vblkSubmitAndWait(u: u, ctx: ctx, op: op, byteOff: 0, dataBus: 0, dataLen: 0)
+}
+
+func vblkSubmitAndWait(
+    u: Int,
+    ctx: UInt64,
+    op: UInt8,
+    byteOff: UInt64,
+    dataBus: UInt64,
+    dataLen: Int
+) using exec_sched.Sleepable -> errno.Errno? {
+    // 1. Acquire a request slot (0..15) and populate virtqueue descriptors.
+    var slot: Int = -1
+    while slot < 0 {
+        let (got, stopped, notifyCfg, notifyOff): (Int, Bool, mmio.RegHandle, UInt) = gVblkLock.withLock({ tbl =>
+            if !tbl.units[u].inUse || tbl.units[u].stopped {
+                return (-1, true, mmio.RegHandle.empty(), 0)
+            }
+            var s: Int = 0
+            var found: Int = -1
+            while s < BLK_MAX_SLOTS {
+                if !tbl.units[u].slots[s].inUse {
+                    found = s
+                    break
+                }
+                s = s &+ 1
+            }
+            if found < 0 {
+                return (-1, false, mmio.RegHandle.empty(), 0)
+            }
+
+            let vq = tbl.units[u].vqDma
+            let meta = tbl.units[u].metaDma
+            let metaOff = found * 32
+            let metaBus = meta.busAddr &+ metaOff.to[UInt64]()
+            let reqType: UInt32 = if op == block.BLK_OP_WRITE {
+                VIRTIO_BLK_T_OUT
+            } else if op == block.BLK_OP_FLUSH {
+                VIRTIO_BLK_T_FLUSH
+            } else {
+                VIRTIO_BLK_T_IN
+            }
+            dma.dmaWriteU32(meta, at: metaOff, reqType)
+            dma.dmaWriteU32(meta, at: metaOff &+ 4, 0)
+            dma.dmaWriteU64(meta, at: metaOff &+ 8, byteOff >> 9)
+            dma.dmaWriteU8(meta, at: metaOff &+ 16, 0xff)
+
+            let d0 = (found * 3).toWrapping[UInt16]()
+            let d1 = d0 &+ 1
+            let d2 = d0 &+ 2
+            let d0Off = d0.to[Int]() * 16
+            let d1Off = d1.to[Int]() * 16
+            let d2Off = d2.to[Int]() * 16
+
+            // Desc 0: 16-byte virtio_blk_req header
+            dma.dmaWriteU64(vq, at: d0Off, metaBus)
+            dma.dmaWriteU32(vq, at: d0Off &+ 8, 16)
+            dma.dmaWriteU16(vq, at: d0Off &+ 12, VIRTQ_DESC_F_NEXT)
+
+            if op != block.BLK_OP_FLUSH {
+                dma.dmaWriteU16(vq, at: d0Off &+ 14, d1)
+                // Desc 1: data buffer
+                dma.dmaWriteU64(vq, at: d1Off, dataBus)
+                dma.dmaWriteU32(vq, at: d1Off &+ 8, dataLen.toWrapping[UInt32]())
+                let d1Flags: UInt16 = if op == block.BLK_OP_READ {
+                    VIRTQ_DESC_F_NEXT | VIRTQ_DESC_F_WRITE
+                } else {
+                    VIRTQ_DESC_F_NEXT
+                }
+                dma.dmaWriteU16(vq, at: d1Off &+ 12, d1Flags)
+                dma.dmaWriteU16(vq, at: d1Off &+ 14, d2)
+            } else {
+                dma.dmaWriteU16(vq, at: d0Off &+ 14, d2)
+            }
+
+            // Desc 2: 1-byte status
+            dma.dmaWriteU64(vq, at: d2Off, metaBus &+ 16)
+            dma.dmaWriteU32(vq, at: d2Off &+ 8, 1)
+            dma.dmaWriteU16(vq, at: d2Off &+ 12, VIRTQ_DESC_F_WRITE)
+            dma.dmaWriteU16(vq, at: d2Off &+ 14, 0)
+
+            tbl.units[u].slots[found] = BlkSlot(inUse: true, done: false, errCode: 0, headDesc: d0)
+
+            let qsz = tbl.units[u].qsz
+            let aidx = tbl.units[u].availIdx
+            let ringOff = VQ_AVAIL_OFF &+ 4 &+ (aidx % qsz).to[Int]() * 2
+            dma.dmaWriteU16(vq, at: ringOff, d0)
+            dma.dmaFence()
+            tbl.units[u].availIdx = aidx &+ 1
+            dma.dmaWriteU16(vq, at: VQ_AVAIL_OFF &+ 2, tbl.units[u].availIdx)
+            dma.dmaFence()
+
+            let nOff = (tbl.units[u].queueNotifyOff.to[UInt32]() * tbl.units[u].notifyOffMult).to[UInt]()
+            (found, false, tbl.units[u].notifyCfg, nOff)
+        })
+        if stopped {
+            return errno.ENXIO
+        }
+        if got >= 0 {
+            slot = got
+            if notifyCfg.isValid() {
+                notifyCfg.live().write16(mmio.RegRW16(offset: notifyOff), 0)
+            }
+        } else {
+            exec_sched.wchanSleep(key: VBLK_WCHAN_BASE &+ ctx, timeoutMs: 2)
+        }
+    }
+
+    // 2. Reap immediately if QEMU completed synchronously, then sleep on IRQ with 1ms safety poll.
+    var polls: Int = 0
+    while true {
+        let _ = vblkIrqHandler(ctx)
+        let (isDone, errCode): (Bool, Int32) = gVblkLock.withLock({ tbl =>
+            if !tbl.units[u].inUse {
+                return (true, errno.ENXIO.code)
+            }
+            if tbl.units[u].slots[slot].done {
+                let ec = tbl.units[u].slots[slot].errCode
+                tbl.units[u].slots[slot] = BlkSlot.empty()
+                return (true, ec)
+            }
+            (false, 0)
+        })
+        if isDone {
+            exec_sched.wchanWakeAll(key: VBLK_WCHAN_BASE &+ ctx)
+            return if errCode == 0 { nil } else { errno.Errno(code: errCode) }
+        }
+        exec_sched.wchanSleep(key: VBLK_WCHAN_BASE &+ ctx, timeoutMs: 1)
+        polls = polls &+ 1
+        if polls > 5000 {
+            gVblkLock.withLock({ tbl =>
+                if tbl.units[u].inUse {
+                    tbl.units[u].slots[slot] = BlkSlot.empty()
+                }
+            })
+            return errno.EIO
+        }
+    }
+}
+
+@inline(.never)
+public func virtioBlkAttach(_ d: pci_types.PciDev) using exec_sched.Sleepable throws(errno.Errno) {
+    let cCap = if let c = pci_types.pciFindVirtioCap(d, cfgType: 1) { c } else { throw errno.ENOENT }
+    let nCap = if let c = pci_types.pciFindVirtioCap(d, cfgType: 2) { c } else { throw errno.ENOENT }
+    let iCap = if let c = pci_types.pciFindVirtioCap(d, cfgType: 3) { c } else { throw errno.ENOENT }
+    let dCap = if let c = pci_types.pciFindVirtioCap(d, cfgType: 4) { c } else { throw errno.ENOENT }
+
+    let (slotIdx, unitNum): (Int, UInt32) = gVblkLock.withLock({ tbl =>
+        var idx: Int = -1
+        var i: Int = 0
+        while i < MAX_VBLK_UNITS {
+            if !tbl.units[i].inUse {
+                idx = i
+                break
+            }
+            i = i &+ 1
+        }
+        if idx < 0 { return (-1, 0) }
+        let u = tbl.nextUnit
+        tbl.nextUnit = tbl.nextUnit &+ 1
+        tbl.units[idx] = VirtioBlkUnit.empty()
+        tbl.units[idx].inUse = true
+        tbl.units[idx].unit = u
+        tbl.units[idx].pci = d.clone()
+        (idx, u)
+    })
+    if slotIdx < 0 {
+        throw errno.ENOMEM
+    }
+    let ctx = slotIdx.to[UInt64]()
+
+    let ops = lease.LeaseOps(
+        stop: vblkStop,
+        failInflight: vblkFailInflight,
+        destroy: vblkDestroy,
+        busIsolate: vblkBusIsolate
+    )
+    let lid = try lease.leaseCreate(
+        name: "virtio-blk",
+        parentId: d.busLeaseId,
+        ops: ops,
+        drvCtx: ctx,
+        busCtx: ctx
+    )
+
+    let initOk: Bool = do {
+        let cLen: UInt64 = if cCap.length < 64 { 64 } else { cCap.length.to[UInt64]() }
+        let nLen: UInt64 = if nCap.length < 64 { 64 } else { nCap.length.to[UInt64]() }
+        let iLen: UInt64 = if iCap.length < 4 { 4 } else { iCap.length.to[UInt64]() }
+        let dLen: UInt64 = if dCap.length < 64 { 64 } else { dCap.length.to[UInt64]() }
+
+        let commonCfg = try lease.leaseGrantRegs(lid, pa: types.PhysAddr(raw: d.barPa[cCap.bar] &+ cCap.offset.to[UInt64]()), size: cLen)
+        let notifyCfg = try lease.leaseGrantRegs(lid, pa: types.PhysAddr(raw: d.barPa[nCap.bar] &+ nCap.offset.to[UInt64]()), size: nLen)
+        let isrCfg = try lease.leaseGrantRegs(lid, pa: types.PhysAddr(raw: d.barPa[iCap.bar] &+ iCap.offset.to[UInt64]()), size: iLen)
+        let deviceCfg = try lease.leaseGrantRegs(lid, pa: types.PhysAddr(raw: d.barPa[dCap.bar] &+ dCap.offset.to[UInt64]()), size: dLen)
+
+        let view = dma.MemView.default64()
+        let vqDma = try dma.dmaAllocCoherent(leaseId: lid, view: view, byteLen: 4096)
+        let metaDma = try dma.dmaAllocCoherent(leaseId: lid, view: view, byteLen: 4096)
+
+        // Virtio 1.0 modern initialization handshake via typed LiveRegs
+        let cl = commonCfg.live()
+        cl.write8(mmio.RegRW8(offset: 0x14), 0) // reset
+        cl.write8(mmio.RegRW8(offset: 0x14), VIRTIO_STATUS_ACK)
+        cl.write8(mmio.RegRW8(offset: 0x14), VIRTIO_STATUS_ACK | VIRTIO_STATUS_DRIVER)
+
+        cl.write32(mmio.RegRW32(offset: 0x00), 0)
+        let devFeat0 = cl.read32(mmio.RegRO32(offset: 0x04))
+        let hasFlush = (devFeat0 & (1 << 9)) != 0
+        cl.write32(mmio.RegRW32(offset: 0x08), 0)
+        cl.write32(mmio.RegRW32(offset: 0x0c), if hasFlush { 1 << 9 } else { 0 })
+        cl.write32(mmio.RegRW32(offset: 0x08), 1)
+        cl.write32(mmio.RegRW32(offset: 0x0c), 1) // VIRTIO_F_VERSION_1
+
+        cl.write8(mmio.RegRW8(offset: 0x14), VIRTIO_STATUS_ACK | VIRTIO_STATUS_DRIVER | VIRTIO_STATUS_FEATURES_OK)
+        let stAfter = cl.readRW8(mmio.RegRW8(offset: 0x14))
+        if (stAfter & VIRTIO_STATUS_FEATURES_OK) == 0 {
+            throw errno.EIO
+        }
+
+        // Read disk capacity (sectors, 512 bytes each) from device_cfg + 0x00
+        let dl = deviceCfg.live()
+        let capLo = dl.read32(mmio.RegRO32(offset: 0x00)).to[UInt64]()
+        let capHi = dl.read32(mmio.RegRO32(offset: 0x04)).to[UInt64]()
+        let sectors = capLo | (capHi << 32)
+        let mediaSize = sectors * 512
+
+        // Configure virtqueue 0
+        cl.write16(mmio.RegRW16(offset: 0x16), 0) // queue_select = 0
+        var hwQsz = cl.readRW16(mmio.RegRW16(offset: 0x18))
+        if hwQsz == 0 || hwQsz > VQ_SIZE { hwQsz = VQ_SIZE }
+        cl.write16(mmio.RegRW16(offset: 0x18), hwQsz)
+
+        let qNotifyOff = cl.read16(mmio.RegRO16(offset: 0x1e))
+
+        // Store state before enabling IRQ & DRIVER_OK
+        gVblkLock.withLock({ tbl =>
+            tbl.units[slotIdx].leaseId = lid
+            tbl.units[slotIdx].view = view
+            tbl.units[slotIdx].commonCfg = commonCfg
+            tbl.units[slotIdx].notifyCfg = notifyCfg
+            tbl.units[slotIdx].isrCfg = isrCfg
+            tbl.units[slotIdx].deviceCfg = deviceCfg
+            tbl.units[slotIdx].notifyOffMult = nCap.notifyMult
+            tbl.units[slotIdx].queueNotifyOff = qNotifyOff
+            tbl.units[slotIdx].qsz = hwQsz
+            tbl.units[slotIdx].hasFlush = hasFlush
+            tbl.units[slotIdx].mediaSize = mediaSize
+            tbl.units[slotIdx].vqDma = vqDma
+            tbl.units[slotIdx].metaDma = metaDma
+        })
+
+        let isMsix = try pci_types.pciSetupIrq(d, leaseId: lid, handler: vblkIrqHandler, ctx: ctx)
+        gVblkLock.withLock({ tbl => tbl.units[slotIdx].isMsix = isMsix })
+
+        if isMsix {
+            cl.write16(mmio.RegRW16(offset: 0x10), 0) // config_msix_vector = 0
+            cl.write16(mmio.RegRW16(offset: 0x1a), 0) // queue_msix_vector = 0
+        }
+
+        let descBus = vqDma.busAddr
+        let availBus = vqDma.busAddr &+ VQ_AVAIL_OFF.to[UInt64]()
+        let usedBus = vqDma.busAddr &+ VQ_USED_OFF.to[UInt64]()
+        cl.write32(mmio.RegRW32(offset: 0x20), (descBus & 0xffff_ffff).toWrapping[UInt32]())
+        cl.write32(mmio.RegRW32(offset: 0x24), (descBus >> 32).toWrapping[UInt32]())
+        cl.write32(mmio.RegRW32(offset: 0x28), (availBus & 0xffff_ffff).toWrapping[UInt32]())
+        cl.write32(mmio.RegRW32(offset: 0x2c), (availBus >> 32).toWrapping[UInt32]())
+        cl.write32(mmio.RegRW32(offset: 0x30), (usedBus & 0xffff_ffff).toWrapping[UInt32]())
+        cl.write32(mmio.RegRW32(offset: 0x34), (usedBus >> 32).toWrapping[UInt32]())
+        cl.write16(mmio.RegRW16(offset: 0x1c), 1) // queue_enable = 1
+        cl.write8(mmio.RegRW8(offset: 0x14), VIRTIO_STATUS_ACK | VIRTIO_STATUS_DRIVER | VIRTIO_STATUS_FEATURES_OK | VIRTIO_STATUS_DRIVER_OK)
+
+        let _ = try lease.leaseGrantPublish(lid, onRevoke: vblkPubRevoke, ctx: ctx)
+        lease.leaseMarkLive(lid)
+
+        // Demonstrate rank-2 [Brand] queue scoping on attach (zero runtime cost).
+        let _ = lease.withBrandedLease(lid, { [B] bl =>
+            let q0 = lease_core.brandQueue(bl, index: 0)
+            lease_core.checkBrandedQueue(bl, q0)
+        })
+
+        var lb = log.LogBuf.empty()
+        lb.appendStr("  vtbd")
+        lb.appendDec(unitNum.to[UInt64]())
+        lb.appendStr(": virtio-blk ")
+        lb.appendDec(mediaSize / (1024 * 1024))
+        lb.appendStr(" MiB (qsz=")
+        lb.appendDec(hwQsz.to[UInt64]())
+        lb.appendStr(if isMsix { ", msi-x" } else { ", intx" })
+        lb.appendStr(if hasFlush { ", flush)" } else { ")" })
+        lb.flush()
+
+        let bdevId = try block.blockRegister(
+            prefix: "vtbd",
+            unit: unitNum,
+            leaseId: lid,
+            sectorSize: 512,
+            mediaSize: mediaSize,
+            readOnly: false,
+            drvCtx: ctx,
+            ioFn: vblkDoIo
+        )
+        gVblkLock.withLock({ tbl => tbl.units[slotIdx].blkDevId = bdevId })
+        true
+    } catch _ {
+        false
+    }
+
+    if !initOk {
+        let _ = lease.leaseEnd(lid, cause: .failed)
+        throw errno.EIO
+    }
+}

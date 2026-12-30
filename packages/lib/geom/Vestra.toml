@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: BSD-2-Clause
+# Copyright (c) 2026, James R Kane
+#
+# Zero-unsafe MBR & GPT partition table parser (docs/lld/storage-graph.md).
+
+[package]
+name = "geom_part"
+targets = ["vestrabsd-amd64", "vestrabsd-arm64", "vestrabsd-riscv64"]
+forbid = ["RawMemory", "Mmio", "Asm", "Extern"]
+
+[dependencies]
+platform = { path = "../../platform" }
+foundation = { path = "../../foundation" }
+
+[modules]
+"geom_part" = ["src/geom_part.vst"]
+
+[build]
+nofp = true

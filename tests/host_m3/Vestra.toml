@@ -1,0 +1,28 @@
+# SPDX-License-Identifier: BSD-2-Clause
+# Copyright (c) 2026, James R Kane
+#
+# Native host unit tests & mutation parser fuzzers for M3 zero-unsafe libraries:
+# lease_core, epoch_smr, geom_part, fs_ufs, and fs_msdos.
+
+[package]
+name = "host_m3"
+targets = ["x86_64-linux", "aarch64-macos"]
+
+[dependencies]
+platform   = { path = "../../packages/platform" }
+foundation = { path = "../../packages/foundation" }
+lease_core = { path = "../../packages/lib/lease" }
+epoch_smr  = { path = "../../packages/lib/epoch" }
+geom_part  = { path = "../../packages/lib/geom" }
+fs_ufs     = { path = "../../packages/lib/fs_ufs" }
+fs_msdos   = { path = "../../packages/lib/fs_msdos" }
+std        = { toolchain = true }
+
+[modules]
+"host_m3" = ["src/main.vst"]
+
+[[image]]
+name = "test_m3"
+kind = "program"
+main = "host_m3.main"
+panic = "abort"

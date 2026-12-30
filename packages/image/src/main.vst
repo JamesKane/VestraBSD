@@ -224,23 +224,19 @@ func runEarlyBoot(
 }
 
 @inline(.never)
-func runM2Boot() -> Bool {
+func runM2OrM3Boot() -> UInt8 {
     // Safety: gBootInfo is immutable read-only state after runEarlyBoot.
     with RawMemory {
         let bi = Span.raw(gBootInfo.ptr(), count: 1)
-        let uOk: Bool = do {
-            try dispatch.bootstrapUserland(bi[0])
-            true
-        } catch let e {
-            logStepErr("ERROR: bootstrapUserland failed: ", e)
-            false
-        }
-        if !uOk {
-            return false
-        }
+        exec_sched.withSleepable({
+            do {
+                try dispatch.bootstrapSystem(bi[0])
+            } catch let e {
+                logStepErr("ERROR: bootstrapSystem failed: ", e)
+                dispatch.BOOT_MODE_DONE_FAIL
+            }
+        })
     }
-    // Park CPU 0 boot thread permanently; PID 1 (/rescue/init) runs across all 4 CPUs!
-    exec_sched.schedBootEnterIdle()
 }
 
 @inline(.never)
@@ -258,15 +254,17 @@ public func kernelMain(_ metadataVa: UInt64, _ kernendVa: UInt64, _ physBase: UI
     let earlyOk = boot.withBootPhase({
         runEarlyBoot(metadataVa: metadataVa, kernendVa: kernendVa, physBase: physBase)
     })
-    let passed: Bool = if earlyOk {
-        // Safety: gBootInfo is immutable read-only state after runEarlyBoot.
-        let hasMfs: Bool = with RawMemory {
-            let bi = Span.raw(gBootInfo.ptr(), count: 1)
-            bi[0].hasMfsRoot && bi[0].mfsRootAddr != 0 && bi[0].mfsRootSize > 0
+    var passed = false
+    if earlyOk {
+        let mode = runM2OrM3Boot()
+        if mode == dispatch.BOOT_MODE_USERLAND {
+            // Park CPU 0 boot thread permanently; PID 1 (/rescue/init) runs across all 4 CPUs!
+            exec_sched.schedBootEnterIdle()
+        } else if mode == dispatch.BOOT_MODE_M1_SELFTEST {
+            passed = runM1Boot()
+        } else {
+            passed = (mode == dispatch.BOOT_MODE_DONE_OK)
         }
-        if hasMfs { runM2Boot() } else { runM1Boot() }
-    } else {
-        false
     }
     if passed {
         log.logLine("VB_BOOT_OK")

@@ -682,3 +682,352 @@ extension ExitWaitModel: engine.Model {
         engine.wordPeek(w, 2) == 1
     }
 }
+
+// =========================================================================
+// Model 10 (M3): Lease Gate Drain + Step 6/7 Ordering (Weak Memory)
+// =========================================================================
+
+public struct LeaseGateEndingModel {
+    public let bugReadEnteredFirst: Bool
+    public let bugFailBeforeDmaSettle: Bool
+}
+
+// Words:
+//   0: closing (0=OPEN, 1=CLOSING)
+//   1: entered (total across CPUs)
+//   2: left    (total across CPUs)
+//   3: inDriver (active entrants count)
+//   4: dmaSettled (0=NO, 1=YES)
+//   5: reqFailed  (0=NO, 1=YES)
+//   6: stateFreed (0=NO, 1=YES)
+//   7: violation  (0=OK, 1=BUG)
+extension LeaseGateEndingModel: engine.Model {
+    public func initWorld(_ w: inout engine.WorldState) {
+        w.actorCount = 3
+        w.actors[0].cpu = 0 // entrant A: races with close
+        w.actors[1].cpu = 1 // teardown thread executing 10-step ending
+        w.actors[2].cpu = 2 // entrant B: already inside before close, leaves concurrently
+        let _ = engine.wordAlloc(&w, initial: 0) // 0: closing
+        let _ = engine.wordAlloc(&w, initial: 1) // 1: entered (entrant B already entered)
+        let _ = engine.wordAlloc(&w, initial: 0) // 2: left
+        let _ = engine.wordAlloc(&w, initial: 1) // 3: inDriver (entrant B inside)
+        let _ = engine.wordAlloc(&w, initial: 0) // 4: dmaSettled
+        let _ = engine.wordAlloc(&w, initial: 0) // 5: reqFailed
+        let _ = engine.wordAlloc(&w, initial: 0) // 6: stateFreed
+        let _ = engine.wordAlloc(&w, initial: 0) // 7: violation
+    }
+
+    public func stepActor(_ w: inout engine.WorldState, actorId: Int) -> UInt8 {
+        let pc = w.actors[actorId].pc
+        let cpu = w.actors[actorId].cpu
+        if actorId == 0 {
+            if pc == 0 {
+                // Gate enter step 1: entered++ (seq_cst)
+                let cur = engine.wordLoad(&w, cpu: cpu, 1, mo: engine.MO_SEQ_CST)
+                engine.wordStore(&w, cpu: cpu, 1, value: cur &+ 1, mo: engine.MO_SEQ_CST)
+                w.actors[0].pc = 1
+                return engine.STEP_CONT
+            } else if pc == 1 {
+                // Gate enter step 2: check closing
+                if engine.wordLoad(&w, cpu: cpu, 0, mo: engine.MO_SEQ_CST) != 0 {
+                    // Rollback left++ and wake drain waiter, then exit with ENXIO
+                    let l = engine.wordLoad(&w, cpu: cpu, 2, mo: engine.MO_SEQ_CST)
+                    engine.wordStore(&w, cpu: cpu, 2, value: l &+ 1, mo: engine.MO_SEQ_CST)
+                    w.actors[1].blocked = false
+                    return engine.STEP_DONE
+                }
+                let inD = engine.wordLoad(&w, cpu: cpu, 3, mo: engine.MO_SEQ_CST)
+                engine.wordStore(&w, cpu: cpu, 3, value: inD &+ 1, mo: engine.MO_SEQ_CST)
+                w.actors[0].pc = 2
+                return engine.STEP_CONT
+            } else if pc == 2 {
+                // Executing inside driver: state MUST NOT be freed!
+                if engine.wordLoad(&w, cpu: cpu, 6, mo: engine.MO_SEQ_CST) != 0 {
+                    engine.wordStore(&w, cpu: cpu, 7, value: 1, mo: engine.MO_SEQ_CST)
+                }
+                let inD = engine.wordLoad(&w, cpu: cpu, 3, mo: engine.MO_SEQ_CST)
+                engine.wordStore(&w, cpu: cpu, 3, value: inD &- 1, mo: engine.MO_SEQ_CST)
+                w.actors[0].pc = 3
+                return engine.STEP_CONT
+            } else {
+                // Gate leave: left++ and wake drain waiter
+                let l = engine.wordLoad(&w, cpu: cpu, 2, mo: engine.MO_SEQ_CST)
+                engine.wordStore(&w, cpu: cpu, 2, value: l &+ 1, mo: engine.MO_SEQ_CST)
+                w.actors[1].blocked = false
+                return engine.STEP_DONE
+            }
+        } else if actorId == 2 {
+            // Entrant B leaves the driver and increments left.
+            if pc == 0 {
+                if engine.wordLoad(&w, cpu: cpu, 6, mo: engine.MO_SEQ_CST) != 0 {
+                    engine.wordStore(&w, cpu: cpu, 7, value: 1, mo: engine.MO_SEQ_CST)
+                }
+                let inD = engine.wordLoad(&w, cpu: cpu, 3, mo: engine.MO_SEQ_CST)
+                engine.wordStore(&w, cpu: cpu, 3, value: inD &- 1, mo: engine.MO_SEQ_CST)
+                w.actors[2].pc = 1
+                return engine.STEP_CONT
+            } else {
+                let l = engine.wordLoad(&w, cpu: cpu, 2, mo: engine.MO_SEQ_CST)
+                engine.wordStore(&w, cpu: cpu, 2, value: l &+ 1, mo: engine.MO_SEQ_CST)
+                w.actors[1].blocked = false
+                return engine.STEP_DONE
+            }
+        } else {
+            if pc == 0 {
+                // Step 1: close gate
+                engine.wordStore(&w, cpu: cpu, 0, value: 1, mo: engine.MO_SEQ_CST)
+                // Step 6 & Step 7 ordering check
+                if self.bugFailBeforeDmaSettle {
+                    // BUG: Step 7 runs before Step 6!
+                    if engine.wordLoad(&w, cpu: cpu, 4, mo: engine.MO_SEQ_CST) == 0 {
+                        engine.wordStore(&w, cpu: cpu, 7, value: 1, mo: engine.MO_SEQ_CST)
+                    }
+                    engine.wordStore(&w, cpu: cpu, 5, value: 1, mo: engine.MO_SEQ_CST)
+                    engine.wordStore(&w, cpu: cpu, 4, value: 1, mo: engine.MO_SEQ_CST)
+                } else {
+                    engine.wordStore(&w, cpu: cpu, 4, value: 1, mo: engine.MO_SEQ_CST)
+                    if engine.wordLoad(&w, cpu: cpu, 4, mo: engine.MO_SEQ_CST) == 0 {
+                        engine.wordStore(&w, cpu: cpu, 7, value: 1, mo: engine.MO_SEQ_CST)
+                    }
+                    engine.wordStore(&w, cpu: cpu, 5, value: 1, mo: engine.MO_SEQ_CST)
+                }
+                w.actors[1].pc = 1
+                return engine.STEP_CONT
+            } else if pc == 1 {
+                // Step 8a: sample first counter of drain check
+                if self.bugReadEnteredFirst {
+                    // BUG: reading entered before left lets a rejected entrant's rollback
+                    // make left == old_entered while entrant B is still inside!
+                    w.actors[1].reg0 = engine.wordLoad(&w, cpu: cpu, 1, mo: engine.MO_SEQ_CST)
+                } else {
+                    // Correct: read left strictly BEFORE entered!
+                    w.actors[1].reg0 = engine.wordLoad(&w, cpu: cpu, 2, mo: engine.MO_SEQ_CST)
+                }
+                w.actors[1].pc = 2
+                return engine.STEP_CONT
+            } else if pc == 2 {
+                // Step 8b: sample second counter and compare
+                let second = if self.bugReadEnteredFirst {
+                    engine.wordLoad(&w, cpu: cpu, 2, mo: engine.MO_SEQ_CST)
+                } else {
+                    engine.wordLoad(&w, cpu: cpu, 1, mo: engine.MO_SEQ_CST)
+                }
+                if w.actors[1].reg0 == second {
+                    // Step 9: destroy driver state
+                    if engine.wordLoad(&w, cpu: cpu, 3, mo: engine.MO_SEQ_CST) != 0 {
+                        engine.wordStore(&w, cpu: cpu, 7, value: 1, mo: engine.MO_SEQ_CST)
+                    }
+                    engine.wordStore(&w, cpu: cpu, 6, value: 1, mo: engine.MO_SEQ_CST)
+                    return engine.STEP_DONE
+                }
+                // Not drained yet; sleep if another entrant is still running (models locked waitqueue re-check)
+                w.actors[1].pc = 1
+                if !w.actors[0].done || !w.actors[2].done {
+                    return engine.STEP_BLOCKED
+                }
+                return engine.STEP_CONT
+            }
+            return engine.STEP_DONE
+        }
+    }
+
+    public func checkInvariant(_ w: engine.WorldState, atEnd: Bool) -> Bool {
+        if engine.wordPeek(w, 7) != 0 { return false }
+        if engine.wordPeek(w, 6) != 0 && engine.wordPeek(w, 3) != 0 { return false }
+        if atEnd && engine.wordPeek(w, 6) == 0 { return false }
+        true
+    }
+}
+
+// =========================================================================
+// Model 11 (M3): Epoch/SMR Safe Memory Reclamation (Weak Memory)
+// =========================================================================
+
+public struct EpochSmrModel {
+    public let bugLeqInsteadOfLt: Bool
+    public let bugRelaxedActive: Bool
+}
+
+// Words:
+//   0: globalEpoch (starts at 1)
+//   1: cpu0Active  (bit0=active, bits63..1=epoch)
+//   2: published   (1=visible to reader, 0=unlinked)
+//   3: retiredAt   (0=not retired, else stamp epoch)
+//   4: freed       (0=alive, 1=reclaimed)
+//   5: violation   (0=OK, 1=UAF)
+extension EpochSmrModel: engine.Model {
+    public func initWorld(_ w: inout engine.WorldState) {
+        w.actorCount = 2
+        w.actors[0].cpu = 0 // lock-free reader (e.g. namecache lookup)
+        w.actors[1].cpu = 1 // writer unlinking + retiring + polling
+        let _ = engine.wordAlloc(&w, initial: 1) // 0: globalEpoch
+        let _ = engine.wordAlloc(&w, initial: 0) // 1: cpu0Active
+        let _ = engine.wordAlloc(&w, initial: 1) // 2: published
+        let _ = engine.wordAlloc(&w, initial: 0) // 3: retiredAt
+        let _ = engine.wordAlloc(&w, initial: 0) // 4: freed
+        let _ = engine.wordAlloc(&w, initial: 0) // 5: violation
+    }
+
+    public func stepActor(_ w: inout engine.WorldState, actorId: Int) -> UInt8 {
+        let pc = w.actors[actorId].pc
+        let cpu = w.actors[actorId].cpu
+        let moAct = if self.bugRelaxedActive { engine.MO_RELAXED } else { engine.MO_SEQ_CST }
+        if actorId == 0 {
+            if pc == 0 {
+                // epochEnter: load globalEpoch, publish activeEpoch
+                let e = engine.wordLoad(&w, cpu: cpu, 0, mo: moAct)
+                engine.wordStore(&w, cpu: cpu, 1, value: (e << 1) | 1, mo: moAct)
+                w.actors[0].pc = 1
+                return engine.STEP_CONT
+            } else if pc == 1 {
+                // Load pointer from lock-free table
+                w.actors[0].reg0 = engine.wordLoad(&w, cpu: cpu, 2, mo: engine.MO_ACQUIRE)
+                w.actors[0].pc = 2
+                return engine.STEP_CONT
+            } else if pc == 2 {
+                // Dereference object if observed published -> MUST NOT be freed!
+                if w.actors[0].reg0 == 1 {
+                    if engine.wordLoad(&w, cpu: cpu, 4, mo: engine.MO_SEQ_CST) != 0 {
+                        engine.wordStore(&w, cpu: cpu, 5, value: 1, mo: engine.MO_SEQ_CST)
+                    }
+                }
+                w.actors[0].pc = 3
+                return engine.STEP_CONT
+            } else {
+                // epochExit
+                engine.wordStore(&w, cpu: cpu, 1, value: 0, mo: engine.MO_RELEASE)
+                return engine.STEP_DONE
+            }
+        } else {
+            if pc == 0 {
+                // Unlink from lock-free table first
+                engine.wordStore(&w, cpu: cpu, 2, value: 0, mo: engine.MO_RELEASE)
+                w.actors[1].pc = 1
+                return engine.STEP_CONT
+            } else if pc == 1 {
+                // Retire: stamp = globalEpoch++ (seq_cst)
+                let old = engine.wordLoad(&w, cpu: cpu, 0, mo: engine.MO_SEQ_CST)
+                engine.wordStore(&w, cpu: cpu, 0, value: old &+ 1, mo: engine.MO_SEQ_CST)
+                engine.wordStore(&w, cpu: cpu, 3, value: old, mo: engine.MO_SEQ_CST)
+                w.actors[1].pc = 2
+                return engine.STEP_CONT
+            } else {
+                // Poll: inspect cpu0Active and reclaim if retiredAt < minActive
+                let act = engine.wordLoad(&w, cpu: cpu, 1, mo: moAct)
+                let stamp = engine.wordLoad(&w, cpu: cpu, 3, mo: engine.MO_SEQ_CST)
+                let canFree: Bool = if (act & 1) == 0 {
+                    true
+                } else {
+                    let minE = act >> 1
+                    if self.bugLeqInsteadOfLt { stamp <= minE } else { stamp < minE }
+                }
+                if canFree {
+                    engine.wordStore(&w, cpu: cpu, 4, value: 1, mo: engine.MO_SEQ_CST)
+                    return engine.STEP_DONE
+                }
+                return engine.STEP_CONT
+            }
+        }
+    }
+
+    public func checkInvariant(_ w: engine.WorldState, atEnd: Bool) -> Bool {
+        if engine.wordPeek(w, 5) != 0 { return false }
+        if atEnd && engine.wordPeek(w, 4) == 0 { return false }
+        true
+    }
+}
+
+// =========================================================================
+// Model 12 (M3): GEOM Concurrent I/O vs Orphan Cascade (Weak Memory)
+// =========================================================================
+
+public struct GeomOrphanIoModel {
+    public let bugSkipGate: Bool
+    public let bugDropBioOnOrphan: Bool
+}
+
+// Words:
+//   0: orphaned (0=LIVE, 1=ORPHANING)
+//   1: gateEntered
+//   2: gateLeft
+//   3: providerFreed (0=NO, 1=YES)
+//   4: bioCompleted  (0=NO, 1=YES)
+//   5: violation     (0=OK, 1=BUG)
+extension GeomOrphanIoModel: engine.Model {
+    public func initWorld(_ w: inout engine.WorldState) {
+        w.actorCount = 2
+        w.actors[0].cpu = 0 // geomIo caller
+        w.actors[1].cpu = 1 // geomOrphan teardown
+        let _ = engine.wordAlloc(&w, initial: 0) // 0: orphaned
+        let _ = engine.wordAlloc(&w, initial: 0) // 1: gateEntered
+        let _ = engine.wordAlloc(&w, initial: 0) // 2: gateLeft
+        let _ = engine.wordAlloc(&w, initial: 0) // 3: providerFreed
+        let _ = engine.wordAlloc(&w, initial: 0) // 4: bioCompleted
+        let _ = engine.wordAlloc(&w, initial: 0) // 5: violation
+    }
+
+    public func stepActor(_ w: inout engine.WorldState, actorId: Int) -> UInt8 {
+        let pc = w.actors[actorId].pc
+        let cpu = w.actors[actorId].cpu
+        if actorId == 0 {
+            if pc == 0 {
+                if !self.bugSkipGate {
+                    let e = engine.wordLoad(&w, cpu: cpu, 1, mo: engine.MO_SEQ_CST)
+                    engine.wordStore(&w, cpu: cpu, 1, value: e &+ 1, mo: engine.MO_SEQ_CST)
+                }
+                w.actors[0].pc = 1
+                return engine.STEP_CONT
+            } else if pc == 1 {
+                if engine.wordLoad(&w, cpu: cpu, 0, mo: engine.MO_SEQ_CST) != 0 {
+                    if !self.bugSkipGate {
+                        let l = engine.wordLoad(&w, cpu: cpu, 2, mo: engine.MO_SEQ_CST)
+                        engine.wordStore(&w, cpu: cpu, 2, value: l &+ 1, mo: engine.MO_SEQ_CST)
+                    }
+                    if !self.bugDropBioOnOrphan {
+                        engine.wordStore(&w, cpu: cpu, 4, value: 1, mo: engine.MO_SEQ_CST)
+                    }
+                    return engine.STEP_DONE
+                }
+                w.actors[0].pc = 2
+                return engine.STEP_CONT
+            } else if pc == 2 {
+                // Dispatch I/O to provider -> provider MUST NOT be freed!
+                if engine.wordLoad(&w, cpu: cpu, 3, mo: engine.MO_SEQ_CST) != 0 {
+                    engine.wordStore(&w, cpu: cpu, 5, value: 1, mo: engine.MO_SEQ_CST)
+                }
+                engine.wordStore(&w, cpu: cpu, 4, value: 1, mo: engine.MO_SEQ_CST)
+                w.actors[0].pc = 3
+                return engine.STEP_CONT
+            } else {
+                if !self.bugSkipGate {
+                    let l = engine.wordLoad(&w, cpu: cpu, 2, mo: engine.MO_SEQ_CST)
+                    engine.wordStore(&w, cpu: cpu, 2, value: l &+ 1, mo: engine.MO_SEQ_CST)
+                }
+                return engine.STEP_DONE
+            }
+        } else {
+            if pc == 0 {
+                engine.wordStore(&w, cpu: cpu, 0, value: 1, mo: engine.MO_SEQ_CST)
+                w.actors[1].pc = 1
+                return engine.STEP_CONT
+            } else if pc == 1 {
+                // Drain left BEFORE entered
+                let l = engine.wordLoad(&w, cpu: cpu, 2, mo: engine.MO_SEQ_CST)
+                let e = engine.wordLoad(&w, cpu: cpu, 1, mo: engine.MO_SEQ_CST)
+                if l == e {
+                    engine.wordStore(&w, cpu: cpu, 3, value: 1, mo: engine.MO_SEQ_CST)
+                    return engine.STEP_DONE
+                }
+                return engine.STEP_CONT
+            }
+            return engine.STEP_DONE
+        }
+    }
+
+    public func checkInvariant(_ w: engine.WorldState, atEnd: Bool) -> Bool {
+        if engine.wordPeek(w, 5) != 0 { return false }
+        if atEnd && engine.wordPeek(w, 4) == 0 { return false }
+        if atEnd && engine.wordPeek(w, 3) == 0 { return false }
+        true
+    }
+}

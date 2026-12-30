@@ -7,6 +7,8 @@ from __future__ import annotations
 import difflib
 import io
 import os
+import random
+import re
 import select
 import shutil
 import signal
@@ -196,6 +198,8 @@ def run_qemu_until(
     found = False
     content = ""
     fail_markers = ("VB_BOOT_FAIL", "PANIC:", "panic:", "db>", "No bootable option", "Fatal error '")
+    if sentinel == "VB_BOOT_OK":
+        fail_markers = fail_markers + ("Enter full pathname of shell",)
 
     try:
         while time.monotonic() < deadline:
@@ -257,7 +261,9 @@ def boot_one_isa(ws: WorkspaceEnv, isa: str) -> int:
     print(f"==> booting VestraBSD on {isa} via FreeBSD loader.efi{' (cached)' if fb.is_shared_cache else ''}")
     timeout = 60 if isa == "amd64" else 120
     ok, serial = run_qemu_until(ws, isa, work, f"read-only=on,file=fat:{esp}", "VB_BOOT_OK", timeout)
-    pos = serial.find("VestraBSD M2")
+    pos = serial.find("VestraBSD M3")
+    if pos < 0:
+        pos = serial.find("VestraBSD M2")
     if pos < 0:
         pos = serial.find("VestraBSD M1")
     if pos < 0:
@@ -308,7 +314,13 @@ def _extract_transcript(serial: str) -> Optional[Tuple[str, int]]:
     return body, status
 
 
-def run_oracle_one(ws: WorkspaceEnv, isa: str, script_path: Path) -> Optional[Tuple[str, int]]:
+def run_oracle_one(
+    ws: WorkspaceEnv,
+    isa: str,
+    script_path: Path,
+    extra_disk: Optional[Path] = None,
+    work_subdir: str = "oracle",
+) -> Optional[Tuple[str, int]]:
     fb = resolve_freebsd_paths(ws, isa)
     if fb is None:
         return None
@@ -319,7 +331,7 @@ def run_oracle_one(ws: WorkspaceEnv, isa: str, script_path: Path) -> Optional[Tu
         print(f"error: oracle image or host tools missing in {fb.base_dir}", file=sys.stderr)
         return None
 
-    work = (ws.root / "build" / isa / "qemu" / "oracle").resolve()
+    work = (ws.root / "build" / isa / "qemu" / work_subdir).resolve()
     if work.exists():
         shutil.rmtree(work)
     (work / "esp" / "EFI" / "BOOT").mkdir(parents=True, exist_ok=True)
@@ -378,9 +390,16 @@ def run_oracle_one(ws: WorkspaceEnv, isa: str, script_path: Path) -> Optional[Tu
     esp_img.unlink(missing_ok=True)
     root_img.unlink(missing_ok=True)
 
+    extra_args: Optional[List[str]] = None
+    if extra_disk is not None:
+        extra_args = [
+            "-drive", f"if=none,id=testdisk,format=raw,file={extra_disk.resolve()}",
+            "-device", "virtio-blk-pci,drive=testdisk",
+        ]
+
     print(f"==> running stock FreeBSD oracle ({isa}) on {script_path}{' (cached)' if fb.is_shared_cache else ''}")
     timeout = 120 if isa == "amd64" else 240
-    ok, serial = run_qemu_until(ws, isa, work, f"snapshot=on,file={disk_img}", "===VB_END ", timeout)
+    ok, serial = run_qemu_until(ws, isa, work, f"snapshot=on,file={disk_img}", "===VB_END ", timeout, extra_args=extra_args)
     if not ok:
         return None
     parsed = _extract_transcript(serial)
@@ -718,3 +737,460 @@ def interactive_one_isa(ws: WorkspaceEnv, isa: str) -> int:
     if not ok:
         print(f"--- interactive {isa} session log ---\n{log_buf.decode(errors='replace')[-4000:]}", file=sys.stderr)
     return 0 if ok else 1
+
+
+def _build_m3_gpt_disk_image(
+    ws: WorkspaceEnv,
+    isa: str,
+    fb: FreeBSDPaths,
+    kernel_path: Path,
+    work: Path,
+    rc_script: str,
+    loader_extra: str = "",
+) -> Optional[Path]:
+    makefs = fb.host_tools_dir / "makefs"
+    mkimg = fb.host_tools_dir / "mkimg"
+    root_src = fb.oracle_dir / "root"
+    rescue_bin = root_src / "rescue" / "rescue"
+    shells_file = root_src / "etc" / "shells"
+    if not makefs.is_file() or not mkimg.is_file():
+        print(f"error: host makefs/mkimg missing in {fb.host_tools_dir}", file=sys.stderr)
+        return None
+    if not rescue_bin.is_file() or not shells_file.is_file():
+        print(f"error: missing FreeBSD /rescue/rescue or /etc/shells in {root_src}", file=sys.stderr)
+        return None
+
+    loader_conf = (
+        'autoboot_delay="-1"\n'
+        'beastie_disable="YES"\n'
+        'loader_color="NO"\n'
+        'boot_serial="YES"\n'
+        + loader_extra
+    )
+
+    # 1. Stage EFI System Partition (FAT16)
+    esp = work / "esp"
+    (esp / "EFI" / "BOOT").mkdir(parents=True, exist_ok=True)
+    (esp / "boot" / "kernel").mkdir(parents=True, exist_ok=True)
+    shutil.copy2(fb.loader_dir / "loader.efi", esp / "EFI" / "BOOT" / EFI_BOOT_FILENAME[isa])
+    shutil.copytree(fb.loader_dir / "boot", esp / "boot", dirs_exist_ok=True)
+    shutil.copy2(kernel_path, esp / "boot" / "kernel" / "kernel")
+    (esp / "boot" / "loader.conf").write_text(loader_conf)
+    (esp / "HELLO.TXT").write_text("HELLO_FROM_ESP_FAT\n")
+
+    # 2. Stage UFS2 root filesystem
+    ufs = work / "ufs_root"
+    for d in (
+        "boot/kernel", "boot/efi", "rescue", "bin", "sbin", "etc", "dev", "tmp",
+        "mnt", "var", "libexec", "lib", "usr/lib", "usr/bin",
+    ):
+        (ufs / d).mkdir(parents=True, exist_ok=True)
+    os.chmod(ufs / "tmp", 0o1777)
+
+    shutil.copytree(fb.loader_dir / "boot", ufs / "boot", dirs_exist_ok=True)
+    shutil.copy2(kernel_path, ufs / "boot" / "kernel" / "kernel")
+    (ufs / "boot" / "loader.conf").write_text(loader_conf)
+
+    rescue_dst = ufs / "rescue" / "rescue"
+    shutil.copy2(rescue_bin, rescue_dst)
+    os.chmod(rescue_dst, 0o755)
+    for name in RESCUE_LINKS:
+        os.link(rescue_dst, ufs / "rescue" / name)
+    for rel, mode in DYNAMIC_USER_FILES:
+        src = root_src / rel
+        if not src.is_file():
+            print(f"error: missing FreeBSD file {src}", file=sys.stderr)
+            return None
+        dst = ufs / rel
+        shutil.copy2(src, dst)
+        os.chmod(dst, mode)
+
+    os.symlink("/rescue/sh", ufs / "bin" / "sh")
+    shutil.copy2(shells_file, ufs / "etc" / "shells")
+    rc_path = ufs / "etc" / "rc"
+    rc_path.write_text(rc_script)
+    os.chmod(rc_path, 0o755)
+
+    esp_img = work / "esp.img"
+    root_img = work / "root.img"
+    disk_img = work / "disk.img"
+    img_log = work / "image.log"
+    with img_log.open("wb") as logf:
+        for cmd in (
+            [str(makefs), "-t", "msdos", "-o", "fat_type=16,sectors_per_cluster=1", "-s", "32m", str(esp_img), str(esp)],
+            [str(makefs), "-t", "ffs", "-B", "little", "-Z", "-o", "version=2,label=rootfs", "-s", "64m", "-f", "2048", str(root_img), str(ufs)],
+            [str(mkimg), "-s", "gpt", "-f", "raw", "-p", f"efi/esp:={esp_img}", "-p", f"freebsd-ufs/rootfs:={root_img}", "-o", str(disk_img)],
+        ):
+            rc = subprocess.run(cmd, stdout=logf, stderr=subprocess.STDOUT).returncode
+            if rc != 0:
+                print(f"error: failed building M3 GPT image (see {img_log})", file=sys.stderr)
+                return None
+
+    esp_img.unlink(missing_ok=True)
+    root_img.unlink(missing_ok=True)
+    return disk_img
+
+
+def _qemu_argv(ws: WorkspaceEnv, isa: str, code_fd: Path, vars_fd: Path, drive_opt: str, serial_path: Path) -> List[str]:
+    qtool = ws.qemu[isa]
+    if isa == "amd64":
+        mach_args = ["-machine", "q35", "-cpu", "max"]
+        if not ws.host.is_macos and Path("/dev/kvm").exists():
+            mach_args = ["-machine", "q35", "-accel", "kvm", "-accel", "tcg", "-cpu", "max"]
+        elif ws.host.is_macos:
+            mach_args = ["-machine", "q35", "-accel", "tcg", "-cpu", "max"]
+    elif isa == "arm64":
+        mach_args = ["-machine", "virt,gic-version=3", "-cpu", "neoverse-n1"]
+    else:
+        mach_args = ["-machine", "virt,acpi=off", "-cpu", "max", "-boot", "menu=on,splash-time=0"]
+
+    return [
+        str(qtool.path),
+        *mach_args,
+        "-smp", "4",
+        "-m", "2G",
+        "-display", "none",
+        "-monitor", "none",
+        "-no-reboot",
+        "-net", "none",
+        "-drive", f"if=pflash,format=raw,readonly=on,file={code_fd}",
+        "-drive", f"if=pflash,format=raw,file={vars_fd}",
+        "-drive", f"if=none,id=disk,format=raw,{drive_opt}",
+        "-device", "virtio-blk-pci,drive=disk,bootindex=0",
+        "-device", "virtio-rng-pci",
+        "-serial", f"file:{serial_path}",
+    ]
+
+
+def _disktest_stage1_unbind(ws: WorkspaceEnv, isa: str, fb: FreeBSDPaths, kernel_path: Path) -> int:
+    work = (ws.root / "build" / isa / "qemu" / "disktest_unbind").resolve()
+    if work.exists():
+        shutil.rmtree(work)
+    esp = work / "esp"
+    (esp / "EFI" / "BOOT").mkdir(parents=True, exist_ok=True)
+    (esp / "boot" / "kernel").mkdir(parents=True, exist_ok=True)
+
+    shutil.copy2(fb.loader_dir / "loader.efi", esp / "EFI" / "BOOT" / EFI_BOOT_FILENAME[isa])
+    shutil.copytree(fb.loader_dir / "boot", esp / "boot", dirs_exist_ok=True)
+    shutil.copy2(kernel_path, esp / "boot" / "kernel" / "kernel")
+    (esp / "boot" / "loader.conf").write_text(
+        'autoboot_delay="-1"\n'
+        'beastie_disable="YES"\n'
+        'loader_color="NO"\n'
+        'boot_serial="YES"\n'
+        'vestrabsd.mode="m3_unbind"\n'
+    )
+
+    makefs = fb.host_tools_dir / "makefs"
+    esp_img = work / "esp.img"
+    if makefs.is_file():
+        rc = subprocess.run(
+            [str(makefs), "-t", "msdos", "-o", "fat_type=16,sectors_per_cluster=1", "-s", "32m", str(esp_img), str(esp)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        ).returncode
+        drive_opt = f"read-only=on,file={esp_img}" if rc == 0 else f"read-only=on,file=fat:{esp}"
+    else:
+        drive_opt = f"read-only=on,file=fat:{esp}"
+
+    print(f"==> [M3 Stage 1/{isa}] forced vtbd0 unbind under 4-CPU load + virtio-rng + md0 + confxml + shrinker")
+    timeout = 60 if isa == "amd64" else 120
+    ok, serial = run_qemu_until(ws, isa, work, drive_opt, "VB_BOOT_OK", timeout)
+    pos = serial.find("VestraBSD M")
+    print((serial[pos:] if pos >= 0 else serial).strip())
+    if not ok or "VB_M3_UNBIND_OK" not in serial:
+        print(f"FAIL: Stage 1 ({isa}) did not print VB_M3_UNBIND_OK", file=sys.stderr)
+        return 1
+    print(f"  [OK] Stage 1 ({isa}): VB_M3_UNBIND_OK")
+    return 0
+
+
+def _disktest_stage2_roundtrip(ws: WorkspaceEnv, isa: str, fb: FreeBSDPaths, kernel_path: Path) -> int:
+    work = (ws.root / "build" / isa / "qemu" / "disktest_roundtrip").resolve()
+    if work.exists():
+        shutil.rmtree(work)
+    work.mkdir(parents=True, exist_ok=True)
+
+    rc_script = (
+        "#!/rescue/sh\n"
+        "set -e\n"
+        "export PATH=/rescue:/sbin:/bin:/usr/sbin:/usr/bin\n"
+        "if [ -f /stock_note.txt ]; then\n"
+        "  echo '===VB_M3_READBACK_START==='\n"
+        "  cat /stock_note.txt\n"
+        "  cat /stock_dir/from_stock.txt\n"
+        "  cat /boot/efi/STOCKESP.TXT\n"
+        "  echo '===VB_M3_READBACK_OK==='\n"
+        "  sync\n"
+        "  /rescue/halt -q\n"
+        "  exit 0\n"
+        "fi\n"
+        "echo '===VB_M3_WRITE_START==='\n"
+        "test -e /dev/vtbd0\n"
+        "test -e /dev/vtbd0p1\n"
+        "test -e /dev/vtbd0p2\n"
+        "test -e /dev/gpt/rootfs\n"
+        "sysctl -n kern.geom.confxml | /usr/bin/grep -q 'vtbd0'\n"
+        "sysctl -n kern.geom.confxml | /usr/bin/grep -q 'rootfs'\n"
+        "dd if=/dev/random of=/tmp/rnd.bin bs=32 count=1\n"
+        "esp_hi=$(cat /boot/efi/HELLO.TXT)\n"
+        "test \"$esp_hi\" = \"HELLO_FROM_ESP_FAT\"\n"
+        "printf 'WRITTEN_BY_VESTRABSD_ESP\\n' > /boot/efi/M3TEST.TXT\n"
+        "mkdir -p /m3/sub/deep\n"
+        "mkdir -p /m3/sub/empty\n"
+        "printf 'small-frag-payload\\n' > /m3/small.txt\n"
+        "ln /m3/small.txt /m3/link.txt\n"
+        "ln -s /m3/small.txt /m3/sym.txt\n"
+        "printf 'to-be-renamed\\n' > /m3/ren_src.txt\n"
+        "mv /m3/ren_src.txt /m3/ren_dst.txt\n"
+        "printf 'ephemeral\\n' > /m3/tmp_del.txt\n"
+        "rm /m3/tmp_del.txt\n"
+        "rmdir /m3/sub/empty\n"
+        "printf 'longer-content-before-trunc\\n' > /m3/trunc.txt\n"
+        "printf 'short\\n' > /m3/trunc.txt\n"
+        "dd if=/rescue/rescue of=/m3/direct.bin bs=4096 count=10 2>/dev/null\n"
+        "dd if=/rescue/rescue of=/m3/indirect.bin bs=4096 count=108 2>/dev/null\n"
+        "echo '===VB_M3_WRITE_OK==='\n"
+        "sync\n"
+        "/rescue/halt -q\n"
+    )
+
+    disk_img = _build_m3_gpt_disk_image(ws, isa, fb, kernel_path, work, rc_script=rc_script)
+    if disk_img is None:
+        return 1
+
+    print(f"==> [M3 Stage 2a/{isa}] VestraBSD root-on-UFS2 + ESP msdosfs mutations & clean unmount")
+    timeout = 90 if isa == "amd64" else 180
+    ok, serial = run_qemu_until(ws, isa, work, f"file={disk_img}", "VB_BOOT_OK", timeout)
+    if not ok or "===VB_M3_WRITE_OK===" not in serial:
+        pos = serial.find("VestraBSD M")
+        print((serial[pos:] if pos >= 0 else serial)[-4000:], file=sys.stderr)
+        print(f"FAIL: Stage 2a ({isa}) VestraBSD root-on-UFS2 write phase failed", file=sys.stderr)
+        return 1
+    print(f"  [OK] Stage 2a ({isa}): VestraBSD UFS2+ESP mutations & clean unmount succeeded")
+
+    # Stage 2b: Stock FreeBSD 16.0-CURRENT oracle runs fsck_ffs -f -n, verifies files, writes back
+    oracle_script = work / "oracle_verify.sh"
+    oracle_script.write_text(
+        "#!/rescue/sh\n"
+        "set -e\n"
+        "echo '--- fsck_ffs -p /dev/vtbd1p2 ---'\n"
+        "fsck_ffs -p /dev/vtbd1p2\n"
+        "echo '--- fsck_ffs -f -n /dev/vtbd1p2 ---'\n"
+        "fsck_ffs -f -n /dev/vtbd1p2\n"
+        "mkdir -p /mnt/u /mnt/e\n"
+        "mount /dev/vtbd1p2 /mnt/u\n"
+        "test \"$(cat /mnt/u/m3/small.txt)\" = \"small-frag-payload\"\n"
+        "test \"$(cat /mnt/u/m3/link.txt)\" = \"small-frag-payload\"\n"
+        "test \"$(readlink /mnt/u/m3/sym.txt)\" = \"/m3/small.txt\"\n"
+        "test \"$(cat /mnt/u/m3/ren_dst.txt)\" = \"to-be-renamed\"\n"
+        "test ! -e /mnt/u/m3/ren_src.txt\n"
+        "test ! -e /mnt/u/m3/tmp_del.txt\n"
+        "test ! -e /mnt/u/m3/sub/empty\n"
+        "test -d /mnt/u/m3/sub/deep\n"
+        "test \"$(cat /mnt/u/m3/trunc.txt)\" = \"short\"\n"
+        "dd if=/mnt/u/rescue/rescue bs=4096 count=10 2>/dev/null | cmp - /mnt/u/m3/direct.bin\n"
+        "dd if=/mnt/u/rescue/rescue bs=4096 count=108 2>/dev/null | cmp - /mnt/u/m3/indirect.bin\n"
+        "printf 'FROM_STOCK_FREEBSD_16\\n' > /mnt/u/stock_note.txt\n"
+        "mkdir -p /mnt/u/stock_dir\n"
+        "printf 'STOCK_NESTED_OK\\n' > /mnt/u/stock_dir/from_stock.txt\n"
+        "umount /mnt/u\n"
+        "fsck_ffs -f -n /dev/vtbd1p2\n"
+        "mount -t msdosfs /dev/vtbd1p1 /mnt/e\n"
+        "test \"$(cat /mnt/e/M3TEST.TXT)\" = \"WRITTEN_BY_VESTRABSD_ESP\"\n"
+        "printf 'FROM_STOCK_ESP_OK\\n' > /mnt/e/STOCKESP.TXT\n"
+        "umount /mnt/e\n"
+        "sync\n"
+        "echo '===VB_ORACLE_VERIFY_OK==='\n"
+    )
+    print(f"==> [M3 Stage 2b/{isa}] Stock FreeBSD 16 fsck_ffs -f -n + bidirectional write-back")
+    ora_res = run_oracle_one(ws, isa, oracle_script, extra_disk=disk_img, work_subdir="disktest_oracle_rt")
+    if ora_res is None:
+        return 1
+    body, status = ora_res
+    bad_fsck = ("UNREF", "BAD ", "INCORRECT", "MISSING", "WRONG", "SALVAGE", "RECONNECT", "MARK FILE SYSTEM CLEAN")
+    if (
+        status != 0
+        or "FILE SYSTEM CLEAN" not in body
+        or "Phase 5 - Check Cyl groups" not in body
+        or "===VB_ORACLE_VERIFY_OK===" not in body
+        or any(b in body for b in bad_fsck)
+    ):
+        print(f"FAIL: Stage 2b ({isa}) stock FreeBSD fsck_ffs/verify failed (exit {status}):\n{body}", file=sys.stderr)
+        return 1
+    print(f"  [OK] Stage 2b ({isa}): stock FreeBSD 16 fsck_ffs -f -n FILE SYSTEM IS CLEAN + write-back verified")
+
+    # Stage 2c: Re-boot VestraBSD to read back stock FreeBSD's writes on UFS2 and ESP
+    work_rb = work / "readback"
+    work_rb.mkdir(parents=True, exist_ok=True)
+    print(f"==> [M3 Stage 2c/{isa}] VestraBSD read-back of stock FreeBSD UFS2 & ESP writes")
+    ok, serial = run_qemu_until(ws, isa, work_rb, f"file={disk_img}", "VB_BOOT_OK", timeout)
+    if (
+        not ok
+        or "FROM_STOCK_FREEBSD_16" not in serial
+        or "STOCK_NESTED_OK" not in serial
+        or "FROM_STOCK_ESP_OK" not in serial
+        or "===VB_M3_READBACK_OK===" not in serial
+    ):
+        pos = serial.find("VestraBSD M")
+        print((serial[pos:] if pos >= 0 else serial)[-4000:], file=sys.stderr)
+        print(f"FAIL: Stage 2c ({isa}) VestraBSD read-back failed", file=sys.stderr)
+        return 1
+    print(f"  [OK] Stage 2c ({isa}): bidirectional UFS2 + ESP msdosfs round-trip PASSED")
+    return 0
+
+
+def _disktest_stage3_powercut(ws: WorkspaceEnv, isa: str, fb: FreeBSDPaths, kernel_path: Path) -> int:
+    work = (ws.root / "build" / isa / "qemu" / "disktest_powercut").resolve()
+    if work.exists():
+        shutil.rmtree(work)
+    work.mkdir(parents=True, exist_ok=True)
+
+    rc_script = (
+        "#!/rescue/sh\n"
+        "export PATH=/rescue:/sbin:/bin:/usr/sbin:/usr/bin\n"
+        "mkdir -p /pc\n"
+        "seq=1\n"
+        "while [ -f \"/pc/c_${seq}.txt\" ]; do\n"
+        "  seq=$((seq + 1))\n"
+        "done\n"
+        "echo \"VB_PC_START=${seq}\"\n"
+        "end=$((seq + 30))\n"
+        "while [ \"$seq\" -le \"$end\" ]; do\n"
+        "  printf 'POWERCUT_SEQ_%d_OK\\n' \"$seq\" > \"/pc/c_${seq}.txt\"\n"
+        "  dd if=/rescue/rescue of=\"/pc/d_${seq}.bin\" bs=4096 count=4 2>/dev/null\n"
+        "  sync\n"
+        "  echo \"VB_COMMITTED=${seq}\"\n"
+        "  seq=$((seq + 1))\n"
+        "done\n"
+        "sync\n"
+        "/rescue/halt -q\n"
+    )
+
+    disk_img = _build_m3_gpt_disk_image(ws, isa, fb, kernel_path, work, rc_script=rc_script)
+    if disk_img is None:
+        return 1
+
+    print(f"==> [M3 Stage 3/{isa}] 3x random QEMU SIGKILL power-cut survival + stock fsck_ffs recovery")
+    rng = random.Random(0x56424D33 ^ hash(isa))
+    max_committed = 0
+    committed_seqs = set()
+    commit_re = re.compile(r"VB_COMMITTED=(\d+)")
+
+    for cycle in range(1, 4):
+        cwork = work / f"cycle_{cycle}"
+        cwork.mkdir(parents=True, exist_ok=True)
+        flash = prepare_edk2_flash(ws, isa, cwork)
+        if flash is None:
+            return 1
+        code_fd, vars_fd = flash
+        serial_path = cwork / "serial.log"
+        qlog_path = cwork / "qemu.log"
+        serial_path.write_text("")
+        qlog_path.write_text("")
+        argv = _qemu_argv(ws, isa, code_fd, vars_fd, f"file={disk_img}", serial_path)
+
+        with qlog_path.open("wb") as qerr:
+            proc = subprocess.Popen(argv, stdout=subprocess.DEVNULL, stderr=qerr)
+
+        target_commit = max_committed + 2
+        timeout = 90 if isa == "amd64" else 180
+        deadline = time.monotonic() + timeout
+        reached = False
+        content = ""
+        try:
+            while time.monotonic() < deadline:
+                if serial_path.is_file():
+                    content = serial_path.read_bytes().decode("utf-8", errors="replace")
+                    found_nums = [int(m.group(1)) for m in commit_re.finditer(content)]
+                    if found_nums and max(found_nums) >= target_commit:
+                        committed_seqs.update(found_nums)
+                        max_committed = max(max_committed, max(found_nums))
+                        reached = True
+                        # Sleep a random 40..280 ms so the next write is mid-flight, then hard SIGKILL!
+                        delay_ms = rng.randint(40, 280)
+                        time.sleep(delay_ms / 1000.0)
+                        proc.send_signal(signal.SIGKILL)
+                        proc.wait()
+                        # Re-read serial after kill to record every sync'd commit emitted before SIGKILL.
+                        content2 = serial_path.read_bytes().decode("utf-8", errors="replace")
+                        nums2 = [int(m.group(1)) for m in commit_re.finditer(content2)]
+                        if nums2:
+                            committed_seqs.update(nums2)
+                            max_committed = max(max_committed, max(nums2))
+                        print(f"  [cut {cycle}/3] SIGKILL +{delay_ms}ms after VB_COMMITTED={max_committed} (total synced={len(committed_seqs)})")
+                        break
+                    if any(m in content for m in ("PANIC:", "panic:", "VB_BOOT_FAIL")):
+                        break
+                if proc.poll() is not None:
+                    break
+                time.sleep(0.05)
+        finally:
+            if proc.poll() is None:
+                proc.send_signal(signal.SIGKILL)
+                proc.wait()
+
+        if not reached:
+            print(f"FAIL: Stage 3 ({isa}) cycle {cycle} never reached VB_COMMITTED={target_commit}:\n{content[-3000:]}", file=sys.stderr)
+            return 1
+
+    # Verify the repeatedly power-cut UFS2 disk under stock FreeBSD 16.0-CURRENT fsck_ffs!
+    seq_list = " ".join(str(x) for x in sorted(committed_seqs))
+    verify_script = work / "oracle_powercut.sh"
+    verify_script.write_text(
+        "#!/rescue/sh\n"
+        "set -e\n"
+        "echo '--- fsck_ffs -p /dev/vtbd1p2 ---'\n"
+        "fsck_ffs -p /dev/vtbd1p2\n"
+        "echo '--- fsck_ffs -p (verify clean) /dev/vtbd1p2 ---'\n"
+        "fsck_ffs -p /dev/vtbd1p2\n"
+        "echo '--- fsck_ffs -f -n /dev/vtbd1p2 ---'\n"
+        "fsck_ffs -f -n /dev/vtbd1p2\n"
+        "mkdir -p /mnt/pc\n"
+        "mount /dev/vtbd1p2 /mnt/pc\n"
+        f"for i in {seq_list}; do\n"
+        "  got=$(cat \"/mnt/pc/pc/c_${i}.txt\")\n"
+        "  test \"$got\" = \"POWERCUT_SEQ_${i}_OK\"\n"
+        "  dd if=/mnt/pc/rescue/rescue bs=4096 count=4 2>/dev/null | cmp - \"/mnt/pc/pc/d_${i}.bin\"\n"
+        "done\n"
+        "umount /mnt/pc\n"
+        "echo '===VB_POWERCUT_OK==='\n"
+    )
+    ora_res = run_oracle_one(ws, isa, verify_script, extra_disk=disk_img, work_subdir="disktest_oracle_pc")
+    if ora_res is None:
+        return 1
+    body, status = ora_res
+    post_fn = body.split("--- fsck_ffs -f -n /dev/vtbd1p2 ---", 1)[-1]
+    bad_fsck = ("UNREF", "BAD ", "INCORRECT", "MISSING", "WRONG", "SALVAGE", "RECONNECT", "MARK FILE SYSTEM CLEAN")
+    if (
+        status != 0
+        or "FILE SYSTEM CLEAN" not in body
+        or "Phase 5 - Check Cyl groups" not in post_fn
+        or "===VB_POWERCUT_OK===" not in body
+        or any(b in post_fn for b in bad_fsck)
+    ):
+        print(f"FAIL: Stage 3 ({isa}) power-cut recovery failed (exit {status}):\n{body}", file=sys.stderr)
+        return 1
+    print(f"  [OK] Stage 3 ({isa}): survived 3 random SIGKILL power cuts; fsck_ffs -p + -f -n CLEAN, all {len(committed_seqs)} synced commits intact")
+    return 0
+
+
+def disktest_one_isa(ws: WorkspaceEnv, isa: str) -> int:
+    kernel_path = build_kernel_isa(ws, isa)
+    if kernel_path is None:
+        return 1
+    fb = resolve_freebsd_paths(ws, isa)
+    if fb is None:
+        return 1
+    if not (fb.loader_dir / "loader.efi").is_file():
+        print(f"error: missing {fb.loader_dir / 'loader.efi'}", file=sys.stderr)
+        return 1
+
+    if _disktest_stage1_unbind(ws, isa, fb, kernel_path) != 0:
+        return 1
+    if _disktest_stage2_roundtrip(ws, isa, fb, kernel_path) != 0:
+        return 1
+    if _disktest_stage3_powercut(ws, isa, fb, kernel_path) != 0:
+        return 1
+    print(f"==> disktest ({isa}) PASSED ALL 3 STAGES")
+    return 0

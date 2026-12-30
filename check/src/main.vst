@@ -71,6 +71,21 @@ public func main() -> Int32 {
     if !checkClean("exit-wait4", models.ExitWaitModel(bugRelaxed: false), weak: true) { return 20 }
     if !checkBug("exit-wait4/relaxed", models.ExitWaitModel(bugRelaxed: true), weak: true) { return 21 }
 
-    io.print("VB_CHECK_OK (9/9 clean models passed, 12/12 planted bugs caught)")
+    // Model 10 (M3): Lease Gate drain & Step 6/7 DMA-settle ordering (clean + 2 planted bugs)
+    if !checkClean("lease-gate-ending", models.LeaseGateEndingModel(bugReadEnteredFirst: false, bugFailBeforeDmaSettle: false), weak: true) { return 22 }
+    if !checkBug("lease-gate-ending/entered-before-left", models.LeaseGateEndingModel(bugReadEnteredFirst: true, bugFailBeforeDmaSettle: false), weak: true) { return 23 }
+    if !checkBug("lease-gate-ending/fail-before-dma-settle", models.LeaseGateEndingModel(bugReadEnteredFirst: false, bugFailBeforeDmaSettle: true), weak: true) { return 24 }
+
+    // Model 11 (M3): Epoch/SMR lock-free reclamation (clean + 2 planted bugs)
+    if !checkClean("epoch-smr", models.EpochSmrModel(bugLeqInsteadOfLt: false, bugRelaxedActive: false), weak: true) { return 25 }
+    if !checkBug("epoch-smr/leq-instead-of-lt", models.EpochSmrModel(bugLeqInsteadOfLt: true, bugRelaxedActive: false), weak: true) { return 26 }
+    if !checkBug("epoch-smr/relaxed-active", models.EpochSmrModel(bugLeqInsteadOfLt: false, bugRelaxedActive: true), weak: true) { return 27 }
+
+    // Model 12 (M3): GEOM concurrent I/O vs orphan teardown (clean + 2 planted bugs)
+    if !checkClean("geom-orphan-io", models.GeomOrphanIoModel(bugSkipGate: false, bugDropBioOnOrphan: false), weak: true) { return 28 }
+    if !checkBug("geom-orphan-io/skip-gate", models.GeomOrphanIoModel(bugSkipGate: true, bugDropBioOnOrphan: false), weak: true) { return 29 }
+    if !checkBug("geom-orphan-io/drop-bio", models.GeomOrphanIoModel(bugSkipGate: false, bugDropBioOnOrphan: true), weak: true) { return 30 }
+
+    io.print("VB_CHECK_OK (12/12 clean models passed, 18/18 planted bugs caught)")
     0
 }

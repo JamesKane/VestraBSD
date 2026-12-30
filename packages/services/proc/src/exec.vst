@@ -130,12 +130,13 @@ func writeU64ToSpace(_ vmId: UInt32, _ va: UInt64, _ v: UInt64) -> Bool {
     mem_vmspace.vmSpaceWriteBytes(vmId, va: va, src: buf.span(), len: 8)
 }
 
+@inline(.never)
 func mapElfImage(
     vmId: UInt32,
     vid: UInt32,
     info: elf.ElfInfo,
     loadBias: UInt64
-) throws(errno.Errno) -> (UInt64, UInt64) {
+) using exec_sched.Sleepable throws(errno.Errno) -> (UInt64, UInt64) {
     // Track highest mapped VA (for brk) and computed AT_PHDR VA.
     var maxEnd: UInt64 = 0
     var phdrVa: UInt64 = if info.hasPhdrVaddr { info.phdrVaddr &+ loadBias } else { 0 }
@@ -189,12 +190,13 @@ func mapElfImage(
     (maxEnd, phdrVa)
 }
 
+@inline(.never)
 func buildInitialStack(
     vmId: UInt32,
     execPath: Span[UInt8],
     execPathLen: Int,
-    argv: StringVec,
-    envp: StringVec,
+    argv: inout StringVec,
+    envp: inout StringVec,
     phdrVa: UInt64,
     phentSize: UInt16,
     phnum: UInt16,
@@ -365,7 +367,7 @@ func buildInitialStack(
 }
 
 @inline(.never)
-func loadInterpreter(vmId: UInt32, mainVid: UInt32, interpOff: UInt64, interpLen: UInt64) throws(errno.Errno) -> UInt64 {
+func loadInterpreter(vmId: UInt32, mainVid: UInt32, interpOff: UInt64, interpLen: UInt64) using exec_sched.Sleepable throws(errno.Errno) -> UInt64 {
     var interpPath: [256]UInt8 = [0; 256]
     var ipSpan = interpPath.mutSpan()
     let got = vnode.vfsReadReg(mainVid, offset: interpOff, dst: &ipSpan, len: interpLen.to[Int]())
@@ -411,13 +413,14 @@ func rewriteShebangArgv(
     argvIn = copy newArgv
 }
 
+@inline(.never)
 func buildExecImage(
     startDir: UInt32,
     pathIn: Span[UInt8],
     pathLenIn: Int,
     argvIn: inout StringVec,
-    envpIn: StringVec
-) throws(errno.Errno) -> (UInt32, UInt64, UInt64, UInt64) {
+    envpIn: inout StringVec
+) using exec_sched.Sleepable throws(errno.Errno) -> (UInt32, UInt64, UInt64, UInt64) {
     var curPath: [256]UInt8 = [0; 256]
     var curPathLen = if pathLenIn < 255 { pathLenIn } else { 255 }
     var pi: Int = 0
@@ -511,8 +514,8 @@ func buildExecImage(
             vmId: vmId,
             execPath: curPath.span(),
             execPathLen: curPathLen,
-            argv: argvIn,
-            envp: envpIn,
+            argv: &argvIn,
+            envp: &envpIn,
             phdrVa: mainPhdrVa,
             phentSize: mainInfo.phentSize,
             phnum: mainInfo.phnum,
@@ -535,16 +538,16 @@ public func procExecve(
     path: Span[UInt8],
     pathLen: Int,
     argv: inout StringVec,
-    envp: StringVec,
+    envp: inout StringVec,
     tf: inout trap.TrapFrame
-) throws(errno.Errno) {
+) using exec_sched.Sleepable throws(errno.Errno) {
     let cwd = table.procGetCwd()
     let (newVm, entryPc, initialSp, newBrk) = try buildExecImage(
         startDir: cwd,
         pathIn: path,
         pathLenIn: pathLen,
         argvIn: &argv,
-        envpIn: envp
+        envpIn: &envp
     )
 
     // Extract basename for proc.comm
@@ -571,7 +574,7 @@ public func procExecve(
 }
 
 @inline(.never)
-public func procLaunchInit(interactive: Bool) throws(errno.Errno) {
+public func procLaunchInit(interactive: Bool) using exec_sched.Sleepable throws(errno.Errno) {
     let root = vnode.vfsRootId()
     let consPath = "/dev/console"
     var cbuf: [32]UInt8 = [0; 32]
@@ -605,7 +608,7 @@ public func procLaunchInit(interactive: Bool) throws(errno.Errno) {
         pathIn: ibuf.span(),
         pathLenIn: ilen,
         argvIn: &argv,
-        envpIn: envp
+        envpIn: &envp
     )
     let initTf = trap.tfInitUser(entryPc: entryPc, userSp: initialSp, arg0: initialSp)
     let pid = try table.procAllocInitSlot(

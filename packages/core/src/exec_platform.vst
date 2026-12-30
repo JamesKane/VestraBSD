@@ -29,6 +29,146 @@ static gApEstacks: sync.StaticCell[[64]UInt64] = sync.StaticCell[[64]UInt64].mak
 static gCpuOnline: sync.StaticCell[[64]Atomic[UInt32]] = sync.StaticCell[[64]Atomic[UInt32]].make([Atomic(0); 64])
 static gOnlineCount: Atomic[UInt32] = Atomic(1)
 static gPeerModel: Atomic[UInt32] = Atomic(0)
+static gPciEcamPa: Atomic[UInt64] = Atomic(0)
+static gPciEcamSize: Atomic[UInt64] = Atomic(0)
+
+// External device IRQ dispatch table (up to 32 handlers, shared INTx or MSI-X).
+const MAX_EXT_IRQS: Int = 32
+
+struct ExtIrqSlot {
+    var active: Atomic[UInt32]
+    var inFlight: Atomic[UInt32]
+    var irqNum: UInt32
+    var ctx: UInt64
+    var handler: (fn(UInt64) -> Bool)?
+
+    comptime static func empty() -> ExtIrqSlot {
+        ExtIrqSlot(active: Atomic(0), inFlight: Atomic(0), irqNum: 0, ctx: 0, handler: nil)
+    }
+}
+
+static gExtIrqLock: sync.RawSpinLock = sync.RawSpinLock.make(rank: sync.RANK_DEFAULT)
+static gExtIrqs: sync.StaticCell[[32]ExtIrqSlot] = sync.StaticCell[[32]ExtIrqSlot].make([ExtIrqSlot.empty(); 32])
+
+public func busPciEcamRange() -> (UInt64, UInt64) {
+    (gPciEcamPa.load(order: .acquire), gPciEcamSize.load(order: .acquire))
+}
+
+public func busMsiAlloc(_ pciDevId: UInt32) -> platform_hw.MsiGrant? {
+    platform_hw.archMsiAlloc(pciDevId)
+}
+
+public func busPciIntxIrq(dev: UInt8, pin: UInt8) -> UInt32 {
+    platform_hw.archPciIntxIrq(dev: dev, pin: pin)
+}
+
+public func irqRegister(
+    irqNum: UInt32,
+    handler: fn(UInt64) -> Bool,
+    ctx: UInt64
+) throws(errno.Errno) -> UInt32 {
+    gExtIrqLock.lock()
+    var slotId: UInt32 = 0
+    // Safety: gExtIrqLock serializes mutations to gExtIrqs.
+    with RawMemory {
+        let base = gExtIrqs.ptr().cast[ExtIrqSlot]()
+        var i: Int = 0
+        while i < MAX_EXT_IRQS {
+            var sp = MutSpan.raw(base.offset(by: i), count: 1)
+            if sp[0].active.load(order: .relaxed) == 0 && sp[0].inFlight.load(order: .acquire) == 0 {
+                sp[0].irqNum = irqNum
+                sp[0].ctx = ctx
+                sp[0].handler = handler
+                sp[0].active.store(1, order: .release)
+                slotId = (i &+ 1).toWrapping[UInt32]()
+                break
+            }
+            i = i &+ 1
+        }
+    }
+    gExtIrqLock.unlock()
+    if slotId == 0 {
+        throw errno.ENOMEM
+    }
+    platform_hw.archIntcEnableIrq(irqNum)
+    slotId
+}
+
+public func irqUnregisterAndDrain(_ slotId: UInt32) {
+    if slotId == 0 || slotId.to[Int]() > MAX_EXT_IRQS {
+        return
+    }
+    let idx = (slotId &- 1).to[Int]()
+    var irqToCheck: UInt32 = 0
+    var stillShared = false
+    gExtIrqLock.lock()
+    // Safety: gExtIrqLock serializes deactivation of external IRQ handler slot.
+    with RawMemory {
+        let base = gExtIrqs.ptr().cast[ExtIrqSlot]()
+        var sp = MutSpan.raw(base.offset(by: idx), count: 1)
+        if sp[0].active.load(order: .relaxed) != 0 {
+            irqToCheck = sp[0].irqNum
+            sp[0].active.store(0, order: .seqCst)
+            var i: Int = 0
+            while i < MAX_EXT_IRQS {
+                let o = Span.raw(base.offset(by: i), count: 1)
+                if o[0].active.load(order: .acquire) != 0 && o[0].irqNum == irqToCheck {
+                    stillShared = true
+                    break
+                }
+                i = i &+ 1
+            }
+        }
+    }
+    gExtIrqLock.unlock()
+
+    if irqToCheck != 0 && !stillShared {
+        platform_hw.archIntcDisableIrq(irqToCheck)
+    }
+
+    // Drain any currently executing handler on another CPU.
+    while true {
+        // Safety: reads atomic inFlight counter on the unregistered slot.
+        let busy: UInt32 = with RawMemory {
+            let sp = Span.raw(gExtIrqs.ptr().cast[ExtIrqSlot]().offset(by: idx), count: 1)
+            sp[0].inFlight.load(order: .acquire)
+        }
+        if busy == 0 {
+            break
+        }
+        console.platformCpuRelax()
+    }
+    gExtIrqLock.lock()
+    // Safety: inFlight == 0 and active == 0, safe to clear handler pointer.
+    with RawMemory {
+        var sp = MutSpan.raw(gExtIrqs.ptr().cast[ExtIrqSlot]().offset(by: idx), count: 1)
+        sp[0].handler = nil
+        sp[0].ctx = 0
+        sp[0].irqNum = 0
+    }
+    gExtIrqLock.unlock()
+}
+
+func dispatchExternalIrq(_ irqNum: UInt32) {
+    // Safety: lock-free IRQ-context scan of active handlers with inFlight refcount.
+    with RawMemory {
+        let base = gExtIrqs.ptr().cast[ExtIrqSlot]()
+        var i: Int = 0
+        while i < MAX_EXT_IRQS {
+            let sp = Span.raw(base.offset(by: i), count: 1)
+            if sp[0].active.load(order: .acquire) != 0 && sp[0].irqNum == irqNum {
+                let _ = sp[0].inFlight.fetchAdd(1, order: .seqCst)
+                if sp[0].active.load(order: .seqCst) != 0 {
+                    if let fnPtr = sp[0].handler {
+                        let _ = fnPtr(sp[0].ctx)
+                    }
+                }
+                let _ = sp[0].inFlight.fetchSub(1, order: .release)
+            }
+            i = i &+ 1
+        }
+    }
+}
 
 // Registered L5/L6 user-mode & console RX callbacks (set once at boot before PID 1 starts).
 static gSyscallHandler: sync.StaticCell[(fn(inout trap.TrapFrame) using exec_sched.Sleepable -> Unit)?] = sync.StaticCell.make(nil)
@@ -147,6 +287,8 @@ public func coreOnIrq(_ vector: UInt32, _ tf: inout trap.TrapFrame) {
         exec_sched.schedRequestResched(cid)
         return
     }
+    // External hardware device IRQ (MSI-X or PCI INTx)
+    dispatchExternalIrq(tok)
     platform_hw.archIntcEoi(tok)
 }
 
@@ -338,6 +480,13 @@ public func execInit(_ g: graph.Graph) throws(errno.Errno) {
                     }
                 } else if model == graph.TIMER_RISCV_SBI {
                     tcfg.freqHz = g.blocks[bi].freqHz
+                }
+            } else if kind == graph.BLK_PCI_HOST {
+                if let r0 = graph.graphBlockRange(g, blockId: bid, idx: 0) {
+                    if !r0.isIoPort && r0.base != 0 && r0.size > 0 && gPciEcamPa.load(order: .acquire) == 0 {
+                        gPciEcamPa.store(r0.base, order: .release)
+                        gPciEcamSize.store(r0.size, order: .release)
+                    }
                 }
             } else if kind == graph.BLK_UART && bid == g.consoleBlock {
                 if let r0 = graph.graphBlockRange(g, blockId: bid, idx: 0) {

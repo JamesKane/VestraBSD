@@ -1,0 +1,442 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Pure zero-unsafe MBR & GPT partition table parser (docs/lld/storage-graph.md).
+// Derived from ModernBSD lib/src/geom.c (BSD-2-Clause).
+
+module geom_part
+forbid RawMemory, Mmio, Asm, Extern
+
+import foundation.errno
+
+public const PART_MAX_ENTRIES: Int = 32
+
+public enum PartScheme: UInt8 {
+    case none = 0
+    case gpt  = 1
+    case mbr  = 2
+}
+
+public enum PartKind: UInt8 {
+    case unknown     = 0
+    case efi         = 1
+    case freebsdUfs  = 2
+    case freebsdBoot = 3
+    case freebsdSwap = 4
+    case freebsdZfs  = 5
+    case msdos       = 6
+}
+derive(Clone) for PartKind
+
+public struct PartEntry {
+    public var index: UInt32
+    public var startLba: UInt64
+    public var sectorCount: UInt64
+    public var kind: PartKind
+    public var typeGuid: [16]UInt8
+    public var partGuid: [16]UInt8
+    public var label: [40]UInt8
+    public var labelLen: Int
+
+    public comptime static func empty() -> PartEntry {
+        PartEntry(
+            index: 0,
+            startLba: 0,
+            sectorCount: 0,
+            kind: .unknown,
+            typeGuid: [0; 16],
+            partGuid: [0; 16],
+            label: [0; 40],
+            labelLen: 0
+        )
+    }
+}
+
+public struct PartTable {
+    public var scheme: PartScheme
+    public var sectorSize: UInt32
+    public var totalSectors: UInt64
+    public var firstUsableLba: UInt64
+    public var lastUsableLba: UInt64
+    public var diskGuid: [16]UInt8
+    public var count: Int
+    public var entries: [32]PartEntry
+
+    public comptime static func empty() -> PartTable {
+        PartTable(
+            scheme: .none,
+            sectorSize: 512,
+            totalSectors: 0,
+            firstUsableLba: 0,
+            lastUsableLba: 0,
+            diskGuid: [0; 16],
+            count: 0,
+            entries: [PartEntry.empty(); 32]
+        )
+    }
+}
+
+func rd16(_ s: Span[UInt8], at off: Int) -> UInt16 {
+    let b0 = (s.get(off) ?? 0).to[UInt16]()
+    let b1 = (s.get(off &+ 1) ?? 0).to[UInt16]()
+    b0 | (b1 << 8)
+}
+
+func rd32(_ s: Span[UInt8], at off: Int) -> UInt32 {
+    let b0 = (s.get(off) ?? 0).to[UInt32]()
+    let b1 = (s.get(off &+ 1) ?? 0).to[UInt32]()
+    let b2 = (s.get(off &+ 2) ?? 0).to[UInt32]()
+    let b3 = (s.get(off &+ 3) ?? 0).to[UInt32]()
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+func rd64(_ s: Span[UInt8], at off: Int) -> UInt64 {
+    let lo = rd32(s, at: off).to[UInt64]()
+    let hi = rd32(s, at: off &+ 4).to[UInt64]()
+    lo | (hi << 32)
+}
+
+// IEEE 802.3 CRC32 (0xedb88320) used by GPT headers and partition arrays.
+public func crc32Ieee(_ data: Span[UInt8], off: Int, len: Int) -> UInt32 {
+    var crc: UInt32 = 0xffff_ffff
+    var i: Int = 0
+    while i < len {
+        crc = crc ^ (data.get(off &+ i) ?? 0).to[UInt32]()
+        var b: Int = 0
+        while b < 8 {
+            let mask: UInt32 = if (crc & 1) != 0 { 0xedb8_8320 } else { 0 }
+            crc = (crc >> 1) ^ mask
+            b = b &+ 1
+        }
+        i = i &+ 1
+    }
+    crc ^ 0xffff_ffff
+}
+
+func guidEq(_ s: Span[UInt8], at off: Int, _ g: [16]UInt8) -> Bool {
+    var i: Int = 0
+    while i < 16 {
+        if (s.get(off &+ i) ?? 0) != g[i] {
+            return false
+        }
+        i = i &+ 1
+    }
+    true
+}
+
+func guidIsZero(_ s: Span[UInt8], at off: Int) -> Bool {
+    var i: Int = 0
+    while i < 16 {
+        if (s.get(off &+ i) ?? 0) != 0 {
+            return false
+        }
+        i = i &+ 1
+    }
+    true
+}
+
+func classifyGptGuid(_ s: Span[UInt8], at off: Int) -> PartKind {
+    let guidEfi: [16]UInt8 = [
+        0x28, 0x73, 0x2a, 0xc1, 0x1f, 0xf8, 0xd2, 0x11,
+        0xba, 0x4b, 0x00, 0xa0, 0xc9, 0x3e, 0xc9, 0x3b,
+    ]
+    let guidUfs: [16]UInt8 = [
+        0xb6, 0x7c, 0x6e, 0x51, 0xcf, 0x6e, 0xd6, 0x11,
+        0x8f, 0xf8, 0x00, 0x02, 0x2d, 0x09, 0x71, 0x2b,
+    ]
+    let guidBoot: [16]UInt8 = [
+        0x9d, 0x6b, 0xbd, 0x83, 0x41, 0x7f, 0xdc, 0x11,
+        0xbe, 0x0b, 0x00, 0x15, 0x60, 0xb8, 0x4f, 0x0f,
+    ]
+    let guidSwap: [16]UInt8 = [
+        0xb5, 0x7c, 0x6e, 0x51, 0xcf, 0x6e, 0xd6, 0x11,
+        0x8f, 0xf8, 0x00, 0x02, 0x2d, 0x09, 0x71, 0x2b,
+    ]
+    let guidZfs: [16]UInt8 = [
+        0xba, 0x7c, 0x6e, 0x51, 0xcf, 0x6e, 0xd6, 0x11,
+        0x8f, 0xf8, 0x00, 0x02, 0x2d, 0x09, 0x71, 0x2b,
+    ]
+    let guidMsBasic: [16]UInt8 = [
+        0xa2, 0xa0, 0xd0, 0xeb, 0xe5, 0xb9, 0x33, 0x44,
+        0x87, 0xc0, 0x68, 0xb6, 0xb7, 0x26, 0x99, 0xc7,
+    ]
+    if guidEq(s, at: off, guidEfi) { return .efi }
+    if guidEq(s, at: off, guidUfs) { return .freebsdUfs }
+    if guidEq(s, at: off, guidBoot) { return .freebsdBoot }
+    if guidEq(s, at: off, guidSwap) { return .freebsdSwap }
+    if guidEq(s, at: off, guidZfs) { return .freebsdZfs }
+    if guidEq(s, at: off, guidMsBasic) { return .msdos }
+    PartKind.unknown
+}
+
+func resetPartTable(_ tbl: inout PartTable) {
+    tbl.scheme = .none
+    tbl.sectorSize = 512
+    tbl.totalSectors = 0
+    tbl.firstUsableLba = 0
+    tbl.lastUsableLba = 0
+    var i: Int = 0
+    while i < 16 { tbl.diskGuid[i] = 0; i = i &+ 1 }
+    tbl.count = 0
+}
+
+func rangeOverlaps(_ tbl: inout PartTable, start: UInt64, count: UInt64) -> Bool {
+    if count == 0 {
+        return true
+    }
+    let (end, ovf) = start.addingChecked(count)
+    if ovf {
+        return true
+    }
+    var i: Int = 0
+    while i < tbl.count {
+        let s = tbl.entries[i].startLba
+        let e = s &+ tbl.entries[i].sectorCount
+        if start < e && s < end {
+            return true
+        }
+        i = i &+ 1
+    }
+    false
+}
+
+func decodeGptLabel(_ s: Span[UInt8], at off: Int, _ out: inout [40]UInt8) -> Int {
+    var pos: Int = 0
+    var i: Int = 0
+    while i < 36 && pos < 39 {
+        let ch = rd16(s, at: off &+ i * 2)
+        if ch == 0 {
+            break
+        }
+        if ch >= 0x20 && ch <= 0x7e && ch != 0x2f {
+            out[pos] = ch.toWrapping[UInt8]()
+        } else {
+            out[pos] = b'_'
+        }
+        pos = pos &+ 1
+        i = i &+ 1
+    }
+    out[pos] = 0
+    pos
+}
+
+func parseGpt(
+    _ buf: Span[UInt8],
+    sectorSize: UInt32,
+    totalSectors: UInt64,
+    out: inout PartTable
+) throws(errno.Errno) {
+    let secSz = sectorSize.to[Int]()
+    if buf.count < secSz * 2 {
+        throw errno.ENOENT
+    }
+    // Check "EFI PART" signature at LBA 1.
+    let sig = "EFI PART".bytes()
+    var si: Int = 0
+    while si < 8 {
+        if (buf.get(secSz &+ si) ?? 0) != (sig.get(si) ?? 0) {
+            throw errno.ENOENT
+        }
+        si = si &+ 1
+    }
+
+    let hdrSize = rd32(buf, at: secSz &+ 12).to[Int]()
+    if hdrSize < 92 || hdrSize > secSz || hdrSize > 512 {
+        throw errno.EINVAL
+    }
+    let storedCrc = rd32(buf, at: secSz &+ 16)
+    var hdrCopy: [512]UInt8 = [0; 512]
+    var hi: Int = 0
+    while hi < hdrSize {
+        hdrCopy[hi] = buf.get(secSz &+ hi) ?? 0
+        hi = hi &+ 1
+    }
+    hdrCopy[16] = 0
+    hdrCopy[17] = 0
+    hdrCopy[18] = 0
+    hdrCopy[19] = 0
+    if crc32Ieee(hdrCopy.span(), off: 0, len: hdrSize) != storedCrc {
+        throw errno.EINVAL
+    }
+
+    let firstUsable = rd64(buf, at: secSz &+ 40)
+    let lastUsable = rd64(buf, at: secSz &+ 48)
+    let entriesLba = rd64(buf, at: secSz &+ 72)
+    let numEntries = rd32(buf, at: secSz &+ 80)
+    let entrySize = rd32(buf, at: secSz &+ 84)
+    let entriesCrc = rd32(buf, at: secSz &+ 88)
+
+    if entrySize < 128 || entrySize > 1024 || (entrySize & 7) != 0 || numEntries == 0 || numEntries > 4096 {
+        throw errno.EINVAL
+    }
+    if firstUsable > lastUsable || (totalSectors > 0 && lastUsable >= totalSectors) {
+        throw errno.EINVAL
+    }
+    let arrBytes = numEntries.to[UInt64]() * entrySize.to[UInt64]()
+    if entriesLba > UInt64.max / sectorSize.to[UInt64]() {
+        throw errno.EINVAL
+    }
+    let arrOff = entriesLba * sectorSize.to[UInt64]()
+    if arrOff > buf.count.to[UInt64]() || arrBytes > buf.count.to[UInt64]() &- arrOff {
+        throw errno.EINVAL
+    }
+    if crc32Ieee(buf, off: arrOff.to[Int](), len: arrBytes.to[Int]()) != entriesCrc {
+        throw errno.EINVAL
+    }
+
+    resetPartTable(&out)
+    out.scheme = .gpt
+    out.sectorSize = sectorSize
+    out.totalSectors = totalSectors
+    out.firstUsableLba = firstUsable
+    out.lastUsableLba = lastUsable
+    var gi: Int = 0
+    while gi < 16 {
+        out.diskGuid[gi] = buf.get(secSz &+ 56 &+ gi) ?? 0
+        gi = gi &+ 1
+    }
+
+    var ei: UInt32 = 0
+    while ei < numEntries {
+        let eOff = arrOff.to[Int]() &+ ei.to[Int]() * entrySize.to[Int]()
+        if !guidIsZero(buf, at: eOff) {
+            let sLba = rd64(buf, at: eOff &+ 32)
+            let eLba = rd64(buf, at: eOff &+ 40)
+            if sLba < firstUsable || eLba > lastUsable || eLba < sLba {
+                throw errno.EINVAL
+            }
+            let cnt = (eLba &- sLba) &+ 1
+            if rangeOverlaps(&out, start: sLba, count: cnt) {
+                throw errno.EINVAL
+            }
+            if out.count < PART_MAX_ENTRIES {
+                let idx = out.count
+                out.entries[idx] = PartEntry.empty()
+                out.entries[idx].index = ei &+ 1
+                out.entries[idx].startLba = sLba
+                out.entries[idx].sectorCount = cnt
+                out.entries[idx].kind = classifyGptGuid(buf, at: eOff)
+                var k: Int = 0
+                while k < 16 {
+                    out.entries[idx].typeGuid[k] = buf.get(eOff &+ k) ?? 0
+                    out.entries[idx].partGuid[k] = buf.get(eOff &+ 16 &+ k) ?? 0
+                    k = k &+ 1
+                }
+                var lbl: [40]UInt8 = [0; 40]
+                let llen = decodeGptLabel(buf, at: eOff &+ 56, &lbl)
+                out.entries[idx].label = lbl
+                out.entries[idx].labelLen = llen
+                out.count = out.count &+ 1
+            }
+        }
+        ei = ei &+ 1
+    }
+}
+
+func classifyMbrType(_ t: UInt8) -> PartKind {
+    if t == 0xef { return .efi }
+    if t == 0xa5 { return .freebsdUfs }
+    if t == 0x01 || t == 0x04 || t == 0x06 || t == 0x0b || t == 0x0c || t == 0x0e {
+        return .msdos
+    }
+    PartKind.unknown
+}
+
+@inline(.never)
+public func parsePartTable(
+    _ headSectors: Span[UInt8],
+    sectorSize: UInt32,
+    totalSectors: UInt64,
+    out: inout PartTable
+) throws(errno.Errno) {
+    resetPartTable(&out)
+    if sectorSize < 512 || (sectorSize & (sectorSize &- 1)) != 0 || sectorSize > 4096 {
+        throw errno.EINVAL
+    }
+    if headSectors.count < 512 {
+        throw errno.EINVAL
+    }
+
+    // Try GPT at LBA 1 first.
+    var gptErr: errno.Errno? = nil
+    let gptOk: Bool = do {
+        try parseGpt(headSectors, sectorSize: sectorSize, totalSectors: totalSectors, out: &out)
+        true
+    } catch let e {
+        gptErr = e
+        false
+    }
+    if gptOk {
+        return
+    }
+
+    // Fall back to classic MBR at LBA 0.
+    if (headSectors.get(510) ?? 0) != 0x55 || (headSectors.get(511) ?? 0) != 0xaa {
+        throw errno.ENOENT
+    }
+
+    var hasProtective = false
+    resetPartTable(&out)
+    out.scheme = .mbr
+    out.sectorSize = sectorSize
+    out.totalSectors = totalSectors
+    out.firstUsableLba = 1
+    out.lastUsableLba = if totalSectors > 0 { totalSectors &- 1 } else { UInt64.max }
+
+    var i: Int = 0
+    while i < 4 {
+        let pOff = 446 &+ i * 16
+        let ptype = headSectors.get(pOff &+ 4) ?? 0
+        let lbaStart = rd32(headSectors, at: pOff &+ 8).to[UInt64]()
+        let lbaLen = rd32(headSectors, at: pOff &+ 12).to[UInt64]()
+        i = i &+ 1
+        if ptype == 0 || lbaLen == 0 {
+            continue
+        }
+        if ptype == 0xee {
+            hasProtective = true
+            continue
+        }
+        if lbaStart == 0 {
+            resetPartTable(&out)
+            throw errno.EINVAL
+        }
+        if totalSectors > 0 && (lbaStart &+ lbaLen) > totalSectors {
+            resetPartTable(&out)
+            throw errno.EINVAL
+        }
+        if rangeOverlaps(&out, start: lbaStart, count: lbaLen) {
+            resetPartTable(&out)
+            throw errno.EINVAL
+        }
+        let idx = out.count
+        out.entries[idx] = PartEntry.empty()
+        out.entries[idx].index = i.toWrapping[UInt32]()
+        out.entries[idx].startLba = lbaStart
+        out.entries[idx].sectorCount = lbaLen
+        out.entries[idx].kind = classifyMbrType(ptype)
+        out.count = out.count &+ 1
+    }
+
+    if out.count == 0 {
+        resetPartTable(&out)
+        if hasProtective {
+            if let ge = gptErr {
+                throw ge
+            }
+        }
+        throw errno.ENOENT
+    }
+}
+
+public func partKindName(_ kind: PartKind) -> Str {
+    match kind {
+        case .efi: "efi"
+        case .freebsdUfs: "freebsd-ufs"
+        case .freebsdBoot: "freebsd-boot"
+        case .freebsdSwap: "freebsd-swap"
+        case .freebsdZfs: "freebsd-zfs"
+        case .msdos: "ms-basic-data"
+        case .unknown: "unknown"
+    }
+}

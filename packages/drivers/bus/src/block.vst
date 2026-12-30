@@ -1,0 +1,205 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Layer 4 Zero-Unsafe Block Device Interface & Registry (bridges L4 disk drivers
+// to L5 GEOM without upward package imports).
+
+module drivers.block
+forbid RawMemory, Mmio, Asm, Extern
+
+import core.exec_sched
+import core.lease
+import foundation.errno
+import foundation.sync
+import lease_core
+
+public const BLK_OP_READ: UInt8 = 0
+public const BLK_OP_WRITE: UInt8 = 1
+public const BLK_OP_FLUSH: UInt8 = 2
+
+public const MAX_BLOCK_DEVS: Int = 8
+
+public struct BlockDevInfo {
+    public var inUse: Bool
+    public var devId: UInt32
+    public var unit: UInt32
+    public var leaseId: UInt32
+    public var sectorSize: UInt32
+    public var mediaSize: UInt64
+    public var readOnly: Bool
+    public var name: [16]UInt8
+    public var nameLen: Int
+    public var drvCtx: UInt64
+    public var ioFn: (fn(UInt64, UInt8, UInt64, inout MutSpan[UInt8], Span[UInt8], Int) using exec_sched.Sleepable -> errno.Errno?)?
+
+    public comptime static func empty() -> BlockDevInfo {
+        BlockDevInfo(
+            inUse: false,
+            devId: 0,
+            unit: 0,
+            leaseId: lease.LEASE_NONE,
+            sectorSize: 512,
+            mediaSize: 0,
+            readOnly: false,
+            name: [0; 16],
+            nameLen: 0,
+            drvCtx: 0,
+            ioFn: nil
+        )
+    }
+}
+derive(Clone) for BlockDevInfo
+
+struct BlockRegistry {
+    var devs: [8]BlockDevInfo
+    var onAttach: (fn(UInt32) using exec_sched.Sleepable -> Unit)?
+    var onDetach: (fn(UInt32) -> Unit)?
+
+    comptime static func empty() -> BlockRegistry {
+        BlockRegistry(devs: [BlockDevInfo.empty(); 8], onAttach: nil, onDetach: nil)
+    }
+}
+
+static gBlkReg: sync.SpinLock[BlockRegistry] = sync.SpinLock[BlockRegistry].make(BlockRegistry.empty())
+
+public func blockSetHooks(
+    onAttach: fn(UInt32) using exec_sched.Sleepable -> Unit,
+    onDetach: fn(UInt32) -> Unit
+) {
+    gBlkReg.withLock({ reg =>
+        reg.onAttach = onAttach
+        reg.onDetach = onDetach
+    })
+}
+
+public func blockRegister(
+    prefix: Str,
+    unit: UInt32,
+    leaseId: UInt32,
+    sectorSize: UInt32,
+    mediaSize: UInt64,
+    readOnly: Bool,
+    drvCtx: UInt64,
+    ioFn: fn(UInt64, UInt8, UInt64, inout MutSpan[UInt8], Span[UInt8], Int) using exec_sched.Sleepable -> errno.Errno?
+) using exec_sched.Sleepable throws(errno.Errno) -> UInt32 {
+    let (devId, attachHook): (UInt32, (fn(UInt32) using exec_sched.Sleepable -> Unit)?) = gBlkReg.withLock({ reg =>
+        var id: UInt32 = 0
+        var i: Int = 0
+        while i < MAX_BLOCK_DEVS {
+            if !reg.devs[i].inUse {
+                id = (i &+ 1).toWrapping[UInt32]()
+                reg.devs[i] = BlockDevInfo.empty()
+                reg.devs[i].inUse = true
+                reg.devs[i].devId = id
+                reg.devs[i].unit = unit
+                reg.devs[i].leaseId = leaseId
+                reg.devs[i].sectorSize = sectorSize
+                reg.devs[i].mediaSize = mediaSize
+                reg.devs[i].readOnly = readOnly
+                reg.devs[i].drvCtx = drvCtx
+                reg.devs[i].ioFn = ioFn
+                var n: Int = 0
+                for b in prefix.bytes() {
+                    if n >= 12 { break }
+                    reg.devs[i].name[n] = b
+                    n = n &+ 1
+                }
+                reg.devs[i].name[n] = b'0' &+ (unit % 10).toWrapping[UInt8]()
+                reg.devs[i].nameLen = n &+ 1
+                break
+            }
+            i = i &+ 1
+        }
+        (id, reg.onAttach)
+    })
+    if devId == 0 {
+        throw errno.ENOMEM
+    }
+    if let hook = attachHook {
+        hook(devId)
+    }
+    devId
+}
+
+public func blockNotifyDetach(_ devId: UInt32) {
+    if devId == 0 || devId.to[Int]() > MAX_BLOCK_DEVS { return }
+    let detachHook: (fn(UInt32) -> Unit)? = gBlkReg.withLock({ reg =>
+        reg.onDetach
+    })
+    if let hook = detachHook {
+        hook(devId)
+    }
+    gBlkReg.withLock({ reg =>
+        reg.devs[(devId &- 1).to[Int]()] = BlockDevInfo.empty()
+    })
+}
+
+public func blockGetInfo(_ devId: UInt32) -> BlockDevInfo? {
+    if devId == 0 || devId.to[Int]() > MAX_BLOCK_DEVS { return nil }
+    gBlkReg.withLock({ reg =>
+        let idx = (devId &- 1).to[Int]()
+        if reg.devs[idx].inUse { reg.devs[idx].clone() } else { nil }
+    })
+}
+
+public func blockCount() -> Int {
+    gBlkReg.withLock({ reg =>
+        var c: Int = 0
+        var i: Int = 0
+        while i < MAX_BLOCK_DEVS {
+            if reg.devs[i].inUse { c = c &+ 1 }
+            i = i &+ 1
+        }
+        c
+    })
+}
+
+public func blockRead(
+    _ devId: UInt32,
+    offset: UInt64,
+    dst: inout MutSpan[UInt8],
+    len: Int
+) using exec_sched.Sleepable throws(errno.Errno) {
+    let info = if let d = blockGetInfo(devId) { d } else { throw errno.ENXIO }
+    let io = if let f = info.ioFn { f } else { throw errno.ENXIO }
+    let emptySrc: [1]UInt8 = [0]
+    if let err = io(info.drvCtx, BLK_OP_READ, offset, &dst, emptySrc.span(), len) {
+        throw err
+    }
+}
+
+public func blockWrite(
+    _ devId: UInt32,
+    offset: UInt64,
+    src: Span[UInt8],
+    len: Int
+) using exec_sched.Sleepable throws(errno.Errno) {
+    let info = if let d = blockGetInfo(devId) { d } else { throw errno.ENXIO }
+    if info.readOnly { throw errno.EROFS }
+    let io = if let f = info.ioFn { f } else { throw errno.ENXIO }
+    var dummyDst: [1]UInt8 = [0]
+    var dummyMut = dummyDst.mutSpan()
+    if let err = io(info.drvCtx, BLK_OP_WRITE, offset, &dummyMut, src, len) {
+        throw err
+    }
+}
+
+public func blockFlush(_ devId: UInt32) using exec_sched.Sleepable throws(errno.Errno) {
+    let info = if let d = blockGetInfo(devId) { d } else { throw errno.ENXIO }
+    let io = if let f = info.ioFn { f } else { throw errno.ENXIO }
+    var dummyDst: [1]UInt8 = [0]
+    var dummyMut = dummyDst.mutSpan()
+    let emptySrc: [1]UInt8 = [0]
+    if let err = io(info.drvCtx, BLK_OP_FLUSH, 0, &dummyMut, emptySrc.span(), 0) {
+        throw err
+    }
+}
+
+// Forces a full 10-step lease teardown on a live block device (used by M3 unbind tests).
+public func blockForceUnbind(_ devId: UInt32) -> lease_core.EndingReport {
+    let lid: UInt32 = if let d = blockGetInfo(devId) { d.leaseId } else { lease.LEASE_NONE }
+    if lid == lease.LEASE_NONE {
+        return lease_core.EndingReport(finalState: .ended, isolated: true, leakedGrants: 0, stepsMask: 0)
+    }
+    lease.leaseEnd(lid, cause: .asked)
+}

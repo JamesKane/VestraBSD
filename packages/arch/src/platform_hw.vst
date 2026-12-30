@@ -214,6 +214,7 @@ public func archFenceAfterSeqCst() {
 @when(cfg.arch == .x86_64) static gLapicVa: Atomic[UInt64] = Atomic(0)
 @when(cfg.arch == .x86_64) static gIoapicVa: Atomic[UInt64] = Atomic(0)
 @when(cfg.arch == .x86_64) static gBspApicId: Atomic[UInt32] = Atomic(0)
+@when(cfg.arch == .x86_64) static gNextMsiVec: Atomic[UInt32] = Atomic(0x40)
 @when(cfg.arch == .x86_64) static gHpetVa: Atomic[UInt64] = Atomic(0)
 @when(cfg.arch == .x86_64) static gTicksFreq: Atomic[UInt64] = Atomic(10_000_000)
 @when(cfg.arch == .x86_64) static gLapicTimerHz: Atomic[UInt64] = Atomic(100_000_000)
@@ -259,6 +260,16 @@ static gApPd: sync.StaticCell[[512]UInt64] = sync.StaticCell[[512]UInt64].make([
     while (lapicRead(0x300) & (1 << 12)) != 0 {
         console.platformCpuRelax()
     }
+}
+
+@when(cfg.arch == .x86_64)
+@nopanic func ioapicWrite(_ reg: UInt32, _ val: UInt32) {
+    let base = gIoapicVa.load(order: .acquire)
+    if base == 0 {
+        return
+    }
+    mmioWrite32(base, reg)
+    mmioWrite32(base &+ 0x10, val)
 }
 
 // ---- arm64 state ----
@@ -465,6 +476,131 @@ public func archIntcInitBsp(_ cfgIn: IntcCfg) {
             mmioWrite32(cfgIn.plicVa &+ 0x20_0000 &+ sctx.to[UInt64]() * 0x1000, 0)
         }
         archIntcInitAp(0)
+    }
+}
+
+// MARK: - External Device IRQ Enable/Disable, PCI MSI-X/INTx Routing, DMA Cache Sync
+
+public func archIntcEnableIrq(_ irqNum: UInt32) {
+    comptime if cfg.arch == .x86_64 {
+        // Vectors 0x40..0xef are direct LAPIC MSI-X vectors; 0x30..0x47 map IOAPIC GSIs 0..23.
+        if irqNum >= 0x30 && irqNum < 0x48 && gIoapicVa.load(order: .acquire) != 0 {
+            let gsi = irqNum &- 0x30
+            let reg = 0x10 &+ gsi * 2
+            ioapicWrite(reg &+ 1, gBspApicId.load(order: .acquire) << 24)
+            ioapicWrite(reg, irqNum | (1 << 15) | (1 << 13))
+        }
+    } else if cfg.arch == .aarch64 {
+        let gicd = gGicdVa.load(order: .acquire)
+        if gicd == 0 || irqNum < 32 || irqNum >= 1020 {
+            return
+        }
+        let reg = (irqNum / 32).to[UInt64]()
+        let bit: UInt32 = 1 << (irqNum % 32)
+        // Group 1 NS
+        let grp = mmioRead32(gicd &+ 0x080 &+ reg * 4)
+        mmioWrite32(gicd &+ 0x080 &+ reg * 4, grp | bit)
+        // Priority = 0x80
+        let prioOff = (irqNum & ~3).to[UInt64]()
+        let shift = (irqNum & 3) * 8
+        var pword = mmioRead32(gicd &+ 0x400 &+ prioOff)
+        pword = (pword & ~(0xff << shift)) | (0x80 << shift)
+        mmioWrite32(gicd &+ 0x400 &+ prioOff, pword)
+        // Route SPI to CPU 0 (Aff0 = 0)
+        mmioWrite64(gicd &+ 0x6000 &+ irqNum.to[UInt64]() * 8, 0)
+        // Enable SPI (GICD_ISENABLER)
+        mmioWrite32(gicd &+ 0x100 &+ reg * 4, bit)
+    } else {
+        let plic = gPlicVa.load(order: .acquire)
+        if plic == 0 || irqNum == 0 || irqNum >= 1024 {
+            return
+        }
+        mmioWrite32(plic &+ irqNum.to[UInt64]() * 4, 1)
+        let sctx = gPlicSctx.load(order: .acquire).to[UInt64]()
+        let enOff = 0x2000 &+ sctx * 0x80 &+ (irqNum / 32).to[UInt64]() * 4
+        let cur = mmioRead32(plic &+ enOff)
+        mmioWrite32(plic &+ enOff, cur | (1 << (irqNum % 32)))
+    }
+}
+
+public func archIntcDisableIrq(_ irqNum: UInt32) {
+    comptime if cfg.arch == .x86_64 {
+        if irqNum >= 0x30 && irqNum < 0x48 && gIoapicVa.load(order: .acquire) != 0 {
+            let gsi = irqNum &- 0x30
+            let reg = 0x10 &+ gsi * 2
+            ioapicWrite(reg, (1 << 16) | irqNum)
+        }
+    } else if cfg.arch == .aarch64 {
+        let gicd = gGicdVa.load(order: .acquire)
+        if gicd == 0 || irqNum < 32 || irqNum >= 1020 {
+            return
+        }
+        let reg = (irqNum / 32).to[UInt64]()
+        let bit: UInt32 = 1 << (irqNum % 32)
+        mmioWrite32(gicd &+ 0x180 &+ reg * 4, bit)
+    } else {
+        let plic = gPlicVa.load(order: .acquire)
+        if plic == 0 || irqNum == 0 || irqNum >= 1024 {
+            return
+        }
+        let sctx = gPlicSctx.load(order: .acquire).to[UInt64]()
+        let enOff = 0x2000 &+ sctx * 0x80 &+ (irqNum / 32).to[UInt64]() * 4
+        let cur = mmioRead32(plic &+ enOff)
+        mmioWrite32(plic &+ enOff, cur & ~(1 << (irqNum % 32)))
+    }
+}
+
+public struct MsiGrant {
+    public let msgAddr: UInt64
+    public let msgData: UInt32
+    public let irqToken: UInt32
+}
+
+public func archMsiAlloc(_ pciDevId: UInt32) -> MsiGrant? {
+    let _ = pciDevId
+    comptime if cfg.arch == .x86_64 {
+        let vec = gNextMsiVec.fetchAdd(1, order: .acqRel)
+        if vec >= 0xef {
+            return nil
+        }
+        let apicId = gBspApicId.load(order: .acquire) & 0xff
+        let addr: UInt64 = 0xfee0_0000 | (apicId.to[UInt64]() << 12)
+        MsiGrant(msgAddr: addr, msgData: vec, irqToken: vec)
+    } else {
+        // QEMU arm64 virt & riscv64 virt route PCIe INTx directly to GICv3 SPIs 35..38 / PLIC 32..35.
+        nil
+    }
+}
+
+public func archPciIntxIrq(dev: UInt8, pin: UInt8) -> UInt32 {
+    let p: UInt32 = if pin > 0 { (pin &- 1).to[UInt32]() } else { 0 }
+    let swiz = (dev.to[UInt32]() &+ p) & 3
+    comptime if cfg.arch == .x86_64 {
+        0x30 &+ 16 &+ swiz
+    } else if cfg.arch == .aarch64 {
+        35 &+ swiz
+    } else {
+        32 &+ swiz
+    }
+}
+
+public func archDmaCacheSync(va: UInt64, len: Int, coherent: Bool) {
+    if coherent || len <= 0 {
+        atomicFence(.seqCst)
+        return
+    }
+    comptime if cfg.arch == .aarch64 {
+        var addr = va & ~63
+        let end = va &+ len.to[UInt64]()
+        while addr < end {
+            // Safety: cleans and invalidates non-coherent DMA cache line to PoC on ARM64.
+            with Asm { asm(in: [a: addr]) { "dc civac, {a}" } }
+            addr = addr &+ 64
+        }
+        // Safety: ensures cache maintenance completes before DMA/CPU access.
+        with Asm { asm { "dsb sy" } }
+    } else {
+        atomicFence(.seqCst)
     }
 }
 

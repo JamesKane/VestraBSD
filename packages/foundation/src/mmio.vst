@@ -7,12 +7,54 @@
 
 module foundation.mmio
 
+public struct RegRO8  { public let offset: UInt }
+public struct RegRW8  { public let offset: UInt }
+public struct RegRO16 { public let offset: UInt }
+public struct RegRW16 { public let offset: UInt }
 public struct RegRO32 { public let offset: UInt }
 public struct RegRW32 { public let offset: UInt }
 public struct RegWO32 { public let offset: UInt }
 public struct RegRO64 { public let offset: UInt }
 public struct RegRW64 { public let offset: UInt }
 public struct RegWO64 { public let offset: UInt }
+
+// Copyable handle to a lease-owned mapped MMIO region. Only L3 (`RawMemory`) can
+// construct one; L4 drivers (`forbid RawMemory, Mmio, Asm, Extern`) receive it from
+// `core.lease.grantRegs` and obtain `nonescaping struct LiveRegs` via `.live()`.
+public struct RegHandle {
+    private let base: UInt
+    private let size: UInt
+
+    public comptime static func empty() -> RegHandle {
+        RegHandle(base: 0, size: 0)
+    }
+
+    @nopanic public static func make(base: UInt, size: UInt) using RawMemory -> RegHandle {
+        let checked = Ptr[UInt8].fromAddress(base)
+        RegHandle(base: checked.address, size: size)
+    }
+
+    @nopanic public func isValid() -> Bool {
+        self.base != 0 && self.size > 0
+    }
+
+    @nopanic public func byteSize() -> UInt {
+        self.size
+    }
+
+    @nopanic public func subRange(offset: UInt, size: UInt) -> RegHandle {
+        if self.base == 0 || offset > self.size || size > self.size &- offset {
+            return RegHandle(base: 0, size: 0)
+        }
+        RegHandle(base: self.base &+ offset, size: size)
+    }
+
+    @bounded(by: self)
+    @nopanic public func live() -> LiveRegs {
+        LiveRegs(base: self.base, size: self.size)
+    }
+}
+derive(Clone) for RegHandle
 
 // Audited descriptor for a mapped hardware MMIO window; only constructible under `RawMemory`.
 public unique struct RegWindow {
@@ -34,8 +76,56 @@ public nonescaping struct LiveRegs {
     private let base: UInt
     private let size: UInt
 
+    @nopanic public func read8(_ reg: RegRO8) -> UInt8 {
+        if self.base == 0 || reg.offset &+ 1 > self.size { return 0 }
+        // Safety: `LiveRegs` was minted for a powered, mapped `[base, base + size)` MMIO window.
+        with RawMemory, Mmio {
+            volatileLoad(Ptr[UInt8].fromAddress(self.base &+ reg.offset))
+        }
+    }
+
+    @nopanic public func readRW8(_ reg: RegRW8) -> UInt8 {
+        if self.base == 0 || reg.offset &+ 1 > self.size { return 0 }
+        // Safety: `LiveRegs` was minted for a powered, mapped `[base, base + size)` MMIO window.
+        with RawMemory, Mmio {
+            volatileLoad(Ptr[UInt8].fromAddress(self.base &+ reg.offset))
+        }
+    }
+
+    @nopanic public func write8(_ reg: RegRW8, _ value: UInt8) {
+        if self.base == 0 || reg.offset &+ 1 > self.size { return }
+        // Safety: `LiveRegs` was minted for a powered, mapped `[base, base + size)` MMIO window.
+        with RawMemory, Mmio {
+            volatileStore(MutPtr[UInt8].fromAddress(self.base &+ reg.offset), value)
+        }
+    }
+
+    @nopanic public func read16(_ reg: RegRO16) -> UInt16 {
+        if self.base == 0 || reg.offset &+ 2 > self.size { return 0 }
+        // Safety: `LiveRegs` was minted for a powered, mapped `[base, base + size)` MMIO window.
+        with RawMemory, Mmio {
+            volatileLoad(Ptr[UInt16].fromAddress(self.base &+ reg.offset))
+        }
+    }
+
+    @nopanic public func readRW16(_ reg: RegRW16) -> UInt16 {
+        if self.base == 0 || reg.offset &+ 2 > self.size { return 0 }
+        // Safety: `LiveRegs` was minted for a powered, mapped `[base, base + size)` MMIO window.
+        with RawMemory, Mmio {
+            volatileLoad(Ptr[UInt16].fromAddress(self.base &+ reg.offset))
+        }
+    }
+
+    @nopanic public func write16(_ reg: RegRW16, _ value: UInt16) {
+        if self.base == 0 || reg.offset &+ 2 > self.size { return }
+        // Safety: `LiveRegs` was minted for a powered, mapped `[base, base + size)` MMIO window.
+        with RawMemory, Mmio {
+            volatileStore(MutPtr[UInt16].fromAddress(self.base &+ reg.offset), value)
+        }
+    }
+
     @nopanic public func read32(_ reg: RegRO32) -> UInt32 {
-        if reg.offset &+ 4 > self.size { return 0 }
+        if self.base == 0 || reg.offset &+ 4 > self.size { return 0 }
         // Safety: `LiveRegs` was minted for a powered, mapped `[base, base + size)` MMIO window.
         with RawMemory, Mmio {
             volatileLoad(Ptr[UInt32].fromAddress(self.base &+ reg.offset))
@@ -43,7 +133,7 @@ public nonescaping struct LiveRegs {
     }
 
     @nopanic public func readRW32(_ reg: RegRW32) -> UInt32 {
-        if reg.offset &+ 4 > self.size { return 0 }
+        if self.base == 0 || reg.offset &+ 4 > self.size { return 0 }
         // Safety: `LiveRegs` was minted for a powered, mapped `[base, base + size)` MMIO window.
         with RawMemory, Mmio {
             volatileLoad(Ptr[UInt32].fromAddress(self.base &+ reg.offset))
@@ -51,7 +141,7 @@ public nonescaping struct LiveRegs {
     }
 
     @nopanic public func write32(_ reg: RegRW32, _ value: UInt32) {
-        if reg.offset &+ 4 > self.size { return }
+        if self.base == 0 || reg.offset &+ 4 > self.size { return }
         // Safety: `LiveRegs` was minted for a powered, mapped `[base, base + size)` MMIO window.
         with RawMemory, Mmio {
             volatileStore(MutPtr[UInt32].fromAddress(self.base &+ reg.offset), value)
@@ -59,7 +149,7 @@ public nonescaping struct LiveRegs {
     }
 
     @nopanic public func writeWO32(_ reg: RegWO32, _ value: UInt32) {
-        if reg.offset &+ 4 > self.size { return }
+        if self.base == 0 || reg.offset &+ 4 > self.size { return }
         // Safety: `LiveRegs` was minted for a powered, mapped `[base, base + size)` MMIO window.
         with RawMemory, Mmio {
             volatileStore(MutPtr[UInt32].fromAddress(self.base &+ reg.offset), value)
@@ -67,7 +157,7 @@ public nonescaping struct LiveRegs {
     }
 
     @nopanic public func read64(_ reg: RegRO64) -> UInt64 {
-        if reg.offset &+ 8 > self.size { return 0 }
+        if self.base == 0 || reg.offset &+ 8 > self.size { return 0 }
         // Safety: `LiveRegs` was minted for a powered, mapped `[base, base + size)` MMIO window.
         with RawMemory, Mmio {
             volatileLoad(Ptr[UInt64].fromAddress(self.base &+ reg.offset))
@@ -75,7 +165,7 @@ public nonescaping struct LiveRegs {
     }
 
     @nopanic public func write64(_ reg: RegRW64, _ value: UInt64) {
-        if reg.offset &+ 8 > self.size { return }
+        if self.base == 0 || reg.offset &+ 8 > self.size { return }
         // Safety: `LiveRegs` was minted for a powered, mapped `[base, base + size)` MMIO window.
         with RawMemory, Mmio {
             volatileStore(MutPtr[UInt64].fromAddress(self.base &+ reg.offset), value)

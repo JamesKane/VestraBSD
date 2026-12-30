@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: BSD-2-Clause
+# Copyright (c) 2026, James R Kane
+#
+# Zero-unsafe lease gate, ledger, rank-2 [Brand] handles, and ten-step ending
+# state machine (docs/lld/leases.md).
+
+[package]
+name = "lease_core"
+targets = ["vestrabsd-amd64", "vestrabsd-arm64", "vestrabsd-riscv64"]
+forbid = ["RawMemory", "Mmio", "Asm", "Extern"]
+
+[dependencies]
+platform = { path = "../../platform" }
+foundation = { path = "../../foundation" }
+
+[modules]
+"lease_core" = ["src/lease.vst"]
+
+[build]
+nofp = true

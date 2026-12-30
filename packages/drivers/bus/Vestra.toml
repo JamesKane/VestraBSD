@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: BSD-2-Clause
+# Copyright (c) 2026, James R Kane
+#
+# Layer 4 Zero-Unsafe Device Drivers package: PCIe ECAM, virtio-blk, virtio-rng
+# (docs/design/08-drivers.md, docs/lld/leases.md, docs/lld/device-memory.md).
+
+[package]
+name = "drivers"
+targets = ["vestrabsd-amd64", "vestrabsd-arm64", "vestrabsd-riscv64"]
+forbid = ["RawMemory", "Mmio", "Asm", "Extern"]
+
+[dependencies]
+platform   = { path = "../../platform" }
+foundation = { path = "../../foundation" }
+lease_core = { path = "../../lib/lease" }
+core       = { path = "../../core" }
+
+[modules]
+"drivers.block"      = ["src/block.vst"]
+"drivers.rng"        = ["src/rng.vst"]
+"drivers.pci_types"  = ["src/pci_types.vst"]
+"drivers.virtio_blk" = ["src/virtio_blk.vst"]
+"drivers.virtio_rng" = ["src/virtio_rng.vst"]
+"drivers.pci"        = ["src/pci.vst"]
+
+[build]
+nofp = true

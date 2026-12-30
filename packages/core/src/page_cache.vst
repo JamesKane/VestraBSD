@@ -1,0 +1,304 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Layer 3 Unified Page Cache, sequential read-ahead, ascending dirty write-back,
+// sticky error reporting, and page-daemon shrinker registry (docs/lld/page-cache.md).
+
+module core.page_cache
+
+import arch.address_map
+import core.exec_sched
+import core.mem_frames
+import core.mem_vmobj
+import foundation.errno
+import foundation.sync
+import foundation.types
+
+public struct PagerOps {
+    public let ctx: UInt64
+    public let pageIn: (fn(UInt64, UInt64, inout MutSpan[UInt8]) using exec_sched.Sleepable -> errno.Errno?)?
+    public let pageOut: (fn(UInt64, UInt64, Span[UInt8]) using exec_sched.Sleepable -> errno.Errno?)?
+
+    public comptime static func empty() -> PagerOps {
+        PagerOps(ctx: 0, pageIn: nil, pageOut: nil)
+    }
+}
+
+struct ShrinkerSlot {
+    var inUse: Bool
+    var ctx: UInt64
+    var shrink: (fn(UInt64, Int) -> Int)?
+
+    comptime static func empty() -> ShrinkerSlot {
+        ShrinkerSlot(inUse: false, ctx: 0, shrink: nil)
+    }
+}
+
+const MAX_SHRINKERS: Int = 16
+static gPcacheLock: sync.RawSpinLock = sync.RawSpinLock.make(rank: sync.RANK_DEFAULT)
+static gPagers: sync.StaticCell[[512]PagerOps] = sync.StaticCell[[512]PagerOps].make([PagerOps.empty(); 512])
+static gShrinkers: sync.StaticCell[[16]ShrinkerSlot] = sync.StaticCell[[16]ShrinkerSlot].make([ShrinkerSlot.empty(); 16])
+
+public func pcacheAttachPager(_ objId: UInt32, _ ops: PagerOps) {
+    if objId == 0 || objId.to[Int]() > mem_vmobj.MAX_VM_OBJS { return }
+    gPcacheLock.lock()
+    // Safety: gPcacheLock serializes pager binding table.
+    with RawMemory {
+        var sp = MutSpan.raw(gPagers.ptr().cast[PagerOps]().offset(by: (objId &- 1).to[Int]()), count: 1)
+        sp[0] = ops
+    }
+    gPcacheLock.unlock()
+}
+
+public func pcacheDetachPager(_ objId: UInt32) {
+    pcacheAttachPager(objId, PagerOps.empty())
+}
+
+func getPager(_ objId: UInt32) -> PagerOps {
+    if objId == 0 || objId.to[Int]() > mem_vmobj.MAX_VM_OBJS {
+        return PagerOps.empty()
+    }
+    gPcacheLock.lock()
+    // Safety: reads pager descriptor under gPcacheLock.
+    let ops: PagerOps = with RawMemory {
+        let sp = Span.raw(gPagers.ptr().cast[PagerOps]().offset(by: (objId &- 1).to[Int]()), count: 1)
+        sp[0]
+    }
+    gPcacheLock.unlock()
+    ops
+}
+
+@inline(.never)
+func fetchPageViaPager(_ objId: UInt32, pageIdx: UInt64, pager: PagerOps) using exec_sched.Sleepable throws(errno.Errno) {
+    if mem_vmobj.vmObjHasResidentPage(objId, pageIdx: pageIdx) {
+        return
+    }
+    if let pIn = pager.pageIn {
+        let pa = if let p = mem_frames.frameAlloc(use: mem_frames.USE_USER) { p } else { throw errno.ENOMEM }
+        defer { mem_frames.frameFree(pa, expectedUse: mem_frames.USE_USER) }
+        let va = address_map.physToDirect(pa).raw
+        // Safety: pa is an exclusively owned 4 KiB frame mapped in the direct map for this call.
+        let pInErr: errno.Errno? = with RawMemory {
+            let p = MutPtr[UInt8].fromAddress(va.toWrapping[UInt]())
+            var ms = MutSpan.raw(p, count: 4096)
+            var i: Int = 0
+            while i < 4096 { ms[i] = 0; i = i &+ 1 }
+            pIn(pager.ctx, pageIdx, &ms)
+        }
+        if let err = pInErr {
+            throw err
+        }
+        // Safety: pa remains exclusively owned until frameFree runs at defer.
+        let installed: Bool = with RawMemory {
+            let ro = Span.raw(Ptr[UInt8].fromAddress(va.toWrapping[UInt]()), count: 4096)
+            mem_vmobj.vmObjInstallPage(objId, pageIdx: pageIdx, src: ro, markDirty: false)
+        }
+        if !installed {
+            throw errno.ENOMEM
+        }
+    }
+}
+
+public func pcacheRead(
+    _ objId: UInt32,
+    offset: UInt64,
+    dst: inout MutSpan[UInt8],
+    len: Int
+) using exec_sched.Sleepable throws(errno.Errno) -> Int {
+    if objId == mem_vmobj.VM_OBJ_NONE || len <= 0 || len > dst.count {
+        return 0
+    }
+    let sz = mem_vmobj.vmObjGetSize(objId)
+    if offset >= sz {
+        return 0
+    }
+    let pager = getPager(objId)
+    if pager.pageIn != nil {
+        let avail = sz &- offset
+        let toRead: UInt64 = if avail < len.to[UInt64]() { avail } else { len.to[UInt64]() }
+        let startPg = offset >> 12
+        let endPg = (offset &+ toRead &- 1) >> 12
+        let maxFilePg = (sz &- 1) >> 12
+        var pg = startPg
+        while pg <= endPg {
+            try fetchPageViaPager(objId, pageIdx: pg, pager: pager)
+            let seq = mem_vmobj.vmObjRecordSeqRead(objId, pageIdx: pg)
+            // Sequential read-ahead up to 4 pages on misses when reading sequentially.
+            if seq >= 2 && pg == endPg {
+                var ra: UInt64 = 1
+                while ra <= 4 && pg &+ ra <= maxFilePg {
+                    if !mem_vmobj.vmObjHasResidentPage(objId, pageIdx: pg &+ ra) {
+                        let _ = do {
+                            try fetchPageViaPager(objId, pageIdx: pg &+ ra, pager: pager)
+                            true
+                        } catch _ {
+                            false
+                        }
+                    }
+                    ra = ra &+ 1
+                }
+            }
+            pg = pg &+ 1
+        }
+    }
+    mem_vmobj.vmObjRead(objId, offset: offset, dst: &dst, len: len)
+}
+
+public func pcacheWrite(
+    _ objId: UInt32,
+    offset: UInt64,
+    src: Span[UInt8],
+    len: Int
+) using exec_sched.Sleepable throws(errno.Errno) -> Int {
+    if objId == mem_vmobj.VM_OBJ_NONE || len <= 0 || len > src.count {
+        return 0
+    }
+    let pager = getPager(objId)
+    let curSz = mem_vmobj.vmObjGetSize(objId)
+    let startPg = offset >> 12
+    let endPg = (offset &+ len.to[UInt64]() &- 1) >> 12
+
+    if pager.pageIn != nil {
+        // Populate partial boundary pages from backing store before partial overwrite.
+        if (offset & 4095) != 0 && offset < curSz {
+            try fetchPageViaPager(objId, pageIdx: startPg, pager: pager)
+        }
+        let endByte = offset &+ len.to[UInt64]()
+        if (endByte & 4095) != 0 && endByte < curSz {
+            try fetchPageViaPager(objId, pageIdx: endPg, pager: pager)
+        }
+    }
+
+    let wrote = mem_vmobj.vmObjWrite(objId, offset: offset, src: src, len: len)
+    if wrote > 0 {
+        let wEndPg = (offset &+ wrote.to[UInt64]() &- 1) >> 12
+        var pg = startPg
+        while pg <= wEndPg {
+            mem_vmobj.vmObjMarkDirty(objId, pageIdx: pg)
+            pg = pg &+ 1
+        }
+    }
+    wrote
+}
+
+@inline(.never)
+public func pcacheSync(
+    _ objId: UInt32,
+    startPage: UInt64,
+    endPage: UInt64
+) using exec_sched.Sleepable throws(errno.Errno) {
+    if objId == mem_vmobj.VM_OBJ_NONE {
+        return
+    }
+    let pager = getPager(objId)
+    let pa = if let p = mem_frames.frameAlloc(use: mem_frames.USE_USER) { p } else { throw errno.ENOMEM }
+    defer { mem_frames.frameFree(pa, expectedUse: mem_frames.USE_USER) }
+    let va = address_map.physToDirect(pa).raw
+    var firstErr: errno.Errno? = nil
+    var cur = startPage
+
+    while cur <= endPage {
+        // Safety: pa is an exclusively owned 4 KiB direct-mapped bounce frame for this sync loop.
+        let nextOpt: UInt64? = with RawMemory {
+            var ms = MutSpan.raw(MutPtr[UInt8].fromAddress(va.toWrapping[UInt]()), count: 4096)
+            mem_vmobj.vmObjBeginWriteback(objId, startPage: cur, endPage: endPage, outBuf: &ms)
+        }
+        let pg = if let p = nextOpt { p } else { break }
+        var errCode: UInt32 = 0
+        if let pOut = pager.pageOut {
+            // Safety: pa holds the snapshot written by vmObjBeginWriteback above.
+            let pErr: errno.Errno? = with RawMemory {
+                let ro = Span.raw(Ptr[UInt8].fromAddress(va.toWrapping[UInt]()), count: 4096)
+                pOut(pager.ctx, pg, ro)
+            }
+            if let e = pErr {
+                errCode = e.code.toWrapping[UInt32]()
+                if firstErr == nil {
+                    firstErr = e
+                }
+            }
+        }
+        mem_vmobj.vmObjFinishWriteback(objId, pageIdx: pg, failedErrCode: errCode)
+        cur = pg &+ 1
+    }
+
+    if let e = firstErr {
+        throw e
+    }
+    let sticky = mem_vmobj.vmObjTakeStickyErrCode(objId)
+    if sticky != 0 {
+        throw errno.Errno(code: sticky.toWrapping[Int32]())
+    }
+}
+
+public func pcacheTakeError(_ objId: UInt32) -> errno.Errno? {
+    let code = mem_vmobj.vmObjTakeStickyErrCode(objId)
+    if code == 0 { nil } else { errno.Errno(code: code.toWrapping[Int32]()) }
+}
+
+public func pcacheInvalidate(_ objId: UInt32, fromPage: UInt64) {
+    mem_vmobj.vmObjInvalidateFrom(objId, fromPage: fromPage)
+}
+
+public func pcacheReclaimClean(_ objId: UInt32, targetPages: Int) -> Int {
+    mem_vmobj.vmObjReclaimClean(objId, targetPages: targetPages)
+}
+
+// MARK: - Page Daemon Shrinker Registry
+
+public func shrinkerRegister(ctx: UInt64, shrink: fn(UInt64, Int) -> Int) -> Bool {
+    gPcacheLock.lock()
+    var ok = false
+    // Safety: gPcacheLock serializes gShrinkers.
+    with RawMemory {
+        let base = gShrinkers.ptr().cast[ShrinkerSlot]()
+        var i: Int = 0
+        while i < MAX_SHRINKERS {
+            var sp = MutSpan.raw(base.offset(by: i), count: 1)
+            if !sp[0].inUse {
+                sp[0].inUse = true
+                sp[0].ctx = ctx
+                sp[0].shrink = shrink
+                ok = true
+                break
+            }
+            i = i &+ 1
+        }
+    }
+    gPcacheLock.unlock()
+    ok
+}
+
+public func pageDaemonReclaim(targetPages: Int) -> Int {
+    if targetPages <= 0 { return 0 }
+    var fns: [16](fn(UInt64, Int) -> Int)? = [nil; 16]
+    var ctxs: [16]UInt64 = [0; 16]
+    var count: Int = 0
+
+    gPcacheLock.lock()
+    // Safety: snapshots shrinker callbacks under gPcacheLock so they run unlocked.
+    with RawMemory {
+        let base = gShrinkers.ptr().cast[ShrinkerSlot]()
+        var i: Int = 0
+        while i < MAX_SHRINKERS {
+            let sp = Span.raw(base.offset(by: i), count: 1)
+            if sp[0].inUse {
+                fns[count] = sp[0].shrink
+                ctxs[count] = sp[0].ctx
+                count = count &+ 1
+            }
+            i = i &+ 1
+        }
+    }
+    gPcacheLock.unlock()
+
+    var reclaimed: Int = 0
+    var k: Int = 0
+    while k < count && reclaimed < targetPages {
+        if let f = fns[k] {
+            reclaimed = reclaimed &+ f(ctxs[k], targetPages &- reclaimed)
+        }
+        k = k &+ 1
+    }
+    reclaimed
+}
