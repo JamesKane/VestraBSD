@@ -1,0 +1,534 @@
+# SPDX-License-Identifier: BSD-2-Clause
+# Copyright (c) 2026, James R Kane
+"""Cross-platform (Fedora Linux & macOS) workspace and toolchain discovery for ./vb."""
+
+from __future__ import annotations
+
+import os
+import platform
+import re
+import shlex
+import shutil
+import subprocess
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+ALL_ISAS: Tuple[str, ...] = ("amd64", "arm64", "riscv64")
+VESTRA_TARGETS: Dict[str, str] = {
+    "amd64": "vestrabsd-amd64",
+    "arm64": "vestrabsd-arm64",
+    "riscv64": "vestrabsd-riscv64",
+}
+QEMU_BINS: Dict[str, str] = {
+    "amd64": "qemu-system-x86_64",
+    "arm64": "qemu-system-aarch64",
+    "riscv64": "qemu-system-riscv64",
+}
+
+
+@dataclass
+class HostInfo:
+    os_kind: str        # "linux" | "macos" | other
+    distro: str         # e.g. "Fedora Linux 45", "macOS 15.x"
+    arch: str           # "x86_64" | "arm64" | ...
+    is_fedora: bool
+    is_macos: bool
+
+
+@dataclass
+class ToolInfo:
+    name: str
+    path: Optional[Path] = None
+    version: str = ""
+    warning: str = ""
+
+    @property
+    def found(self) -> bool:
+        return self.path is not None
+
+
+@dataclass
+class WorkspaceEnv:
+    root: Path
+    host: HostInfo
+    env_file: Path
+    config: Dict[str, str] = field(default_factory=dict)
+
+    vestra_dir: Optional[Path] = None
+    freebsd_src: Optional[Path] = None
+    modernbsd_dir: Optional[Path] = None
+
+    vestrac: ToolInfo = field(default_factory=lambda: ToolInfo("vestrac"))
+    vestra_lsp: ToolInfo = field(default_factory=lambda: ToolInfo("vestra-lsp"))
+    swift: ToolInfo = field(default_factory=lambda: ToolInfo("swift"))
+    clang: ToolInfo = field(default_factory=lambda: ToolInfo("clang"))
+    lld: ToolInfo = field(default_factory=lambda: ToolInfo("ld.lld"))
+    llvm_ar: ToolInfo = field(default_factory=lambda: ToolInfo("llvm-ar"))
+    llvm_nm: ToolInfo = field(default_factory=lambda: ToolInfo("llvm-nm"))
+    llvm_objcopy: ToolInfo = field(default_factory=lambda: ToolInfo("llvm-objcopy"))
+    llvm_objdump: ToolInfo = field(default_factory=lambda: ToolInfo("llvm-objdump"))
+    llvm_prefix: Optional[Path] = None
+    zig: ToolInfo = field(default_factory=lambda: ToolInfo("zig"))
+    cmake: ToolInfo = field(default_factory=lambda: ToolInfo("cmake"))
+    ninja: ToolInfo = field(default_factory=lambda: ToolInfo("ninja"))
+    qemu: Dict[str, ToolInfo] = field(default_factory=dict)
+    edk2: Dict[str, Optional[Path]] = field(default_factory=dict)
+
+    @property
+    def vestrac_log(self) -> Path:
+        return self.root / "build" / "logs" / "vestrac.log"
+
+
+def detect_host() -> HostInfo:
+    sys_name = platform.system().lower()
+    machine = platform.machine().lower()
+    if machine in ("aarch64", "arm64"):
+        arch = "arm64"
+    elif machine in ("x86_64", "amd64"):
+        arch = "x86_64"
+    else:
+        arch = machine
+
+    if sys_name == "darwin":
+        mac_ver = platform.mac_ver()[0] or "unknown"
+        return HostInfo(
+            os_kind="macos",
+            distro=f"macOS {mac_ver}",
+            arch=arch,
+            is_fedora=False,
+            is_macos=True,
+        )
+
+    if sys_name == "linux":
+        distro = "Linux"
+        is_fedora = False
+        os_release = Path("/etc/os-release")
+        if os_release.is_file():
+            data: Dict[str, str] = {}
+            for line in os_release.read_text(errors="replace").splitlines():
+                if "=" in line and not line.lstrip().startswith("#"):
+                    k, v = line.split("=", 1)
+                    data[k.strip()] = v.strip().strip('"')
+            distro = data.get("PRETTY_NAME") or data.get("NAME") or distro
+            id_val = (data.get("ID") or "").lower()
+            id_like = (data.get("ID_LIKE") or "").lower()
+            is_fedora = id_val == "fedora" or "fedora" in id_like
+        return HostInfo(
+            os_kind="linux",
+            distro=distro,
+            arch=arch,
+            is_fedora=is_fedora,
+            is_macos=False,
+        )
+
+    return HostInfo(
+        os_kind=sys_name,
+        distro=platform.platform(),
+        arch=arch,
+        is_fedora=False,
+        is_macos=False,
+    )
+
+
+def load_env_file(path: Path) -> Dict[str, str]:
+    out: Dict[str, str] = {}
+    if not path.is_file():
+        return out
+    for raw in path.read_text(errors="replace").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        k = k.strip()
+        v = v.strip()
+        if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
+            v = v[1:-1]
+        out[k] = os.path.expanduser(v)
+    return out
+
+
+def save_env_file(path: Path, values: Dict[str, str]) -> None:
+    lines = [
+        "# Local VestraBSD workspace overrides (generated by `./vb setup`; gitignored).",
+        "# Environment variables take precedence over entries in this file.",
+        "",
+    ]
+    for key in sorted(values):
+        val = values[key]
+        if val:
+            lines.append(f"{key}={shlex.quote(val)}")
+    lines.append("")
+    path.write_text("\n".join(lines))
+
+
+def _setting(config: Dict[str, str], key: str) -> Optional[str]:
+    val = os.environ.get(key)
+    if val:
+        return os.path.expanduser(val)
+    val = config.get(key)
+    if val:
+        return os.path.expanduser(val)
+    return None
+
+
+def _first_existing_dir(candidates: List[Path], marker: Optional[str] = None) -> Optional[Path]:
+    for cand in candidates:
+        p = cand.expanduser()
+        if not p.is_dir():
+            continue
+        if marker and not (p / marker).exists():
+            continue
+        return p.resolve()
+    return None
+
+
+def _first_executable(candidates: List[Path]) -> Optional[Path]:
+    for cand in candidates:
+        p = cand.expanduser()
+        if p.is_file() and os.access(p, os.X_OK):
+            return p
+    return None
+
+
+def run_capture(argv: List[str], cwd: Optional[Path] = None, env: Optional[Dict[str, str]] = None) -> Tuple[int, str]:
+    try:
+        proc = subprocess.run(
+            argv,
+            cwd=str(cwd) if cwd else None,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=15,
+        )
+        return proc.returncode, (proc.stdout or "").strip()
+    except (OSError, subprocess.SubprocessError) as exc:
+        return 127, str(exc)
+
+
+def _first_line(text: str) -> str:
+    for line in text.splitlines():
+        s = line.strip()
+        if s:
+            return s
+    return ""
+
+
+def _version_line(text: str) -> str:
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    for line in lines:
+        if "version" in line.lower() or re.search(r"\d+\.\d+", line):
+            return line
+    return lines[0] if lines else ""
+
+
+def _parse_major(version_line: str) -> Optional[int]:
+    m = re.search(r"(\d+)\.\d+", version_line)
+    return int(m.group(1)) if m else None
+
+
+def _probe_llvm_prefix(host: HostInfo, config: Dict[str, str]) -> Optional[Path]:
+    override = _setting(config, "LLVM_PREFIX")
+    if override:
+        p = Path(override)
+        if p.is_dir():
+            return p.resolve()
+
+    if host.is_macos:
+        for cand in [Path("/opt/homebrew/opt/llvm"), Path("/usr/local/opt/llvm")]:
+            if (cand / "include" / "llvm-c" / "Core.h").is_file():
+                return cand
+        return None
+
+    # Linux: probe versioned LLVM prefixes first, then /usr/local and /usr
+    versioned: List[Tuple[int, Path]] = []
+    for base, prefix in [(Path("/usr/lib64"), "llvm"), (Path("/usr/lib"), "llvm-")]:
+        if base.is_dir():
+            for entry in base.iterdir():
+                if entry.name.startswith(prefix) and (entry / "include" / "llvm-c" / "Core.h").is_file():
+                    m = re.search(r"(\d+)", entry.name)
+                    versioned.append((int(m.group(1)) if m else 0, entry))
+    if versioned:
+        versioned.sort(reverse=True)
+        return versioned[0][1]
+
+    for cand in [Path("/usr/local"), Path("/usr")]:
+        if (cand / "include" / "llvm-c" / "Core.h").is_file():
+            return cand
+    return None
+
+
+def _probe_llvm_tool(name: str, host: HostInfo, llvm_prefix: Optional[Path], config: Dict[str, str], env_key: Optional[str] = None) -> ToolInfo:
+    candidates: List[Path] = []
+    if env_key:
+        override = _setting(config, env_key)
+        if override:
+            candidates.append(Path(override))
+
+    if host.is_macos:
+        if llvm_prefix:
+            candidates.append(llvm_prefix / "bin" / name)
+        candidates.extend([
+            Path("/opt/homebrew/opt/llvm/bin") / name,
+            Path("/usr/local/opt/llvm/bin") / name,
+        ])
+    else:
+        # On Fedora/Linux, prefer system LLVM 23 (/usr/bin) BEFORE ~/.local/share/swiftly/bin,
+        # because swiftly symlinks `clang` -> clang-21!
+        if llvm_prefix and (llvm_prefix / "bin" / name).is_file():
+            candidates.append(llvm_prefix / "bin" / name)
+        candidates.extend([
+            Path("/usr/bin") / name,
+            Path("/usr/local/bin") / name,
+        ])
+
+    which_path = shutil.which(name)
+    if which_path:
+        candidates.append(Path(which_path))
+
+    found = _first_executable(candidates)
+    info = ToolInfo(name=name, path=found)
+    if found:
+        rc, out = run_capture([str(found), "--version"])
+        line = _version_line(out) if rc == 0 else ""
+        info.version = line
+        if name == "clang":
+            if "swiftly" in str(found):
+                info.warning = "Swiftly clang shim selected; install system Clang 23"
+            elif "Apple clang" in line:
+                info.warning = "Apple clang detected; install Homebrew LLVM 23 (`brew install llvm`)"
+            else:
+                maj = _parse_major(line)
+                if maj is not None and maj < 23:
+                    info.warning = f"Clang {maj} found; VestraBSD expects Clang/LLVM 23"
+    return info
+
+
+def _probe_simple_tool(name: str, extra_paths: Optional[List[Path]] = None) -> ToolInfo:
+    candidates: List[Path] = []
+    which_path = shutil.which(name)
+    if which_path:
+        candidates.append(Path(which_path))
+    if extra_paths:
+        candidates.extend(extra_paths)
+
+    found = _first_executable(candidates)
+    info = ToolInfo(name=name, path=found)
+    if found:
+        vflag = "version" if name == "zig" else "--version"
+        rc, out = run_capture([str(found), vflag])
+        if rc == 0:
+            info.version = _version_line(out)
+    return info
+
+
+def _probe_swift(host: HostInfo, config: Dict[str, str]) -> ToolInfo:
+    candidates: List[Path] = []
+    override = _setting(config, "SWIFT")
+    if override:
+        candidates.append(Path(override))
+    candidates.append(Path.home() / ".local" / "share" / "swiftly" / "bin" / "swift")
+    which_path = shutil.which("swift")
+    if which_path:
+        candidates.append(Path(which_path))
+    if host.is_macos:
+        rc, out = run_capture(["xcrun", "--find", "swift"])
+        if rc == 0 and out:
+            candidates.append(Path(out.splitlines()[0].strip()))
+    candidates.extend([Path("/usr/bin/swift"), Path("/opt/homebrew/bin/swift")])
+
+    found = _first_executable(candidates)
+    info = ToolInfo(name="swift", path=found)
+    if found:
+        rc, out = run_capture([str(found), "--version"])
+        if rc == 0:
+            info.version = _version_line(out)
+    return info
+
+
+def _probe_vestra_bin(name: str, env_key: str, vestra_dir: Optional[Path], config: Dict[str, str]) -> ToolInfo:
+    candidates: List[Path] = []
+    override = _setting(config, env_key)
+    if override:
+        candidates.append(Path(override))
+    if vestra_dir:
+        build_dir = vestra_dir / "compiler" / ".build"
+        candidates.extend([
+            build_dir / "release" / name,
+            build_dir / "debug" / name,
+        ])
+    which_path = shutil.which(name)
+    if which_path:
+        candidates.append(Path(which_path))
+
+    found = _first_executable(candidates)
+    info = ToolInfo(name=name, path=found)
+    if found and name == "vestrac":
+        rc, out = run_capture([str(found), "version"])
+        if rc == 0:
+            info.version = _first_line(out)
+        else:
+            info.version = "built (version command unavailable)"
+    return info
+
+
+def _probe_edk2(host: HostInfo, config: Dict[str, str]) -> Dict[str, Optional[Path]]:
+    edk2_override = _setting(config, "VB_EDK2_DIR")
+    prefixes: List[Path] = []
+    if edk2_override:
+        prefixes.append(Path(edk2_override))
+    if host.is_macos:
+        prefixes.extend([
+            Path("/opt/homebrew/share/qemu"),
+            Path("/usr/local/share/qemu"),
+        ])
+    else:
+        prefixes.extend([
+            Path("/usr/share/edk2"),
+            Path("/usr/share/qemu"),
+            Path("/usr/share/OVMF"),
+            Path("/usr/share/AAVMF"),
+            Path("/usr/share/qemu-efi-riscv64"),
+        ])
+
+    patterns: Dict[str, List[str]] = {
+        "amd64": [
+            "ovmf/OVMF_CODE.fd",
+            "ovmf/OVMF_CODE_4M.fd",
+            "OVMF_CODE.fd",
+            "OVMF_CODE_4M.fd",
+            "edk2-x86_64-code.fd",
+        ],
+        "arm64": [
+            "aarch64/QEMU_EFI-silent-pflash.raw",
+            "aarch64/QEMU_EFI-pflash.raw",
+            "aarch64/QEMU_EFI.fd",
+            "AAVMF_CODE.fd",
+            "QEMU_EFI.fd",
+            "edk2-aarch64-code.fd",
+        ],
+        "riscv64": [
+            "riscv/RISCV_VIRT_CODE.fd",
+            "RISCV_VIRT_CODE.fd",
+            "QEMU_EFI.fd",
+            "edk2-riscv-code.fd",
+        ],
+    }
+
+    found: Dict[str, Optional[Path]] = {}
+    for isa, rels in patterns.items():
+        match: Optional[Path] = None
+        for prefix in prefixes:
+            for rel in rels:
+                cand = prefix / rel
+                if cand.is_file():
+                    match = cand
+                    break
+            if match:
+                break
+        found[isa] = match
+    return found
+
+
+def discover_workspace(root: Path) -> WorkspaceEnv:
+    host = detect_host()
+    env_file = root / ".vb.env"
+    config = load_env_file(env_file)
+
+    vestra_cands: List[Path] = []
+    if (v := _setting(config, "VESTRA_DIR")):
+        vestra_cands.append(Path(v))
+    vestra_cands.extend([
+        root.parent.parent / "lang" / "Vestra",
+        root.parent / "Vestra",
+        root.parent / "Vestra2",
+    ])
+    vestra_dir = _first_existing_dir(vestra_cands, marker="SPEC.md")
+
+    fb_cands: List[Path] = []
+    if (v := _setting(config, "FREEBSD_SRC")):
+        fb_cands.append(Path(v))
+    fb_cands.extend([
+        root.parent / "freebsd-src",
+        root.parent.parent / "freebsd-src",
+    ])
+    freebsd_src = _first_existing_dir(fb_cands, marker="sys/kern/syscalls.master")
+
+    mb_cands: List[Path] = []
+    if (v := _setting(config, "MODERNBSD_DIR")):
+        mb_cands.append(Path(v))
+    mb_cands.append(root.parent / "ModernBSD")
+    modernbsd_dir = _first_existing_dir(mb_cands, marker="docs/charter.md")
+
+    llvm_prefix = _probe_llvm_prefix(host, config)
+
+    ws = WorkspaceEnv(
+        root=root,
+        host=host,
+        env_file=env_file,
+        config=config,
+        vestra_dir=vestra_dir,
+        freebsd_src=freebsd_src,
+        modernbsd_dir=modernbsd_dir,
+        vestrac=_probe_vestra_bin("vestrac", "VESTRAC", vestra_dir, config),
+        vestra_lsp=_probe_vestra_bin("vestra-lsp", "VESTRA_LSP", vestra_dir, config),
+        swift=_probe_swift(host, config),
+        clang=_probe_llvm_tool("clang", host, llvm_prefix, config, env_key="VB_CLANG"),
+        lld=_probe_llvm_tool("ld.lld", host, llvm_prefix, config, env_key="VB_LLD"),
+        llvm_ar=_probe_llvm_tool("llvm-ar", host, llvm_prefix, config),
+        llvm_nm=_probe_llvm_tool("llvm-nm", host, llvm_prefix, config),
+        llvm_objcopy=_probe_llvm_tool("llvm-objcopy", host, llvm_prefix, config),
+        llvm_objdump=_probe_llvm_tool("llvm-objdump", host, llvm_prefix, config),
+        llvm_prefix=llvm_prefix,
+        zig=_probe_simple_tool("zig", [Path("/opt/homebrew/bin/zig"), Path("/usr/bin/zig")]),
+        cmake=_probe_simple_tool("cmake", [Path("/opt/homebrew/bin/cmake"), Path("/usr/bin/cmake")]),
+        ninja=_probe_simple_tool("ninja", [Path("/opt/homebrew/bin/ninja"), Path("/usr/bin/ninja")]),
+    )
+
+    for isa, qbin in QEMU_BINS.items():
+        ws.qemu[isa] = _probe_simple_tool(
+            qbin,
+            [Path("/opt/homebrew/bin") / qbin, Path("/usr/local/bin") / qbin, Path("/usr/bin") / qbin],
+        )
+    ws.edk2 = _probe_edk2(host, config)
+    return ws
+
+
+def git_head_short(repo: Optional[Path]) -> str:
+    if not repo or not (repo / ".git").exists():
+        return "unknown"
+    rc, out = run_capture(["git", "rev-parse", "--short=12", "HEAD"], cwd=repo)
+    return _first_line(out) if rc == 0 else "unknown"
+
+
+def git_head_full(repo: Optional[Path]) -> str:
+    if not repo or not (repo / ".git").exists():
+        return ""
+    rc, out = run_capture(["git", "rev-parse", "HEAD"], cwd=repo)
+    return _first_line(out) if rc == 0 else ""
+
+
+def child_env(ws: WorkspaceEnv) -> Dict[str, str]:
+    env = os.environ.copy()
+    env["VESTRAC_LOG"] = str(ws.vestrac_log)
+    if ws.llvm_prefix:
+        env["LLVM_PREFIX"] = str(ws.llvm_prefix)
+    # Ensure Swiftly / Homebrew tools are discoverable when invoking sub-tools
+    extra_dirs: List[str] = []
+    if ws.host.is_macos:
+        if ws.llvm_prefix and (ws.llvm_prefix / "bin").is_dir():
+            extra_dirs.append(str(ws.llvm_prefix / "bin"))
+        if Path("/opt/homebrew/bin").is_dir():
+            extra_dirs.append("/opt/homebrew/bin")
+    else:
+        # On Linux, put system /usr/bin ahead of swiftly so clang 23 wins over clang-21
+        if ws.swift.path:
+            extra_dirs.append(str(ws.swift.path.parent))
+    if extra_dirs:
+        cur = env.get("PATH", "")
+        if ws.host.is_macos:
+            env["PATH"] = os.pathsep.join(extra_dirs + ([cur] if cur else []))
+        else:
+            env["PATH"] = os.pathsep.join(([cur] if cur else []) + extra_dirs)
+    return env

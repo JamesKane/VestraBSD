@@ -1,0 +1,268 @@
+# Roadmap
+
+*Draft of 2026-12-30.* What is built, in what order, which low-level designs (LLDs) are written just-in-time before coding, and when each **Milestone Retrospective** is delivered to the Vestra language team. This is the single source of truth for milestone state.
+
+**Now: M0 (Foundations).** VestraBSD mirrors [ModernBSD's](../../ModernBSD/docs/roadmap.md) milestone sequence (M0–M11 and Tracks C, G, H, K, Z) so architectural parity, oracle parity, and benchmark comparisons remain aligned across both kernels.
+
+## How to read this
+
+- A milestone is done ONLY when:
+  1. Its **exit test** passes on every ISA it names (not merely when code compiles),
+  2. `vestrac check --all-targets` and `vestrac audit` pass with zero unexplained discharges and zero unsafe capabilities in forbidden packages, AND
+  3. Its **Milestone Retrospective** (`docs/retrospectives/m<N>-<slug>.md`) is written and committed (Charter D17).
+- Only the current milestone (M0) has ordered execution steps; later milestones list work areas and gain detailed steps when reached.
+- Sizes (`S`, `M`, `L`, `XL`) are relative complexity estimates, not calendar dates.
+- Measurements always precede design decisions they inform; when measurements or `vestrac` capabilities contradict this roadmap, update this roadmap first.
+- Milestones M0 through M5 run entirely in QEMU (`q35`, ARM64 `virt`, RV64 `virt` with EDK2). No physical board is touched until multi-user FreeBSD and networking work in QEMU.
+
+## Low-level designs (LLDs)
+
+High-level designs (`docs/design/`) state *what* and *why*. An LLD (`docs/lld/<name>.md`) states *how* in enough detail to code from, written **just in time** when its milestone starts.
+
+Write an LLD when at least one trigger applies:
+
+| Code | Reason | Typical sign |
+|---|---|---|
+| **I** | Shared **interface** | Changing it later rewrites many drivers or filesystems |
+| **C** | **Concurrency** beyond unit tests | Multi-lock protocols, lock-free reads, teardown races (ships with a `check/` model) |
+| **D** | **Data loss** or hardware damage | On-disk ordering, DMA isolation, power/thermal sequences |
+| **P** | Structural **port** | Keeps FreeBSD's algorithm while changing ownership/locking structure |
+
+Skip an LLD when a public spec or FreeBSD source is already the design (virtio, NVMe, FAT, UDP), or when a quick experiment answers the question sooner.
+
+A VestraBSD LLD specifies: Vestra types (`struct`, `enum`, `unique`, `linear`, `nonescaping`, `capability struct`); module/package boundaries and `forbid` declarations; `using` capability rows and lock-rank order; `throws(E)` failure handling; `@nopanic`/`@without` promises; tests/models; and explicit non-goals.
+
+Markers below: **✎** = LLD before code; **—** = straight to code; **⚗** = experiment first.
+
+## Overview
+
+```mermaid
+flowchart LR
+  M0["M0 Foundations"] --> M1["M1 Core kernel"] --> M2["M2 First program"] --> M3["M3 Disks and files"] --> M4["M4 Multi-user"] --> M5["M5 Network"] --> M6["M6 First metal"] --> M7["M7 Power proof"] --> M8["M8 Heterogeneous proof"]
+  M6 --> M9["M9 RISC-V metal"]
+  M7 --> M10["M10 Remaining boards"]
+  M10 --> M11["M11 Development machine"]
+  C --> M11
+  M5 --> C["C: contract breadth"]
+  M5 --> G1["G1-G2: graphics in QEMU"]
+  M6 --> G3["G3: Sky1 display"]
+  G1 --> G3 --> G4["G4: Mali"] --> M8
+  M5 --> H["H: input and sound"]
+  M7 --> G4
+  M4 --> K["K: modules"]
+  M3 --> Z["Z: ZFS"]
+```
+
+| # | Milestone | Size | Exit test (+ Retrospective gate) | LLDs |
+|---|---|---|---|---|
+| **M0** | [Foundations](#m0-foundations) | M | Minimal Vestra kernel booted by stock `loader.efi` prints parsed boot metadata on 3 ISAs; oracle boots under same harness; positive/negative Vestra compiler probes & audit gates pass; M0 retrospective published | 2 |
+| **M1** | [Core kernel](#m1-core-kernel) | L | 4 CPUs run kernel threads under preemption, SMP self-tests & model checker pass on 3 ISAs; M1 retrospective published | 4 |
+| **M2** | [First program](#m2-first-program) | L | FreeBSD's static `/rescue/init` and `/rescue/sh` run a script and typed session matching the oracle on 3 ISAs; M2 retrospective published | 4 |
+| **M3** | [Disks and files](#m3-disks-and-files) | XL | UFS2 root on virtio-blk survives random power cuts and round-trips `fsck_ffs` with stock; unbind under load empties lease ledger with zero `linear` leaks; M3 retrospective published | 6 |
+| **M4** | [Multi-user](#m4-multi-user) | XL | Unmodified FreeBSD installation boots to login; tools (`ps`, `procstat`, `gpart`, `devinfo`, `sysctl`) and selected `/usr/tests` match oracle; M4 retrospective published | 6 |
+| **M5** | [Network](#m5-network) | XL | Installation configures networking with `dhclient` and installs a package with `pkg`; TCP survives loss/reordering; M5 retrospective published | 3 |
+| **M6** | [First metal](#m6-first-metal) | XL | Boots from NVMe with Ethernet and USB keyboard on Orange Pi 6 Plus and X870E; first interleaved benchmarks vs stock & ModernBSD; M6 retrospective published | 4 |
+| **M7** | [Power proof](#m7-power-proof) | L | On Sky1 every idle island is off; thermal budget divides heat across engines; charter D12 performance bar enforced; M7 retrospective published | 2 |
+| **M8** | [Heterogeneous proof](#m8-heterogeneous-proof) | L | Video decode → GPU → display on Sky1 zero-copy under one thermal budget; M8 retrospective published | 1 |
+| **M9** | [RISC-V metal](#m9-risc-v-metal) | L | Boots on Orange Pi RV2 and BPI-SM10; M9 retrospective published | 1 |
+| **M10** | [Remaining boards](#m10-remaining-boards) | XL | OptiPlex 3060, Z690 build server, Dragon Q8B, VisionFive 2, Mac Pro 6,1; M10 retrospective published | 1 |
+| **M11** | [Development machine](#m11-development-machine) | M | B650E desktop (RTX 5070 Ti) self-hosts a full day of VestraBSD development; M11 retrospective published | 0 |
+
+| Track | Starts | Delivers |
+|---|---|---|
+| [**C** Contract breadth](#track-c-contract-breadth) | After M5 | Full charter guarantee: `GENERIC` minus published omissions |
+| [**G** Graphics](#track-g-graphics) | G1–G2 after M5; G3 after M6; G4 after M7 | Native Vestra DRM core and GPU/display drivers |
+| [**H** Input and sound](#track-h-input-and-sound) | H1 with G1; H2–H3 after M6 USB | `/dev/input`, USB HID, `/dev/dsp` |
+| [**K** Modules](#track-k-modules) | After M4 | Native Vestra loadable kernel modules (`SPEC.md` §13.4 / ELF64) and `kldload`/`kldunload` |
+| [**Z** ZFS](#track-z-zfs) | Z0 any time; Z1 after M3 | D6 decision, then ZFS read → write → root |
+
+## Decisions due
+
+D1–D5, D6 (first half: UFS2 first), D7 (native Vestra AML), D8–D12, D16 (out of scope), and D17 (mandatory retrospectives) are settled. Remaining proposals:
+
+| Before | Settle | Reason |
+|---|---|---|
+| M0 Step 1 | D13 (host tooling language / Linux `vestrac` readiness) | Confirms whether `./vb` and `check/` run natively as Vestra binaries on both macOS and Linux hosts |
+| Z1 starts | D6 second half (ZFS approach) | Decided after Z0 format/cost study |
+| G1 starts | D14 (native DRM & GPU drivers) | Shapes L5 accel and L4 graphics |
+| K1 starts | Module format (Vestra `loadable` §13.4 vs interim ELF64 C-ABI entry) | Depends on `vestrac` dynamic linking schedule |
+| G7 starts | D15 (clean-room NVIDIA Nova spec) | Decides RTX 4070 / 5070 Ti bring-up |
+
+## M0: Foundations *(Current Milestone)*
+
+**Goal.** Complete the Vestra engineering loop around a minimal freestanding kernel booted by `loader.efi` on all 3 ISAs (including the very first freestanding `x86_64` boot under `vestrac`), establish the verified C-to-Vestra FreeBSD ABI bridge, stand up the oracle harness and compiler-probe gate, and deliver the M0 Retrospective to the Vestra language team.
+
+| Step | Work | LLD first? | Status |
+|---|---|---|---|
+| 1 | **Repo, `Vestra.toml` workspace, target definitions, compiler probes, and `./vb` CLI.** Define `packages/platform/Vestra.toml` (`vestrabsd-amd64`, `vestrabsd-arm64`, `vestrabsd-riscv64` with `[build] nofp = true`), build `./vb`, wire `vestrac check --all-targets` and `vestrac audit`, and create positive/negative compiler probes covering Sky1 hazards (E01–E18), `BootPhase`, `PowerHold`/`LiveRegs`, `Sleepable`/`IrqCtx`, `linear` tables, and `forbid` enforcement | — | Pending |
+| 2 | ⚗ **3-ISA `loader.efi` experiment.** Minimal Vestra freestanding kernel linked with `ld/kernel-<isa>.ld` (`ET_EXEC`, `PT_DYNAMIC`, `--hash-style=sysv`, W^X `PT_LOAD`, `kernphys`) + minimal L1 `start.S` booted by stock `loader.efi` under EDK2 in QEMU on `amd64`, `arm64`, and `riscv64`, printing parsed `BootInfo` on serial console. *Key language validation: first `x86_64-freestanding` boot with `vestrac`!* | — Experiment answers it | Pending |
+| 3 | **Oracle and comparison harness.** `./vb oracle` and `./vb compare` supporting shared read-only FreeBSD cache + `../freebsd-src` (`4ae5cb639ea4`), passing `tests/oracle/shell.sh` on 3 ISAs | — [14](design/14-verification.md) | Pending |
+| 4 | **Contract baseline import/verification.** Verify `./vb measure` DTrace harness and import/validate `4ae5cb639ea4` baselines in `docs/contract/` | — Tool + baseline data | Pending |
+| 5 | **Verified C-to-Vestra ABI bridge and generators.** `./vb abi` & `./vb abi --check`: pin verbatim FreeBSD C headers (`IMPORTS.tsv`), run Clang 23 FreeBSD-target `sizeof`/`offsetof` extractor on all 3 ISAs, generate `@repr(C)` Vestra structs with `comptime { assert(Type.of(T).size == ... && offset == ...) }`, `foundation.errno`, and `contract.abi.syscalls` (492 calls, D4 cutoff) | ✎ **`abi-bridge`** (I) | Pending |
+| 6 | **Foundation package (`packages/foundation/`).** Strong address/ID structs, `SpinLock[T]` (IRQ save/restore + `linear nonescaping SpinGuard`), `RefCount`, `LateInit`, intrusive list/ring, bounded `@nopanic` stack formatter, `AbiZero` copyout buffer, `MmioReg` primitives, `@nofp` freestanding runtime routines, host tests, and 3-ISA in-kernel boot self-tests | ✎ **`foundation`** (I) | Pending |
+| 7 | **Negative build-check & audit gate.** Automated test suite proving package DAG violations, `forbid` violations, unannotated `with RawMemory`, misplaced `.S`/module-level `asm`, missing `linear` consumption, `LiveRegs` escaping `PowerHold`, sleeping in `IrqCtx`, FP registers in `@nofp`, and forbidden ELF symbols all fail | — [01](design/01-vestra.md) | Pending |
+| 8 | **M0 Milestone Retrospective.** Document all `vestrac` bugs, macOS/Linux host issues, `x86_64-freestanding` bring-up findings, `comptime` ABI assertion performance, and ergonomic feedback in `docs/retrospectives/m0-foundations.md` | — [Retrospectives](retrospectives/README.md) | Pending |
+
+**Exit test.** `./vb test`, `./vb check`, `./vb probe`, `./vb build`, `./vb boot` (all 3 ISAs: `VB_FOUNDATION_OK` + `VB_BOOT_OK`), `./vb oracle tests/oracle/shell.sh` (all 3 ISAs), and `docs/retrospectives/m0-foundations.md` published.
+
+## M1: Core kernel
+
+**Goal.** L1 and L3 without devices or userland: memory, threads, timers, SMP, debugging, and the stateless model checker.
+
+| Work | LLD first? |
+|---|---|
+| Entry, traps, per-CPU layout, kernel virtual memory map per ISA | ✎ **`kernel-layout`** (I) |
+| Frame allocator, generic page-table walker over `arch.mmu`, TLB shootdown, UMA-style zones | ✎ **`kernel-memory`** (I, C) |
+| Threads, context switch, preemption, wait queues, priority inheritance, lock-rank checker, AP startup | ✎ **`threads`** (I, C) |
+| Static machine graph from ACPI fixed tables and FDT (no AML yet) | ✎ **`machine-graph`** (I) |
+| Early console, `@panic_handler`, serial kernel debugger, structured crash dump + `./vb dump` | — |
+| Interrupt controllers (LAPIC, GICv3, PLIC/SBI) and timers (HPET/LAPIC, ARM Generic, RV64 SBI) | — Public specs & FreeBSD source |
+| Stateless model checker (`check/`) covering `threads` and `kernel-memory` with planted bugs | — |
+| M1 Retrospective (`docs/retrospectives/m1-core-kernel.md`) | — |
+
+**Exit test.** 4 CPUs online on `amd64`, `arm64`, and `riscv64` running kernel threads under preemption, SMP self-tests, model checker (100% planted bugs caught), `vestrac audit` green, and M1 retrospective published.
+
+## M2: First program
+
+**Goal.** Run unmodified FreeBSD static binaries (`/rescue/init`, `/rescue/sh`).
+
+| Work | LLD first? |
+|---|---|
+| Syscall decode/authorize/encode path and tracing hooks | ✎ **`syscall-path`** (I) |
+| Address spaces: `lib.maps`, VM objects, shadow chains, COW, `mmap`, faults | ✎ **`address-spaces`** (C, P) |
+| Process tree, `fork`, `execve`, `exit`, `wait6`, basic signals & console TTY | ✎ **`process-lifecycle`** (C) |
+| Vnode layer, path lookup, descriptors, mounts | ✎ **`vnode-layer`** (I, C) |
+| `lib.elf`, `lib.archive` (tar), `lib.signals`, `tmpfs`, `devfs`, shared page (`sigcode` + `vdso_timekeep`), `kenv`, basic `sysctl`, dynamic `PT_INTERP` (`ld-elf.so.1`) | — |
+| M2 Retrospective (`docs/retrospectives/m2-first-program.md`) | — |
+
+**Exit test.** `./vb compare` exact match on `shell.sh` and `diff_calls.sh` + automated interactive typed `/rescue/sh` TTY session on all 3 ISAs + M2 retrospective published.
+
+## M3: Disks and files
+
+**Goal.** First zero-unsafe (`forbid RawMemory, Mmio, Asm, Extern`) drivers under leases and a crash-consistent UFS2 root filesystem.
+
+| Work | LLD first? |
+|---|---|
+| Leases, `Gate`, ledger, `[Brand]` device handles, ten-step ending (built and model-checked before first driver) | ✎ **`leases`** (I, C) |
+| Device memory views, `linear struct DmaLoan`, bounce buffers, quarantine | ✎ **`device-memory`** (I, D) |
+| PCI, MSI/MSI-X + INTx fallback, `virtio-blk`, `virtio-rng` | — |
+| Storage graph (GEOM): tasting, GPT/MBR, labels, `md`, orphan/spoil, `kern.geom.confxml` | ✎ **`storage-graph`** (I, C) |
+| Page cache, read-ahead, write-back, `fsync`, page daemon shrinkers | ✎ **`page-cache`** (C, D) |
+| Epoch/SMR lock-free reclamation and name cache | ✎ **`reclamation`** (I, C) |
+| UFS2 (zero-unsafe `lib.ufs`, ordered metadata + CRC32C check-hashes + exact frags + SU+J) and `msdosfs` | ✎ **`ufs`** (D, P) |
+| M3 Retrospective (`docs/retrospectives/m3-disks-and-files.md`) | — |
+
+**Exit test.** UFS2 root on `virtio-blk` survives random QEMU power cuts and passes stock `fsck_ffs -f -n`; forced unbind under load empties lease ledger with zero leaks; parser fuzzers clean; M3 retrospective published.
+
+## M4: Multi-user
+
+**Goal.** Unmodified FreeBSD image boots to multi-user login.
+
+| Work | LLD first? |
+|---|---|
+| Full signals, job control, sessions, terminals, PTYs | ✎ **`signals-and-terminals`** (C, P) |
+| `kqueue`, `poll`, `select`, and `inotify` | ✎ **`kqueue`** (I, C) |
+| `umtx` and `libthr` multithreading (with FPU/SIMD switch & atomic user CAS) | ✎ **`umtx`** (C) |
+| `sysctl` tree projections (`kinfo_*`, `dev.*`, `hw.bus.*`, `vm.*`, `net.*`, stable opaque IDs) | ✎ **`sysctl-projection`** (I) |
+| Credentials, `AuthToken` / `authorize`, Capsicum rights, visibility iterators | ✎ **`authorization`** (I) |
+| Socket layer, UNIX-domain sockets (`SCM_RIGHTS` mark-and-sweep cycle GC) | ✎ **`sockets`** (I, C) |
+| Dynamic linking (`rtld`), `rc`, `getty`, `devd`, `lo0` loopback + `AF_ROUTE`/`NETLINK_ROUTE`/ioctl, `kld*` built-in reporting, POSIX/SysV IPC, `flock`, `ptrace`/`ktrace` | — |
+| M4 Retrospective (`docs/retrospectives/m4-multi-user.md`) | — |
+
+**Exit test.** Unmodified FreeBSD 16.0-CURRENT image boots to `login:`, base tools (`ps`, `top`, `procstat`, `gpart`, `devinfo`, `sysctl`, `sockstat`) and selected `/usr/tests` match oracle on all 3 ISAs, clean `halt -p` passes `fsck_ffs`, and M4 retrospective published.
+
+## M5: Network
+
+**Goal.** Networking configures via DHCP and installs packages via `pkg`.
+
+| Work | LLD first? |
+|---|---|
+| `unique struct Packet`, external/unmapped storage, offloads, zero-unsafe `lib.netparse` | ✎ **`packets`** (I, P) |
+| `NetStack` instances, interfaces, routes, neighbours, routing socket + netlink projections | ✎ **`interfaces-and-routes`** (I, C) |
+| TCP (`lib.tcp`, NewReno/CUBIC) | ✎ **`tcp`** (C, P) |
+| IPv4, IPv6, ICMPv4/v6, ARP/NDP+SLAAC, UDPv4/v6, raw sockets, zero-unsafe `virtio-net` (`vtnet0`), clonable `/dev/bpf` + BPF VM | — |
+| M5 Retrospective (`docs/retrospectives/m5-network.md`) | — |
+
+**Exit test.** Stock `dhclient`, IPv6 SLAAC, `fetch`, `pkg install`, `tcpdump`, and `/usr/tests` network suites match oracle; forced `vtnet0` unbind empties lease ledger; dual-VM TCP survives 5% loss + 5% reorder across all 3 ISAs; M5 retrospective published.
+
+## M6: First metal
+
+**Goal.** Real hardware bring-up on Orange Pi 6 Plus (Sky1, ARM64) and X870E (x86-64), plus first interleaved benchmarks vs stock FreeBSD and ModernBSD.
+
+| Work | LLD first? |
+|---|---|
+| Native Vestra ACPI AML interpreter (`lib.aml`, `forbid unsafe`, Charter D7) | ✎ **`aml`** (D) |
+| IOMMU backends: SMMUv3 (`IORT`), AMD-Vi (`IVRS`), Intel VT-d (`DMAR`) | ✎ **`iommu`** (I, C, D) |
+| USB 3.0 xHCI, hubs, HID boot keyboards (`ukbd0`), BOT/SCSI mass storage (`da0`) | ✎ **`usb`** (I, C) |
+| CPU classes & energy/fairness scheduler policy (`lib.sched`) | ✎ **`scheduler`** (C, P) |
+| NVMe (`nda`), Intel `e1000e`/`igb`/`igc`, Realtek `rge`, SDHCI (`mmcsd0`), UARTs, GPIO, DW-I²C, minimal SCMI v2.0 peer, interleaved benchmarks (`docs/benchmarks/m6-baseline.md`), flashable UEFI metal images (`./vb metalimg`) | — |
+| M6 Retrospective (`docs/retrospectives/m6-first-metal.md`) | — |
+
+**Exit test.** Boots from NVMe with Ethernet and USB keyboard through hardware IOMMUs and live AML on 3 ISAs + target boards; interleaved benchmarks recorded vs stock FreeBSD and ModernBSD; M6 retrospective published.
+
+## M7: Power proof
+
+**Goal.** Idle islands power off; unified thermal budget governs all engines; charter D12 enforced.
+
+| Work | LLD first? |
+|---|---|
+| Power islands, recipes, `linear struct PowerHold`, `nonescaping struct LiveRegs`, break-even timers, rollback on Sky1 SCMI | ✎ **`islands`** (I, C, D) |
+| Performance domains, sensors, thermal groups, fan actuators, emergency trip (`@nopanic @without(Alloc)`) | ✎ **`thermal-budget`** (D) |
+| CPU idle states, frequency scaling, `powerd` integration | — |
+| M7 Retrospective (`docs/retrospectives/m7-power-proof.md`) | — |
+
+**Exit test.** Every idle island on Orange Pi 6 Plus is off and resumes cleanly on demand; multi-engine heat loads stay within budget; D12 performance bar enforced; M7 retrospective published.
+
+## M8: Heterogeneous proof
+
+**Goal.** Zero-copy multi-engine pipeline under one thermal budget (requires G4).
+
+| Work | LLD first? |
+|---|---|
+| Userspace interface for hardware video codecs and NPUs | ✎ **`media-interface`** (I) |
+| Sky1 video decoder + GPU + display zero-copy fence pipeline under one thermal group | — |
+| M8 Retrospective (`docs/retrospectives/m8-heterogeneous-proof.md`) | — |
+
+**Exit test.** Video decode → GPU composite → display on Sky1 with zero CPU copy; graceful degradation under reduced thermal limit; clean mid-stream unbind of any single engine; M8 retrospective published.
+
+## M9–M11: RISC-V metal, remaining boards, development machine
+
+- **M9 (RISC-V metal):** ✎ **`devices-without-iommu`** (D); SpacemiT K1 (Orange Pi RV2) and K3 (BPI-SM10) + M9 retrospective.
+- **M10 (Remaining boards):** OptiPlex 3060, Z690 build server (USB boot only — shared host), Dragon Q8B (✎ **`qualcomm-services`**), VisionFive 2, Mac Pro 6,1 (dual GPU + CPU shared heatsink thermal proof) + M10 retrospective.
+- **M11 (Development machine):** B650E desktop + RTX 5070 Ti (Blackwell), after C6, G5, and G7 — full self-hosted development day (booted from separate test disk) + M11 retrospective.
+
+## Parallel tracks
+
+Each parallel track publishes a retrospective upon completion of its major phase.
+
+### Track C: Contract breadth (after M5)
+- **C1:** Jails + per-jail VNET (`NetStack`) — ✎ **`jails`** (C).
+- **C2:** Audit (BSM), MAC framework + base policies, `rctl`/`racct`.
+- **C3:** `pf` (✎ **`pf`** C, P), bridges, VLANs, `epair`, `tun`/`tap`, `lagg`.
+- **C4:** Crypto framework (✎ **`crypto`** I, D), GELI, IPsec, kTLS, WireGuard.
+- **C5:** Remaining `GENERIC` items (NFS, FUSE, extra GEOM classes, SCTP) — built or finalized on omission list.
+- **C6:** **The guarantee:** full `/usr/tests` matches oracle baseline minus omissions; FreeBSD builds itself on VestraBSD.
+
+### Track G: Graphics (G1–G2 after M5; G3 after M6; G4 after M7)
+- **G1:** Native DRM display core + UEFI firmware framebuffer + `vt(4)` hand-over — ✎ **`drm-core`** (I).
+- **G2:** Buffers, `linear` fences, syncobjs, `dma-buf`, `sync_file`, virtio-gpu (2D + 3D/Venus) — ✎ **`drm-buffers`** (I, C).
+- **G3:** Sky1 display chain (DPU + DP TX + PHY + panel + backlight) — ✎ **`display-chain`** (I, C).
+- **G4:** Mali-G720 (`panthor`) — ✎ **`panthor`** (C, D).
+- **G5:** Radeon RDNA2 & Southern Islands — ✎ **`radeon`** (D).
+- **G6:** Adreno 690 (`msm`) & SC8280XP display — ✎ **`adreno`** (C).
+- **G7:** NVIDIA Ada (RTX 4070) via `nvidia-nova` spec only (D15) — ✎ **`nvidia`** (D).
+- **G8:** Intel Gen 9.5 (`i915`, UHD 630) ported from AbyssBSD-v2 — ✎ **`i915`** (C, P).
+
+### Track H: Input and sound
+- **H1:** `/dev/input` + virtio keyboard/pointer (with G1) — ✎ **`input`** (I, C).
+- **H2:** USB HID (keyboards, mice, touchpads, game controllers; after M6 USB).
+- **H3:** `/dev/dsp` and mixer (virtio, HD Audio, USB audio) — ✎ **`sound`** (I, C, P).
+
+### Track K: Native Vestra modules (after M4)
+- **K1:** Native Vestra loadable kernel modules (`SPEC.md` §13.4 `loadable` images once implemented in `vestrac`, or interim ELF64 `.ko` kernel linker with `ModuleDesc`, interface hash, and lease-based unload) — ✎ **`module-linking`** (I, C). Exit test: load and unload a native Vestra driver and filesystem under load.
+
+### Track Z: ZFS
+- **Z0:** Decision study for charter D6 (feature flags, `/dev/zfs` ioctls, permissive/clean-room sources vs OpenZFS `ckpi` cost).
+- **Z1:** Read-only ZFS import verified by checksums against stock pools — ✎ **`zfs-read`** (P).
+- **Z2:** Read-write ZFS scrubbing clean on stock after random power cuts — ✎ **`zfs-write`** (C, D).
+- **Z3:** Unmodified root-on-ZFS boot with `zfs`, `zpool`, `bectl`.

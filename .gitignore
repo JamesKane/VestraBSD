@@ -1,0 +1,33 @@
+# Build outputs, logs, and local workspace config
+build/
+.vb.env
+compile_commands.json
+.cache/
+
+# Stray compiler, linker, and emulator artifacts
+*.o
+*.obj
+*.a
+*.so
+*.dylib
+*.bc
+*.ll
+*.d
+*.img
+*.raw
+*.qcow2
+*.iso
+*.fd
+
+# Python bytecode
+__pycache__/
+*.py[cod]
+
+# Editor & OS metadata
+.DS_Store
+._*
+.vscode/
+.idea/
+*.swp
+*.swo
+*~

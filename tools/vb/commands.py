@@ -1,0 +1,670 @@
+# SPDX-License-Identifier: BSD-2-Clause
+# Copyright (c) 2026, James R Kane
+"""Command implementations for the VestraBSD front-door CLI (`./vb`)."""
+
+from __future__ import annotations
+
+import datetime
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from typing import Dict, List, Optional, Sequence, Tuple
+
+from env import (
+    ALL_ISAS,
+    ToolInfo,
+    WorkspaceEnv,
+    child_env,
+    discover_workspace,
+    git_head_full,
+    git_head_short,
+    run_capture,
+    save_env_file,
+)
+
+# Zero-unsafe layers that MUST declare `forbid` on all four unsafe capabilities.
+ZERO_UNSAFE_LAYERS = (
+    "packages/lib",
+    "packages/machine",
+    "packages/drivers",
+    "packages/services",
+    "packages/contract/syscall",
+    "packages/contract/sysctl",
+    "packages/contract/devfs",
+)
+ALL_FOUR_UNSAFE = ("RawMemory", "Mmio", "Asm", "Extern")
+
+
+def _run_stream(argv: List[str], cwd: Optional[Path] = None, env: Optional[Dict[str, str]] = None) -> int:
+    try:
+        proc = subprocess.run(argv, cwd=str(cwd) if cwd else None, env=env)
+        return proc.returncode
+    except OSError as exc:
+        print(f"error: failed to run {argv[0]}: {exc}", file=sys.stderr)
+        return 127
+
+
+def _parse_isas(args: Sequence[str]) -> Optional[List[str]]:
+    if not args:
+        return list(ALL_ISAS)
+    out: List[str] = []
+    for a in args:
+        if a not in ALL_ISAS:
+            print(f"error: unknown ISA '{a}' (expected amd64, arm64, riscv64)", file=sys.stderr)
+            return None
+        out.append(a)
+    return out
+
+
+def _status_line(label: str, ok: bool, detail: str, warn: str = "") -> None:
+    tag = "OK  " if ok and not warn else ("WARN" if ok else "MISS")
+    print(f"  [{tag}] {label:<22s} {detail}")
+    if warn:
+        print(f"         note: {warn}")
+
+
+def cmd_doctor(ws: WorkspaceEnv, _args: Sequence[str]) -> int:
+    print(f"VestraBSD workspace doctor ({ws.host.distro}, {ws.host.arch})")
+    print(f"  workspace: {ws.root}")
+    if ws.env_file.is_file():
+        print(f"  config:    {ws.env_file} (loaded)")
+    else:
+        print("  config:    (none; run `./vb setup` to pin custom sibling paths)")
+    print()
+
+    missing_core: List[str] = []
+    missing_qemu: List[str] = []
+
+    print("Sibling repositories:")
+    if ws.vestra_dir:
+        sha = git_head_short(ws.vestra_dir)
+        _status_line("Vestra", True, f"{ws.vestra_dir} ({sha})")
+    else:
+        _status_line("Vestra", False, "not found (set via `./vb setup --vestra <dir>` or VESTRA_DIR)")
+        missing_core.append("Vestra")
+
+    pinned_rev = ""
+    rev_file = ws.root / ".freebsd-revision"
+    if rev_file.is_file():
+        pinned_rev = rev_file.read_text().strip()
+    if ws.freebsd_src:
+        cur_full = git_head_full(ws.freebsd_src)
+        cur_short = cur_full[:12] if cur_full else "unknown"
+        warn = ""
+        if pinned_rev and cur_full and cur_full != pinned_rev:
+            warn = f"HEAD is {cur_short}, pinned .freebsd-revision is {pinned_rev[:12]}"
+        _status_line("freebsd-src", True, f"{ws.freebsd_src} ({cur_short})", warn=warn)
+    else:
+        _status_line("freebsd-src", False, "not found (set via `./vb setup --freebsd <dir>` or FREEBSD_SRC)")
+
+    if ws.modernbsd_dir:
+        _status_line("ModernBSD", True, f"{ws.modernbsd_dir} ({git_head_short(ws.modernbsd_dir)})")
+    else:
+        _status_line("ModernBSD", False, "optional reference not found (MODERNBSD_DIR)")
+
+    print("\nVestra compiler:")
+    if ws.vestrac.found:
+        _status_line("vestrac", True, f"{ws.vestrac.path} ({ws.vestrac.version})")
+    else:
+        _status_line("vestrac", False, "not built (run `./vb vestrac build` or `./vb setup --build-vestrac`)")
+        missing_core.append("vestrac")
+
+    if ws.vestra_lsp.found:
+        _status_line("vestra-lsp", True, str(ws.vestra_lsp.path))
+    else:
+        _status_line("vestra-lsp", False, "optional (build with `./vb vestrac build --lsp`)")
+
+    if ws.swift.found:
+        _status_line("swift", True, f"{ws.swift.path} ({ws.swift.version})")
+    else:
+        _status_line("swift", False, "not found (needed to build vestrac from source)")
+
+    print("\nLLVM 23 & assembly / ABI oracle tools:")
+    if ws.llvm_prefix:
+        _status_line("LLVM_PREFIX", True, str(ws.llvm_prefix))
+    else:
+        _status_line("LLVM_PREFIX", False, "llvm-c/Core.h not found (needed to build vestrac)")
+
+    for tool in (ws.clang, ws.lld, ws.llvm_ar, ws.llvm_nm, ws.llvm_objcopy, ws.llvm_objdump):
+        if tool.found:
+            detail = f"{tool.path}" + (f" ({tool.version})" if tool.version else "")
+            _status_line(tool.name, True, detail, warn=tool.warning)
+        else:
+            _status_line(tool.name, False, "not found")
+            if tool.name in ("clang", "ld.lld"):
+                missing_core.append(tool.name)
+
+    for tool in (ws.zig, ws.cmake, ws.ninja):
+        if tool.found:
+            detail = f"{tool.path}" + (f" ({tool.version})" if tool.version else "")
+            _status_line(tool.name, True, detail)
+        else:
+            _status_line(tool.name, False, "optional / not found")
+
+    print("\nQEMU & EDK2 firmware (3 ISAs):")
+    for isa in ALL_ISAS:
+        q = ws.qemu[isa]
+        if q.found:
+            _status_line(q.name, True, f"{q.path} ({q.version})")
+        else:
+            _status_line(q.name, False, "not found")
+            missing_qemu.append(q.name)
+        fw = ws.edk2.get(isa)
+        if fw:
+            _status_line(f"edk2 ({isa})", True, str(fw))
+        else:
+            _status_line(f"edk2 ({isa})", False, "not found")
+            missing_qemu.append(f"edk2-{isa}")
+
+    if missing_core or missing_qemu:
+        print("\nInstall hints:")
+        if ws.host.is_fedora:
+            print("  Fedora packages:")
+            print("    sudo dnf install clang lld llvm llvm-devel qemu-system-x86 qemu-system-aarch64 \\")
+            print("                     qemu-system-riscv edk2-ovmf edk2-aarch64 edk2-riscv cmake ninja-build")
+            if not ws.swift.found:
+                print("  Swift toolchain (for building vestrac):")
+                print("    install swiftly from https://www.swift.org/install/linux/")
+        elif ws.host.is_macos:
+            print("  macOS (Homebrew + Xcode CLT):")
+            print("    xcode-select --install")
+            print("    brew install llvm qemu cmake ninja")
+            print("    # Homebrew's qemu bundles edk2-{x86_64,aarch64,riscv}-code.fd in $(brew --prefix)/share/qemu")
+            print("    # Homebrew's llvm installs to $(brew --prefix llvm); ./vb setup detects it automatically.")
+        else:
+            print("  Install Clang/LLVM 23, lld, Swift 6+, QEMU (x86_64/aarch64/riscv64), and EDK2 firmware.")
+
+    return 1 if missing_core else 0
+
+
+def cmd_setup(ws: WorkspaceEnv, args: Sequence[str]) -> int:
+    vestra_arg: Optional[str] = None
+    freebsd_arg: Optional[str] = None
+    modernbsd_arg: Optional[str] = None
+    llvm_arg: Optional[str] = None
+    build_mode: Optional[str] = None
+    check_only = False
+
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--vestra" and i + 1 < len(args):
+            vestra_arg = args[i + 1]
+            i += 2
+        elif a == "--freebsd" and i + 1 < len(args):
+            freebsd_arg = args[i + 1]
+            i += 2
+        elif a == "--modernbsd" and i + 1 < len(args):
+            modernbsd_arg = args[i + 1]
+            i += 2
+        elif a == "--llvm-prefix" and i + 1 < len(args):
+            llvm_arg = args[i + 1]
+            i += 2
+        elif a == "--build-vestrac":
+            if i + 1 < len(args) and args[i + 1] in ("debug", "release"):
+                build_mode = args[i + 1]
+                i += 2
+            else:
+                build_mode = "debug"
+                i += 1
+        elif a == "--check-only":
+            check_only = True
+            i += 1
+        elif a in ("-h", "--help"):
+            print(
+                "Usage: ./vb setup [options]\n\n"
+                "Bootstrap or update local workspace configuration (.vb.env) on Fedora or macOS.\n\n"
+                "Options:\n"
+                "  --vestra <dir>                  Path to Vestra repository (containing SPEC.md)\n"
+                "  --freebsd <dir>                 Path to freebsd-src checkout\n"
+                "  --modernbsd <dir>               Path to ModernBSD reference checkout\n"
+                "  --llvm-prefix <dir>             Explicit LLVM 23 prefix (e.g. /opt/homebrew/opt/llvm)\n"
+                "  --build-vestrac [debug|release] Build vestrac from VESTRA_DIR/compiler via swift build\n"
+                "  --check-only                    Do not write .vb.env; only verify workspace\n"
+            )
+            return 0
+        else:
+            print(f"error: unknown setup option '{a}'", file=sys.stderr)
+            return 1
+
+    new_cfg = dict(ws.config)
+
+    def _pin_dir(key: str, raw: Optional[str], fallback: Optional[Path], marker: Optional[str] = None) -> Optional[Path]:
+        if raw is not None:
+            p = Path(raw).expanduser().resolve()
+            if not p.is_dir():
+                print(f"error: {key} directory does not exist: {p}", file=sys.stderr)
+                return None
+            if marker and not (p / marker).exists():
+                print(f"warning: {p} does not contain expected marker '{marker}'", file=sys.stderr)
+            new_cfg[key] = str(p)
+            return p
+        if fallback:
+            new_cfg[key] = str(fallback)
+            return fallback
+        return None
+
+    v_dir = _pin_dir("VESTRA_DIR", vestra_arg, ws.vestra_dir, marker="SPEC.md")
+    if vestra_arg and v_dir is None:
+        return 1
+    fb_dir = _pin_dir("FREEBSD_SRC", freebsd_arg, ws.freebsd_src, marker="sys/kern/syscalls.master")
+    if freebsd_arg and fb_dir is None:
+        return 1
+    mb_dir = _pin_dir("MODERNBSD_DIR", modernbsd_arg, ws.modernbsd_dir, marker="docs/charter.md")
+    if modernbsd_arg and mb_dir is None:
+        return 1
+
+    if llvm_arg:
+        lp = Path(llvm_arg).expanduser().resolve()
+        if not lp.is_dir():
+            print(f"error: LLVM_PREFIX does not exist: {lp}", file=sys.stderr)
+            return 1
+        new_cfg["LLVM_PREFIX"] = str(lp)
+    elif ws.llvm_prefix:
+        new_cfg["LLVM_PREFIX"] = str(ws.llvm_prefix)
+
+    if not check_only:
+        for sub in ("build/tools", "build/tmp", "build/logs"):
+            (ws.root / sub).mkdir(parents=True, exist_ok=True)
+        save_env_file(ws.env_file, new_cfg)
+        print(f"==> wrote {ws.env_file}")
+
+    ws = discover_workspace(ws.root)
+
+    if build_mode:
+        bargs = ["--release"] if build_mode == "release" else []
+        rc = cmd_vestrac(ws, ["build"] + bargs)
+        if rc != 0:
+            return rc
+        ws = discover_workspace(ws.root)
+
+    return cmd_doctor(ws, [])
+
+
+def cmd_vestrac(ws: WorkspaceEnv, args: Sequence[str]) -> int:
+    if not args or args[0] in ("-h", "--help"):
+        print(
+            "Usage: ./vb vestrac <subcommand>\n\n"
+            "Subcommands:\n"
+            "  build [--release] [--lsp]   Build vestrac (and optionally vestra-lsp) via swift build\n"
+            "  test                        Run `swift test` in VESTRA_DIR/compiler\n"
+            "  conformance                 Run Vestra conformance/run.py check\n"
+            "  log                         Summarize compiler refusals in build/logs/vestrac.log\n"
+            "  version                     Print resolved vestrac path and version\n"
+            "  -- <args...>                Invoke vestrac directly with raw arguments\n"
+        )
+        return 0
+
+    sub = args[0]
+    rest = list(args[1:])
+    env = child_env(ws)
+
+    if sub == "version":
+        if not ws.vestrac.found:
+            print("error: vestrac not found (run `./vb vestrac build`)", file=sys.stderr)
+            return 1
+        print(f"{ws.vestrac.path}: {ws.vestrac.version}")
+        return 0
+
+    if sub == "build":
+        if not ws.vestra_dir:
+            print("error: VESTRA_DIR not found (run `./vb setup --vestra <dir>`)", file=sys.stderr)
+            return 1
+        if not ws.swift.found:
+            print("error: swift toolchain not found", file=sys.stderr)
+            return 1
+        comp_dir = ws.vestra_dir / "compiler"
+        release = "--release" in rest
+        with_lsp = "--lsp" in rest
+        cfg = "release" if release else "debug"
+        cmd = [str(ws.swift.path), "build", "-c", cfg, "--product", "vestrac"]
+        print(f"==> building vestrac ({cfg}) in {comp_dir} (LLVM_PREFIX={env.get('LLVM_PREFIX', 'auto')})")
+        rc = _run_stream(cmd, cwd=comp_dir, env=env)
+        if rc != 0:
+            return rc
+        if with_lsp:
+            cmd_lsp = [str(ws.swift.path), "build", "-c", cfg, "--product", "vestra-lsp"]
+            print(f"==> building vestra-lsp ({cfg})")
+            rc = _run_stream(cmd_lsp, cwd=comp_dir, env=env)
+        return rc
+
+    if sub == "test":
+        if not ws.vestra_dir or not ws.swift.found:
+            print("error: VESTRA_DIR and swift are required for `./vb vestrac test`", file=sys.stderr)
+            return 1
+        return _run_stream([str(ws.swift.path), "test"], cwd=ws.vestra_dir / "compiler", env=env)
+
+    if sub == "conformance":
+        if not ws.vestra_dir or not ws.vestrac.found:
+            print("error: VESTRA_DIR and built vestrac are required", file=sys.stderr)
+            return 1
+        env["VESTRAC"] = str(ws.vestrac.path)
+        return _run_stream([sys.executable, "conformance/run.py", "check"], cwd=ws.vestra_dir, env=env)
+
+    if sub == "log":
+        if not ws.vestrac.found:
+            print("error: vestrac not found", file=sys.stderr)
+            return 1
+        if not ws.vestrac_log.is_file():
+            print(f"No compiler refusal log yet at {ws.vestrac_log}")
+            return 0
+        return _run_stream([str(ws.vestrac.path), "log", str(ws.vestrac_log)], cwd=ws.root, env=env)
+
+    if sub == "--":
+        if not ws.vestrac.found:
+            print("error: vestrac not found (run `./vb vestrac build`)", file=sys.stderr)
+            return 1
+        return _run_stream([str(ws.vestrac.path)] + rest, cwd=ws.root, env=env)
+
+    # Allow forwarding any direct vestrac subcommand (e.g. `./vb vestrac explain E001`)
+    if not ws.vestrac.found:
+        print("error: vestrac not found (run `./vb vestrac build`)", file=sys.stderr)
+        return 1
+    return _run_stream([str(ws.vestrac.path)] + list(args), cwd=ws.root, env=env)
+
+
+def _find_vst_files(root: Path) -> List[Path]:
+    out: List[Path] = []
+    for base in ("packages", "tests", "check", "tools"):
+        d = root / base
+        if d.is_dir():
+            out.extend(sorted(d.rglob("*.vst")))
+    return out
+
+
+def _find_packages(root: Path) -> List[Path]:
+    pkgs: List[Path] = []
+    pkg_root = root / "packages"
+    if pkg_root.is_dir():
+        for manifest in sorted(pkg_root.rglob("Vestra.toml")):
+            pkgs.append(manifest.parent)
+    return pkgs
+
+
+def _check_markdown_links(root: Path) -> List[str]:
+    errors: List[str] = []
+    link_re = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
+    md_files = [root / "README.md"]
+    docs_dir = root / "docs"
+    if docs_dir.is_dir():
+        md_files.extend(sorted(docs_dir.rglob("*.md")))
+
+    for f in md_files:
+        if not f.is_file():
+            continue
+        text = f.read_text(errors="replace")
+        text = re.sub(r"```.*?```", "", text, flags=re.S)
+        text = re.sub(r"`[^`]*`", "", text)
+        for m in link_re.finditer(text):
+            target = m.group(1).split("#")[0]
+            if not target or target.startswith(("http://", "https://", "file://", "mailto:")):
+                continue
+            resolved = (f.parent / target).resolve()
+            # Only require existence for links strictly inside VestraBSD; sibling repos may not be mounted.
+            if str(resolved).startswith(str(root.resolve())) and not resolved.exists():
+                errors.append(f"broken doc link: {f.relative_to(root)} -> {target}")
+    return errors
+
+
+def _check_spdx(root: Path) -> List[str]:
+    errors: List[str] = []
+    targets: List[Path] = [root / "vb"]
+    for folder in ("packages", "tools", "check"):
+        d = root / folder
+        if d.is_dir():
+            for ext in ("*.vst", "*.py", "*.c", "*.h", "*.S", "*.sh"):
+                targets.extend(sorted(d.rglob(ext)))
+    for f in targets:
+        if not f.is_file():
+            continue
+        head = "\n".join(f.read_text(errors="replace").splitlines()[:5])
+        if "SPDX-License-Identifier:" not in head:
+            errors.append(f"missing SPDX header: {f.relative_to(root)}")
+    return errors
+
+
+def _check_asm_placement(root: Path) -> List[str]:
+    errors: List[str] = []
+    for s_file in sorted(root.rglob("*.S")):
+        rel = s_file.relative_to(root)
+        parts = rel.parts
+        if parts and parts[0] == "build":
+            continue
+        if len(parts) < 4 or parts[0] != "packages" or parts[1] != "arch" or parts[2] not in ALL_ISAS:
+            errors.append(f"assembly file outside packages/arch/<isa>/: {rel}")
+        head = "\n".join(s_file.read_text(errors="replace").splitlines()[:15]).lower()
+        if "why" not in head and "cannot" not in head and "vestra" not in head:
+            errors.append(f"assembly file missing rationale comment explaining why it cannot be Vestra: {rel}")
+    return errors
+
+
+def _check_forbid_ceilings(root: Path, packages: List[Path]) -> List[str]:
+    errors: List[str] = []
+    for pkg in packages:
+        rel = pkg.relative_to(root).as_posix()
+        must_forbid = any(rel == z or rel.startswith(z + "/") for z in ZERO_UNSAFE_LAYERS)
+        if not must_forbid:
+            continue
+        manifest = (pkg / "Vestra.toml").read_text(errors="replace")
+        for cap in ALL_FOUR_UNSAFE:
+            if f'"{cap}"' not in manifest:
+                errors.append(f"zero-unsafe package {rel}/Vestra.toml missing forbid entry '{cap}'")
+    return errors
+
+
+def cmd_check(ws: WorkspaceEnv, _args: Sequence[str]) -> int:
+    print("==> checking VestraBSD workspace invariants")
+    errors: List[str] = []
+    errors.extend(_check_spdx(ws.root))
+    errors.extend(_check_asm_placement(ws.root))
+    errors.extend(_check_markdown_links(ws.root))
+
+    packages = _find_packages(ws.root)
+    errors.extend(_check_forbid_ceilings(ws.root, packages))
+
+    if errors:
+        for e in errors:
+            print(f"  ERROR: {e}", file=sys.stderr)
+        return 1
+
+    print(f"  [OK] SPDX headers, .S placement, doc links, and {len(packages)} package manifest(s)")
+
+    if packages:
+        if not ws.vestrac.found:
+            print("error: packages exist but vestrac is not built (`./vb vestrac build`)", file=sys.stderr)
+            return 1
+        env = child_env(ws)
+        for pkg in packages:
+            rel = pkg.relative_to(ws.root)
+            print(f"==> vestrac check --all-targets --package {rel}")
+            rc = _run_stream([str(ws.vestrac.path), "check", "--all-targets", "--package", str(pkg)], cwd=ws.root, env=env)
+            if rc != 0:
+                return rc
+            print(f"==> vestrac audit --package {rel}")
+            rc = _run_stream(
+                [str(ws.vestrac.path), "audit", "--unsafe", "--asm", "--linkage", "--package", str(pkg)],
+                cwd=ws.root,
+                env=env,
+            )
+            if rc != 0:
+                return rc
+
+    print("==> check passed")
+    return 0
+
+
+def cmd_fmt(ws: WorkspaceEnv, args: Sequence[str]) -> int:
+    vst_files = _find_vst_files(ws.root)
+    if not vst_files:
+        print("==> fmt: no .vst files yet")
+        return 0
+    if not ws.vestrac.found:
+        print("error: vestrac not found (run `./vb vestrac build`)", file=sys.stderr)
+        return 1
+    check_flag = ["--check"] if "--check" in args else []
+    env = child_env(ws)
+    for f in vst_files:
+        rc = _run_stream([str(ws.vestrac.path), "fmt"] + check_flag + [str(f)], cwd=ws.root, env=env)
+        if rc != 0:
+            return rc
+    return 0
+
+
+def cmd_probe(ws: WorkspaceEnv, _args: Sequence[str]) -> int:
+    probe_dir = ws.root / "tests" / "probes"
+    if not probe_dir.is_dir():
+        print("==> probe: tests/probes/ not created yet (M0 Step 1)")
+        return 0
+    probes = sorted(probe_dir.rglob("*.vst"))
+    if not probes:
+        print("==> probe: no .vst probes found in tests/probes/")
+        return 0
+    if not ws.vestrac.found:
+        print("error: vestrac not found (run `./vb vestrac build`)", file=sys.stderr)
+        return 1
+
+    env = child_env(ws)
+    passed = 0
+    failed = 0
+    for probe in probes:
+        rel = probe.relative_to(ws.root)
+        expect_fail = probe.name.startswith("neg_") or "neg_" in probe.parts
+        rc, out = run_capture([str(ws.vestrac.path), "check", "--message-format", "short", str(probe)], cwd=ws.root, env=env)
+        if expect_fail:
+            if rc != 0:
+                print(f"  [OK]   {rel} (rejected as expected)")
+                passed += 1
+            else:
+                print(f"  [FAIL] {rel} (UNEXPECTEDLY ACCEPTED negative probe!)", file=sys.stderr)
+                failed += 1
+        else:
+            if rc == 0:
+                print(f"  [OK]   {rel}")
+                passed += 1
+            else:
+                print(f"  [FAIL] {rel}\n{out}", file=sys.stderr)
+                failed += 1
+    print(f"==> probes: {passed} passed, {failed} failed")
+    return 1 if failed else 0
+
+
+def cmd_retro(ws: WorkspaceEnv, args: Sequence[str]) -> int:
+    retro_dir = ws.root / "docs" / "retrospectives"
+    if not args or args[0] == "list":
+        print("Milestone retrospectives:")
+        for p in sorted(retro_dir.glob("*.md")):
+            if p.name in ("README.md", "TEMPLATE.md"):
+                continue
+            print(f"  - docs/retrospectives/{p.name}")
+        return 0
+
+    if args[0] == "log":
+        return cmd_vestrac(ws, ["log"])
+
+    if args[0] == "new" and len(args) >= 2:
+        slug = args[1]
+        if slug.endswith(".md"):
+            slug = slug[:-3]
+        dest = retro_dir / f"{slug}.md"
+        if dest.exists():
+            print(f"error: retrospective already exists: {dest}", file=sys.stderr)
+            return 1
+        tmpl = (retro_dir / "TEMPLATE.md").read_text()
+        today = datetime.date.today().isoformat()
+        v_sha = git_head_short(ws.vestra_dir)
+        host_desc = f"{ws.host.distro} {ws.host.arch}"
+        if ws.vestrac.found and ws.vestrac.version:
+            host_desc += f" ({ws.vestrac.version})"
+        content = (
+            tmpl.replace("YYYY-MM-DD", today)
+            .replace("`<git-sha>`", f"`{v_sha}`")
+            .replace("`<e.g., macOS aarch64 (Swift 6.4 / LLVM 23), Fedora 45 x86_64>`", host_desc)
+            .replace("Milestone M<N> Retrospective: <Milestone Name>", f"Milestone Retrospective: {slug}")
+        )
+        dest.write_text(content)
+        print(f"==> created {dest.relative_to(ws.root)}")
+        return 0
+
+    print("Usage: ./vb retro [list | new <mN-slug> | log]", file=sys.stderr)
+    return 1
+
+
+def _not_yet_implemented(cmd: str, milestone_step: str) -> int:
+    print(f"error: `./vb {cmd}` is scheduled for {milestone_step} (not yet scaffolded)", file=sys.stderr)
+    return 1
+
+
+def cmd_abi(ws: WorkspaceEnv, _args: Sequence[str]) -> int:
+    if not (ws.root / "packages" / "contract" / "abi").is_dir():
+        return _not_yet_implemented("abi", "M0 Step 5 (docs/lld/abi-bridge.md)")
+    return _not_yet_implemented("abi", "M0 Step 5")
+
+
+def cmd_build(ws: WorkspaceEnv, args: Sequence[str]) -> int:
+    isas = _parse_isas(args)
+    if isas is None:
+        return 1
+    if cmd_check(ws, []) != 0:
+        return 1
+    img_manifest = ws.root / "packages" / "image" / "Vestra.toml"
+    if not img_manifest.is_file():
+        return _not_yet_implemented("build", "M0 Step 2 (3-ISA loader.efi experiment)")
+    if not ws.vestrac.found:
+        print("error: vestrac not found (run `./vb vestrac build`)", file=sys.stderr)
+        return 1
+    env = child_env(ws)
+    for isa in isas:
+        target = f"vestrabsd-{isa}"
+        print(f"==> building kernel for {isa} ({target})")
+        rc = _run_stream(
+            [str(ws.vestrac.path), "build", "--package", str(img_manifest.parent), "--target", target],
+            cwd=ws.root,
+            env=env,
+        )
+        if rc != 0:
+            return rc
+    return 0
+
+
+def cmd_boot(_ws: WorkspaceEnv, args: Sequence[str]) -> int:
+    if _parse_isas(args) is None:
+        return 1
+    return _not_yet_implemented("boot", "M0 Step 2 (3-ISA loader.efi experiment)")
+
+
+def cmd_oracle(_ws: WorkspaceEnv, _args: Sequence[str]) -> int:
+    return _not_yet_implemented("oracle", "M0 Step 3 (FreeBSD oracle harness)")
+
+
+def cmd_compare(_ws: WorkspaceEnv, _args: Sequence[str]) -> int:
+    return _not_yet_implemented("compare", "M0 Step 3 (differential oracle comparison)")
+
+
+def cmd_measure(_ws: WorkspaceEnv, _args: Sequence[str]) -> int:
+    return _not_yet_implemented("measure", "M0 Step 4 (DTrace contract baseline)")
+
+
+def cmd_dump(_ws: WorkspaceEnv, _args: Sequence[str]) -> int:
+    return _not_yet_implemented("dump", "M1 (structured crash dump reader)")
+
+
+def cmd_test(ws: WorkspaceEnv, _args: Sequence[str]) -> int:
+    if cmd_check(ws, []) != 0:
+        return 1
+    if cmd_probe(ws, []) != 0:
+        return 1
+    print("==> test passed")
+    return 0
+
+
+def cmd_clean(ws: WorkspaceEnv, _args: Sequence[str]) -> int:
+    bdir = ws.root / "build"
+    if bdir.exists():
+        shutil.rmtree(bdir)
+        print(f"==> removed {bdir}")
+    else:
+        print("==> build/ already clean")
+    return 0

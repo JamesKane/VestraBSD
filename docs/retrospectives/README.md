@@ -1,0 +1,29 @@
+# Milestone Retrospectives (Feedback to the Vestra Language Team)
+
+Per [Charter D17](../charter.md#decisions), **no VestraBSD milestone is complete until its retrospective is published here.**
+
+VestraBSD is both an operating system and a real-world, production-scale stress test for [Vestra](../../../../lang/Vestra/README.md) (`SPEC.md` and `vestrac`). Because `vestrac` is under active development — with known remaining compiler bugs on the macOS host and open target/runtime items — every milestone records structured, reproducible feedback for the language team.
+
+## Rules for every retrospective
+
+1. **Always pin the toolchain snapshot:** record the exact `../../lang/Vestra` git commit, host OS/architecture (`macOS` vs `Linux`), `vestrac` build mode, and targets built (`amd64`, `arm64`, `riscv64`).
+2. **Separate compiler bugs from language ergonomics:**
+   - **Compiler bugs** (where `vestrac` disagrees with `SPEC.md`, crashes, miscompiles, or fails on macOS/Linux/freestanding) get minimal self-contained `.vst` repros suitable for dropping directly into `../../lang/Vestra/compiler/RunTests/` or `conformance/`.
+   - **Language ergonomics / spec friction** (where `SPEC.md` works as written but fights idiomatic kernel code) get concrete code comparisons against ModernBSD (C23) and a clear severity rating (P1 diagnostic/stdlib improvement vs P2 post-freeze RFD candidate).
+3. **Record every workaround with a tracking ID** (`VB-WORKAROUND-<N>`) so workarounds can be deleted cleanly when the compiler fix lands.
+4. **Capture what went well:** highlight which Vestra features genuinely eliminated bug classes, cut boilerplate, or outperformed C23 discipline macros, so the language team knows what to preserve and protect during future changes.
+
+## Index
+
+| Document | Scope | Date | Status |
+|---|---|---|---|
+| [TEMPLATE.md](TEMPLATE.md) | Standard template copied at the end of each milestone | 2026-12-30 | Active |
+| [m0-baseline.md](m0-baseline.md) | Pre-M0 compiler & spec readiness baseline (day-0 audit of `vestrac` vs VestraBSD needs) | 2026-12-30 | Published |
+| `m0-foundations.md` | M0 Foundations (3-ISA `loader.efi` boot, ABI bridge, `foundation`, probes) | TBD | Planned |
+| `m1-core-kernel.md` | M1 Core kernel (traps, MMU, SMP, threads, model checker) | TBD | Planned |
+| `m2-first-program.md` | M2 First program (syscalls, VM spaces, processes, VFS, `/rescue/sh`) | TBD | Planned |
+| `m3-disks-and-files.md` | M3 Disks and files (leases, DMA loans, zero-unsafe virtio, GEOM, UFS2) | TBD | Planned |
+| `m4-multi-user.md` | M4 Multi-user (signals, PTYs, kqueue, umtx, sysctl, Capsicum, sockets) | TBD | Planned |
+| `m5-network.md` | M5 Network (`Packet`, `lib.netparse`, `NetStack`, TCP, `virtio-net`) | TBD | Planned |
+| `m6-first-metal.md` | M6 First metal (AML, IOMMUs, xHCI, NVMe, NICs, first benchmarks vs ModernBSD & stock) | TBD | Planned |
+| `m7-power-proof.md` | M7 Power proof (`PowerHold`/`LiveRegs`, islands, thermal budgets, D12 bar) | TBD | Planned |
