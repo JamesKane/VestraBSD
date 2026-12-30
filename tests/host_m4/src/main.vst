@@ -1,0 +1,163 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Native host unit tests for M4 zero-unsafe authorization, ABI layouts, and job-control signals.
+
+module host_m4
+
+import abi.m4
+import foundation.errno
+import auth
+import signals
+import std.io
+
+@extern("C") @symbol("vb_platform_irq_save") public func hostIrqSave() -> UInt64 { 0x200 }
+@extern("C") @symbol("vb_platform_irq_restore") public func hostIrqRestore(_ s: UInt64) { let _ = s }
+@extern("C") @symbol("vb_platform_cpu_relax") public func hostCpuRelax() {}
+@extern("C") @symbol("vb_platform_lock_check_acquire") public func hostLockAcq(_ r: UInt8) { let _ = r }
+@extern("C") @symbol("vb_platform_lock_check_release") public func hostLockRel(_ r: UInt8) { let _ = r }
+@extern("C") @symbol("vb_platform_post_irq_enable") public func hostPostIrq() {}
+@extern("C") @symbol("vb_platform_log_write") public func hostLogWrite(_ buf: Ptr[UInt8], _ len: UInt) {
+    let _ = buf
+    let _ = len
+}
+
+func fail(_ msg: Str) -> Bool {
+    io.printError("FAIL [host_m4]: ")
+    io.printError(msg)
+    false
+}
+
+func testAuth() -> Bool {
+    let root = auth.Cred.root()
+    let tokOk: Bool = do {
+        let tok = try auth.authorize(action: .reboot, cred: root, targetUid: 0)
+        tok.kind() == .reboot && tok.actor() == 0
+    } catch _ { false }
+    if !tokOk { return fail("root authorize(.reboot)") }
+
+    // Drop to unprivileged uid 1000
+    var user = copy root
+    let dropOk: Bool = do {
+        try auth.credSetUid(&user, newUid: 1000)
+        true
+    } catch _ { false }
+    if !dropOk || user.uid != 1000 || user.euid != 1000 || user.svuid != 1000 {
+        return fail("root credSetUid(1000)")
+    }
+
+    // Unprivileged user denied reboot and cross-user signal
+    let rebootErr: errno.Errno = do {
+        let _ = try auth.authorize(action: .reboot, cred: user, targetUid: 0)
+        errno.OK
+    } catch let e { e }
+    if rebootErr != errno.EPERM { return fail("unpriv authorize(.reboot) must throw EPERM") }
+
+    let sigOtherErr: errno.Errno = do {
+        let _ = try auth.authorize(action: .procSignal, cred: user, targetUid: 2000)
+        errno.OK
+    } catch let e { e }
+    if sigOtherErr != errno.EPERM { return fail("unpriv authorize(.procSignal, other) must throw EPERM") }
+
+    let sigSelfOk: Bool = do {
+        let t = try auth.authorize(action: .procSignal, cred: user, targetUid: 1000)
+        t.kind() == .procSignal && t.actor() == 1000
+    } catch _ { false }
+    if !sigSelfOk { return fail("unpriv authorize(.procSignal, self)") }
+
+    // Unprivileged escalation back to 0 must fail with EPERM
+    let escErr: errno.Errno = do {
+        try auth.credSetUid(&user, newUid: 0)
+        errno.OK
+    } catch let e { e }
+    if escErr != errno.EPERM { return fail("unpriv credSetUid(0) must throw EPERM") }
+
+    // Setuid-binary model: uid=1000, euid=0, svuid=0 can drop euid=1000 and restore euid=0
+    var suid = copy root
+    suid.uid = 1000
+    suid.euid = 0
+    suid.svuid = 0
+    let dropEuidOk: Bool = do {
+        try auth.credSetEuid(&suid, newEuid: 1000)
+        try auth.credSetEuid(&suid, newEuid: 0)
+        true
+    } catch _ { false }
+    if !dropEuidOk || suid.euid != 0 { return fail("saved-uid euid toggle") }
+
+    // Supplementary groups & jail scoping
+    var gCred = copy root
+    var gs: [3]UInt32 = [0, 5, 44]
+    let gOk: Bool = do {
+        try auth.credSetGroups(&gCred, groups: gs.span(), count: 3)
+        true
+    } catch _ { false }
+    if !gOk || !auth.credInGroup(gCred, gid: 5) || !auth.credInGroup(gCred, gid: 44) || auth.credInGroup(gCred, gid: 99) {
+        return fail("credSetGroups / credInGroup")
+    }
+
+    var jailed = copy root
+    jailed.jailId = 7
+    let jailRebootErr: errno.Errno = do {
+        let _ = try auth.authorize(action: .reboot, cred: jailed, targetUid: 0)
+        errno.OK
+    } catch let e { e }
+    if jailRebootErr != errno.EPERM { return fail("jailed root must not reboot host") }
+
+    var otherJail = copy root
+    otherJail.jailId = 8
+    if auth.credCanSee(jailed, target: otherJail) { return fail("cross-jail visibility must be denied") }
+    if !auth.credCanSee(root, target: jailed) { return fail("host root must see jailed proc") }
+    true
+}
+
+func testAbiLayouts() -> Bool {
+    if m4.SIZEOF_KINFO_PROC != 1088 { return fail("SIZEOF_KINFO_PROC != 1088") }
+    if m4.SIZEOF_KINFO_FILE != 1392 { return fail("SIZEOF_KINFO_FILE != 1392") }
+    if m4.SIZEOF_KINFO_VMENTRY != 1160 { return fail("SIZEOF_KINFO_VMENTRY != 1160") }
+    if m4.SIZEOF_STATFS != 2344 { return fail("SIZEOF_STATFS != 2344") }
+    if m4.SIZEOF_U_DEVICE != 3104 { return fail("SIZEOF_U_DEVICE != 3104") }
+    if m4.SIZEOF_XUNPCB != 904 { return fail("SIZEOF_XUNPCB != 904") }
+    if m4.SIZEOF_KLD_FILE_STAT != 2080 { return fail("SIZEOF_KLD_FILE_STAT != 2080") }
+    if Type.of(m4.Xucred).size != 88 { return fail("Xucred size != 88") }
+    if Type.of(m4.Msghdr).size != 48 { return fail("Msghdr size != 48") }
+    if Type.of(m4.Cmsghdr).size != 12 { return fail("Cmsghdr size != 12") }
+    if Type.of(m4.InotifyEvent).size != 16 { return fail("InotifyEvent size != 16") }
+    true
+}
+
+func testJobControlSignals() -> Bool {
+    var st = signals.SigState.empty()
+    // SIGSTOP cannot be masked
+    var mask = signals.SigSet.empty()
+    mask.add(signals.SIGSTOP)
+    mask.add(signals.SIGTSTP)
+    let maskOk: Bool = do {
+        let _ = try signals.sigSetMask(&st, how: signals.SIG_BLOCK, newSet: mask, applyNew: true)
+        true
+    } catch _ { false }
+    if !maskOk { return fail("sigSetMask failed") }
+    if st.mask.contains(signals.SIGSTOP) { return fail("SIGSTOP must not be blockable") }
+    if !st.mask.contains(signals.SIGTSTP) { return fail("SIGTSTP must be blockable") }
+
+    // Default actions for SIGSTOP/SIGTSTP/SIGCONT
+    if signals.sigDefaultKind(signals.SIGSTOP) != signals.DEF_STOP { return fail("SIGSTOP default != DEF_STOP") }
+    if signals.sigDefaultKind(signals.SIGTSTP) != signals.DEF_STOP { return fail("SIGTSTP default != DEF_STOP") }
+    if signals.sigDefaultKind(signals.SIGCONT) != signals.DEF_CONT { return fail("SIGCONT default != DEF_CONT") }
+
+    // SIGCONT clears pending SIGSTOP/SIGTSTP
+    signals.sigPost(&st, sig: signals.SIGSTOP)
+    signals.sigPost(&st, sig: signals.SIGTSTP)
+    signals.sigPost(&st, sig: signals.SIGCONT)
+    if st.pending.contains(signals.SIGSTOP) || st.pending.contains(signals.SIGTSTP) {
+        return fail("SIGCONT must clear pending stop signals")
+    }
+    true
+}
+
+public func main() -> Int32 {
+    if !testAuth() { return 1 }
+    if !testAbiLayouts() { return 2 }
+    if !testJobControlSignals() { return 3 }
+    io.print("HOST_M4_OK (auth, abi.m4, job-control signals)")
+    0
+}

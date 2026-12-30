@@ -356,6 +356,46 @@ asm {
         .quad .Lcopy_st
         .quad .Lcopy_fail
 
+    /* ---------------- Fault-recovering atomic user 32-bit CAS & FPU save/restore ---------------- */
+    .section .text.probe, "ax", @progbits
+    .globl vb_arch_cas_user32
+    .type vb_arch_cas_user32, @function
+    vb_arch_cas_user32:
+        movl %esi, %eax
+    .Lcas32_op:
+        lock cmpxchgl %edx, (%rdi)
+        movl %eax, (%rcx)
+        jz .Lcas32_ok
+        movl $1, %eax
+        ret
+    .Lcas32_ok:
+        xorl %eax, %eax
+        ret
+    .Lcas32_fault:
+        movl $2, %eax
+        ret
+    .size vb_arch_cas_user32, . - vb_arch_cas_user32
+
+    .section .fixups, "a", @progbits
+    .balign 8
+        .quad .Lcas32_op
+        .quad .Lcas32_fault
+
+    .section .text.switch, "ax", @progbits
+    .globl vb_arch_fpu_save
+    .type vb_arch_fpu_save, @function
+    vb_arch_fpu_save:
+        fxsave64 (%rdi)
+        ret
+    .size vb_arch_fpu_save, . - vb_arch_fpu_save
+
+    .globl vb_arch_fpu_restore
+    .type vb_arch_fpu_restore, @function
+    vb_arch_fpu_restore:
+        fxrstor64 (%rdi)
+        ret
+    .size vb_arch_fpu_restore, . - vb_arch_fpu_restore
+
     /* ---------------- Secondary CPU real-mode SIPI trampoline ---------------- */
     .section .rodata.ap_trampoline, "a", @progbits
     .balign 16

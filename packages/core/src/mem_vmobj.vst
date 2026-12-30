@@ -14,7 +14,7 @@ import foundation.sync
 import foundation.types
 
 public const VM_OBJ_NONE: UInt32 = 0
-public const MAX_VM_OBJS: Int = 512
+public const MAX_VM_OBJS: Int = 4096
 public const MAX_OBJ_PAGES: UInt64 = 512 * 512 // 262,144 pages = 1 GiB
 
 // 64-bit radix slot word encoding:
@@ -59,7 +59,7 @@ struct VmObject {
 }
 
 static gVmObjLock: sync.RawSpinLock = sync.RawSpinLock.make(rank: sync.RANK_VMOBJ)
-static gVmObjs: sync.StaticCell[[512]VmObject] = sync.StaticCell[[512]VmObject].make([VmObject.empty(); 512])
+static gVmObjs: sync.StaticCell[[4096]VmObject] = sync.StaticCell[[4096]VmObject].make([VmObject.empty(); 4096])
 
 func zeroDirectPage(_ pa: UInt64) using RawMemory {
     let va = address_map.physToDirect(types.PhysAddr(raw: pa)).raw

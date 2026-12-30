@@ -22,7 +22,7 @@ import svc_ufs.ufs_fs
 import vfs.namecache
 
 public const VNODE_NONE: UInt32 = 0
-public const MAX_VNODES: Int = 512
+public const MAX_VNODES: Int = 2048
 public const MAX_DIR_ENTS: Int = 512
 
 // Vnode states (docs/lld/vnode-layer.md)
@@ -54,6 +54,10 @@ public const DEV_NULL: UInt8 = 3
 public const DEV_ZERO: UInt8 = 4
 public const DEV_RANDOM: UInt8 = 5
 public const DEV_GEOM: UInt8 = 6
+public const DEV_VT: UInt8 = 7
+public const DEV_PTY: UInt8 = 8
+public const DEV_DEVCTL: UInt8 = 9
+public const DEV_FD: UInt8 = 10
 
 // POSIX S_IF* file type bits
 public const S_IFMT: UInt32 = 0o170000
@@ -152,28 +156,73 @@ struct DirEntSlot {
 }
 
 struct VfsState {
-    var vnodes: [512]VnodeSlot
+    var vnodes: [2048]VnodeSlot
     var dents: [512]DirEntSlot
     var rootId: UInt32
     var devDirId: UInt32
     var devGptDirId: UInt32
+    var devPtsDirId: UInt32
+    var devFdDirId: UInt32
     var nextIno: UInt64
     var initialized: Bool
+    var isUfsRoot: Bool
+    var hasMsdosMount: Bool
+    var onVnodeNote: (fn(UInt64, UInt32) -> Unit)?
+    var onInotify: (fn(UInt64, UInt64, UInt32, Span[UInt8], Int, UInt32) -> Unit)?
 
     comptime static func empty() -> VfsState {
         VfsState(
-            vnodes: [VnodeSlot.empty(); 512],
+            vnodes: [VnodeSlot.empty(); 2048],
             dents: [DirEntSlot.empty(); 512],
             rootId: VNODE_NONE,
             devDirId: VNODE_NONE,
             devGptDirId: VNODE_NONE,
+            devPtsDirId: VNODE_NONE,
+            devFdDirId: VNODE_NONE,
             nextIno: 2,
-            initialized: false
+            initialized: false,
+            isUfsRoot: false,
+            hasMsdosMount: false,
+            onVnodeNote: nil,
+            onInotify: nil
         )
     }
 }
 
 static gVfs: sync.SpinLock[VfsState] = sync.SpinLock[VfsState].make(VfsState.empty())
+
+public func vfsRegisterEventHooks(
+    onVnodeNote: fn(UInt64, UInt32) -> Unit,
+    onInotify: fn(UInt64, UInt64, UInt32, Span[UInt8], Int, UInt32) -> Unit
+) {
+    gVfs.withLock({ st =>
+        st.onVnodeNote = onVnodeNote
+        st.onInotify = onInotify
+    })
+}
+
+func emitVnodeNote(_ ino: UInt64, _ fflags: UInt32) {
+    if ino == 0 { return }
+    let cb = gVfs.withLock({ st => st.onVnodeNote })
+    if let f = cb { f(ino, fflags) }
+}
+
+func emitInotify(_ dirIno: UInt64, _ targetIno: UInt64, _ mask: UInt32, _ name: Span[UInt8], _ nameLen: Int) {
+    let cb = gVfs.withLock({ st => st.onInotify })
+    if let f = cb { f(dirIno, targetIno, mask, name, nameLen, 0) }
+}
+
+public func vfsCachedIno(_ id: UInt32) -> UInt64 {
+    if !validVn(id) { return 0 }
+    let idx = (id &- 1).to[Int]()
+    gVfs.withLock({ st =>
+        if st.vnodes[idx].state == VN_FREE { return 0 }
+        if st.vnodes[idx].fsKind == FS_UFS { st.vnodes[idx].ufsIno.to[UInt64]() } else { st.vnodes[idx].ino }
+    })
+}
+
+public func vfsIsUfsRoot() -> Bool { gVfs.withLock({ st => st.isUfsRoot }) }
+public func vfsHasMsdosMount() -> Bool { gVfs.withLock({ st => st.hasMsdosMount }) }
 
 func validVn(_ id: UInt32) -> Bool {
     id >= 1 && id.to[Int]() <= MAX_VNODES
@@ -503,9 +552,12 @@ public func vfsInit() {
 
         let ttyDev = allocVnodeLocked(&st, fsKind: FS_DEVFS, kind: VCHR, mode: 0o666, devKind: DEV_TTY, parentId: dev)
         addDentStrLocked(&st, parentId: dev, childId: ttyDev, name: "tty")
+        addDentStrLocked(&st, parentId: dev, childId: ttyDev, name: "ctty")
+        st.vnodes[(ttyDev &- 1).to[Int]()].nlink = 2
 
         let nul = allocVnodeLocked(&st, fsKind: FS_DEVFS, kind: VCHR, mode: 0o666, devKind: DEV_NULL, parentId: dev)
         addDentStrLocked(&st, parentId: dev, childId: nul, name: "null")
+        addDentStrLocked(&st, parentId: dev, childId: nul, name: "geom.ctl")
 
         let zer = allocVnodeLocked(&st, fsKind: FS_DEVFS, kind: VCHR, mode: 0o666, devKind: DEV_ZERO, parentId: dev)
         addDentStrLocked(&st, parentId: dev, childId: zer, name: "zero")
@@ -515,6 +567,40 @@ public func vfsInit() {
         addDentStrLocked(&st, parentId: dev, childId: rnd, name: "urandom")
         st.vnodes[(rnd &- 1).to[Int]()].nlink = 2
 
+        let dctl = allocVnodeLocked(&st, fsKind: FS_DEVFS, kind: VCHR, mode: 0o600, devKind: DEV_DEVCTL, parentId: dev)
+        addDentStrLocked(&st, parentId: dev, childId: dctl, name: "devctl")
+        addDentStrLocked(&st, parentId: dev, childId: dctl, name: "devctl2")
+        addDentStrLocked(&st, parentId: dev, childId: dctl, name: "klog")
+
+        let vtNames: [8]Str = ["ttyv0", "ttyv1", "ttyv2", "ttyv3", "ttyv4", "ttyv5", "ttyv6", "ttyv7"]
+        var vi: Int = 0
+        while vi < 8 {
+            let vtn = allocVnodeLocked(&st, fsKind: FS_DEVFS, kind: VCHR, mode: 0o600, devKind: DEV_VT, parentId: dev)
+            if vtn != VNODE_NONE {
+                st.vnodes[(vtn &- 1).to[Int]()].geomProviderId = vi.toWrapping[UInt32]()
+                addDentStrLocked(&st, parentId: dev, childId: vtn, name: vtNames[vi])
+            }
+            vi = vi &+ 1
+        }
+
+        let pts = allocVnodeLocked(&st, fsKind: FS_DEVFS, kind: VDIR, mode: 0o755, devKind: DEV_NONE, parentId: dev)
+        addDentStrLocked(&st, parentId: dev, childId: pts, name: "pts")
+        st.devPtsDirId = pts
+
+        let fdd = allocVnodeLocked(&st, fsKind: FS_DEVFS, kind: VDIR, mode: 0o755, devKind: DEV_NONE, parentId: dev)
+        addDentStrLocked(&st, parentId: dev, childId: fdd, name: "fd")
+        st.devFdDirId = fdd
+        let fdNames: [3]Str = ["0", "1", "2"]
+        var fi: Int = 0
+        while fi < 3 {
+            let fdn = allocVnodeLocked(&st, fsKind: FS_DEVFS, kind: VCHR, mode: 0o666, devKind: DEV_FD, parentId: fdd)
+            if fdn != VNODE_NONE {
+                st.vnodes[(fdn &- 1).to[Int]()].geomProviderId = fi.toWrapping[UInt32]()
+                addDentStrLocked(&st, parentId: fdd, childId: fdn, name: fdNames[fi])
+            }
+            fi = fi &+ 1
+        }
+
         st.initialized = true
         true
     })
@@ -523,6 +609,59 @@ public func vfsInit() {
         let _ = page_cache.shrinkerRegister(ctx: 0, shrink: vfsVnodeShrink)
         graph.geomSetDevHooks(onPublish: vfsPublishGeomDev, onUnpublish: vfsUnpublishGeomDev)
     }
+}
+
+public func vfsPublishPtyDev(_ unit: UInt32) {
+    vfsInit()
+    var nbuf: [8]UInt8 = [0; 8]
+    var nlen: Int = 0
+    if unit < 10 {
+        nbuf[0] = b'0' &+ unit.toWrapping[UInt8]()
+        nlen = 1
+    } else {
+        nbuf[0] = b'0' &+ (unit / 10).toWrapping[UInt8]()
+        nbuf[1] = b'0' &+ (unit % 10).toWrapping[UInt8]()
+        nlen = 2
+    }
+    gVfs.withLock({ st =>
+        let pdir = st.devPtsDirId
+        if pdir == VNODE_NONE { return }
+        if findChildLocked(st, parentId: pdir, buf: nbuf.span(), off: 0, len: nlen) != nil { return }
+        let nid = allocVnodeLocked(&st, fsKind: FS_DEVFS, kind: VCHR, mode: 0o620, devKind: DEV_PTY, parentId: pdir)
+        if nid == VNODE_NONE { return }
+        st.vnodes[(nid &- 1).to[Int]()].geomProviderId = unit
+        let _ = addDentLocked(&st, parentId: pdir, childId: nid, name: nbuf.span(), off: 0, len: nlen)
+    })
+    namecache.ncPurgeAll()
+}
+
+public func vfsUnpublishPtyDev(_ unit: UInt32) {
+    gVfs.withLock({ st =>
+        let pdir = st.devPtsDirId
+        var i: Int = 0
+        while i < MAX_DIR_ENTS {
+            if st.dents[i].inUse && st.dents[i].parentId == pdir {
+                let cid = st.dents[i].childId
+                if validVn(cid) && st.vnodes[(cid &- 1).to[Int]()].devKind == DEV_PTY
+                    && st.vnodes[(cid &- 1).to[Int]()].geomProviderId == unit
+                {
+                    st.dents[i] = DirEntSlot.empty()
+                    st.vnodes[(cid &- 1).to[Int]()].nlink = 0
+                    let _ = maybeReclaimLocked(&st, cid)
+                }
+            }
+            i = i &+ 1
+        }
+    })
+    namecache.ncPurgeAll()
+}
+
+public func vfsDevUnitOf(_ id: UInt32) -> UInt32 {
+    if !validVn(id) { return 0 }
+    gVfs.withLock({ st =>
+        let idx = (id &- 1).to[Int]()
+        if st.vnodes[idx].state != VN_FREE { st.vnodes[idx].geomProviderId } else { 0 }
+    })
 }
 
 public func vfsRootId() -> UInt32 {
@@ -689,6 +828,7 @@ public func vfsMountRootUfs(_ providerId: UInt32) using exec_sched.Sleepable thr
         try vfsMkdir(startDir: ufsRoot, path: devPath, pathLen: devPath.count, mode: 0o755)
     }
     gVfs.withLock({ st =>
+        st.isUfsRoot = true
         let devFsRoot = st.devDirId
         st.vnodes[(ufsDevVid &- 1).to[Int]()].mountedVnodeId = devFsRoot
         st.vnodes[(devFsRoot &- 1).to[Int]()].coveredDirId = ufsDevVid
@@ -715,6 +855,7 @@ public func vfsMountMsdosAt(mountPath: Str, providerId: UInt32) using exec_sched
             st.vnodes[idx].msdosClus = 0
             st.vnodes[idx].coveredDirId = mpVid
             st.vnodes[(mpVid &- 1).to[Int]()].mountedVnodeId = nid
+            st.hasMsdosMount = true
         }
         nid
     })
@@ -890,6 +1031,32 @@ public func vfsLookup(
     try lookupDepth(startDir: startDir, path: path, pathLen: pathLen, followLast: followLast, depth: 0)
 }
 
+public func vfsLookupCap(
+    startDir: UInt32,
+    path: Span[UInt8],
+    pathLen: Int,
+    followLast: Bool
+) using exec_sched.Sleepable throws(errno.Errno) -> UInt32 {
+    if pathLen <= 0 { throw errno.ENOENT }
+    if (path.get(0) ?? 0) == b'/' { throw errno.ECAPMODE }
+    var depth: Int = 0
+    var pos: Int = 0
+    while pos < pathLen {
+        while pos < pathLen && (path.get(pos) ?? 0) == b'/' { pos = pos &+ 1 }
+        if pos >= pathLen { break }
+        let start = pos
+        while pos < pathLen && (path.get(pos) ?? 0) != b'/' { pos = pos &+ 1 }
+        let clen = pos &- start
+        if clen == 2 && (path.get(start) ?? 0) == b'.' && (path.get(start &+ 1) ?? 0) == b'.' {
+            depth = depth &- 1
+            if depth < 0 { throw errno.ENOTCAPABLE }
+        } else if !(clen == 1 && (path.get(start) ?? 0) == b'.') {
+            depth = depth &+ 1
+        }
+    }
+    try lookupDepth(startDir: startDir, path: path, pathLen: pathLen, followLast: followLast, depth: 0)
+}
+
 func splitParent(
     startDir: UInt32,
     path: Span[UInt8],
@@ -960,7 +1127,10 @@ public func vfsCreateReg(
         let newIno = try ufs_fs.ufsCreateFile(dirIno: parUfsIno, name: comp.span(), nameOff: 0, nameLen: compLen, mode: mode.toWrapping[UInt16]())
         evictCachedUfsInode(newIno)
         namecache.ncPurgeEntry(parentId: parId, name: comp.span(), nameOff: 0, nameLen: compLen)
-        return try getOrCacheUfsVnode(ufsIno: newIno, parentId: parId)
+        let newVid = try getOrCacheUfsVnode(ufsIno: newIno, parentId: parId)
+        emitInotify(vfsCachedIno(parId), newIno.to[UInt64](), 0x0100, comp.span(), compLen)
+        emitVnodeNote(vfsCachedIno(parId), 0x0002)
+        return newVid
     }
     if fsKind == FS_MSDOS {
         let emptyData: [1]UInt8 = [0]
@@ -989,6 +1159,8 @@ public func vfsCreateReg(
     if !usedObj { mem_vmobj.vmObjRelease(vmObj) }
     if err != errno.OK { throw err }
     namecache.ncPurgeEntry(parentId: parId, name: comp.span(), nameOff: 0, nameLen: compLen)
+    emitInotify(vfsCachedIno(parId), vfsCachedIno(vid), 0x0100, comp.span(), compLen)
+    emitVnodeNote(vfsCachedIno(parId), 0x0002)
     vid
 }
 
@@ -1034,6 +1206,8 @@ public func vfsMkdir(
     })
     if err != errno.OK { throw err }
     namecache.ncPurgeEntry(parentId: parId, name: comp.span(), nameOff: 0, nameLen: compLen)
+    emitInotify(vfsCachedIno(parId), vfsCachedIno(vid), 0x0100, comp.span(), compLen)
+    emitVnodeNote(vfsCachedIno(parId), 0x0002)
     vid
 }
 
@@ -1097,6 +1271,8 @@ public func vfsUnlink(startDir: UInt32, path: Span[UInt8], pathLen: Int) using e
             if !stillExists { evictCachedUfsInode(victimIno) }
         }
         namecache.ncPurgeAll()
+        emitInotify(vfsCachedIno(parId), victimIno.to[UInt64](), 0x0200, comp.span(), compLen)
+        emitVnodeNote(victimIno.to[UInt64](), 0x0001)
         return
     }
     if fsKind != FS_TMPFS { throw errno.EROFS }
@@ -1113,6 +1289,7 @@ public func vfsUnlink(startDir: UInt32, path: Span[UInt8], pathLen: Int) using e
     if oidToFree != mem_vmobj.VM_OBJ_NONE { mem_vmobj.vmObjRelease(oidToFree) }
     if err != errno.OK { throw err }
     namecache.ncPurgeAll()
+    emitInotify(vfsCachedIno(parId), 0, 0x0200, comp.span(), compLen)
 }
 
 public func vfsLink(
@@ -1294,6 +1471,8 @@ public func vfsRename(
     if oidToFree != mem_vmobj.VM_OBJ_NONE { mem_vmobj.vmObjRelease(oidToFree) }
     if err != errno.OK { throw err }
     namecache.ncPurgeAll()
+    emitInotify(vfsCachedIno(oPar), 0, 0x0040, oldName.span(), oldNameLen)
+    emitInotify(vfsCachedIno(nPar), 0, 0x0080, newName.span(), newNameLen)
 }
 
 // MARK: - Stat, Metadata, Directory Iteration, Data I/O, Fsync/Sync
@@ -1468,6 +1647,10 @@ public func vfsWriteReg(
         if wrote > 0 {
             let newSz = mem_vmobj.vmObjGetSize(oid)
             gVfs.withLock({ st => st.vnodes[idx].sizeBytes = newSz })
+            let ino = vfsCachedIno(id)
+            emitVnodeNote(ino, 0x0002 | 0x0004)
+            let emptyN: [1]UInt8 = [0]
+            emitInotify(0, ino, 0x0002, emptyN.span(), 0)
         }
         return wrote
     }
@@ -1491,7 +1674,14 @@ public func vfsWriteReg(
     }
     let oid = vfsVnodeVmObjRaw(id)
     if oid == mem_vmobj.VM_OBJ_NONE { return 0 }
-    mem_vmobj.vmObjWrite(oid, offset: offset, src: src, len: len)
+    let w = mem_vmobj.vmObjWrite(oid, offset: offset, src: src, len: len)
+    if w > 0 {
+        let ino = vfsCachedIno(id)
+        emitVnodeNote(ino, 0x0002 | 0x0004)
+        let emptyN: [1]UInt8 = [0]
+        emitInotify(0, ino, 0x0002, emptyN.span(), 0)
+    }
+    w
 }
 
 public func vfsFsync(_ id: UInt32) using exec_sched.Sleepable throws(errno.Errno) {

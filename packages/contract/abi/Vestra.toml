@@ -16,6 +16,7 @@ platform = { path = "../../platform" }
 "abi.loader" = ["src/loader.vst"]
 "abi.syscalls" = ["src/syscalls.vst"]
 "abi.freebsd" = ["src/freebsd_layouts.vst"]
+"abi.m4" = ["src/m4_layouts.vst"]
 
 [build]
 nofp = true

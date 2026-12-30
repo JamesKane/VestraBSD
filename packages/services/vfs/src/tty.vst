@@ -29,6 +29,7 @@ public const VERASE: Int = 3
 public const VKILL: Int = 5
 public const VINTR: Int = 8
 public const VQUIT: Int = 9
+public const VSUSP: Int = 10
 public const VMIN: Int = 16
 public const VTIME: Int = 17
 
@@ -86,6 +87,7 @@ struct TtyState {
     var readyCount: Int
     var eofPending: Bool
     var onSignalPgrp: (fn(UInt32, Int) -> Unit)?
+    var onEventWake: (fn() -> Unit)?
 
     comptime static func initial() -> TtyState {
         TtyState(
@@ -100,7 +102,8 @@ struct TtyState {
             readyTail: 0,
             readyCount: 0,
             eofPending: false,
-            onSignalPgrp: nil
+            onSignalPgrp: nil,
+            onEventWake: nil
         )
     }
 }
@@ -110,6 +113,12 @@ static gTty: sync.SpinLock[TtyState] = sync.SpinLock[TtyState].make(TtyState.ini
 public func ttyRegisterSignalCallback(_ cb: fn(UInt32, Int) -> Unit) {
     gTty.withLock({ st =>
         st.onSignalPgrp = cb
+    })
+}
+
+public func ttyRegisterEventWake(_ cb: fn() -> Unit) {
+    gTty.withLock({ st =>
+        st.onEventWake = cb
     })
 }
 
@@ -174,6 +183,20 @@ public func ttyPollRx() {
                     console.earlyPutc(b'\n')
                 }
                 sigToPost = 3 // SIGQUIT
+                sigPgrp = st.fgPgrp
+                sigCb = st.onSignalPgrp
+                wake = true
+                return
+            }
+            if isIsig && b == st.termios.cc[VSUSP] {
+                st.editLen = 0
+                if isEcho {
+                    console.earlyPutc(b'^')
+                    console.earlyPutc(b'Z')
+                    console.earlyPutc(b'\r')
+                    console.earlyPutc(b'\n')
+                }
+                sigToPost = 18 // SIGTSTP
                 sigPgrp = st.fgPgrp
                 sigCb = st.onSignalPgrp
                 wake = true
@@ -262,6 +285,8 @@ public func ttyPollRx() {
         }
         if wake {
             exec_sched.wchanWakeAll(key: WCHAN_TTY_RX)
+            let wcb = gTty.withLock({ st => st.onEventWake })
+            if let f = wcb { f() }
         }
     }
 }
@@ -373,4 +398,26 @@ public func ttySetSession(_ sid: UInt32, pgrp: UInt32) {
 public func ttyPollReadable() -> Bool {
     ttyPollRx()
     gTty.withLock({ st => st.readyCount > 0 || st.eofPending })
+}
+
+public func ttyReadyBytes() -> Int {
+    ttyPollRx()
+    gTty.withLock({ st => st.readyCount })
+}
+
+public func ttyRevoke(callerPgrp: UInt32) {
+    let (pgrp, sigCb): (UInt32, (fn(UInt32, Int) -> Unit)?) = gTty.withLock({ st =>
+        let p = st.fgPgrp
+        st.fgPgrp = 0
+        st.sessionId = 0
+        st.editLen = 0
+        st.readyHead = 0
+        st.readyTail = 0
+        st.readyCount = 0
+        (p, st.onSignalPgrp)
+    })
+    if pgrp > 1 && pgrp != callerPgrp {
+        if let cb = sigCb { cb(pgrp, 1) } // SIGHUP
+    }
+    exec_sched.wchanWakeAll(key: WCHAN_TTY_RX)
 }

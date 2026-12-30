@@ -348,6 +348,93 @@ asm {
         .quad .Lcopy_st
         .quad .Lcopy_fail
 
+    /* ---------------- Fault-recovering atomic user 32-bit CAS & FPU/SIMD save/restore ---------------- */
+    .section .text.probe, "ax", %progbits
+    .globl vb_arch_cas_user32
+    .type vb_arch_cas_user32, %function
+    vb_arch_cas_user32:
+    .Lcas32_loop:
+    .Lcas32_ld:
+        ldaxr w4, [x0]
+        cmp w4, w1
+        b.ne .Lcas32_ne
+    .Lcas32_st:
+        stlxr w5, w2, [x0]
+        cbnz w5, .Lcas32_loop
+        str w4, [x3]
+        mov w0, #0
+        ret
+    .Lcas32_ne:
+        clrex
+        str w4, [x3]
+        mov w0, #1
+        ret
+    .Lcas32_fault:
+        clrex
+        mov w0, #2
+        ret
+    .size vb_arch_cas_user32, . - vb_arch_cas_user32
+
+    .section .fixups, "a", %progbits
+    .balign 8
+        .quad .Lcas32_ld
+        .quad .Lcas32_fault
+        .quad .Lcas32_st
+        .quad .Lcas32_fault
+
+    .section .text.switch, "ax", %progbits
+    .globl vb_arch_fpu_save
+    .type vb_arch_fpu_save, %function
+    vb_arch_fpu_save:
+        stp q0,  q1,  [x0, #0]
+        stp q2,  q3,  [x0, #32]
+        stp q4,  q5,  [x0, #64]
+        stp q6,  q7,  [x0, #96]
+        stp q8,  q9,  [x0, #128]
+        stp q10, q11, [x0, #160]
+        stp q12, q13, [x0, #192]
+        stp q14, q15, [x0, #224]
+        stp q16, q17, [x0, #256]
+        stp q18, q19, [x0, #288]
+        stp q20, q21, [x0, #320]
+        stp q22, q23, [x0, #352]
+        stp q24, q25, [x0, #384]
+        stp q26, q27, [x0, #416]
+        stp q28, q29, [x0, #448]
+        stp q30, q31, [x0, #480]
+        mrs x1, fpcr
+        mrs x2, fpsr
+        add x3, x0, #512
+        stp x1, x2, [x3]
+        ret
+    .size vb_arch_fpu_save, . - vb_arch_fpu_save
+
+    .globl vb_arch_fpu_restore
+    .type vb_arch_fpu_restore, %function
+    vb_arch_fpu_restore:
+        ldp q0,  q1,  [x0, #0]
+        ldp q2,  q3,  [x0, #32]
+        ldp q4,  q5,  [x0, #64]
+        ldp q6,  q7,  [x0, #96]
+        ldp q8,  q9,  [x0, #128]
+        ldp q10, q11, [x0, #160]
+        ldp q12, q13, [x0, #192]
+        ldp q14, q15, [x0, #224]
+        ldp q16, q17, [x0, #256]
+        ldp q18, q19, [x0, #288]
+        ldp q20, q21, [x0, #320]
+        ldp q22, q23, [x0, #352]
+        ldp q24, q25, [x0, #384]
+        ldp q26, q27, [x0, #416]
+        ldp q28, q29, [x0, #448]
+        ldp q30, q31, [x0, #480]
+        add x3, x0, #512
+        ldp x1, x2, [x3]
+        msr fpcr, x1
+        msr fpsr, x2
+        ret
+    .size vb_arch_fpu_restore, . - vb_arch_fpu_restore
+
     /* ---------------- PSCI secondary CPU entry (in .text.boot) ---------------- */
     .set AP_SCTLR_OFF_EL1, 0x30d00800
     .set AP_SCTLR_OFF_EL2, 0x30c50830

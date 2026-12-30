@@ -550,6 +550,26 @@ public func procExecve(
         envpIn: &envp
     )
 
+    // Serialize NUL-separated argv bytes for `kern.proc.args.<pid>` (`ps`/`w`/`procstat -c`).
+    var flatArgs: [256]UInt8 = [0; 256]
+    var flatLen: Int = 0
+    var ai: Int = 0
+    while ai < argv.count {
+        let off = argv.offsets[ai].to[Int]()
+        let alen = argv.lengths[ai].to[Int]()
+        var j: Int = 0
+        while j < alen && flatLen < 254 {
+            flatArgs[flatLen] = argv.data[off &+ j]
+            flatLen = flatLen &+ 1
+            j = j &+ 1
+        }
+        if flatLen < 255 {
+            flatArgs[flatLen] = 0
+            flatLen = flatLen &+ 1
+        }
+        ai = ai &+ 1
+    }
+
     // Extract basename for proc.comm
     var baseStart: Int = 0
     var i: Int = 0
@@ -564,7 +584,11 @@ public func procExecve(
         newVmSpace: newVm,
         newBrk: newBrk,
         commName: commSlice,
-        commLen: pathLen &- baseStart
+        commLen: pathLen &- baseStart,
+        fullPath: path,
+        fullPathLen: pathLen,
+        savedArgs: flatArgs.span(),
+        savedArgsLen: flatLen
     )
     if oldVm != mem_vmspace.VMSPACE_NONE {
         mem_vmspace.vmSpaceRelease(oldVm)
@@ -574,7 +598,7 @@ public func procExecve(
 }
 
 @inline(.never)
-public func procLaunchInit(interactive: Bool) using exec_sched.Sleepable throws(errno.Errno) {
+public func procLaunchInit(interactive: Bool, preferSbinInit: Bool = false) using exec_sched.Sleepable throws(errno.Errno) {
     let root = vnode.vfsRootId()
     let consPath = "/dev/console"
     var cbuf: [32]UInt8 = [0; 32]
@@ -586,7 +610,22 @@ public func procLaunchInit(interactive: Bool) using exec_sched.Sleepable throws(
     let consVid = try vnode.vfsLookup(startDir: root, path: cbuf.span(), pathLen: clen, followLast: true)
     let consFile = try fd.fileAlloc(kind: fd.FILE_TTY, vnodeId: consVid, pipeId: 0, flags: fd.O_RDWR)
 
-    let initStr = "/rescue/init"
+    var initStr = "/rescue/init"
+    if preferSbinInit {
+        var sbuf: [32]UInt8 = [0; 32]
+        var slen: Int = 0
+        for b in "/sbin/init".bytes() {
+            sbuf[slen] = b
+            slen = slen &+ 1
+        }
+        let hasSbin: Bool = do {
+            let _ = try vnode.vfsLookup(startDir: root, path: sbuf.span(), pathLen: slen, followLast: true)
+            true
+        } catch _ { false }
+        if hasSbin {
+            initStr = "/sbin/init"
+        }
+    }
     var ibuf: [32]UInt8 = [0; 32]
     var ilen: Int = 0
     for b in initStr.bytes() {
@@ -595,12 +634,12 @@ public func procLaunchInit(interactive: Bool) using exec_sched.Sleepable throws(
     }
 
     var argv = StringVec.empty()
-    let _ = argv.pushStr("/rescue/init")
+    let _ = argv.pushStr(initStr)
     if interactive {
         let _ = argv.pushStr("-s")
     }
     var envp = StringVec.empty()
-    let _ = envp.pushStr("PATH=/rescue:/sbin:/bin:/usr/sbin:/usr/bin")
+    let _ = envp.pushStr("PATH=/sbin:/bin:/usr/sbin:/usr/bin:/rescue")
     let _ = envp.pushStr("TERM=vt100")
 
     let (vmId, entryPc, initialSp, brkAddr) = try buildExecImage(
@@ -611,16 +650,19 @@ public func procLaunchInit(interactive: Bool) using exec_sched.Sleepable throws(
         envpIn: &envp
     )
     let initTf = trap.tfInitUser(entryPc: entryPc, userSp: initialSp, arg0: initialSp)
-    let pid = try table.procAllocInitSlot(
+    let (pid, mainLwp) = try table.procAllocInitSlot(
         vmSpaceId: vmId,
         brkAddr: brkAddr,
         initTf: copy initTf,
         cwdId: root,
-        consFileId: consFile
+        consFileId: consFile,
+        execPath: ibuf.span(),
+        execPathLen: ilen
     )
-    let _ = try exec_sched.threadSpawnUser(
+    let _ = try exec_sched.threadSpawnUserWithLwp(
         name: "init",
         procId: pid,
+        lwpid: mainLwp,
         vmSpaceId: vmId,
         tlsBase: 0,
         entry: table.userThreadStart,
@@ -628,7 +670,9 @@ public func procLaunchInit(interactive: Bool) using exec_sched.Sleepable throws(
     )
 
     var lb = log.LogBuf.empty()
-    lb.appendStr("  init: launched PID 1 /rescue/init entry=")
+    lb.appendStr("  init: launched PID 1 ")
+    lb.appendStr(initStr)
+    lb.appendStr(" entry=")
     lb.appendHex(entryPc)
     lb.appendStr(" sp=")
     lb.appendHex(initialSp)

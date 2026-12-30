@@ -16,6 +16,7 @@ foundation = { path = "../../foundation" }
 abi        = { path = "../abi" }
 maps       = { path = "../../lib/maps" }
 signals    = { path = "../../lib/signals" }
+auth       = { path = "../../lib/auth" }
 lease_core = { path = "../../lib/lease" }
 arch       = { path = "../../arch" }
 core       = { path = "../../core" }
@@ -25,10 +26,13 @@ svc_ufs    = { path = "../../services/fs_ufs" }
 svc_msdos  = { path = "../../services/fs_msdos" }
 vfs        = { path = "../../services/vfs" }
 proc       = { path = "../../services/proc" }
+svc_event  = { path = "../../services/event" }
+svc_net    = { path = "../../services/net" }
 
 [modules]
 "contract_syscall.sysctl"      = ["src/sysctl.vst"]
 "contract_syscall.io_ops"      = ["src/io_ops.vst"]
+"contract_syscall.m4_ops"      = ["src/m4_ops.vst"]
 "contract_syscall.m3_selftest" = ["src/m3_selftest.vst"]
 "contract_syscall.dispatch"    = ["src/dispatch.vst"]
 

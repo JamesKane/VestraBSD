@@ -13,12 +13,13 @@ import foundation.errno
 import foundation.sync
 
 public const PIPE_NONE: UInt32 = 0
-public const MAX_PIPES: Int = 64
+public const MAX_PIPES: Int = 128
 const PIPE_CAP: UInt64 = 16384
 const WCHAN_PIPE_BASE: UInt64 = 0x5049_5045_0000_0000 // "PIPE...."
 
 struct PipeSlot {
     var inUse: Bool
+    var ino: UInt64
     var vmObjId: UInt32
     var readPos: UInt64
     var writePos: UInt64
@@ -29,6 +30,7 @@ struct PipeSlot {
     comptime static func empty() -> PipeSlot {
         PipeSlot(
             inUse: false,
+            ino: 0,
             vmObjId: mem_vmobj.VM_OBJ_NONE,
             readPos: 0,
             writePos: 0,
@@ -40,14 +42,25 @@ struct PipeSlot {
 }
 
 struct PipeTable {
-    var slots: [64]PipeSlot
+    var slots: [128]PipeSlot
+    var nextIno: UInt64
+    var onEventWake: (fn() -> Unit)?
 
     comptime static func empty() -> PipeTable {
-        PipeTable(slots: [PipeSlot.empty(); 64])
+        PipeTable(slots: [PipeSlot.empty(); 128], nextIno: 0x4000_0001, onEventWake: nil)
     }
 }
 
 static gPipes: sync.SpinLock[PipeTable] = sync.SpinLock[PipeTable].make(PipeTable.empty())
+
+public func pipeRegisterEventWake(_ cb: fn() -> Unit) {
+    gPipes.withLock({ tbl => tbl.onEventWake = cb })
+}
+
+func wakeEvent() {
+    let cb = gPipes.withLock({ tbl => tbl.onEventWake })
+    if let f = cb { f() }
+}
 
 func validPipe(_ id: UInt32) -> Bool {
     id >= 1 && id.to[Int]() <= MAX_PIPES
@@ -62,8 +75,11 @@ public func pipeCreate() throws(errno.Errno) -> UInt32 {
         var i: Int = 0
         while i < MAX_PIPES {
             if !tbl.slots[i].inUse {
+                let myIno = tbl.nextIno
+                tbl.nextIno = tbl.nextIno &+ 1
                 tbl.slots[i] = PipeSlot(
                     inUse: true,
+                    ino: myIno,
                     vmObjId: obj,
                     readPos: 0,
                     writePos: 0,
@@ -121,6 +137,7 @@ public func pipeRelease(_ id: UInt32, isWriter: Bool) {
         mem_vmobj.vmObjRelease(objToFree)
     }
     exec_sched.wchanWakeAll(key: WCHAN_PIPE_BASE | id.to[UInt64]())
+    wakeEvent()
 }
 
 // Returns bytes read (0 = EOF).
@@ -184,6 +201,7 @@ public func pipeRead(
         if status == 0 { return 0 }
         if status == 2 {
             exec_sched.wchanWakeAll(key: WCHAN_PIPE_BASE | id.to[UInt64]())
+            wakeEvent()
             return nread
         }
         if hasPendingSig() {
@@ -253,6 +271,7 @@ public func pipeWrite(
         if status == 2 {
             totalWritten = totalWritten &+ nw
             exec_sched.wchanWakeAll(key: WCHAN_PIPE_BASE | id.to[UInt64]())
+            wakeEvent()
             if totalWritten >= len || nonblock {
                 return totalWritten
             }
@@ -265,6 +284,24 @@ public func pipeWrite(
         exec_sched.wchanSleep(key: WCHAN_PIPE_BASE | id.to[UInt64](), timeoutMs: 20)
     }
     totalWritten
+}
+
+public func pipeIno(_ id: UInt32) -> UInt64 {
+    if !validPipe(id) { return 0 }
+    let idx = (id &- 1).to[Int]()
+    gPipes.withLock({ tbl => if tbl.slots[idx].inUse { tbl.slots[idx].ino } else { 0 } })
+}
+
+public func pipeAvailBytes(_ id: UInt32) -> UInt64 {
+    if !validPipe(id) { return 0 }
+    let idx = (id &- 1).to[Int]()
+    gPipes.withLock({ tbl => if tbl.slots[idx].inUse { tbl.slots[idx].count } else { 0 } })
+}
+
+public func pipeFreeBytes(_ id: UInt32) -> UInt64 {
+    if !validPipe(id) { return 0 }
+    let idx = (id &- 1).to[Int]()
+    gPipes.withLock({ tbl => if tbl.slots[idx].inUse { PIPE_CAP &- tbl.slots[idx].count } else { 0 } })
 }
 
 // Poll readiness flags: 1 = POLLIN, 4 = POLLOUT, 16 = POLLHUP

@@ -261,7 +261,7 @@ def boot_one_isa(ws: WorkspaceEnv, isa: str) -> int:
     print(f"==> booting VestraBSD on {isa} via FreeBSD loader.efi{' (cached)' if fb.is_shared_cache else ''}")
     timeout = 60 if isa == "amd64" else 120
     ok, serial = run_qemu_until(ws, isa, work, f"read-only=on,file=fat:{esp}", "VB_BOOT_OK", timeout)
-    pos = serial.find("VestraBSD M3")
+    pos = serial.find("VestraBSD M")
     if pos < 0:
         pos = serial.find("VestraBSD M2")
     if pos < 0:
@@ -716,17 +716,23 @@ def interactive_one_isa(ws: WorkspaceEnv, isa: str) -> int:
                         time.sleep(0.6)
                         proc.stdin.write(b"\x03")
                         proc.stdin.flush()
-                        if not (_wait_for("^C", mark, 20.0) and _wait_for("# ", mark, 20.0)):
+                        if not _wait_for("^C", mark, 20.0):
                             print(f"interactive ({isa}): Ctrl-C SIGINT did not interrupt sleep", file=sys.stderr)
                         else:
-                            mark = len(log_buf)
-                            proc.stdin.write(b"echo AFTER_SIGINT_OK\n")
-                            proc.stdin.flush()
-                            if _wait_for("AFTER_SIGINT_OK", mark, 20.0):
-                                ok = True
-                                print(f"  [OK] interactive ({isa}): PASSED (init -s, /rescue/sh prompt, echo, backspace, Ctrl-C SIGINT)")
+                            sig_pos = log_buf.find(b"^C", mark)
+                            after_sig = (sig_pos + 2) if sig_pos >= 0 else len(log_buf)
+                            if not _wait_for("# ", after_sig, 20.0):
+                                print(f"interactive ({isa}): shell did not return to # prompt after SIGINT", file=sys.stderr)
                             else:
-                                print(f"interactive ({isa}): post-SIGINT command failed", file=sys.stderr)
+                                time.sleep(0.08)
+                                mark = len(log_buf)
+                                proc.stdin.write(b"echo AFTER_SIGINT_OK\n")
+                                proc.stdin.flush()
+                                if _wait_for("AFTER_SIGINT_OK", mark, 20.0):
+                                    ok = True
+                                    print(f"  [OK] interactive ({isa}): PASSED (init -s, /rescue/sh prompt, echo, backspace, Ctrl-C SIGINT)")
+                                else:
+                                    print(f"interactive ({isa}): post-SIGINT command failed", file=sys.stderr)
     finally:
         if proc.poll() is None:
             proc.send_signal(signal.SIGKILL)
@@ -1193,4 +1199,338 @@ def disktest_one_isa(ws: WorkspaceEnv, isa: str) -> int:
     if _disktest_stage3_powercut(ws, isa, fb, kernel_path) != 0:
         return 1
     print(f"==> disktest ({isa}) PASSED ALL 3 STAGES")
+    return 0
+
+
+FREEBSD_CLANG_TARGET: Dict[str, str] = {
+    "amd64": "x86_64-unknown-freebsd16.0",
+    "arm64": "aarch64-unknown-freebsd16.0",
+    "riscv64": "riscv64-unknown-freebsd16.0",
+}
+
+
+def _extract_mu_block(log_text: str) -> Optional[str]:
+    b_marker = "===VB_MU_BEGIN==="
+    e_marker = "===VB_MU_END==="
+    b = log_text.find(b_marker)
+    if b < 0:
+        return None
+    b += len(b_marker)
+    while b < len(log_text) and log_text[b] == "\r":
+        b += 1
+    if b < len(log_text) and log_text[b] == "\n":
+        b += 1
+    e = log_text.find(e_marker, b)
+    if e < 0:
+        return None
+    raw = log_text[b:e]
+    cleaned: List[str] = []
+    for line in raw.splitlines(keepends=True):
+        clean_line = line.replace("\r", "")
+        if clean_line.lstrip().startswith("ENOSYS:") or clean_line.lstrip().startswith("syscall: ENOSYS"):
+            continue
+        cleaned.append(clean_line)
+    return "".join(cleaned)
+
+
+def _build_stock_multiuser_disk(
+    ws: WorkspaceEnv,
+    isa: str,
+    fb: FreeBSDPaths,
+    work: Path,
+    extra_manifest: str,
+    loader_extra: str = "",
+) -> Optional[Path]:
+    metalog = fb.oracle_dir / "METALOG"
+    makefs = fb.host_tools_dir / "makefs"
+    mkimg = fb.host_tools_dir / "mkimg"
+    if not metalog.is_file() or not makefs.is_file() or not mkimg.is_file():
+        print(f"error: oracle METALOG or host makefs/mkimg missing in {fb.base_dir}", file=sys.stderr)
+        return None
+
+    esp_dir = work / "esp"
+    (esp_dir / "EFI" / "BOOT").mkdir(parents=True, exist_ok=True)
+    shutil.copy2(fb.oracle_dir / "root" / "boot" / "loader.efi", esp_dir / "EFI" / "BOOT" / EFI_BOOT_FILENAME[isa])
+
+    lconf = work / "loader.conf"
+    lconf.write_text(
+        'autoboot_delay="-1"\n'
+        'beastie_disable="YES"\n'
+        'loader_color="NO"\n'
+        'boot_serial="YES"\n'
+        'vfs.root.mountfrom="ufs:/dev/gpt/root"\n'
+        + loader_extra
+    )
+
+    extra = (
+        f"./boot/loader.conf type=file uname=root gname=wheel mode=0644 contents={lconf}\n"
+        + extra_manifest
+    )
+    manifest = work / "manifest"
+    _write_dedup_manifest(metalog, extra, manifest)
+
+    img_log = work / "image.log"
+    esp_img = work / "esp.img"
+    root_img = work / "root.img"
+    disk_img = work / "disk.img"
+    with img_log.open("wb") as logf:
+        for cmd in (
+            [str(makefs), "-t", "msdos", "-o", "fat_type=16,sectors_per_cluster=1", "-s", "32m", str(esp_img), str(esp_dir)],
+            [str(makefs), "-t", "ffs", "-B", "little", "-Z", "-o", "version=2,label=root", "-b", "15%", "-f", "4096", "-N", str(fb.oracle_dir / "root" / "etc"), str(root_img), str(manifest)],
+            [str(mkimg), "-s", "gpt", "-f", "raw", "-p", f"efi/esp:={esp_img}", "-p", f"freebsd-ufs/root:={root_img}", "-o", str(disk_img)],
+        ):
+            rc = subprocess.run(cmd, cwd=str(fb.oracle_dir / "root"), stdout=logf, stderr=subprocess.STDOUT).returncode
+            if rc != 0:
+                print(f"error: failed building stock multiuser GPT image (see {img_log})", file=sys.stderr)
+                return None
+    esp_img.unlink(missing_ok=True)
+    root_img.unlink(missing_ok=True)
+    return disk_img
+
+
+def multiuser_one_isa(ws: WorkspaceEnv, isa: str) -> int:
+    kernel_path = build_kernel_isa(ws, isa)
+    if kernel_path is None:
+        return 1
+    fb = resolve_freebsd_paths(ws, isa)
+    if fb is None:
+        return 1
+    if not ws.clang.found or not ws.freebsd_src:
+        print("error: clang and freebsd-src are required for `./vb multiuser`", file=sys.stderr)
+        return 1
+    qtool = ws.qemu[isa]
+    if not qtool.found:
+        print(f"error: {qtool.name} not found", file=sys.stderr)
+        return 1
+
+    work = (ws.root / "build" / isa / "qemu" / "multiuser").resolve()
+    if work.exists():
+        shutil.rmtree(work)
+    work.mkdir(parents=True, exist_ok=True)
+
+    # 1. Cross-compile M4 C suite & unmodified FreeBSD pipe tests against oracle sysroot
+    sysroot = fb.oracle_dir / "root"
+    tgt = FREEBSD_CLANG_TARGET[isa]
+    bin_m4 = work / "m4_suite"
+    bin_pino = work / "pipe_ino_test"
+    bin_pwrap = work / "pipe_wraparound_test"
+    pipe_dir = ws.freebsd_src / "tests" / "sys" / "kern" / "pipe"
+
+    print(f"==> multiuser ({isa}): cross-compiling FreeBSD M4 suite & /usr/tests pipe binaries")
+    cc_jobs = [
+        [str(ws.clang.path), f"--target={tgt}", f"--sysroot={sysroot}", "-fuse-ld=lld", "-O2", "-Wall", "-Wextra", "-Werror",
+         str(ws.root / "tests" / "m4" / "m4_suite.c"), "-lpthread", "-o", str(bin_m4)],
+        [str(ws.clang.path), f"--target={tgt}", f"--sysroot={sysroot}", "-fuse-ld=lld", "-O2",
+         str(pipe_dir / "pipe_ino_test.c"), "-o", str(bin_pino)],
+        [str(ws.clang.path), f"--target={tgt}", f"--sysroot={sysroot}", "-fuse-ld=lld", "-O2",
+         str(pipe_dir / "pipe_wraparound_test.c"), "-o", str(bin_pwrap)],
+    ]
+    for cmd in cc_jobs:
+        rc = subprocess.run(cmd).returncode
+        if rc != 0:
+            print(f"error: cross-compilation failed for {isa}: {' '.join(cmd)}", file=sys.stderr)
+            return 1
+
+    # 2. Stage unmodified stock FreeBSD image, swapping ONLY /boot/kernel/kernel + /etc/{fstab,rc.conf} + /vb/*
+    fstab_path = work / "fstab"
+    rcconf_path = work / "rc.conf"
+    fstab_path.write_text("/dev/gpt/root / ufs rw 1 1\n")
+    rcconf_path.write_text(
+        'hostname="vestrabsd"\n'
+        'ifconfig_lo0="inet 127.0.0.1 netmask 255.0.0.0"\n'
+        'syslogd_enable="YES"\n'
+        'devd_enable="YES"\n'
+        'cron_enable="NO"\n'
+        'sendmail_enable="NONE"\n'
+        'background_fsck="NO"\n'
+        'fsck_y_enable="NO"\n'
+        'entropy_boot_file="NO"\n'
+        'entropy_file="NO"\n'
+        'growfs_enable="NO"\n'
+        'virecover_enable="NO"\n'
+        'hostid_enable="NO"\n'
+        'cleanvar_enable="NO"\n'
+        'newsyslog_enable="NO"\n'
+        'savecore_enable="NO"\n'
+        'dumpdev="NO"\n'
+        'mixer_enable="NO"\n'
+        'update_motd="NO"\n'
+    )
+
+    vb_dir = work / "vb_disk"
+    vb_dir.mkdir(parents=True, exist_ok=True)
+    extra_mf = (
+        f"./boot/kernel/kernel type=file uname=root gname=wheel mode=0555 contents={kernel_path.resolve()}\n"
+        f"./etc/fstab type=file uname=root gname=wheel mode=0644 contents={fstab_path}\n"
+        f"./etc/rc.conf type=file uname=root gname=wheel mode=0644 contents={rcconf_path}\n"
+        "./vb type=dir uname=root gname=wheel mode=0755\n"
+        f"./vb/inspect.sh type=file uname=root gname=wheel mode=0755 contents={(ws.root / 'tests' / 'm4' / 'inspect.sh').resolve()}\n"
+        f"./vb/m4_suite type=file uname=root gname=wheel mode=0755 contents={bin_m4}\n"
+        f"./vb/pipe_ino_test type=file uname=root gname=wheel mode=0755 contents={bin_pino}\n"
+        f"./vb/pipe_wraparound_test type=file uname=root gname=wheel mode=0755 contents={bin_pwrap}\n"
+    )
+    vb_disk = _build_stock_multiuser_disk(ws, isa, fb, vb_dir, extra_mf, loader_extra='vestrabsd.mode="multiuser"\n')
+    if vb_disk is None:
+        return 1
+
+    # 3. Boot VestraBSD to real FreeBSD login:, log in as root, run /vb/inspect.sh, halt -p
+    flash = prepare_edk2_flash(ws, isa, vb_dir)
+    if flash is None:
+        return 1
+    code_fd, vars_fd = flash
+
+    if isa == "amd64":
+        mach_args = ["-machine", "q35", "-cpu", "max"]
+        if not ws.host.is_macos and Path("/dev/kvm").exists():
+            mach_args = ["-machine", "q35", "-accel", "kvm", "-accel", "tcg", "-cpu", "max"]
+        elif ws.host.is_macos:
+            mach_args = ["-machine", "q35", "-accel", "tcg", "-cpu", "max"]
+    elif isa == "arm64":
+        mach_args = ["-machine", "virt,gic-version=3", "-cpu", "neoverse-n1"]
+    else:
+        mach_args = ["-machine", "virt,acpi=off", "-cpu", "max", "-boot", "menu=on,splash-time=0"]
+
+    argv = [
+        str(qtool.path),
+        *mach_args,
+        "-smp", "4",
+        "-m", "2G",
+        "-display", "none",
+        "-monitor", "none",
+        "-no-reboot",
+        "-net", "none",
+        "-drive", f"if=pflash,format=raw,readonly=on,file={code_fd}",
+        "-drive", f"if=pflash,format=raw,file={vars_fd}",
+        "-drive", f"if=none,id=disk,format=raw,file={vb_disk}",
+        "-device", "virtio-blk-pci,drive=disk,bootindex=0",
+        "-device", "virtio-rng-pci",
+        "-serial", "stdio",
+    ]
+
+    print(f"==> multiuser ({isa}): booting unmodified stock FreeBSD image with VestraBSD kernel to login:")
+    qlog = vb_dir / "qemu.log"
+    with qlog.open("wb") as qerr:
+        proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=qerr, bufsize=0)
+    assert proc.stdin is not None and proc.stdout is not None
+    log_buf = bytearray()
+
+    def _wait_for(needle: str, start_pos: int, timeout_s: float) -> bool:
+        deadline = time.monotonic() + timeout_s
+        nbytes = needle.encode()
+        fail_bytes = (b"PANIC:", b"panic:", b"VB_BOOT_FAIL")
+        while time.monotonic() < deadline:
+            window = log_buf[start_pos:]
+            if nbytes in window:
+                return True
+            if any(fb_m in window for fb_m in fail_bytes):
+                return False
+            if proc.poll() is not None:
+                break
+            r, _, _ = select.select([proc.stdout], [], [], 0.05)
+            if r:
+                chunk = os.read(proc.stdout.fileno(), 4096)
+                if not chunk:
+                    break
+                log_buf.extend(chunk)
+        return nbytes in log_buf[start_pos:]
+
+    vb_ok = False
+    boot_to = 120.0 if isa == "amd64" else 300.0
+    cmd_to = 90.0 if isa == "amd64" else 240.0
+    try:
+        if not _wait_for("login:", 0, boot_to):
+            print(f"multiuser ({isa}): did not reach FreeBSD login: prompt", file=sys.stderr)
+        else:
+            time.sleep(0.2)
+            mark = len(log_buf)
+            proc.stdin.write(b"root\n")
+            proc.stdin.flush()
+            if not _wait_for("# ", mark, 45.0):
+                print(f"multiuser ({isa}): root login did not reach # prompt", file=sys.stderr)
+            else:
+                time.sleep(0.15)
+                mark = len(log_buf)
+                proc.stdin.write(b"/vb/inspect.sh\n")
+                proc.stdin.flush()
+                if not _wait_for("===VB_MU_END===", mark, cmd_to):
+                    print(f"multiuser ({isa}): /vb/inspect.sh did not complete cleanly", file=sys.stderr)
+                else:
+                    end_pos = log_buf.find(b"===VB_MU_END===", mark)
+                    prompt_mark = (end_pos + 15) if end_pos >= 0 else len(log_buf)
+                    _wait_for("# ", prompt_mark, 15.0)
+                    time.sleep(0.15)
+                    mark = len(log_buf)
+                    proc.stdin.write(b"halt -p\n")
+                    proc.stdin.flush()
+                    if not _wait_for("VB_BOOT_OK", mark, 45.0):
+                        print(f"multiuser ({isa}): clean shutdown did not reach VB_BOOT_OK", file=sys.stderr)
+                    else:
+                        vb_ok = True
+    finally:
+        if proc.poll() is None:
+            proc.send_signal(signal.SIGKILL)
+            proc.wait()
+
+    slog = vb_dir / "session.log"
+    slog.write_bytes(bytes(log_buf))
+    log_text = log_buf.decode("utf-8", errors="replace")
+    if not vb_ok:
+        print(f"--- multiuser {isa} VestraBSD session log (tail) ---\n{log_text[-8000:]}", file=sys.stderr)
+        return 1
+
+    vb_out = _extract_mu_block(log_text)
+    if vb_out is None:
+        print(f"multiuser ({isa}): failed to extract VestraBSD transcript", file=sys.stderr)
+        return 1
+
+    # 4. Run stock FreeBSD fsck_ffs -f -n on the shut-down disk AND capture stock oracle baseline!
+    oracle_script = work / "oracle_mu.sh"
+    oracle_script.write_text(
+        "#!/rescue/sh\n"
+        "set -e\n"
+        "mount -t tmpfs tmpfs /tmp\n"
+        "fsck_ffs -f -n /dev/vtbd1p2 > /tmp/fsck.out 2>&1\n"
+        "cat /tmp/fsck.out\n"
+        "if grep -Eq 'UNREF|LINK COUNT|DUP/BAD|MISSING|INCORRECT|SALVAGE' /tmp/fsck.out; then echo 'ORACLE_FSCK_DIRTY'; exit 1; fi\n"
+        "echo 'ORACLE_FSCK_OK'\n"
+        "ifconfig lo0 inet 127.0.0.1 netmask 255.0.0.0 up\n"
+        "mkdir -p /tmp/vb_mnt\n"
+        "mount -o ro /dev/vtbd1p2 /tmp/vb_mnt\n"
+        "mkdir -p /tmp/vb_bin\n"
+        "cp /tmp/vb_mnt/vb/m4_suite /tmp/vb_mnt/vb/pipe_ino_test /tmp/vb_mnt/vb/pipe_wraparound_test /tmp/vb_bin/\n"
+        "sed 's|/vb/|/tmp/vb_bin/|g' /tmp/vb_mnt/vb/inspect.sh > /tmp/inspect_oracle.sh\n"
+        "chmod +x /tmp/inspect_oracle.sh /tmp/vb_bin/*\n"
+        "umount /tmp/vb_mnt\n"
+        "/tmp/inspect_oracle.sh\n"
+    )
+    print(f"==> multiuser ({isa}): running stock FreeBSD fsck_ffs -f -n + oracle baseline comparison")
+    ora_res = run_oracle_one(ws, isa, oracle_script, extra_disk=vb_disk, work_subdir="multiuser/oracle")
+    if ora_res is None:
+        return 1
+    otx, ost = ora_res
+    if ost != 0 or "ORACLE_FSCK_OK" not in otx:
+        print(f"error: stock FreeBSD fsck_ffs/oracle failed on {isa} (exit={ost}):\n{otx}", file=sys.stderr)
+        return 1
+
+    ora_out = _extract_mu_block(otx)
+    if ora_out is None:
+        print(f"multiuser ({isa}): failed to extract oracle transcript:\n{otx}", file=sys.stderr)
+        return 1
+
+    if vb_out != ora_out:
+        print(f"FAIL multiuser ({isa}): VestraBSD output differs from stock FreeBSD oracle!", file=sys.stderr)
+        diff = difflib.unified_diff(
+            ora_out.splitlines(keepends=True),
+            vb_out.splitlines(keepends=True),
+            fromfile=f"oracle-{isa}",
+            tofile=f"vestrabsd-{isa}",
+        )
+        sys.stderr.writelines(diff)
+        return 1
+
+    print(
+        f"  [OK] multiuser ({isa}): PASSED (stock image login:, ps/top/procstat/mount/gpart/devinfo/"
+        f"sysctl/dmesg/kldstat/lo0/sockstat/script/su, M4 C suite + stock pipe tests match oracle 100%, "
+        f"clean shutdown fsck_ffs OK)"
+    )
     return 0

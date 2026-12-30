@@ -1,0 +1,872 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Zero-unsafe Layer 5 Event Notification Service: kqueue/kqueuex/kevent
+// (EVFILT_READ/WRITE/VNODE/PROC/SIGNAL/TIMER/USER), FreeBSD 16 inotify,
+// /dev/devctl event ring, and unified poll/select wait channel
+// (docs/lld/kqueue.md).
+
+module svc_event.event
+forbid RawMemory, Mmio, Asm, Extern
+
+import core.exec_sched
+import foundation.errno
+import foundation.sync
+import vfs.fd
+import vfs.pipe
+import vfs.pty
+import vfs.tty
+import vfs.vnode
+
+// FreeBSD kevent filters (sys/event.h)
+public const EVFILT_READ: Int16 = -1
+public const EVFILT_WRITE: Int16 = -2
+public const EVFILT_VNODE: Int16 = -4
+public const EVFILT_PROC: Int16 = -5
+public const EVFILT_SIGNAL: Int16 = -6
+public const EVFILT_TIMER: Int16 = -7
+public const EVFILT_USER: Int16 = -11
+
+// FreeBSD kevent flags
+public const EV_ADD: UInt16 = 0x0001
+public const EV_DELETE: UInt16 = 0x0002
+public const EV_ENABLE: UInt16 = 0x0004
+public const EV_DISABLE: UInt16 = 0x0008
+public const EV_ONESHOT: UInt16 = 0x0010
+public const EV_CLEAR: UInt16 = 0x0020
+public const EV_RECEIPT: UInt16 = 0x0040
+public const EV_DISPATCH: UInt16 = 0x0080
+public const EV_EOF: UInt16 = 0x8000
+public const EV_ERROR: UInt16 = 0x4000
+
+// EVFILT_USER fflags
+public const NOTE_FFNOP: UInt32 = 0x0000_0000
+public const NOTE_FFAND: UInt32 = 0x4000_0000
+public const NOTE_FFOR: UInt32 = 0x8000_0000
+public const NOTE_FFCOPY: UInt32 = 0xc000_0000
+public const NOTE_FFCTRLMASK: UInt32 = 0xc000_0000
+public const NOTE_FFLAGSMASK: UInt32 = 0x00ff_ffff
+public const NOTE_TRIGGER: UInt32 = 0x0100_0000
+
+// EVFILT_TIMER fflags
+public const NOTE_SECONDS: UInt32 = 0x0000_0001
+public const NOTE_MSECONDS: UInt32 = 0x0000_0002
+public const NOTE_USECONDS: UInt32 = 0x0000_0004
+public const NOTE_NSECONDS: UInt32 = 0x0000_0008
+public const NOTE_ABSTIME: UInt32 = 0x0000_0010
+
+// EVFILT_VNODE fflags
+public const NOTE_DELETE: UInt32 = 0x0001
+public const NOTE_WRITE: UInt32 = 0x0002
+public const NOTE_EXTEND: UInt32 = 0x0004
+public const NOTE_ATTRIB: UInt32 = 0x0008
+public const NOTE_LINK: UInt32 = 0x0010
+public const NOTE_RENAME: UInt32 = 0x0020
+public const NOTE_REVOKE: UInt32 = 0x0040
+
+// EVFILT_PROC fflags
+public const NOTE_EXIT: UInt32 = 0x8000_0000
+public const NOTE_FORK: UInt32 = 0x4000_0000
+public const NOTE_EXEC: UInt32 = 0x2000_0000
+
+// FreeBSD 16 inotify event bits (sys/inotify.h)
+public const IN_ACCESS: UInt32 = 0x0000_0001
+public const IN_MODIFY: UInt32 = 0x0000_0002
+public const IN_ATTRIB: UInt32 = 0x0000_0004
+public const IN_CLOSE_WRITE: UInt32 = 0x0000_0008
+public const IN_CLOSE_NOWRITE: UInt32 = 0x0000_0010
+public const IN_OPEN: UInt32 = 0x0000_0020
+public const IN_MOVED_FROM: UInt32 = 0x0000_0040
+public const IN_MOVED_TO: UInt32 = 0x0000_0080
+public const IN_CREATE: UInt32 = 0x0000_0100
+public const IN_DELETE: UInt32 = 0x0000_0200
+public const IN_DELETE_SELF: UInt32 = 0x0000_0400
+public const IN_MOVE_SELF: UInt32 = 0x0000_0800
+public const IN_IGNORED: UInt32 = 0x0000_8000
+
+// Unified poll readiness bits (FreeBSD sys/poll.h)
+public const POLLIN: UInt16 = 0x0001
+public const POLLOUT: UInt16 = 0x0004
+public const POLLERR: UInt16 = 0x0008
+public const POLLHUP: UInt16 = 0x0010
+public const POLLNVAL: UInt16 = 0x0020
+
+const MAX_KQUEUES: Int = 32
+const MAX_KNOTES: Int = 128
+const MAX_INOTIFY: Int = 16
+const MAX_WATCHES: Int = 64
+
+const KNOTE_FREE: UInt8 = 0
+const KNOTE_ACTIVE: UInt8 = 1
+const KNOTE_DETACHING: UInt8 = 2
+
+const WCHAN_EVENT_GLOBAL: UInt64 = 0x4556_4e54_0000_0001
+
+public struct KeventRecord {
+    public var ident: UInt64
+    public var filter: Int16
+    public var flags: UInt16
+    public var fflags: UInt32
+    public var data: Int64
+    public var udata: UInt64
+    public var ext0: UInt64
+    public var ext1: UInt64
+    public var ext2: UInt64
+    public var ext3: UInt64
+
+    public comptime static func empty() -> KeventRecord {
+        KeventRecord(ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: 0, ext0: 0, ext1: 0, ext2: 0, ext3: 0)
+    }
+}
+
+struct KqueueSlot {
+    var inUse: Bool
+    var closed: Bool
+    var ownerPid: UInt32
+
+    comptime static func empty() -> KqueueSlot {
+        KqueueSlot(inUse: false, closed: false, ownerPid: 0)
+    }
+}
+
+struct KnoteSlot {
+    var state: UInt8
+    var kqId: UInt32
+    var ownerPid: UInt32
+    var filter: Int16
+    var ident: UInt64
+    var flags: UInt16
+    var watchFflags: UInt32
+    var firedFflags: UInt32
+    var data: Int64
+    var udata: UInt64
+    var enabled: Bool
+    var triggered: Bool
+    var fileId: UInt32
+    var vnodeId: UInt32
+    var vnodeIno: UInt64
+    var targetPid: UInt32
+    var deadlineTicks: UInt64
+    var periodTicks: UInt64
+
+    comptime static func empty() -> KnoteSlot {
+        KnoteSlot(
+            state: KNOTE_FREE,
+            kqId: 0,
+            ownerPid: 0,
+            filter: 0,
+            ident: 0,
+            flags: 0,
+            watchFflags: 0,
+            firedFflags: 0,
+            data: 0,
+            udata: 0,
+            enabled: false,
+            triggered: false,
+            fileId: fd.FILE_NONE,
+            vnodeId: vnode.VNODE_NONE,
+            vnodeIno: 0,
+            targetPid: 0,
+            deadlineTicks: 0,
+            periodTicks: 0
+        )
+    }
+}
+
+struct InotifySlot {
+    var inUse: Bool
+    var nextWd: Int32
+    var ring: [2048]UInt8
+    var head: Int
+    var tail: Int
+    var count: Int
+
+    comptime static func empty() -> InotifySlot {
+        InotifySlot(inUse: false, nextWd: 1, ring: [0; 2048], head: 0, tail: 0, count: 0)
+    }
+}
+
+struct WatchSlot {
+    var inUse: Bool
+    var inotifyId: UInt32
+    var wd: Int32
+    var ino: UInt64
+    var mask: UInt32
+
+    comptime static func empty() -> WatchSlot {
+        WatchSlot(inUse: false, inotifyId: 0, wd: 0, ino: 0, mask: 0)
+    }
+}
+
+struct EventTable {
+    var kqs: [32]KqueueSlot
+    var notes: [128]KnoteSlot
+    var inos: [16]InotifySlot
+    var watches: [64]WatchSlot
+    var sockPollFn: (fn(UInt32) -> UInt16)?
+    var procExitedFn: (fn(UInt32) -> Bool)?
+
+    comptime static func empty() -> EventTable {
+        EventTable(
+            kqs: [KqueueSlot.empty(); 32],
+            notes: [KnoteSlot.empty(); 128],
+            inos: [InotifySlot.empty(); 16],
+            watches: [WatchSlot.empty(); 64],
+            sockPollFn: nil,
+            procExitedFn: nil
+        )
+    }
+}
+
+static gEvent: sync.SpinLock[EventTable] = sync.SpinLock[EventTable].make(EventTable.empty())
+
+public func eventRegisterHooks(
+    sockPoll: fn(UInt32) -> UInt16,
+    procExited: fn(UInt32) -> Bool
+) {
+    gEvent.withLock({ st =>
+        st.sockPollFn = sockPoll
+        st.procExitedFn = procExited
+    })
+}
+
+public func eventWakeAll() {
+    exec_sched.wchanWakeAll(key: WCHAN_EVENT_GLOBAL)
+}
+
+public func eventSleepTicks(_ deadlineTicks: UInt64) using exec_sched.Sleepable -> Bool {
+    exec_sched.wchanSleepTicks(key: WCHAN_EVENT_GLOBAL, deadlineTicks: deadlineTicks)
+}
+
+// MARK: - Unified File Readiness Query (shared by poll, select, and kevent EVFILT_READ/WRITE)
+
+public func eventPollFile(_ fileId: UInt32) -> UInt16 {
+    let fOpt = fd.fileGet(fileId)
+    if fOpt == nil { return POLLNVAL }
+    let f = fOpt!
+    if f.kind == fd.FILE_PIPE_RD {
+        var fl = pipe.pipePollFlags(f.pipeId, isWriter: false)
+        if f.auxId != pipe.PIPE_NONE {
+            fl = fl | (pipe.pipePollFlags(f.auxId, isWriter: true) & POLLOUT)
+        }
+        return fl
+    }
+    if f.kind == fd.FILE_PIPE_WR {
+        var fl = pipe.pipePollFlags(f.pipeId, isWriter: true)
+        if f.auxId != pipe.PIPE_NONE {
+            fl = fl | (pipe.pipePollFlags(f.auxId, isWriter: false) & POLLIN)
+        }
+        return fl
+    }
+    if f.kind == fd.FILE_TTY {
+        var fl: UInt16 = POLLOUT
+        if tty.ttyPollReadable() { fl = fl | POLLIN }
+        return fl
+    }
+    if f.kind == fd.FILE_PTY_MASTER {
+        let (rd, eof) = pty.ptyPollMasterReadable(f.auxId)
+        var fl: UInt16 = POLLOUT
+        if rd { fl = fl | POLLIN }
+        if eof { fl = fl | POLLHUP }
+        return fl
+    }
+    if f.kind == fd.FILE_PTY_SLAVE {
+        let (rd, eof) = pty.ptyPollSlaveReadable(f.auxId)
+        var fl: UInt16 = POLLOUT
+        if rd { fl = fl | POLLIN }
+        if eof { fl = fl | POLLHUP }
+        return fl
+    }
+    if f.kind == fd.FILE_VT_TTY {
+        return POLLOUT
+    }
+    if f.kind == fd.FILE_INOTIFY {
+        return if inotifyHasData(f.auxId) { POLLIN } else { 0 }
+    }
+    if f.kind == fd.FILE_SOCKET {
+        let cb = gEvent.withLock({ st => st.sockPollFn })
+        if let fnPtr = cb {
+            return fnPtr(f.auxId)
+        }
+        return POLLOUT
+    }
+    if f.kind == fd.FILE_PROCDESC {
+        let cb = gEvent.withLock({ st => st.procExitedFn })
+        if let fnPtr = cb {
+            if fnPtr(f.auxId) { return POLLIN | POLLHUP }
+        }
+        return 0
+    }
+    if f.kind == fd.FILE_DEVCTL {
+        return 0
+    }
+    // Regular files / devfs / shm are always immediately ready for read/write.
+    POLLIN | POLLOUT
+}
+
+// MARK: - Kqueue Lifecycle & Kevent Engine
+
+public func kqCreate(ownerPid: UInt32) throws(errno.Errno) -> UInt32 {
+    let id: UInt32 = gEvent.withLock({ st =>
+        var i: Int = 0
+        while i < MAX_KQUEUES {
+            if !st.kqs[i].inUse {
+                st.kqs[i] = KqueueSlot(inUse: true, closed: false, ownerPid: ownerPid)
+                return (i &+ 1).toWrapping[UInt32]()
+            }
+            i = i &+ 1
+        }
+        0
+    })
+    if id == 0 { throw errno.ENFILE }
+    id
+}
+
+public func kqClose(_ kqId: UInt32) {
+    if kqId == 0 || kqId.to[Int]() > MAX_KQUEUES { return }
+    let idx = (kqId &- 1).to[Int]()
+    gEvent.withLock({ st =>
+        st.kqs[idx] = KqueueSlot.empty()
+        var i: Int = 0
+        while i < MAX_KNOTES {
+            if st.notes[i].state != KNOTE_FREE && st.notes[i].kqId == kqId {
+                st.notes[i] = KnoteSlot.empty()
+            }
+            i = i &+ 1
+        }
+    })
+    eventWakeAll()
+}
+
+// Called from vfs.fd when an open FileDesc reaches refs == 0 (race-free detach!).
+public func kqDetachFile(_ fileId: UInt32) {
+    gEvent.withLock({ st =>
+        var i: Int = 0
+        while i < MAX_KNOTES {
+            if st.notes[i].state == KNOTE_ACTIVE && st.notes[i].fileId == fileId {
+                st.notes[i].state = KNOTE_DETACHING
+                st.notes[i] = KnoteSlot.empty()
+            }
+            i = i &+ 1
+        }
+    })
+    eventWakeAll()
+}
+
+public func kqNotifyVnode(ino: UInt64, fflags: UInt32) {
+    if ino == 0 || fflags == 0 { return }
+    var woke = false
+    gEvent.withLock({ st =>
+        var i: Int = 0
+        while i < MAX_KNOTES {
+            if st.notes[i].state == KNOTE_ACTIVE && st.notes[i].filter == EVFILT_VNODE
+                && st.notes[i].vnodeIno == ino
+            {
+                let matchBits = st.notes[i].watchFflags & fflags
+                if matchBits != 0 {
+                    st.notes[i].firedFflags = st.notes[i].firedFflags | matchBits
+                    st.notes[i].triggered = true
+                    woke = true
+                }
+            }
+            i = i &+ 1
+        }
+    })
+    if woke { eventWakeAll() }
+}
+
+public func kqNotifyProc(pid: UInt32, fflags: UInt32, data: UInt64) {
+    if pid == 0 || fflags == 0 { return }
+    var woke = false
+    gEvent.withLock({ st =>
+        var i: Int = 0
+        while i < MAX_KNOTES {
+            if st.notes[i].state == KNOTE_ACTIVE && st.notes[i].filter == EVFILT_PROC
+                && st.notes[i].targetPid == pid
+            {
+                let matchBits = st.notes[i].watchFflags & fflags
+                if matchBits != 0 {
+                    st.notes[i].firedFflags = st.notes[i].firedFflags | matchBits
+                    st.notes[i].data = data.toWrapping[Int64]()
+                    st.notes[i].triggered = true
+                    woke = true
+                }
+            }
+            i = i &+ 1
+        }
+    })
+    if woke { eventWakeAll() }
+}
+
+public func kqNotifySignal(pid: UInt32, sig: Int) {
+    if pid == 0 || sig <= 0 { return }
+    var woke = false
+    gEvent.withLock({ st =>
+        var i: Int = 0
+        while i < MAX_KNOTES {
+            if st.notes[i].state == KNOTE_ACTIVE && st.notes[i].filter == EVFILT_SIGNAL
+                && st.notes[i].ownerPid == pid && st.notes[i].ident == sig.to[UInt64]()
+            {
+                st.notes[i].data = st.notes[i].data &+ 1
+                st.notes[i].triggered = true
+                woke = true
+            }
+            i = i &+ 1
+        }
+    })
+    if woke { eventWakeAll() }
+}
+
+func computeTimerTicks(fflags: UInt32, data: Int64) -> (UInt64, UInt64) {
+    let freq = exec_sched.ticksFreq()
+    let now = exec_sched.ticksNow()
+    let raw: UInt64 = if data < 0 { 0 } else { data.toWrapping[UInt64]() }
+    let unit = fflags & 0x0f
+    var periodTicks: UInt64 = 0
+    if unit == NOTE_SECONDS {
+        periodTicks = raw * freq
+    } else if unit == NOTE_USECONDS {
+        periodTicks = (raw * freq) / 1_000_000
+    } else if unit == NOTE_NSECONDS {
+        periodTicks = (raw * freq) / 1_000_000_000
+    } else {
+        // Default / NOTE_MSECONDS
+        periodTicks = (raw * freq) / 1000
+    }
+    if periodTicks == 0 && raw > 0 { periodTicks = 1 }
+    if (fflags & NOTE_ABSTIME) != 0 {
+        return (periodTicks, 0)
+    }
+    (now &+ periodTicks, periodTicks)
+}
+
+public func kqApplyChange(
+    kqId: UInt32,
+    ownerPid: UInt32,
+    chg: KeventRecord,
+    resolveFd: nonescaping (Int) -> UInt32
+) throws(errno.Errno) {
+    if kqId == 0 || kqId.to[Int]() > MAX_KQUEUES { throw errno.EBADF }
+
+    // Pre-resolve fileId and vnodeIno outside gEvent lock to obey rank order!
+    var fileId = fd.FILE_NONE
+    var vnodeId = vnode.VNODE_NONE
+    var vnodeIno: UInt64 = 0
+    if chg.filter == EVFILT_READ || chg.filter == EVFILT_WRITE || chg.filter == EVFILT_VNODE {
+        if (chg.flags & EV_DELETE) == 0 {
+            fileId = resolveFd(chg.ident.toWrapping[Int]())
+            if fileId == fd.FILE_NONE { throw errno.EBADF }
+            if chg.filter == EVFILT_VNODE {
+                if let f = fd.fileGet(fileId) {
+                    vnodeId = f.vnodeId
+                    vnodeIno = vnode.vfsCachedIno(vnodeId)
+                }
+            }
+        }
+    }
+
+    let err: errno.Errno = gEvent.withLock({ st =>
+        let kidx = (kqId &- 1).to[Int]()
+        if !st.kqs[kidx].inUse || st.kqs[kidx].closed { return errno.EBADF }
+
+        var foundIdx: Int = -1
+        var freeIdx: Int = -1
+        var i: Int = 0
+        while i < MAX_KNOTES {
+            if st.notes[i].state == KNOTE_ACTIVE && st.notes[i].kqId == kqId
+                && st.notes[i].filter == chg.filter && st.notes[i].ident == chg.ident
+            {
+                foundIdx = i
+                break
+            }
+            if st.notes[i].state == KNOTE_FREE && freeIdx < 0 {
+                freeIdx = i
+            }
+            i = i &+ 1
+        }
+
+        if (chg.flags & EV_DELETE) != 0 {
+            if foundIdx < 0 { return errno.ENOENT }
+            st.notes[foundIdx] = KnoteSlot.empty()
+            return errno.OK
+        }
+
+        var idx = foundIdx
+        if (chg.flags & EV_ADD) != 0 {
+            if idx < 0 {
+                if freeIdx < 0 { return errno.ENOMEM }
+                idx = freeIdx
+                st.notes[idx] = KnoteSlot.empty()
+                st.notes[idx].state = KNOTE_ACTIVE
+                st.notes[idx].kqId = kqId
+                st.notes[idx].ownerPid = ownerPid
+                st.notes[idx].filter = chg.filter
+                st.notes[idx].ident = chg.ident
+                st.notes[idx].enabled = true
+            }
+            st.notes[idx].flags = chg.flags & ~(EV_ADD | EV_DELETE | EV_ENABLE | EV_DISABLE)
+            st.notes[idx].udata = chg.udata
+            st.notes[idx].fileId = fileId
+            st.notes[idx].vnodeId = vnodeId
+            st.notes[idx].vnodeIno = vnodeIno
+            if chg.filter == EVFILT_PROC {
+                st.notes[idx].targetPid = chg.ident.toWrapping[UInt32]()
+                st.notes[idx].watchFflags = chg.fflags
+            } else if chg.filter == EVFILT_VNODE {
+                st.notes[idx].watchFflags = chg.fflags
+            } else if chg.filter == EVFILT_TIMER {
+                let (dl, per) = computeTimerTicks(fflags: chg.fflags, data: chg.data)
+                st.notes[idx].deadlineTicks = dl
+                st.notes[idx].periodTicks = per
+            } else if chg.filter == EVFILT_USER {
+                st.notes[idx].watchFflags = chg.fflags & NOTE_FFLAGSMASK
+            }
+        } else if idx < 0 {
+            return errno.ENOENT
+        }
+
+        if (chg.flags & EV_ENABLE) != 0 { st.notes[idx].enabled = true }
+        if (chg.flags & EV_DISABLE) != 0 { st.notes[idx].enabled = false }
+
+        if chg.filter == EVFILT_USER {
+            let ctrl = chg.fflags & NOTE_FFCTRLMASK
+            let bits = chg.fflags & NOTE_FFLAGSMASK
+            if ctrl == NOTE_FFCOPY {
+                st.notes[idx].firedFflags = bits
+            } else if ctrl == NOTE_FFAND {
+                st.notes[idx].firedFflags = st.notes[idx].firedFflags & bits
+            } else if ctrl == NOTE_FFOR {
+                st.notes[idx].firedFflags = st.notes[idx].firedFflags | bits
+            }
+            if (chg.fflags & NOTE_TRIGGER) != 0 {
+                st.notes[idx].triggered = true
+            }
+        }
+        errno.OK
+    })
+    if err != errno.OK { throw err }
+    eventWakeAll()
+}
+
+public func kqPollOnce(
+    kqId: UInt32,
+    outEvents: inout [32]KeventRecord,
+    maxEvents: Int
+) -> (Int, UInt64) {
+    let cap = if maxEvents > 32 { 32 } else { maxEvents }
+    var count: Int = 0
+    var earliestTimer: UInt64 = 0
+    let now = exec_sched.ticksNow()
+
+    // Step 1: snapshot candidate EVFILT_READ / WRITE fileIds so we can call eventPollFile outside gEvent lock!
+    var rwSlots: [32]Int = [-1; 32]
+    var rwFileIds: [32]UInt32 = [fd.FILE_NONE; 32]
+    var rwFilters: [32]Int16 = [0; 32]
+    var nRw: Int = 0
+
+    gEvent.withLock({ st =>
+        var i: Int = 0
+        while i < MAX_KNOTES {
+            if st.notes[i].state == KNOTE_ACTIVE && st.notes[i].kqId == kqId && st.notes[i].enabled {
+                let flt = st.notes[i].filter
+                if (flt == EVFILT_READ || flt == EVFILT_WRITE) && nRw < 32 {
+                    rwSlots[nRw] = i
+                    rwFileIds[nRw] = st.notes[i].fileId
+                    rwFilters[nRw] = flt
+                    nRw = nRw &+ 1
+                }
+            }
+            i = i &+ 1
+        }
+    })
+
+    var rwReady: [32]UInt16 = [0; 32]
+    var r: Int = 0
+    while r < nRw {
+        rwReady[r] = eventPollFile(rwFileIds[r])
+        r = r &+ 1
+    }
+
+    // Step 2: collect ready events under gEvent lock.
+    gEvent.withLock({ st =>
+        // First check EVFILT_READ / EVFILT_WRITE
+        var ri: Int = 0
+        while ri < nRw && count < cap {
+            let idx = rwSlots[ri]
+            if st.notes[idx].state == KNOTE_ACTIVE && st.notes[idx].kqId == kqId && st.notes[idx].enabled {
+                let pflags = rwReady[ri]
+                let isRd = rwFilters[ri] == EVFILT_READ
+                let ready = if isRd { (pflags & (POLLIN | POLLHUP)) != 0 } else { (pflags & POLLOUT) != 0 }
+                if ready {
+                    var ev = KeventRecord.empty()
+                    ev.ident = st.notes[idx].ident
+                    ev.filter = st.notes[idx].filter
+                    ev.flags = st.notes[idx].flags
+                    if (pflags & POLLHUP) != 0 { ev.flags = ev.flags | EV_EOF }
+                    ev.data = 1
+                    ev.udata = st.notes[idx].udata
+                    outEvents[count] = ev
+                    count = count &+ 1
+                    if (st.notes[idx].flags & EV_ONESHOT) != 0 {
+                        st.notes[idx] = KnoteSlot.empty()
+                    } else if (st.notes[idx].flags & EV_DISPATCH) != 0 {
+                        st.notes[idx].enabled = false
+                    }
+                }
+            }
+            ri = ri &+ 1
+        }
+
+        // Next check TIMER, USER, VNODE, PROC, SIGNAL
+        var i: Int = 0
+        while i < MAX_KNOTES && count < cap {
+            if st.notes[i].state == KNOTE_ACTIVE && st.notes[i].kqId == kqId && st.notes[i].enabled {
+                let flt = st.notes[i].filter
+                if flt == EVFILT_TIMER {
+                    if now >= st.notes[i].deadlineTicks {
+                        var ev = KeventRecord.empty()
+                        ev.ident = st.notes[i].ident
+                        ev.filter = flt
+                        ev.flags = st.notes[i].flags
+                        ev.data = 1
+                        ev.udata = st.notes[i].udata
+                        outEvents[count] = ev
+                        count = count &+ 1
+                        if (st.notes[i].flags & EV_ONESHOT) != 0 || st.notes[i].periodTicks == 0 {
+                            st.notes[i] = KnoteSlot.empty()
+                        } else {
+                            st.notes[i].deadlineTicks = now &+ st.notes[i].periodTicks
+                        }
+                    } else if earliestTimer == 0 || st.notes[i].deadlineTicks < earliestTimer {
+                        earliestTimer = st.notes[i].deadlineTicks
+                    }
+                } else if (flt == EVFILT_USER || flt == EVFILT_VNODE || flt == EVFILT_PROC || flt == EVFILT_SIGNAL)
+                    && st.notes[i].triggered
+                {
+                    var ev = KeventRecord.empty()
+                    ev.ident = st.notes[i].ident
+                    ev.filter = flt
+                    ev.flags = st.notes[i].flags
+                    ev.fflags = st.notes[i].firedFflags
+                    ev.data = st.notes[i].data
+                    ev.udata = st.notes[i].udata
+                    outEvents[count] = ev
+                    count = count &+ 1
+                    if (st.notes[i].flags & EV_ONESHOT) != 0 {
+                        st.notes[i] = KnoteSlot.empty()
+                    } else {
+                        if (st.notes[i].flags & EV_CLEAR) != 0 || flt == EVFILT_USER || flt == EVFILT_SIGNAL {
+                            st.notes[i].triggered = false
+                            st.notes[i].firedFflags = 0
+                            st.notes[i].data = 0
+                        }
+                        if (st.notes[i].flags & EV_DISPATCH) != 0 {
+                            st.notes[i].enabled = false
+                        }
+                    }
+                }
+            }
+            i = i &+ 1
+        }
+    })
+    (count, earliestTimer)
+}
+
+// MARK: - FreeBSD 16 inotify
+
+public func inotifyCreate() throws(errno.Errno) -> UInt32 {
+    let id: UInt32 = gEvent.withLock({ st =>
+        var i: Int = 0
+        while i < MAX_INOTIFY {
+            if !st.inos[i].inUse {
+                st.inos[i] = InotifySlot.empty()
+                st.inos[i].inUse = true
+                return (i &+ 1).toWrapping[UInt32]()
+            }
+            i = i &+ 1
+        }
+        0
+    })
+    if id == 0 { throw errno.ENFILE }
+    id
+}
+
+public func inotifyClose(_ inoId: UInt32) {
+    if inoId == 0 || inoId.to[Int]() > MAX_INOTIFY { return }
+    let idx = (inoId &- 1).to[Int]()
+    gEvent.withLock({ st =>
+        st.inos[idx] = InotifySlot.empty()
+        var i: Int = 0
+        while i < MAX_WATCHES {
+            if st.watches[i].inUse && st.watches[i].inotifyId == inoId {
+                st.watches[i] = WatchSlot.empty()
+            }
+            i = i &+ 1
+        }
+    })
+}
+
+public func inotifyAddWatch(inoId: UInt32, targetIno: UInt64, mask: UInt32) throws(errno.Errno) -> Int32 {
+    if inoId == 0 || inoId.to[Int]() > MAX_INOTIFY { throw errno.EBADF }
+    let idx = (inoId &- 1).to[Int]()
+    let wd: Int32 = gEvent.withLock({ st =>
+        if !st.inos[idx].inUse { return -1 }
+        // Update existing watch on same inode if present
+        var i: Int = 0
+        while i < MAX_WATCHES {
+            if st.watches[i].inUse && st.watches[i].inotifyId == inoId && st.watches[i].ino == targetIno {
+                st.watches[i].mask = mask
+                return st.watches[i].wd
+            }
+            i = i &+ 1
+        }
+        i = 0
+        while i < MAX_WATCHES {
+            if !st.watches[i].inUse {
+                let newWd = st.inos[idx].nextWd
+                st.inos[idx].nextWd = newWd &+ 1
+                st.watches[i] = WatchSlot(inUse: true, inotifyId: inoId, wd: newWd, ino: targetIno, mask: mask)
+                return newWd
+            }
+            i = i &+ 1
+        }
+        -2
+    })
+    if wd == -1 { throw errno.EBADF }
+    if wd == -2 { throw errno.ENOSPC }
+    wd
+}
+
+func pushInotifyByte(_ slot: inout InotifySlot, _ b: UInt8) {
+    if slot.count >= 2048 { return }
+    slot.ring[slot.tail] = b
+    slot.tail = (slot.tail &+ 1) & 2047
+    slot.count = slot.count &+ 1
+}
+
+func pushInotifyU32(_ slot: inout InotifySlot, _ v: UInt32) {
+    pushInotifyByte(&slot, (v & 0xff).toWrapping[UInt8]())
+    pushInotifyByte(&slot, ((v >> 8) & 0xff).toWrapping[UInt8]())
+    pushInotifyByte(&slot, ((v >> 16) & 0xff).toWrapping[UInt8]())
+    pushInotifyByte(&slot, ((v >> 24) & 0xff).toWrapping[UInt8]())
+}
+
+func enqueueInotifyRecord(_ slot: inout InotifySlot, wd: Int32, mask: UInt32, cookie: UInt32, name: Span[UInt8], nameLen: Int) {
+    var paddedLen: Int = 0
+    if nameLen > 0 {
+        paddedLen = ((nameLen &+ 1) &+ 3) & ~3
+        if paddedLen > 64 { paddedLen = 64 }
+    }
+    let recBytes = 16 &+ paddedLen
+    if slot.count &+ recBytes > 2048 { return }
+    pushInotifyU32(&slot, wd.toWrapping[UInt32]())
+    pushInotifyU32(&slot, mask)
+    pushInotifyU32(&slot, cookie)
+    pushInotifyU32(&slot, paddedLen.toWrapping[UInt32]())
+    var k: Int = 0
+    while k < paddedLen {
+        let ch: UInt8 = if k < nameLen { name.get(k) ?? 0 } else { 0 }
+        pushInotifyByte(&slot, ch)
+        k = k &+ 1
+    }
+}
+
+public func inotifyRmWatch(inoId: UInt32, wd: Int32) throws(errno.Errno) {
+    if inoId == 0 || inoId.to[Int]() > MAX_INOTIFY { throw errno.EBADF }
+    let idx = (inoId &- 1).to[Int]()
+    let empty: [1]UInt8 = [0; 1]
+    let found: Bool = gEvent.withLock({ st =>
+        if !st.inos[idx].inUse { return false }
+        var i: Int = 0
+        while i < MAX_WATCHES {
+            if st.watches[i].inUse && st.watches[i].inotifyId == inoId && st.watches[i].wd == wd {
+                st.watches[i] = WatchSlot.empty()
+                enqueueInotifyRecord(&st.inos[idx], wd: wd, mask: IN_IGNORED, cookie: 0, name: empty.span(), nameLen: 0)
+                return true
+            }
+            i = i &+ 1
+        }
+        false
+    })
+    if !found { throw errno.EINVAL }
+    eventWakeAll()
+}
+
+public func inotifyEmit(dirIno: UInt64, targetIno: UInt64, mask: UInt32, name: Span[UInt8], nameLen: Int, cookie: UInt32) {
+    if mask == 0 { return }
+    var woke = false
+    gEvent.withLock({ st =>
+        var i: Int = 0
+        while i < MAX_WATCHES {
+            if st.watches[i].inUse && (st.watches[i].mask & mask) != 0 {
+                let wIno = st.watches[i].ino
+                let matchDir = dirIno != 0 && wIno == dirIno
+                let matchTarget = targetIno != 0 && wIno == targetIno && !matchDir
+                if matchDir || matchTarget {
+                    let iidx = (st.watches[i].inotifyId &- 1).to[Int]()
+                    if iidx >= 0 && iidx < MAX_INOTIFY && st.inos[iidx].inUse {
+                        let useNameLen = if matchDir { nameLen } else { 0 }
+                        enqueueInotifyRecord(&st.inos[iidx], wd: st.watches[i].wd, mask: mask, cookie: cookie, name: name, nameLen: useNameLen)
+                        woke = true
+                    }
+                }
+            }
+            i = i &+ 1
+        }
+    })
+    if woke { eventWakeAll() }
+}
+
+public func inotifyHasData(_ inoId: UInt32) -> Bool {
+    if inoId == 0 || inoId.to[Int]() > MAX_INOTIFY { return false }
+    let idx = (inoId &- 1).to[Int]()
+    gEvent.withLock({ st => st.inos[idx].inUse && st.inos[idx].count > 0 })
+}
+
+public func inotifyRead(
+    inoId: UInt32,
+    dst: inout MutSpan[UInt8],
+    len: Int,
+    nonblock: Bool,
+    hasPendingSig: fn() -> Bool
+) using exec_sched.Sleepable throws(errno.Errno) -> Int {
+    if inoId == 0 || inoId.to[Int]() > MAX_INOTIFY { throw errno.EBADF }
+    if len < 16 || len > dst.count { throw errno.EINVAL }
+    let idx = (inoId &- 1).to[Int]()
+
+    while true {
+        let (status, got): (Int, Int) = gEvent.withLock({ st =>
+            if !st.inos[idx].inUse { return (-1, 0) }
+            if st.inos[idx].count == 0 {
+                return if nonblock { (-2, 0) } else { (1, 0) }
+            }
+            var n: Int = 0
+            while n &+ 16 <= len && st.inos[idx].count >= 16 {
+                // Peek name len at +12 of next record
+                let p0 = st.inos[idx].ring[(st.inos[idx].head &+ 12) & 2047].to[Int]()
+                let p1 = st.inos[idx].ring[(st.inos[idx].head &+ 13) & 2047].to[Int]()
+                let recLen = 16 &+ (p0 | (p1 << 8))
+                if recLen > st.inos[idx].count || n &+ recLen > len {
+                    break
+                }
+                var k: Int = 0
+                while k < recLen {
+                    dst[n &+ k] = st.inos[idx].ring[st.inos[idx].head]
+                    st.inos[idx].head = (st.inos[idx].head &+ 1) & 2047
+                    st.inos[idx].count = st.inos[idx].count &- 1
+                    k = k &+ 1
+                }
+                n = n &+ recLen
+            }
+            if n == 0 { return (-3, 0) }
+            (2, n)
+        })
+        if status == 2 { return got }
+        if status == -1 { throw errno.EBADF }
+        if status == -2 { throw errno.EAGAIN }
+        if status == -3 { throw errno.EINVAL }
+        if hasPendingSig() { throw errno.EINTR }
+        let dl = exec_sched.ticksNow() &+ exec_sched.ticksFreq() / 50
+        let _ = eventSleepTicks(dl)
+    }
+}

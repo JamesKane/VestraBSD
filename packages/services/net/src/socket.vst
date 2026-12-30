@@ -1,0 +1,1362 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Zero-unsafe Layer 5 Socket Service: complete AF_UNIX (STREAM/DGRAM/SEQPACKET,
+// LOCAL_PEERCRED, SCM_RIGHTS + mark-and-sweep cycle GC), lo0 loopback (IPv4/IPv6
+// DGRAM + SIOC* ioctls), and boot AF_NETLINK (NETLINK_ROUTE) / AF_ROUTE
+// (docs/lld/sockets.md).
+
+module svc_net.socket
+forbid RawMemory, Mmio, Asm, Extern
+
+import core.exec_sched
+import foundation.errno
+import foundation.sync
+import svc_event.event
+import vfs.fd
+
+public const AF_UNIX: UInt8 = 1
+public const AF_INET: UInt8 = 2
+public const AF_ROUTE: UInt8 = 17
+public const AF_INET6: UInt8 = 28
+public const AF_NETLINK: UInt8 = 38
+
+public const SOCK_STREAM: UInt8 = 1
+public const SOCK_DGRAM: UInt8 = 2
+public const SOCK_RAW: UInt8 = 3
+public const SOCK_SEQPACKET: UInt8 = 5
+
+public const SOCK_CLOEXEC: UInt32 = 0x1000_0000
+public const SOCK_NONBLOCK: UInt32 = 0x2000_0000
+
+public const SOL_LOCAL: Int32 = 0
+public const SOL_SOCKET: Int32 = 0xffff
+public const LOCAL_PEERCRED: Int32 = 1
+public const LOCAL_CREDS: Int32 = 2
+public const LOCAL_CREDS_PERSISTENT: Int32 = 3
+public const SO_REUSEADDR: Int32 = 0x0004
+public const SO_TYPE: Int32 = 0x1008
+public const SO_ERROR: Int32 = 0x1007
+public const SO_SNDBUF: Int32 = 0x1001
+public const SO_RCVBUF: Int32 = 0x1002
+public const SCM_RIGHTS: Int32 = 1
+public const SCM_CREDS: Int32 = 3
+
+public const MSG_PEEK: UInt32 = 0x02
+public const MSG_DONTWAIT: UInt32 = 0x80
+public const MSG_CMSG_CLOEXEC: UInt32 = 0x40000
+
+public const SHUT_RD: Int32 = 0
+public const SHUT_WR: Int32 = 1
+public const SHUT_RDWR: Int32 = 2
+
+// Netlink constants (FreeBSD netlink/netlink.h, netlink/netlink_route.h)
+const NLMSG_NOOP: UInt16 = 1
+const NLMSG_ERROR: UInt16 = 2
+const NLMSG_DONE: UInt16 = 3
+const NLM_F_MULTI: UInt16 = 2
+const NLM_F_ACK: UInt16 = 4
+const RTM_NEWLINK: UInt16 = 16
+const RTM_GETLINK: UInt16 = 18
+const RTM_NEWADDR: UInt16 = 20
+const RTM_GETADDR: UInt16 = 22
+const RTM_NEWROUTE: UInt16 = 24
+const RTM_GETROUTE: UInt16 = 26
+
+// Loopback IFF_* flags (FreeBSD net/if.h)
+public const IFF_UP: UInt32 = 0x1
+public const IFF_LOOPBACK: UInt32 = 0x8
+public const IFF_RUNNING: UInt32 = 0x40
+public const IFF_MULTICAST: UInt32 = 0x8000
+
+public const MAX_SOCKETS: Int = 64
+const MAX_MSGS_PER_SOCK: Int = 16
+const MAX_ACCEPT_Q: Int = 8
+const MAX_RIGHTS_PER_MSG: Int = 8
+
+const ST_UNBOUND: UInt8 = 0
+const ST_BOUND: UInt8 = 1
+const ST_LISTENING: UInt8 = 2
+const ST_CONNECTED: UInt8 = 3
+const ST_CLOSED: UInt8 = 4
+
+const WCHAN_SOCK_BASE: UInt64 = 0x534f_434b_0000_0000
+
+struct SockMsg {
+    var inUse: Bool
+    var data: [512]UInt8
+    var len: Int
+    var off: Int
+    var senderPath: [104]UInt8
+    var senderPathLen: Int
+    var senderAddr4: UInt32
+    var senderPort: UInt16
+    var hasCreds: Bool
+    var credPid: UInt32
+    var credUid: UInt32
+    var credGid: UInt32
+    var nrights: Int
+    var rights: [8]UInt32
+
+    comptime static func empty() -> SockMsg {
+        SockMsg(
+            inUse: false,
+            data: [0; 512],
+            len: 0,
+            off: 0,
+            senderPath: [0; 104],
+            senderPathLen: 0,
+            senderAddr4: 0,
+            senderPort: 0,
+            hasCreds: false,
+            credPid: 0,
+            credUid: 0,
+            credGid: 0,
+            nrights: 0,
+            rights: [fd.FILE_NONE; 8]
+        )
+    }
+}
+
+struct SockSlot {
+    var inUse: Bool
+    var serial: UInt64
+    var fileId: UInt32
+    var domain: UInt8
+    var sockType: UInt8
+    var proto: UInt8
+    var state: UInt8
+    var shutRd: Bool
+    var shutWr: Bool
+    var wantCreds: Bool
+    var peerId: UInt32
+    var ownerPid: UInt32
+    var ownerUid: UInt32
+    var ownerGid: UInt32
+    var peerPid: UInt32
+    var peerUid: UInt32
+    var peerGid: UInt32
+    var boundPath: [104]UInt8
+    var boundPathLen: Int
+    var boundAddr4: UInt32
+    var boundPort: UInt16
+    var peerAddr4: UInt32
+    var peerPort: UInt16
+    var acceptQ: [8]UInt32
+    var acceptCount: Int
+    var msgHead: Int
+    var msgTail: Int
+    var msgCount: Int
+    var msgs: [16]SockMsg
+
+    comptime static func empty() -> SockSlot {
+        SockSlot(
+            inUse: false,
+            serial: 0,
+            fileId: fd.FILE_NONE,
+            domain: 0,
+            sockType: 0,
+            proto: 0,
+            state: ST_UNBOUND,
+            shutRd: false,
+            shutWr: false,
+            wantCreds: false,
+            peerId: 0,
+            ownerPid: 0,
+            ownerUid: 0,
+            ownerGid: 0,
+            peerPid: 0,
+            peerUid: 0,
+            peerGid: 0,
+            boundPath: [0; 104],
+            boundPathLen: 0,
+            boundAddr4: 0,
+            boundPort: 0,
+            peerAddr4: 0,
+            peerPort: 0,
+            acceptQ: [0; 8],
+            acceptCount: 0,
+            msgHead: 0,
+            msgTail: 0,
+            msgCount: 0,
+            msgs: [SockMsg.empty(); 16]
+        )
+    }
+}
+
+public struct Lo0State {
+    public var flags: UInt32
+    public var mtu: UInt32
+    public var addr4: UInt32       // host order: 0x7f000001 = 127.0.0.1
+    public var mask4: UInt32       // 0xff000000 = /8
+    public var hasAddr4: Bool
+
+    public comptime static func initial() -> Lo0State {
+        Lo0State(
+            flags: IFF_UP | IFF_LOOPBACK | IFF_RUNNING | IFF_MULTICAST,
+            mtu: 16384,
+            addr4: 0x7f00_0001,
+            mask4: 0xff00_0000,
+            hasAddr4: true
+        )
+    }
+}
+
+public struct UnixPcbSnap {
+    public var serial: UInt64
+    public var peerSerial: UInt64
+    public var sockType: UInt8
+    public var ownerPid: UInt32
+    public var ownerUid: UInt32
+    public var boundPath: [104]UInt8
+    public var boundPathLen: Int
+}
+
+struct NetTable {
+    var socks: [64]SockSlot
+    var nextSerial: UInt64
+    var nextEphPort: UInt16
+    var inflightRights: UInt32
+    var lo0: Lo0State
+
+    comptime static func empty() -> NetTable {
+        NetTable(
+            socks: [SockSlot.empty(); 64],
+            nextSerial: 1,
+            nextEphPort: 49152,
+            inflightRights: 0,
+            lo0: Lo0State.initial()
+        )
+    }
+}
+
+static gNet: sync.SpinLock[NetTable] = sync.SpinLock[NetTable].make(NetTable.empty())
+
+@inline(.never)
+func resetSockSlot(_ s: inout SockSlot) {
+    s.inUse = false
+    s.serial = 0
+    s.fileId = fd.FILE_NONE
+    s.domain = 0
+    s.sockType = 0
+    s.proto = 0
+    s.state = ST_UNBOUND
+    s.shutRd = false
+    s.shutWr = false
+    s.wantCreds = false
+    s.peerId = 0
+    s.ownerPid = 0
+    s.ownerUid = 0
+    s.ownerGid = 0
+    s.peerPid = 0
+    s.peerUid = 0
+    s.peerGid = 0
+    s.boundPath[0] = 0
+    s.boundPathLen = 0
+    s.boundAddr4 = 0
+    s.boundPort = 0
+    s.peerAddr4 = 0
+    s.peerPort = 0
+    s.acceptCount = 0
+    s.msgHead = 0
+    s.msgTail = 0
+    s.msgCount = 0
+    var i: Int = 0
+    while i < MAX_MSGS_PER_SOCK {
+        s.msgs[i].inUse = false
+        s.msgs[i].nrights = 0
+        i = i &+ 1
+    }
+}
+
+func validSock(_ id: UInt32) -> Bool {
+    id >= 1 && id.to[Int]() <= MAX_SOCKETS
+}
+
+func pathsEqual(_ a: [104]UInt8, _ alen: Int, _ b: Span[UInt8], _ blen: Int) -> Bool {
+    if alen != blen || alen == 0 { return false }
+    var i: Int = 0
+    while i < alen {
+        if a[i] != (b.get(i) ?? 0) { return false }
+        i = i &+ 1
+    }
+    true
+}
+
+// MARK: - Socket Creation, Pair, Bind, Listen, Connect, Accept
+
+public func sockCreate(
+    domain: UInt8,
+    sockType: UInt8,
+    proto: UInt8,
+    pid: UInt32,
+    uid: UInt32,
+    gid: UInt32
+) throws(errno.Errno) -> UInt32 {
+    if domain != AF_UNIX && domain != AF_INET && domain != AF_INET6 && domain != AF_ROUTE && domain != AF_NETLINK {
+        throw errno.EAFNOSUPPORT
+    }
+    let id: UInt32 = gNet.withLock({ tbl =>
+        var i: Int = 0
+        while i < MAX_SOCKETS {
+            if !tbl.socks[i].inUse {
+                resetSockSlot(&tbl.socks[i])
+                tbl.socks[i].inUse = true
+                tbl.socks[i].serial = tbl.nextSerial
+                tbl.nextSerial = tbl.nextSerial &+ 1
+                tbl.socks[i].domain = domain
+                tbl.socks[i].sockType = sockType
+                tbl.socks[i].proto = proto
+                tbl.socks[i].ownerPid = pid
+                tbl.socks[i].ownerUid = uid
+                tbl.socks[i].ownerGid = gid
+                return (i &+ 1).toWrapping[UInt32]()
+            }
+            i = i &+ 1
+        }
+        0
+    })
+    if id == 0 { throw errno.ENOBUFS }
+    id
+}
+
+public func sockSetFileId(_ sockId: UInt32, _ fileId: UInt32) {
+    if !validSock(sockId) { return }
+    let idx = (sockId &- 1).to[Int]()
+    gNet.withLock({ tbl =>
+        if tbl.socks[idx].inUse { tbl.socks[idx].fileId = fileId }
+    })
+}
+
+public func sockCreatePair(
+    sockType: UInt8,
+    pid: UInt32,
+    uid: UInt32,
+    gid: UInt32
+) throws(errno.Errno) -> (UInt32, UInt32) {
+    let a = try sockCreate(domain: AF_UNIX, sockType: sockType, proto: 0, pid: pid, uid: uid, gid: gid)
+    let b = do {
+        try sockCreate(domain: AF_UNIX, sockType: sockType, proto: 0, pid: pid, uid: uid, gid: gid)
+    } catch let e {
+        sockClose(a)
+        throw e
+    }
+    let ia = (a &- 1).to[Int]()
+    let ib = (b &- 1).to[Int]()
+    gNet.withLock({ tbl =>
+        tbl.socks[ia].state = ST_CONNECTED
+        tbl.socks[ia].peerId = b
+        tbl.socks[ia].peerPid = pid
+        tbl.socks[ia].peerUid = uid
+        tbl.socks[ia].peerGid = gid
+        tbl.socks[ib].state = ST_CONNECTED
+        tbl.socks[ib].peerId = a
+        tbl.socks[ib].peerPid = pid
+        tbl.socks[ib].peerUid = uid
+        tbl.socks[ib].peerGid = gid
+    })
+    (a, b)
+}
+
+public func sockBindUnix(_ sockId: UInt32, path: Span[UInt8], pathLen: Int) throws(errno.Errno) {
+    if !validSock(sockId) { throw errno.EBADF }
+    if pathLen <= 0 || pathLen >= 104 { throw errno.EINVAL }
+    let idx = (sockId &- 1).to[Int]()
+    let err: errno.Errno = gNet.withLock({ tbl =>
+        if !tbl.socks[idx].inUse { return errno.EBADF }
+        var i: Int = 0
+        while i < MAX_SOCKETS {
+            if tbl.socks[i].inUse && tbl.socks[i].domain == AF_UNIX && tbl.socks[i].state != ST_CLOSED {
+                if pathsEqual(tbl.socks[i].boundPath, tbl.socks[i].boundPathLen, path, pathLen) {
+                    return errno.EADDRINUSE
+                }
+            }
+            i = i &+ 1
+        }
+        var k: Int = 0
+        while k < pathLen {
+            tbl.socks[idx].boundPath[k] = path.get(k) ?? 0
+            k = k &+ 1
+        }
+        tbl.socks[idx].boundPath[pathLen] = 0
+        tbl.socks[idx].boundPathLen = pathLen
+        tbl.socks[idx].state = ST_BOUND
+        errno.OK
+    })
+    if err != errno.OK { throw err }
+}
+
+public func sockBindInet4(_ sockId: UInt32, addr4: UInt32, port: UInt16) throws(errno.Errno) {
+    if !validSock(sockId) { throw errno.EBADF }
+    let idx = (sockId &- 1).to[Int]()
+    gNet.withLock({ tbl =>
+        if !tbl.socks[idx].inUse { return }
+        var usePort = port
+        if usePort == 0 {
+            usePort = tbl.nextEphPort
+            tbl.nextEphPort = tbl.nextEphPort &+ 1
+            if tbl.nextEphPort < 49152 { tbl.nextEphPort = 49152 }
+        }
+        tbl.socks[idx].boundAddr4 = addr4
+        tbl.socks[idx].boundPort = usePort
+        tbl.socks[idx].state = ST_BOUND
+    })
+}
+
+public func sockListen(_ sockId: UInt32) throws(errno.Errno) {
+    if !validSock(sockId) { throw errno.EBADF }
+    let idx = (sockId &- 1).to[Int]()
+    let err: errno.Errno = gNet.withLock({ tbl =>
+        if !tbl.socks[idx].inUse { return errno.EBADF }
+        if tbl.socks[idx].sockType != SOCK_STREAM && tbl.socks[idx].sockType != SOCK_SEQPACKET {
+            return errno.EOPNOTSUPP
+        }
+        tbl.socks[idx].state = ST_LISTENING
+        errno.OK
+    })
+    if err != errno.OK { throw err }
+}
+
+public func sockConnectUnix(
+    _ sockId: UInt32,
+    path: Span[UInt8],
+    pathLen: Int,
+    pid: UInt32,
+    uid: UInt32,
+    gid: UInt32
+) throws(errno.Errno) {
+    if !validSock(sockId) { throw errno.EBADF }
+    let idx = (sockId &- 1).to[Int]()
+    let (err, srvId): (errno.Errno, UInt32) = gNet.withLock({ tbl =>
+        if !tbl.socks[idx].inUse { return (errno.EBADF, 0) }
+        var srvIdx: Int = -1
+        var i: Int = 0
+        while i < MAX_SOCKETS {
+            if tbl.socks[i].inUse && tbl.socks[i].domain == AF_UNIX && tbl.socks[i].state != ST_CLOSED {
+                if pathsEqual(tbl.socks[i].boundPath, tbl.socks[i].boundPathLen, path, pathLen) {
+                    srvIdx = i
+                    break
+                }
+            }
+            i = i &+ 1
+        }
+        if srvIdx < 0 { return (errno.ENOENT, 0) }
+        let stype = tbl.socks[idx].sockType
+        if stype == SOCK_DGRAM {
+            tbl.socks[idx].peerId = (srvIdx &+ 1).toWrapping[UInt32]()
+            tbl.socks[idx].state = ST_CONNECTED
+            return (errno.OK, (srvIdx &+ 1).toWrapping[UInt32]())
+        }
+        if tbl.socks[srvIdx].state != ST_LISTENING {
+            return (errno.ECONNREFUSED, 0)
+        }
+        if tbl.socks[srvIdx].acceptCount >= MAX_ACCEPT_Q {
+            return (errno.ECONNREFUSED, 0)
+        }
+        // Allocate accepted server-side peer socket immediately.
+        var accIdx: Int = -1
+        var k: Int = 0
+        while k < MAX_SOCKETS {
+            if !tbl.socks[k].inUse {
+                accIdx = k
+                break
+            }
+            k = k &+ 1
+        }
+        if accIdx < 0 { return (errno.ENOBUFS, 0) }
+        let accId = (accIdx &+ 1).toWrapping[UInt32]()
+        resetSockSlot(&tbl.socks[accIdx])
+        tbl.socks[accIdx].inUse = true
+        tbl.socks[accIdx].serial = tbl.nextSerial
+        tbl.nextSerial = tbl.nextSerial &+ 1
+        tbl.socks[accIdx].domain = AF_UNIX
+        tbl.socks[accIdx].sockType = stype
+        tbl.socks[accIdx].state = ST_CONNECTED
+        tbl.socks[accIdx].ownerPid = tbl.socks[srvIdx].ownerPid
+        tbl.socks[accIdx].ownerUid = tbl.socks[srvIdx].ownerUid
+        tbl.socks[accIdx].ownerGid = tbl.socks[srvIdx].ownerGid
+        tbl.socks[accIdx].peerId = sockId
+        tbl.socks[accIdx].peerPid = pid
+        tbl.socks[accIdx].peerUid = uid
+        tbl.socks[accIdx].peerGid = gid
+        tbl.socks[accIdx].boundPath = copy tbl.socks[srvIdx].boundPath
+        tbl.socks[accIdx].boundPathLen = tbl.socks[srvIdx].boundPathLen
+
+        tbl.socks[idx].state = ST_CONNECTED
+        tbl.socks[idx].peerId = accId
+        tbl.socks[idx].peerPid = tbl.socks[srvIdx].ownerPid
+        tbl.socks[idx].peerUid = tbl.socks[srvIdx].ownerUid
+        tbl.socks[idx].peerGid = tbl.socks[srvIdx].ownerGid
+
+        let qpos = tbl.socks[srvIdx].acceptCount
+        tbl.socks[srvIdx].acceptQ[qpos] = accId
+        tbl.socks[srvIdx].acceptCount = qpos &+ 1
+        (errno.OK, (srvIdx &+ 1).toWrapping[UInt32]())
+    })
+    if err != errno.OK { throw err }
+    if srvId != 0 {
+        exec_sched.wchanWakeAll(key: WCHAN_SOCK_BASE | srvId.to[UInt64]())
+        event.eventWakeAll()
+    }
+}
+
+public func sockConnectInet4(_ sockId: UInt32, addr4: UInt32, port: UInt16) throws(errno.Errno) {
+    if !validSock(sockId) { throw errno.EBADF }
+    let idx = (sockId &- 1).to[Int]()
+    gNet.withLock({ tbl =>
+        if !tbl.socks[idx].inUse { return }
+        tbl.socks[idx].peerAddr4 = addr4
+        tbl.socks[idx].peerPort = port
+        tbl.socks[idx].state = ST_CONNECTED
+    })
+}
+
+public func sockAccept(
+    _ sockId: UInt32,
+    nonblock: Bool,
+    hasPendingSig: fn() -> Bool
+) using exec_sched.Sleepable throws(errno.Errno) -> UInt32 {
+    if !validSock(sockId) { throw errno.EBADF }
+    let idx = (sockId &- 1).to[Int]()
+    while true {
+        let (status, childId): (Int, UInt32) = gNet.withLock({ tbl =>
+            if !tbl.socks[idx].inUse || tbl.socks[idx].state != ST_LISTENING { return (-1, 0) }
+            if tbl.socks[idx].acceptCount > 0 {
+                let cid = tbl.socks[idx].acceptQ[0]
+                var k: Int = 1
+                while k < tbl.socks[idx].acceptCount {
+                    tbl.socks[idx].acceptQ[k &- 1] = tbl.socks[idx].acceptQ[k]
+                    k = k &+ 1
+                }
+                tbl.socks[idx].acceptCount = tbl.socks[idx].acceptCount &- 1
+                return (2, cid)
+            }
+            if nonblock { (-2, 0) } else { (1, 0) }
+        })
+        if status == 2 { return childId }
+        if status == -1 { throw errno.EINVAL }
+        if status == -2 { throw errno.EAGAIN }
+        if hasPendingSig() { throw errno.EINTR }
+        exec_sched.wchanSleep(key: WCHAN_SOCK_BASE | sockId.to[UInt64](), timeoutMs: 20)
+    }
+}
+
+// MARK: - Enqueue / Netlink Reply Generator / Send / Recv
+
+func enqueueMsgLocked(
+    _ tbl: inout NetTable,
+    dstIdx: Int,
+    payload: Span[UInt8],
+    len: Int,
+    senderPath: [104]UInt8,
+    senderPathLen: Int,
+    senderAddr4: UInt32,
+    senderPort: UInt16,
+    rights: Span[UInt32],
+    nrights: Int,
+    pid: UInt32,
+    uid: UInt32,
+    gid: UInt32,
+    sendCreds: Bool = false
+) -> Bool {
+    if tbl.socks[dstIdx].msgCount >= MAX_MSGS_PER_SOCK || tbl.socks[dstIdx].shutRd {
+        return false
+    }
+    let tail = tbl.socks[dstIdx].msgTail
+    let clampedLen = if len > 512 { 512 } else if len < 0 { 0 } else { len }
+    let clampedRights = if nrights > MAX_RIGHTS_PER_MSG { MAX_RIGHTS_PER_MSG } else if nrights < 0 { 0 } else { nrights }
+    tbl.socks[dstIdx].msgs[tail].inUse = true
+    tbl.socks[dstIdx].msgs[tail].len = clampedLen
+    tbl.socks[dstIdx].msgs[tail].off = 0
+    var k: Int = 0
+    while k < clampedLen {
+        tbl.socks[dstIdx].msgs[tail].data[k] = payload.get(k) ?? 0
+        k = k &+ 1
+    }
+    tbl.socks[dstIdx].msgs[tail].senderPath = copy senderPath
+    tbl.socks[dstIdx].msgs[tail].senderPathLen = senderPathLen
+    tbl.socks[dstIdx].msgs[tail].senderAddr4 = senderAddr4
+    tbl.socks[dstIdx].msgs[tail].senderPort = senderPort
+    tbl.socks[dstIdx].msgs[tail].hasCreds = sendCreds
+    tbl.socks[dstIdx].msgs[tail].credPid = pid
+    tbl.socks[dstIdx].msgs[tail].credUid = uid
+    tbl.socks[dstIdx].msgs[tail].credGid = gid
+    tbl.socks[dstIdx].msgs[tail].nrights = clampedRights
+    k = 0
+    while k < clampedRights {
+        tbl.socks[dstIdx].msgs[tail].rights[k] = rights.get(k) ?? fd.FILE_NONE
+        k = k &+ 1
+    }
+    tbl.socks[dstIdx].msgTail = (tail &+ 1) % MAX_MSGS_PER_SOCK
+    tbl.socks[dstIdx].msgCount = tbl.socks[dstIdx].msgCount &+ 1
+    tbl.inflightRights = tbl.inflightRights &+ clampedRights.toWrapping[UInt32]()
+    true
+}
+
+func putU16(_ buf: inout [512]UInt8, _ off: Int, _ v: UInt16) {
+    buf[off] = (v & 0xff).toWrapping[UInt8]()
+    buf[off &+ 1] = ((v >> 8) & 0xff).toWrapping[UInt8]()
+}
+
+func putU32(_ buf: inout [512]UInt8, _ off: Int, _ v: UInt32) {
+    buf[off] = (v & 0xff).toWrapping[UInt8]()
+    buf[off &+ 1] = ((v >> 8) & 0xff).toWrapping[UInt8]()
+    buf[off &+ 2] = ((v >> 16) & 0xff).toWrapping[UInt8]()
+    buf[off &+ 3] = ((v >> 24) & 0xff).toWrapping[UInt8]()
+}
+
+func appendNla(_ buf: inout [512]UInt8, pos: inout Int, nlaType: UInt16, data: Span[UInt8], dlen: Int) {
+    let rawLen = 4 &+ dlen
+    let aligned = (rawLen &+ 3) & ~3
+    if pos &+ aligned > 512 { return }
+    putU16(&buf, pos, rawLen.toWrapping[UInt16]())
+    putU16(&buf, pos &+ 2, nlaType)
+    var i: Int = 0
+    while i < dlen {
+        buf[pos &+ 4 &+ i] = data.get(i) ?? 0
+        i = i &+ 1
+    }
+    while i < aligned &- 4 {
+        buf[pos &+ 4 &+ i] = 0
+        i = i &+ 1
+    }
+    pos = pos &+ aligned
+}
+
+func handleNetlinkSendLocked(_ tbl: inout NetTable, sockIdx: Int, req: Span[UInt8], len: Int, pid: UInt32) {
+    if len < 16 { return }
+    let msgType = (req.get(4) ?? 0).to[UInt16]() | ((req.get(5) ?? 0).to[UInt16]() << 8)
+    let flags = (req.get(6) ?? 0).to[UInt16]() | ((req.get(7) ?? 0).to[UInt16]() << 8)
+    let seq = (req.get(8) ?? 0).to[UInt32]() | ((req.get(9) ?? 0).to[UInt32]() << 8)
+        | ((req.get(10) ?? 0).to[UInt32]() << 16) | ((req.get(11) ?? 0).to[UInt32]() << 24)
+
+    let emptyPath: [104]UInt8 = [0; 104]
+    let noRights: [1]UInt32 = [fd.FILE_NONE; 1]
+
+    var rep: [512]UInt8 = [0; 512]
+    var pos: Int = 0
+
+    if msgType == RTM_GETLINK {
+        // Emit RTM_NEWLINK for lo0 (index 1)
+        let msgStart = pos
+        putU16(&rep, pos &+ 4, RTM_NEWLINK)
+        putU16(&rep, pos &+ 6, NLM_F_MULTI)
+        putU32(&rep, pos &+ 8, seq)
+        putU32(&rep, pos &+ 12, pid)
+        pos = pos &+ 16
+        // struct ifinfomsg (16 bytes): family=0, type=ARPHRD_LOOPBACK(772=0x304), index=1, flags=lo0.flags
+        rep[pos] = 0
+        rep[pos &+ 1] = 0
+        putU16(&rep, pos &+ 2, 772)
+        putU32(&rep, pos &+ 4, 1)
+        putU32(&rep, pos &+ 8, tbl.lo0.flags)
+        putU32(&rep, pos &+ 12, 0)
+        pos = pos &+ 16
+        // IFLA_IFNAME (3) = "lo0\0"
+        let nm: [4]UInt8 = [b'l', b'o', b'0', 0]
+        appendNla(&rep, pos: &pos, nlaType: 3, data: nm.span(), dlen: 4)
+        // IFLA_MTU (4) = lo0.mtu
+        var mtuBuf: [4]UInt8 = [0; 4]
+        mtuBuf[0] = (tbl.lo0.mtu & 0xff).toWrapping[UInt8]()
+        mtuBuf[1] = ((tbl.lo0.mtu >> 8) & 0xff).toWrapping[UInt8]()
+        mtuBuf[2] = ((tbl.lo0.mtu >> 16) & 0xff).toWrapping[UInt8]()
+        mtuBuf[3] = ((tbl.lo0.mtu >> 24) & 0xff).toWrapping[UInt8]()
+        appendNla(&rep, pos: &pos, nlaType: 4, data: mtuBuf.span(), dlen: 4)
+        // IFLA_OPERSTATE (16) = IF_OPER_UNKNOWN(0) or UP(6)
+        let op: [1]UInt8 = [6]
+        appendNla(&rep, pos: &pos, nlaType: 16, data: op.span(), dlen: 1)
+        putU32(&rep, msgStart, (pos &- msgStart).toWrapping[UInt32]())
+
+        // Append NLMSG_DONE
+        let doneStart = pos
+        putU32(&rep, doneStart, 20)
+        putU16(&rep, doneStart &+ 4, NLMSG_DONE)
+        putU16(&rep, doneStart &+ 6, NLM_F_MULTI)
+        putU32(&rep, doneStart &+ 8, seq)
+        putU32(&rep, doneStart &+ 12, pid)
+        putU32(&rep, doneStart &+ 16, 0)
+        pos = doneStart &+ 20
+        let _ = enqueueMsgLocked(&tbl, dstIdx: sockIdx, payload: rep.span(), len: pos, senderPath: emptyPath, senderPathLen: 0, senderAddr4: 0, senderPort: 0, rights: noRights.span(), nrights: 0, pid: 0, uid: 0, gid: 0)
+        return
+    }
+
+    if msgType == RTM_GETADDR {
+        // Emit RTM_NEWADDR for 127.0.0.1/8 on ifindex 1
+        let msgStart = pos
+        putU16(&rep, pos &+ 4, RTM_NEWADDR)
+        putU16(&rep, pos &+ 6, NLM_F_MULTI)
+        putU32(&rep, pos &+ 8, seq)
+        putU32(&rep, pos &+ 12, pid)
+        pos = pos &+ 16
+        // struct ifaddrmsg (8 bytes): family=AF_INET(2), prefixlen=8, flags=0x80(PERMANENT), scope=254(HOST), index=1
+        rep[pos] = AF_INET
+        rep[pos &+ 1] = 8
+        rep[pos &+ 2] = 0x80
+        rep[pos &+ 3] = 254
+        putU32(&rep, pos &+ 4, 1)
+        pos = pos &+ 8
+        let ip4: [4]UInt8 = [
+            ((tbl.lo0.addr4 >> 24) & 0xff).toWrapping[UInt8](),
+            ((tbl.lo0.addr4 >> 16) & 0xff).toWrapping[UInt8](),
+            ((tbl.lo0.addr4 >> 8) & 0xff).toWrapping[UInt8](),
+            (tbl.lo0.addr4 & 0xff).toWrapping[UInt8](),
+        ]
+        // IFA_ADDRESS (1) and IFA_LOCAL (2)
+        appendNla(&rep, pos: &pos, nlaType: 1, data: ip4.span(), dlen: 4)
+        appendNla(&rep, pos: &pos, nlaType: 2, data: ip4.span(), dlen: 4)
+        let lbl: [4]UInt8 = [b'l', b'o', b'0', 0]
+        appendNla(&rep, pos: &pos, nlaType: 3, data: lbl.span(), dlen: 4)
+        putU32(&rep, msgStart, (pos &- msgStart).toWrapping[UInt32]())
+
+        // Append NLMSG_DONE
+        let doneStart = pos
+        putU32(&rep, doneStart, 20)
+        putU16(&rep, doneStart &+ 4, NLMSG_DONE)
+        putU16(&rep, doneStart &+ 6, NLM_F_MULTI)
+        putU32(&rep, doneStart &+ 8, seq)
+        putU32(&rep, doneStart &+ 12, pid)
+        putU32(&rep, doneStart &+ 16, 0)
+        pos = doneStart &+ 20
+        let _ = enqueueMsgLocked(&tbl, dstIdx: sockIdx, payload: rep.span(), len: pos, senderPath: emptyPath, senderPathLen: 0, senderAddr4: 0, senderPort: 0, rights: noRights.span(), nrights: 0, pid: 0, uid: 0, gid: 0)
+        return
+    }
+
+    if msgType == RTM_GETROUTE {
+        let doneStart = 0
+        putU32(&rep, doneStart, 20)
+        putU16(&rep, doneStart &+ 4, NLMSG_DONE)
+        putU16(&rep, doneStart &+ 6, NLM_F_MULTI)
+        putU32(&rep, doneStart &+ 8, seq)
+        putU32(&rep, doneStart &+ 12, pid)
+        putU32(&rep, doneStart &+ 16, 0)
+        let _ = enqueueMsgLocked(&tbl, dstIdx: sockIdx, payload: rep.span(), len: 20, senderPath: emptyPath, senderPathLen: 0, senderAddr4: 0, senderPort: 0, rights: noRights.span(), nrights: 0, pid: 0, uid: 0, gid: 0)
+        return
+    }
+
+    // For RTM_NEWLINK / RTM_NEWADDR / RTM_NEWROUTE or any ACK-requested message, emit NLMSG_ERROR (error=0)
+    if (flags & NLM_F_ACK) != 0 || msgType == RTM_NEWLINK || msgType == RTM_NEWADDR || msgType == RTM_NEWROUTE {
+        putU32(&rep, 0, 36)
+        putU16(&rep, 4, NLMSG_ERROR)
+        putU16(&rep, 6, 0)
+        putU32(&rep, 8, seq)
+        putU32(&rep, 12, pid)
+        putU32(&rep, 16, 0) // error = 0 (ACK)
+        var i: Int = 0
+        while i < 16 {
+            rep[20 &+ i] = req.get(i) ?? 0
+            i = i &+ 1
+        }
+        let _ = enqueueMsgLocked(&tbl, dstIdx: sockIdx, payload: rep.span(), len: 36, senderPath: emptyPath, senderPathLen: 0, senderAddr4: 0, senderPort: 0, rights: noRights.span(), nrights: 0, pid: 0, uid: 0, gid: 0)
+    }
+}
+
+public func sockSend(
+    _ sockId: UInt32,
+    payload: Span[UInt8],
+    len: Int,
+    dstPath: Span[UInt8],
+    dstPathLen: Int,
+    dstAddr4: UInt32,
+    dstPort: UInt16,
+    rights: Span[UInt32],
+    nrights: Int,
+    pid: UInt32,
+    uid: UInt32,
+    gid: UInt32,
+    nonblock: Bool,
+    hasPendingSig: fn() -> Bool,
+    sendCreds: Bool = false
+) using exec_sched.Sleepable throws(errno.Errno) -> Int {
+    if !validSock(sockId) { throw errno.EBADF }
+    let idx = (sockId &- 1).to[Int]()
+    let sendLen = if len > 512 { 512 } else if len < 0 { 0 } else { len }
+
+    // Retain any in-flight SCM_RIGHTS file descriptors before enqueuing!
+    let nr = if nrights > MAX_RIGHTS_PER_MSG { MAX_RIGHTS_PER_MSG } else if nrights < 0 { 0 } else { nrights }
+    var ri: Int = 0
+    while ri < nr {
+        let fid = rights.get(ri) ?? fd.FILE_NONE
+        if fid != fd.FILE_NONE { fd.fileRetain(fid) }
+        ri = ri &+ 1
+    }
+
+    while true {
+        let (err, targetSockId, waitId): (errno.Errno, UInt32, UInt32) = gNet.withLock({ tbl =>
+            if !tbl.socks[idx].inUse { return (errno.EBADF, 0, 0) }
+            if tbl.socks[idx].shutWr { return (errno.EPIPE, 0, 0) }
+            let dom = tbl.socks[idx].domain
+
+            if dom == AF_NETLINK {
+                handleNetlinkSendLocked(&tbl, sockIdx: idx, req: payload, len: sendLen, pid: pid)
+                return (errno.OK, sockId, 0)
+            }
+            if dom == AF_ROUTE {
+                return (errno.OK, 0, 0)
+            }
+
+            if dom == AF_INET || dom == AF_INET6 {
+                let tPort = if dstPort != 0 { dstPort } else { tbl.socks[idx].peerPort }
+                let tAddr = if dstAddr4 != 0 { dstAddr4 } else { tbl.socks[idx].peerAddr4 }
+                var dstIdx: Int = -1
+                var i: Int = 0
+                while i < MAX_SOCKETS {
+                    if tbl.socks[i].inUse && tbl.socks[i].domain == dom && tbl.socks[i].boundPort == tPort && tPort != 0 {
+                        if tbl.socks[i].boundAddr4 == 0 || tbl.socks[i].boundAddr4 == tAddr || tAddr == 0x7f00_0001 {
+                            dstIdx = i
+                            break
+                        }
+                    }
+                    i = i &+ 1
+                }
+                if dstIdx < 0 {
+                    return (errno.OK, 0, 0)
+                }
+                let emptyP: [104]UInt8 = [0; 104]
+                let sAddr = if tbl.socks[idx].boundAddr4 != 0 { tbl.socks[idx].boundAddr4 } else { 0x7f00_0001 }
+                let _ = enqueueMsgLocked(
+                    &tbl,
+                    dstIdx: dstIdx,
+                    payload: payload,
+                    len: sendLen,
+                    senderPath: emptyP,
+                    senderPathLen: 0,
+                    senderAddr4: sAddr,
+                    senderPort: tbl.socks[idx].boundPort,
+                    rights: rights,
+                    nrights: 0,
+                    pid: pid,
+                    uid: uid,
+                    gid: gid
+                )
+                return (errno.OK, (dstIdx &+ 1).toWrapping[UInt32](), 0)
+            }
+
+            // AF_UNIX
+            var targetId = tbl.socks[idx].peerId
+            if targetId == 0 && dstPathLen > 0 {
+                var i: Int = 0
+                while i < MAX_SOCKETS {
+                    if tbl.socks[i].inUse && tbl.socks[i].domain == AF_UNIX && tbl.socks[i].state != ST_CLOSED {
+                        if pathsEqual(tbl.socks[i].boundPath, tbl.socks[i].boundPathLen, dstPath, dstPathLen) {
+                            targetId = (i &+ 1).toWrapping[UInt32]()
+                            break
+                        }
+                    }
+                    i = i &+ 1
+                }
+            }
+            if targetId == 0 || !validSock(targetId) {
+                return (errno.ENOTCONN, 0, 0)
+            }
+            let dIdx = (targetId &- 1).to[Int]()
+            if !tbl.socks[dIdx].inUse || tbl.socks[dIdx].state == ST_CLOSED || tbl.socks[dIdx].shutRd {
+                return (errno.EPIPE, 0, 0)
+            }
+            let sp = copy tbl.socks[idx].boundPath
+            let spLen = tbl.socks[idx].boundPathLen
+            let ok = enqueueMsgLocked(
+                &tbl,
+                dstIdx: dIdx,
+                payload: payload,
+                len: sendLen,
+                senderPath: sp,
+                senderPathLen: spLen,
+                senderAddr4: 0,
+                senderPort: 0,
+                rights: rights,
+                nrights: nr,
+                pid: pid,
+                uid: uid,
+                gid: gid,
+                sendCreds: sendCreds
+            )
+            if !ok { return (errno.EAGAIN, 0, targetId) }
+            (errno.OK, targetId, 0)
+        })
+
+        if err == errno.EAGAIN && !nonblock && waitId != 0 {
+            if hasPendingSig() {
+                ri = 0
+                while ri < nr {
+                    let fid = rights.get(ri) ?? fd.FILE_NONE
+                    if fid != fd.FILE_NONE { fd.fileRelease(fid) }
+                    ri = ri &+ 1
+                }
+                throw errno.EINTR
+            }
+            exec_sched.wchanSleep(key: WCHAN_SOCK_BASE | waitId.to[UInt64](), timeoutMs: 10)
+            continue
+        }
+
+        if err != errno.OK {
+            ri = 0
+            while ri < nr {
+                let fid = rights.get(ri) ?? fd.FILE_NONE
+                if fid != fd.FILE_NONE { fd.fileRelease(fid) }
+                ri = ri &+ 1
+            }
+            throw err
+        }
+        if targetSockId != 0 {
+            exec_sched.wchanWakeAll(key: WCHAN_SOCK_BASE | targetSockId.to[UInt64]())
+            event.eventWakeAll()
+        }
+        return sendLen
+    }
+}
+
+public struct RecvResult {
+    public var bytesRead: Int
+    public var senderAddr4: UInt32
+    public var senderPort: UInt16
+    public var senderPath: [104]UInt8
+    public var senderPathLen: Int
+    public var hasCreds: Bool
+    public var credPid: UInt32
+    public var credUid: UInt32
+    public var credGid: UInt32
+    public var nrights: Int
+    public var rights: [8]UInt32
+}
+
+public func sockRecv(
+    _ sockId: UInt32,
+    dst: inout MutSpan[UInt8],
+    maxLen: Int,
+    flags: UInt32,
+    nonblock: Bool,
+    hasPendingSig: fn() -> Bool
+) using exec_sched.Sleepable throws(errno.Errno) -> RecvResult {
+    if !validSock(sockId) { throw errno.EBADF }
+    let idx = (sockId &- 1).to[Int]()
+    let nb = nonblock || (flags & MSG_DONTWAIT) != 0
+    let peek = (flags & MSG_PEEK) != 0
+
+    while true {
+        var res = RecvResult(
+            bytesRead: 0,
+            senderAddr4: 0,
+            senderPort: 0,
+            senderPath: [0; 104],
+            senderPathLen: 0,
+            hasCreds: false,
+            credPid: 0,
+            credUid: 0,
+            credGid: 0,
+            nrights: 0,
+            rights: [fd.FILE_NONE; 8]
+        )
+        let status: Int = gNet.withLock({ tbl =>
+            if !tbl.socks[idx].inUse { return -1 }
+            if tbl.socks[idx].msgCount == 0 {
+                let peerId = tbl.socks[idx].peerId
+                let peerGone = tbl.socks[idx].shutRd
+                    || (tbl.socks[idx].domain == AF_UNIX && tbl.socks[idx].sockType != SOCK_DGRAM
+                        && (peerId == 0 || !validSock(peerId) || !tbl.socks[(peerId &- 1).to[Int]()].inUse
+                            || tbl.socks[(peerId &- 1).to[Int]()].shutWr))
+                if peerGone { return 0 } // EOF
+                if nb { return -2 }
+                return 1 // SLEEP
+            }
+            let head = tbl.socks[idx].msgHead
+            let mOff = tbl.socks[idx].msgs[head].off
+            let mAvail = tbl.socks[idx].msgs[head].len &- mOff
+            let want = if mAvail < maxLen { mAvail } else { maxLen }
+            let clamped = if want < dst.count { want } else { dst.count }
+            var k: Int = 0
+            while k < clamped {
+                dst[k] = tbl.socks[idx].msgs[head].data[mOff &+ k]
+                k = k &+ 1
+            }
+            res.bytesRead = clamped
+            res.senderAddr4 = tbl.socks[idx].msgs[head].senderAddr4
+            res.senderPort = tbl.socks[idx].msgs[head].senderPort
+            res.senderPath = copy tbl.socks[idx].msgs[head].senderPath
+            res.senderPathLen = tbl.socks[idx].msgs[head].senderPathLen
+            res.hasCreds = tbl.socks[idx].msgs[head].hasCreds
+            res.credPid = tbl.socks[idx].msgs[head].credPid
+            res.credUid = tbl.socks[idx].msgs[head].credUid
+            res.credGid = tbl.socks[idx].msgs[head].credGid
+            res.nrights = tbl.socks[idx].msgs[head].nrights
+            res.rights = tbl.socks[idx].msgs[head].rights
+
+            if !peek {
+                tbl.socks[idx].msgs[head].hasCreds = false
+                let nr = tbl.socks[idx].msgs[head].nrights
+                if nr > 0 {
+                    tbl.socks[idx].msgs[head].nrights = 0
+                    let nrU32 = nr.toWrapping[UInt32]()
+                    if tbl.inflightRights >= nrU32 {
+                        tbl.inflightRights = tbl.inflightRights &- nrU32
+                    } else {
+                        tbl.inflightRights = 0
+                    }
+                }
+                let isStream = tbl.socks[idx].sockType == SOCK_STREAM
+                if isStream && clamped < mAvail {
+                    tbl.socks[idx].msgs[head].off = mOff &+ clamped
+                } else {
+                    tbl.socks[idx].msgs[head].inUse = false
+                    tbl.socks[idx].msgHead = (head &+ 1) % MAX_MSGS_PER_SOCK
+                    tbl.socks[idx].msgCount = tbl.socks[idx].msgCount &- 1
+                }
+            }
+            2
+        })
+        if status == 2 {
+            exec_sched.wchanWakeAll(key: WCHAN_SOCK_BASE | sockId.to[UInt64]())
+            event.eventWakeAll()
+            return res
+        }
+        if status == 0 { return res }
+        if status == -1 { throw errno.EBADF }
+        if status == -2 { throw errno.EAGAIN }
+        if hasPendingSig() { throw errno.EINTR }
+        exec_sched.wchanSleep(key: WCHAN_SOCK_BASE | sockId.to[UInt64](), timeoutMs: 20)
+    }
+}
+
+// MARK: - Shutdown, Close, and SCM_RIGHTS Mark-and-Sweep Cycle GC (docs/lld/sockets.md)
+
+public func sockShutdown(_ sockId: UInt32, how: Int32) throws(errno.Errno) {
+    if !validSock(sockId) { throw errno.EBADF }
+    let idx = (sockId &- 1).to[Int]()
+    let peerId: UInt32 = gNet.withLock({ tbl =>
+        if !tbl.socks[idx].inUse { return 0 }
+        if how == SHUT_RD || how == SHUT_RDWR { tbl.socks[idx].shutRd = true }
+        if how == SHUT_WR || how == SHUT_RDWR { tbl.socks[idx].shutWr = true }
+        tbl.socks[idx].peerId
+    })
+    exec_sched.wchanWakeAll(key: WCHAN_SOCK_BASE | sockId.to[UInt64]())
+    if peerId != 0 {
+        exec_sched.wchanWakeAll(key: WCHAN_SOCK_BASE | peerId.to[UInt64]())
+    }
+    event.eventWakeAll()
+}
+
+// Mark-and-sweep cycle GC for unreachable AF_UNIX SCM_RIGHTS reference cycles!
+@inline(.never)
+public func sockUnixGc() {
+    var discard: [64]UInt32 = [fd.FILE_NONE; 64]
+    var nDiscard: Int = 0
+
+    // Snapshot file reference counts OUTSIDE gNet to respect RANK_FD < RANK_SOCKET?
+    // Wait: fileRefCount acquires gFiles, so snapshot all socket fileIds first!
+    var sockFids: [64]UInt32 = [fd.FILE_NONE; 64]
+    let needGc: Bool = gNet.withLock({ tbl =>
+        if tbl.inflightRights == 0 { return false }
+        var i: Int = 0
+        while i < MAX_SOCKETS {
+            sockFids[i] = if tbl.socks[i].inUse && tbl.socks[i].domain == AF_UNIX {
+                tbl.socks[i].fileId
+            } else { fd.FILE_NONE }
+            i = i &+ 1
+        }
+        true
+    })
+    if !needGc { return }
+
+    var extRefs: [64]UInt32 = [0; 64]
+    var i: Int = 0
+    while i < MAX_SOCKETS {
+        if sockFids[i] != fd.FILE_NONE {
+            extRefs[i] = fd.fileRefCount(sockFids[i])
+        }
+        i = i &+ 1
+    }
+
+    gNet.withLock({ tbl =>
+        if tbl.inflightRights == 0 { return }
+        // 1. Count in-flight references targeting each AF_UNIX socket's FileDesc.
+        var inflight: [64]UInt32 = [0; 64]
+        var si: Int = 0
+        while si < MAX_SOCKETS {
+            if tbl.socks[si].inUse && tbl.socks[si].domain == AF_UNIX && tbl.socks[si].msgCount > 0 {
+                var m: Int = 0
+                while m < MAX_MSGS_PER_SOCK {
+                    if tbl.socks[si].msgs[m].inUse && tbl.socks[si].msgs[m].nrights > 0 {
+                        var r: Int = 0
+                        while r < tbl.socks[si].msgs[m].nrights {
+                            let rfid = tbl.socks[si].msgs[m].rights[r]
+                            var t: Int = 0
+                            while t < MAX_SOCKETS {
+                                if sockFids[t] != fd.FILE_NONE && sockFids[t] == rfid {
+                                    inflight[t] = inflight[t] &+ 1
+                                    break
+                                }
+                                t = t &+ 1
+                            }
+                            r = r &+ 1
+                        }
+                    }
+                    m = m &+ 1
+                }
+            }
+            si = si &+ 1
+        }
+
+        // 2. Mark all externally reachable sockets (extRefs > inflight or listening) and BFS!
+        var marked: [64]Bool = [false; 64]
+        var queue: [64]Int = [0; 64]
+        var qHead: Int = 0
+        var qTail: Int = 0
+        si = 0
+        while si < MAX_SOCKETS {
+            if tbl.socks[si].inUse && tbl.socks[si].domain == AF_UNIX {
+                if extRefs[si] > inflight[si] || tbl.socks[si].state == ST_LISTENING {
+                    marked[si] = true
+                    queue[qTail] = si
+                    qTail = qTail &+ 1
+                }
+            }
+            si = si &+ 1
+        }
+        while qHead < qTail {
+            let cur = queue[qHead]
+            qHead = qHead &+ 1
+            var m: Int = 0
+            while m < MAX_MSGS_PER_SOCK {
+                if tbl.socks[cur].msgs[m].inUse && tbl.socks[cur].msgs[m].nrights > 0 {
+                    var r: Int = 0
+                    while r < tbl.socks[cur].msgs[m].nrights {
+                        let rfid = tbl.socks[cur].msgs[m].rights[r]
+                        var t: Int = 0
+                        while t < MAX_SOCKETS {
+                            if !marked[t] && sockFids[t] != fd.FILE_NONE && sockFids[t] == rfid {
+                                marked[t] = true
+                                queue[qTail] = t
+                                qTail = qTail &+ 1
+                            }
+                            t = t &+ 1
+                        }
+                        r = r &+ 1
+                    }
+                }
+                m = m &+ 1
+            }
+        }
+
+        // 3. Sweep unmarked sockets: detach all queued SCM_RIGHTS file IDs into discard list!
+        si = 0
+        while si < MAX_SOCKETS {
+            if tbl.socks[si].inUse && tbl.socks[si].domain == AF_UNIX && !marked[si] && inflight[si] > 0 {
+                var m: Int = 0
+                while m < MAX_MSGS_PER_SOCK {
+                    if tbl.socks[si].msgs[m].inUse && tbl.socks[si].msgs[m].nrights > 0 {
+                        var r: Int = 0
+                        while r < tbl.socks[si].msgs[m].nrights {
+                            let rfid = tbl.socks[si].msgs[m].rights[r]
+                            if rfid != fd.FILE_NONE && nDiscard < 64 {
+                                discard[nDiscard] = rfid
+                                nDiscard = nDiscard &+ 1
+                            }
+                            tbl.socks[si].msgs[m].rights[r] = fd.FILE_NONE
+                            r = r &+ 1
+                        }
+                        let nrU32 = tbl.socks[si].msgs[m].nrights.toWrapping[UInt32]()
+                        tbl.socks[si].msgs[m].nrights = 0
+                        if tbl.inflightRights >= nrU32 {
+                            tbl.inflightRights = tbl.inflightRights &- nrU32
+                        } else {
+                            tbl.inflightRights = 0
+                        }
+                    }
+                    m = m &+ 1
+                }
+            }
+            si = si &+ 1
+        }
+    })
+
+    // 4. Release broken-cycle file descriptors outside gNet lock!
+    var d: Int = 0
+    while d < nDiscard {
+        fd.fileRelease(discard[d])
+        d = d &+ 1
+    }
+}
+
+public func sockClose(_ sockId: UInt32) {
+    if !validSock(sockId) { return }
+    let idx = (sockId &- 1).to[Int]()
+    var discard: [32]UInt32 = [fd.FILE_NONE; 32]
+    var nDiscard: Int = 0
+    var peerId: UInt32 = 0
+    var runGc = false
+
+    gNet.withLock({ tbl =>
+        if !tbl.socks[idx].inUse { return }
+        peerId = tbl.socks[idx].peerId
+        if peerId != 0 && validSock(peerId) {
+            let pidx = (peerId &- 1).to[Int]()
+            if tbl.socks[pidx].inUse && tbl.socks[pidx].peerId == sockId {
+                tbl.socks[pidx].shutWr = true
+            }
+        }
+        var m: Int = 0
+        while m < MAX_MSGS_PER_SOCK {
+            if tbl.socks[idx].msgs[m].inUse && tbl.socks[idx].msgs[m].nrights > 0 {
+                var r: Int = 0
+                while r < tbl.socks[idx].msgs[m].nrights {
+                    let rfid = tbl.socks[idx].msgs[m].rights[r]
+                    if rfid != fd.FILE_NONE && nDiscard < 32 {
+                        discard[nDiscard] = rfid
+                        nDiscard = nDiscard &+ 1
+                    }
+                    r = r &+ 1
+                }
+                let nrU32 = tbl.socks[idx].msgs[m].nrights.toWrapping[UInt32]()
+                if tbl.inflightRights >= nrU32 {
+                    tbl.inflightRights = tbl.inflightRights &- nrU32
+                } else {
+                    tbl.inflightRights = 0
+                }
+            }
+            m = m &+ 1
+        }
+        runGc = tbl.inflightRights > 0
+        resetSockSlot(&tbl.socks[idx])
+    })
+
+    var d: Int = 0
+    while d < nDiscard {
+        fd.fileRelease(discard[d])
+        d = d &+ 1
+    }
+    if peerId != 0 {
+        exec_sched.wchanWakeAll(key: WCHAN_SOCK_BASE | peerId.to[UInt64]())
+    }
+    event.eventWakeAll()
+    if runGc {
+        sockUnixGc()
+    }
+}
+
+// MARK: - Poll, Sockopt, Sockname, Loopback lo0, and sysctl pcblist Iterator
+
+public func sockPollFlags(_ sockId: UInt32) -> UInt16 {
+    if !validSock(sockId) { return event.POLLNVAL }
+    let idx = (sockId &- 1).to[Int]()
+    gNet.withLock({ tbl =>
+        if !tbl.socks[idx].inUse { return event.POLLNVAL }
+        var fl: UInt16 = 0
+        if tbl.socks[idx].state == ST_LISTENING {
+            if tbl.socks[idx].acceptCount > 0 { fl = fl | event.POLLIN }
+            return fl
+        }
+        if tbl.socks[idx].msgCount > 0 { fl = fl | event.POLLIN }
+        let peerId = tbl.socks[idx].peerId
+        if tbl.socks[idx].domain == AF_UNIX && tbl.socks[idx].sockType != SOCK_DGRAM {
+            if peerId == 0 || !validSock(peerId) || !tbl.socks[(peerId &- 1).to[Int]()].inUse
+                || tbl.socks[(peerId &- 1).to[Int]()].shutWr
+            {
+                fl = fl | event.POLLHUP | event.POLLIN
+            } else {
+                let pIdx = (peerId &- 1).to[Int]()
+                if !tbl.socks[idx].shutWr && !tbl.socks[pIdx].shutRd
+                    && tbl.socks[pIdx].msgCount < MAX_MSGS_PER_SOCK
+                {
+                    fl = fl | event.POLLOUT
+                }
+            }
+        } else if !tbl.socks[idx].shutWr {
+            fl = fl | event.POLLOUT
+        }
+        fl
+    })
+}
+
+public func sockGetPeerCred(_ sockId: UInt32) throws(errno.Errno) -> (UInt32, UInt32, UInt32) {
+    if !validSock(sockId) { throw errno.EBADF }
+    let idx = (sockId &- 1).to[Int]()
+    let (ok, pid, uid, gid): (Bool, UInt32, UInt32, UInt32) = gNet.withLock({ tbl =>
+        if !tbl.socks[idx].inUse || tbl.socks[idx].domain != AF_UNIX {
+            return (false, 0, 0, 0)
+        }
+        (true, tbl.socks[idx].peerPid, tbl.socks[idx].peerUid, tbl.socks[idx].peerGid)
+    })
+    if !ok { throw errno.ENOTCONN }
+    (pid, uid, gid)
+}
+
+public func sockGetSerial(_ sockId: UInt32) -> UInt64 {
+    if !validSock(sockId) { return 0 }
+    let idx = (sockId &- 1).to[Int]()
+    gNet.withLock({ tbl =>
+        if tbl.socks[idx].inUse { tbl.socks[idx].serial } else { 0 }
+    })
+}
+
+public func sockGetInfo(_ sockId: UInt32) -> (UInt8, UInt8, UInt32, UInt16, UInt32, UInt16) {
+    if !validSock(sockId) { return (0, 0, 0, 0, 0, 0) }
+    let idx = (sockId &- 1).to[Int]()
+    gNet.withLock({ tbl =>
+        if !tbl.socks[idx].inUse { return (0, 0, 0, 0, 0, 0) }
+        (
+            tbl.socks[idx].domain,
+            tbl.socks[idx].sockType,
+            tbl.socks[idx].boundAddr4,
+            tbl.socks[idx].boundPort,
+            tbl.socks[idx].peerAddr4,
+            tbl.socks[idx].peerPort
+        )
+    })
+}
+
+public func sockGetLo0() -> Lo0State {
+    gNet.withLock({ tbl => tbl.lo0 })
+}
+
+public func sockSetLo0Flags(_ flags: UInt32) {
+    gNet.withLock({ tbl => tbl.lo0.flags = (flags & ~IFF_LOOPBACK) | IFF_LOOPBACK })
+}
+
+public func sockSetLo0Addr4(_ addr4: UInt32, _ mask4: UInt32) {
+    gNet.withLock({ tbl =>
+        tbl.lo0.addr4 = addr4
+        tbl.lo0.mask4 = mask4
+        tbl.lo0.hasAddr4 = true
+    })
+}
+
+public func sockSetLo0Mtu(_ mtu: UInt32) {
+    gNet.withLock({ tbl =>
+        if mtu >= 68 && mtu <= 65536 { tbl.lo0.mtu = mtu }
+    })
+}
+
+public func sockForEachUnix(wantType: UInt8, visit: nonescaping (UnixPcbSnap) -> Bool) {
+    var snaps: [32]UnixPcbSnap = [UnixPcbSnap(
+        serial: 0, peerSerial: 0, sockType: 0, ownerPid: 0, ownerUid: 0,
+        boundPath: [0; 104], boundPathLen: 0
+    ); 32]
+    var n: Int = 0
+    gNet.withLock({ tbl =>
+        var i: Int = 0
+        while i < MAX_SOCKETS && n < 32 {
+            if tbl.socks[i].inUse && tbl.socks[i].domain == AF_UNIX && tbl.socks[i].sockType == wantType {
+                var ps: UInt64 = 0
+                let pid = tbl.socks[i].peerId
+                if pid != 0 && validSock(pid) {
+                    ps = tbl.socks[(pid &- 1).to[Int]()].serial
+                }
+                snaps[n] = UnixPcbSnap(
+                    serial: tbl.socks[i].serial,
+                    peerSerial: ps,
+                    sockType: tbl.socks[i].sockType,
+                    ownerPid: tbl.socks[i].ownerPid,
+                    ownerUid: tbl.socks[i].ownerUid,
+                    boundPath: copy tbl.socks[i].boundPath,
+                    boundPathLen: tbl.socks[i].boundPathLen
+                )
+                n = n &+ 1
+            }
+            i = i &+ 1
+        }
+    })
+    var k: Int = 0
+    while k < n {
+        if !visit(snaps[k]) { break }
+        k = k &+ 1
+    }
+}

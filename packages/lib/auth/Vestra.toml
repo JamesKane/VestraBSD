@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: BSD-2-Clause
+# Copyright (c) 2026, James R Kane
+#
+# Layer 2 zero-unsafe FreeBSD Credentials, structural AuthToken authorization,
+# and POSIX/BSD UID/GID transition rules (docs/lld/authorization.md).
+
+[package]
+name = "auth"
+targets = ["vestrabsd-amd64", "vestrabsd-arm64", "vestrabsd-riscv64", "x86_64-linux", "aarch64-macos"]
+forbid = ["RawMemory", "Mmio", "Asm", "Extern"]
+
+[dependencies]
+platform   = { path = "../../platform" }
+foundation = { path = "../../foundation" }
+
+[modules]
+"auth" = ["src/auth.vst"]
+
+[build]
+nofp = true

@@ -86,6 +86,19 @@ public func main() -> Int32 {
     if !checkBug("geom-orphan-io/skip-gate", models.GeomOrphanIoModel(bugSkipGate: true, bugDropBioOnOrphan: false), weak: true) { return 29 }
     if !checkBug("geom-orphan-io/drop-bio", models.GeomOrphanIoModel(bugSkipGate: false, bugDropBioOnOrphan: true), weak: true) { return 30 }
 
-    io.print("VB_CHECK_OK (12/12 clean models passed, 18/18 planted bugs caught)")
+    // Model 13 (M4): kqueue registration/poll vs producer vs fd-close detach (clean + 1 planted bug)
+    if !checkClean("kqueue-registration-close", models.KqueueCloseModel(bugSkipDetachOnClose: false), weak: false) { return 31 }
+    if !checkBug("kqueue-registration-close/skip-detach", models.KqueueCloseModel(bugSkipDetachOnClose: true), weak: false) { return 32 }
+
+    // Model 14 (M4): _umtx_op arm-before-load vs store-then-wake weak memory (clean + 2 planted bugs)
+    if !checkClean("umtx-wait-wake-requeue", models.UmtxArmLoadModel(bugLoadBeforeArm: false, bugRelaxed: false), weak: true) { return 33 }
+    if !checkBug("umtx-wait-wake-requeue/load-before-arm", models.UmtxArmLoadModel(bugLoadBeforeArm: true, bugRelaxed: false), weak: true) { return 34 }
+    if !checkBug("umtx-wait-wake-requeue/relaxed", models.UmtxArmLoadModel(bugLoadBeforeArm: false, bugRelaxed: true), weak: true) { return 35 }
+
+    // Model 15 (M4): AF_UNIX cyclic SCM_RIGHTS mark-and-sweep GC (clean + 1 planted bug)
+    if !checkClean("unix-scm-rights-gc", models.UnixScmGcModel(bugSkipExternalRootCheck: false), weak: false) { return 36 }
+    if !checkBug("unix-scm-rights-gc/skip-external-root", models.UnixScmGcModel(bugSkipExternalRootCheck: true), weak: false) { return 37 }
+
+    io.print("VB_CHECK_OK (15/15 clean models passed, 22/22 planted bugs caught)")
     0
 }

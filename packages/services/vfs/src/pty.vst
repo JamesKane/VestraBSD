@@ -1,0 +1,564 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Zero-unsafe FreeBSD Pseudo-Terminals (posix_openpt, /dev/pts/N, TIOCPTMASTER,
+// FIODGNAME, revoke) and headless Virtual Terminals (/dev/ttyv0..ttyv7)
+// (docs/lld/signals-and-terminals.md).
+
+module vfs.pty
+forbid RawMemory, Mmio, Asm, Extern
+
+import core.exec_sched
+import foundation.errno
+import foundation.sync
+import vfs.tty
+
+public const MAX_PTYS: Int = 16
+public const MAX_VTS: Int = 8
+public const PTY_NONE: UInt32 = 0xffff_ffff
+
+const WCHAN_PTY_SLAVE_BASE: UInt64 = 0x5054_5953_0000_0000
+const WCHAN_PTY_MASTER_BASE: UInt64 = 0x5054_594d_0000_0000
+
+const VSUSP: Int = 10
+
+struct PtySlot {
+    var inUse: Bool
+    var masterRefs: UInt32
+    var slaveRefs: UInt32
+    var revoked: Bool
+    var termios: tty.Termios
+    var winsize: tty.WinSize
+    var fgPgrp: UInt32
+    var sessionId: UInt32
+    var editBuf: [256]UInt8
+    var editLen: Int
+    var inq: [1024]UInt8
+    var inHead: Int
+    var inTail: Int
+    var inCount: Int
+    var eofPending: Bool
+    var outq: [4096]UInt8
+    var outHead: Int
+    var outTail: Int
+    var outCount: Int
+
+    comptime static func empty() -> PtySlot {
+        PtySlot(
+            inUse: false,
+            masterRefs: 0,
+            slaveRefs: 0,
+            revoked: false,
+            termios: tty.Termios.defaultCons(),
+            winsize: tty.WinSize.defaultCons(),
+            fgPgrp: 0,
+            sessionId: 0,
+            editBuf: [0; 256],
+            editLen: 0,
+            inq: [0; 1024],
+            inHead: 0,
+            inTail: 0,
+            inCount: 0,
+            eofPending: false,
+            outq: [0; 4096],
+            outHead: 0,
+            outTail: 0,
+            outCount: 0
+        )
+    }
+}
+
+struct VtSlot {
+    var termios: tty.Termios
+    var winsize: tty.WinSize
+    var fgPgrp: UInt32
+    var sessionId: UInt32
+    var revoked: Bool
+
+    comptime static func initial() -> VtSlot {
+        VtSlot(
+            termios: tty.Termios.defaultCons(),
+            winsize: tty.WinSize.defaultCons(),
+            fgPgrp: 0,
+            sessionId: 0,
+            revoked: false
+        )
+    }
+}
+
+struct PtyTable {
+    var ptys: [16]PtySlot
+    var vts: [8]VtSlot
+    var onSignalPgrp: (fn(UInt32, Int) -> Unit)?
+    var onEventWake: (fn() -> Unit)?
+
+    comptime static func initial() -> PtyTable {
+        PtyTable(
+            ptys: [PtySlot.empty(); 16],
+            vts: [VtSlot.initial(); 8],
+            onSignalPgrp: nil,
+            onEventWake: nil
+        )
+    }
+}
+
+static gPtys: sync.SpinLock[PtyTable] = sync.SpinLock[PtyTable].make(PtyTable.initial())
+
+public func ptyRegisterCallbacks(
+    onSignalPgrp: fn(UInt32, Int) -> Unit,
+    onEventWake: fn() -> Unit
+) {
+    gPtys.withLock({ st =>
+        st.onSignalPgrp = onSignalPgrp
+        st.onEventWake = onEventWake
+    })
+}
+
+func notifyEventWake() {
+    let cb = gPtys.withLock({ st => st.onEventWake })
+    if let f = cb { f() }
+}
+
+func ptyPushIn(_ p: inout PtySlot, _ b: UInt8) {
+    if p.inCount >= 1024 { return }
+    p.inq[p.inTail] = b
+    p.inTail = (p.inTail &+ 1) & 1023
+    p.inCount = p.inCount &+ 1
+}
+
+func ptyPushOut(_ p: inout PtySlot, _ b: UInt8) {
+    if p.outCount >= 4096 { return }
+    p.outq[p.outTail] = b
+    p.outTail = (p.outTail &+ 1) & 4095
+    p.outCount = p.outCount &+ 1
+}
+
+public func ptyAlloc() throws(errno.Errno) -> UInt32 {
+    let unit: UInt32 = gPtys.withLock({ st =>
+        var i: Int = 0
+        while i < MAX_PTYS {
+            if !st.ptys[i].inUse {
+                st.ptys[i] = PtySlot.empty()
+                st.ptys[i].inUse = true
+                st.ptys[i].masterRefs = 1
+                return i.toWrapping[UInt32]()
+            }
+            i = i &+ 1
+        }
+        PTY_NONE
+    })
+    if unit == PTY_NONE {
+        throw errno.EAGAIN
+    }
+    unit
+}
+
+public func ptyIsActive(_ unit: UInt32) -> Bool {
+    if unit.to[Int]() >= MAX_PTYS { return false }
+    let idx = unit.to[Int]()
+    gPtys.withLock({ st => st.ptys[idx].inUse && st.ptys[idx].masterRefs > 0 })
+}
+
+public func ptySlaveOpen(_ unit: UInt32) throws(errno.Errno) {
+    if unit.to[Int]() >= MAX_PTYS { throw errno.ENOENT }
+    let idx = unit.to[Int]()
+    let ok: Bool = gPtys.withLock({ st =>
+        if !st.ptys[idx].inUse || st.ptys[idx].masterRefs == 0 {
+            return false
+        }
+        st.ptys[idx].slaveRefs = st.ptys[idx].slaveRefs &+ 1
+        st.ptys[idx].revoked = false
+        true
+    })
+    if !ok { throw errno.ENOENT }
+}
+
+public func ptyRelease(unit: UInt32, isMaster: Bool) {
+    if unit.to[Int]() >= MAX_PTYS { return }
+    let idx = unit.to[Int]()
+    let (hupPgrp, sigCb): (UInt32, (fn(UInt32, Int) -> Unit)?) = gPtys.withLock({ st =>
+        if !st.ptys[idx].inUse { return (0, nil) }
+        var hup: UInt32 = 0
+        if isMaster {
+            if st.ptys[idx].masterRefs > 0 {
+                st.ptys[idx].masterRefs = st.ptys[idx].masterRefs &- 1
+            }
+            if st.ptys[idx].masterRefs == 0 {
+                hup = st.ptys[idx].fgPgrp
+                st.ptys[idx].eofPending = true
+            }
+        } else {
+            if st.ptys[idx].slaveRefs > 0 {
+                st.ptys[idx].slaveRefs = st.ptys[idx].slaveRefs &- 1
+            }
+        }
+        if st.ptys[idx].masterRefs == 0 && st.ptys[idx].slaveRefs == 0 {
+            st.ptys[idx] = PtySlot.empty()
+        }
+        (hup, st.onSignalPgrp)
+    })
+    if hupPgrp != 0 {
+        if let cb = sigCb {
+            cb(hupPgrp, 1) // SIGHUP
+        }
+    }
+    exec_sched.wchanWakeAll(key: WCHAN_PTY_SLAVE_BASE | unit.to[UInt64]())
+    exec_sched.wchanWakeAll(key: WCHAN_PTY_MASTER_BASE | unit.to[UInt64]())
+    notifyEventWake()
+}
+
+public func ptyMasterWrite(unit: UInt32, src: Span[UInt8], len: Int) throws(errno.Errno) -> Int {
+    if unit.to[Int]() >= MAX_PTYS { throw errno.EIO }
+    if len <= 0 || len > src.count { return 0 }
+    let idx = unit.to[Int]()
+
+    var i: Int = 0
+    while i < len {
+        let ch = src.get(i) ?? 0
+        var sigToPost: Int = 0
+        var sigPgrp: UInt32 = 0
+        var sigCb: (fn(UInt32, Int) -> Unit)? = nil
+
+        gPtys.withLock({ st =>
+            if !st.ptys[idx].inUse { return }
+            let iflag = st.ptys[idx].termios.iflag
+            let lflag = st.ptys[idx].termios.lflag
+            let isCanon = (lflag & tty.ICANON) != 0
+            let isEcho = (lflag & tty.ECHO) != 0
+            let isIsig = (lflag & tty.ISIG) != 0
+
+            var b = ch
+            if (iflag & tty.ICRNL) != 0 && b == b'\r' {
+                b = b'\n'
+            }
+            if isIsig && b == st.ptys[idx].termios.cc[tty.VINTR] {
+                st.ptys[idx].editLen = 0
+                if isEcho {
+                    ptyPushOut(&st.ptys[idx], b'^')
+                    ptyPushOut(&st.ptys[idx], b'C')
+                    ptyPushOut(&st.ptys[idx], b'\r')
+                    ptyPushOut(&st.ptys[idx], b'\n')
+                }
+                sigToPost = 2
+                sigPgrp = st.ptys[idx].fgPgrp
+                sigCb = st.onSignalPgrp
+                return
+            }
+            if isIsig && b == st.ptys[idx].termios.cc[tty.VQUIT] {
+                st.ptys[idx].editLen = 0
+                sigToPost = 3
+                sigPgrp = st.ptys[idx].fgPgrp
+                sigCb = st.onSignalPgrp
+                return
+            }
+            if isIsig && b == st.ptys[idx].termios.cc[VSUSP] {
+                st.ptys[idx].editLen = 0
+                sigToPost = 18 // SIGTSTP
+                sigPgrp = st.ptys[idx].fgPgrp
+                sigCb = st.onSignalPgrp
+                return
+            }
+            if !isCanon {
+                ptyPushIn(&st.ptys[idx], b)
+                if isEcho {
+                    if b == b'\n' {
+                        ptyPushOut(&st.ptys[idx], b'\r')
+                        ptyPushOut(&st.ptys[idx], b'\n')
+                    } else {
+                        ptyPushOut(&st.ptys[idx], b)
+                    }
+                }
+                return
+            }
+            if b == st.ptys[idx].termios.cc[tty.VERASE] || b == 0x08 || b == 0x7f {
+                if st.ptys[idx].editLen > 0 {
+                    st.ptys[idx].editLen = st.ptys[idx].editLen &- 1
+                    if isEcho && (lflag & tty.ECHOE) != 0 {
+                        ptyPushOut(&st.ptys[idx], 0x08)
+                        ptyPushOut(&st.ptys[idx], b' ')
+                        ptyPushOut(&st.ptys[idx], 0x08)
+                    }
+                }
+                return
+            }
+            if b == st.ptys[idx].termios.cc[tty.VEOF] {
+                if st.ptys[idx].editLen > 0 {
+                    var k: Int = 0
+                    while k < st.ptys[idx].editLen {
+                        ptyPushIn(&st.ptys[idx], st.ptys[idx].editBuf[k])
+                        k = k &+ 1
+                    }
+                    st.ptys[idx].editLen = 0
+                } else {
+                    st.ptys[idx].eofPending = true
+                }
+                return
+            }
+            if b == b'\n' {
+                var k: Int = 0
+                while k < st.ptys[idx].editLen {
+                    ptyPushIn(&st.ptys[idx], st.ptys[idx].editBuf[k])
+                    k = k &+ 1
+                }
+                st.ptys[idx].editLen = 0
+                ptyPushIn(&st.ptys[idx], b'\n')
+                if isEcho {
+                    ptyPushOut(&st.ptys[idx], b'\r')
+                    ptyPushOut(&st.ptys[idx], b'\n')
+                }
+                return
+            }
+            if st.ptys[idx].editLen < 255 {
+                st.ptys[idx].editBuf[st.ptys[idx].editLen] = b
+                st.ptys[idx].editLen = st.ptys[idx].editLen &+ 1
+                if isEcho {
+                    ptyPushOut(&st.ptys[idx], b)
+                }
+            }
+        })
+        if sigToPost != 0 && sigPgrp != 0 {
+            if let cb = sigCb { cb(sigPgrp, sigToPost) }
+        }
+        i = i &+ 1
+    }
+    exec_sched.wchanWakeAll(key: WCHAN_PTY_SLAVE_BASE | unit.to[UInt64]())
+    exec_sched.wchanWakeAll(key: WCHAN_PTY_MASTER_BASE | unit.to[UInt64]())
+    notifyEventWake()
+    len
+}
+
+public func ptyMasterRead(
+    unit: UInt32,
+    dst: inout MutSpan[UInt8],
+    len: Int,
+    nonblock: Bool,
+    hasPendingSig: fn() -> Bool
+) using exec_sched.Sleepable throws(errno.Errno) -> Int {
+    if unit.to[Int]() >= MAX_PTYS { throw errno.EIO }
+    if len <= 0 || len > dst.count { return 0 }
+    let idx = unit.to[Int]()
+
+    while true {
+        let (status, got): (Int, Int) = gPtys.withLock({ st =>
+            if !st.ptys[idx].inUse { return (0, 0) }
+            if st.ptys[idx].outCount > 0 {
+                var n: Int = 0
+                while n < len && st.ptys[idx].outCount > 0 {
+                    dst[n] = st.ptys[idx].outq[st.ptys[idx].outHead]
+                    st.ptys[idx].outHead = (st.ptys[idx].outHead &+ 1) & 4095
+                    st.ptys[idx].outCount = st.ptys[idx].outCount &- 1
+                    n = n &+ 1
+                }
+                return (2, n)
+            }
+            if st.ptys[idx].slaveRefs == 0 {
+                return (0, 0)
+            }
+            if nonblock { return (-2, 0) }
+            (1, 0)
+        })
+        if status == 2 { return got }
+        if status == 0 { return 0 }
+        if status == -2 { throw errno.EAGAIN }
+        if hasPendingSig() { throw errno.EINTR }
+        exec_sched.wchanSleep(key: WCHAN_PTY_MASTER_BASE | unit.to[UInt64](), timeoutMs: 20)
+    }
+}
+
+public func ptySlaveWrite(unit: UInt32, src: Span[UInt8], len: Int) throws(errno.Errno) -> Int {
+    if unit.to[Int]() >= MAX_PTYS { throw errno.EIO }
+    if len <= 0 || len > src.count { return 0 }
+    let idx = unit.to[Int]()
+
+    let ok: Bool = gPtys.withLock({ st =>
+        if !st.ptys[idx].inUse || st.ptys[idx].masterRefs == 0 || st.ptys[idx].revoked {
+            return false
+        }
+        let oflag = st.ptys[idx].termios.oflag
+        let mapNl = (oflag & tty.OPOST) != 0 && (oflag & tty.ONLCR) != 0
+        var i: Int = 0
+        while i < len {
+            let b = src.get(i) ?? 0
+            if mapNl && b == b'\n' {
+                ptyPushOut(&st.ptys[idx], b'\r')
+            }
+            ptyPushOut(&st.ptys[idx], b)
+            i = i &+ 1
+        }
+        true
+    })
+    if !ok { throw errno.EIO }
+    exec_sched.wchanWakeAll(key: WCHAN_PTY_MASTER_BASE | unit.to[UInt64]())
+    notifyEventWake()
+    len
+}
+
+public func ptySlaveRead(
+    unit: UInt32,
+    dst: inout MutSpan[UInt8],
+    len: Int,
+    nonblock: Bool,
+    hasPendingSig: fn() -> Bool
+) using exec_sched.Sleepable throws(errno.Errno) -> Int {
+    if unit.to[Int]() >= MAX_PTYS { throw errno.EIO }
+    if len <= 0 || len > dst.count { return 0 }
+    let idx = unit.to[Int]()
+
+    while true {
+        let (status, got): (Int, Int) = gPtys.withLock({ st =>
+            if !st.ptys[idx].inUse || st.ptys[idx].revoked { return (0, 0) }
+            if st.ptys[idx].inCount > 0 {
+                let isCanon = (st.ptys[idx].termios.lflag & tty.ICANON) != 0
+                var n: Int = 0
+                while n < len && st.ptys[idx].inCount > 0 {
+                    let b = st.ptys[idx].inq[st.ptys[idx].inHead]
+                    st.ptys[idx].inHead = (st.ptys[idx].inHead &+ 1) & 1023
+                    st.ptys[idx].inCount = st.ptys[idx].inCount &- 1
+                    dst[n] = b
+                    n = n &+ 1
+                    if isCanon && b == b'\n' { break }
+                }
+                return (2, n)
+            }
+            if st.ptys[idx].eofPending || st.ptys[idx].masterRefs == 0 {
+                st.ptys[idx].eofPending = false
+                return (0, 0)
+            }
+            if nonblock { return (-2, 0) }
+            (1, 0)
+        })
+        if status == 2 { return got }
+        if status == 0 { return 0 }
+        if status == -2 { throw errno.EAGAIN }
+        if hasPendingSig() { throw errno.EINTR }
+        exec_sched.wchanSleep(key: WCHAN_PTY_SLAVE_BASE | unit.to[UInt64](), timeoutMs: 20)
+    }
+}
+
+public func ptyPollMasterReadable(_ unit: UInt32) -> (Bool, Bool) {
+    if unit.to[Int]() >= MAX_PTYS { return (true, true) }
+    let idx = unit.to[Int]()
+    gPtys.withLock({ st =>
+        if !st.ptys[idx].inUse { return (true, true) }
+        let eof = st.ptys[idx].slaveRefs == 0 && st.ptys[idx].outCount == 0
+        (st.ptys[idx].outCount > 0 || eof, eof)
+    })
+}
+
+public func ptyPollSlaveReadable(_ unit: UInt32) -> (Bool, Bool) {
+    if unit.to[Int]() >= MAX_PTYS { return (true, true) }
+    let idx = unit.to[Int]()
+    gPtys.withLock({ st =>
+        if !st.ptys[idx].inUse || st.ptys[idx].revoked { return (true, true) }
+        let eof = st.ptys[idx].masterRefs == 0 || st.ptys[idx].eofPending
+        (st.ptys[idx].inCount > 0 || eof, eof)
+    })
+}
+
+public func ptyGetTermios(_ unit: UInt32) -> tty.Termios {
+    if unit.to[Int]() >= MAX_PTYS { return tty.Termios.defaultCons() }
+    gPtys.withLock({ st => st.ptys[unit.to[Int]()].termios })
+}
+
+public func ptySetTermios(_ unit: UInt32, _ t: tty.Termios) {
+    if unit.to[Int]() >= MAX_PTYS { return }
+    gPtys.withLock({ st => st.ptys[unit.to[Int]()].termios = t })
+}
+
+public func ptyGetWinSize(_ unit: UInt32) -> tty.WinSize {
+    if unit.to[Int]() >= MAX_PTYS { return tty.WinSize.defaultCons() }
+    gPtys.withLock({ st => st.ptys[unit.to[Int]()].winsize })
+}
+
+public func ptySetWinSize(_ unit: UInt32, _ ws: tty.WinSize) {
+    if unit.to[Int]() >= MAX_PTYS { return }
+    let (pgrp, sigCb): (UInt32, (fn(UInt32, Int) -> Unit)?) = gPtys.withLock({ st =>
+        st.ptys[unit.to[Int]()].winsize = ws
+        (st.ptys[unit.to[Int]()].fgPgrp, st.onSignalPgrp)
+    })
+    if pgrp != 0 {
+        if let cb = sigCb { cb(pgrp, 28) } // SIGWINCH
+    }
+}
+
+public func ptyGetFgPgrp(_ unit: UInt32) -> UInt32 {
+    if unit.to[Int]() >= MAX_PTYS { return 0 }
+    gPtys.withLock({ st => st.ptys[unit.to[Int]()].fgPgrp })
+}
+
+public func ptySetFgPgrp(_ unit: UInt32, _ pgrp: UInt32) {
+    if unit.to[Int]() >= MAX_PTYS { return }
+    gPtys.withLock({ st => st.ptys[unit.to[Int]()].fgPgrp = pgrp })
+}
+
+public func ptySetSession(_ unit: UInt32, sid: UInt32, pgrp: UInt32) {
+    if unit.to[Int]() >= MAX_PTYS { return }
+    gPtys.withLock({ st =>
+        st.ptys[unit.to[Int]()].sessionId = sid
+        st.ptys[unit.to[Int]()].fgPgrp = pgrp
+    })
+}
+
+public func ptyRevoke(_ unit: UInt32) {
+    if unit.to[Int]() >= MAX_PTYS { return }
+    let (pgrp, sigCb): (UInt32, (fn(UInt32, Int) -> Unit)?) = gPtys.withLock({ st =>
+        st.ptys[unit.to[Int]()].revoked = true
+        (st.ptys[unit.to[Int]()].fgPgrp, st.onSignalPgrp)
+    })
+    if pgrp != 0 {
+        if let cb = sigCb { cb(pgrp, 1) } // SIGHUP
+    }
+    exec_sched.wchanWakeAll(key: WCHAN_PTY_SLAVE_BASE | unit.to[UInt64]())
+    notifyEventWake()
+}
+
+// MARK: - Headless Virtual Terminals (/dev/ttyv0..ttyv7)
+
+public func vtGetTermios(_ unit: UInt32) -> tty.Termios {
+    let idx = (unit % MAX_VTS.toWrapping[UInt32]()).to[Int]()
+    gPtys.withLock({ st => st.vts[idx].termios })
+}
+
+public func vtSetTermios(_ unit: UInt32, _ t: tty.Termios) {
+    let idx = (unit % MAX_VTS.toWrapping[UInt32]()).to[Int]()
+    gPtys.withLock({ st => st.vts[idx].termios = t })
+}
+
+public func vtGetWinSize(_ unit: UInt32) -> tty.WinSize {
+    let idx = (unit % MAX_VTS.toWrapping[UInt32]()).to[Int]()
+    gPtys.withLock({ st => st.vts[idx].winsize })
+}
+
+public func vtSetWinSize(_ unit: UInt32, _ ws: tty.WinSize) {
+    let idx = (unit % MAX_VTS.toWrapping[UInt32]()).to[Int]()
+    gPtys.withLock({ st => st.vts[idx].winsize = ws })
+}
+
+public func vtGetFgPgrp(_ unit: UInt32) -> UInt32 {
+    let idx = (unit % MAX_VTS.toWrapping[UInt32]()).to[Int]()
+    gPtys.withLock({ st => st.vts[idx].fgPgrp })
+}
+
+public func vtSetFgPgrp(_ unit: UInt32, _ pgrp: UInt32) {
+    let idx = (unit % MAX_VTS.toWrapping[UInt32]()).to[Int]()
+    gPtys.withLock({ st => st.vts[idx].fgPgrp = pgrp })
+}
+
+public func vtSetSession(_ unit: UInt32, sid: UInt32, pgrp: UInt32) {
+    let idx = (unit % MAX_VTS.toWrapping[UInt32]()).to[Int]()
+    gPtys.withLock({ st =>
+        st.vts[idx].sessionId = sid
+        st.vts[idx].fgPgrp = pgrp
+    })
+}
+
+public func vtRevoke(_ unit: UInt32) {
+    let idx = (unit % MAX_VTS.toWrapping[UInt32]()).to[Int]()
+    let (pgrp, sigCb): (UInt32, (fn(UInt32, Int) -> Unit)?) = gPtys.withLock({ st =>
+        st.vts[idx].revoked = true
+        (st.vts[idx].fgPgrp, st.onSignalPgrp)
+    })
+    if pgrp != 0 {
+        if let cb = sigCb { cb(pgrp, 1) } // SIGHUP
+    }
+}

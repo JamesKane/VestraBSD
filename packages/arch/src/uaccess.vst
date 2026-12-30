@@ -13,6 +13,9 @@ import arch.trap
 import foundation.errno
 
 @extern("C") func vb_arch_copy_user(_ dst: UInt64, _ src: UInt64, _ len: UInt64) -> UInt32
+@extern("C") func vb_arch_cas_user32(_ addr: UInt64, _ expected: UInt32, _ desired: UInt32, _ outOld: inout UInt32) -> UInt32
+@extern("C") func vb_arch_fpu_save(_ buf: UInt64)
+@extern("C") func vb_arch_fpu_restore(_ buf: UInt64)
 @extern("C") func vb_arch_enter_user(_ tf: inout trap.TrapFrame, _ kstackTop: UInt64) -> Never
 
 @when(cfg.arch == .aarch64)
@@ -107,6 +110,39 @@ public func archCopyOutU32(_ userAddr: UInt64, _ val: UInt32) -> Bool {
     buf[2] = ((val >> 16) & 0xff).toWrapping[UInt8]()
     buf[3] = ((val >> 24) & 0xff).toWrapping[UInt8]()
     archCopyOut(userAddr, src: buf.span(), len: 4)
+}
+
+// Returns (status, actualOld): status 0 = swapped, 1 = mismatch, 2 = EFAULT.
+public func archCasUserU32(_ userAddr: UInt64, expected: UInt32, desired: UInt32) -> (UInt32, UInt32) {
+    if (userAddr & 3) != 0 || !validUserRange(userAddr, 4) {
+        return (2, 0)
+    }
+    var oldVal: UInt32 = 0
+    // Safety: `vb_arch_cas_user32` executes a .fixups-protected 32-bit atomic CAS on validated user VA.
+    let rc = with Extern {
+        vb_arch_cas_user32(userAddr, expected, desired, &oldVal)
+    }
+    (rc, oldVal)
+}
+
+public func archFpuSaveAddr(_ alignedBufAddr: UInt64) {
+    if alignedBufAddr == 0 || (alignedBufAddr & 15) != 0 {
+        return
+    }
+    // Safety: saves current hardware FPU/SIMD state into a 16-byte-aligned 544-byte Thread FPU buffer.
+    with Extern {
+        vb_arch_fpu_save(alignedBufAddr)
+    }
+}
+
+public func archFpuRestoreAddr(_ alignedBufAddr: UInt64) {
+    if alignedBufAddr == 0 || (alignedBufAddr & 15) != 0 {
+        return
+    }
+    // Safety: restores hardware FPU/SIMD state from a 16-byte-aligned 544-byte Thread FPU buffer.
+    with Extern {
+        vb_arch_fpu_restore(alignedBufAddr)
+    }
 }
 
 public func archCopyInStr(_ userAddr: UInt64, dst: inout MutSpan[UInt8], maxLen: Int) throws(errno.Errno) -> Int {

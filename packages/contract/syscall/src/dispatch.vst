@@ -15,6 +15,7 @@ import arch.trap
 import arch.uaccess
 import contract_syscall.io_ops
 import contract_syscall.m3_selftest
+import contract_syscall.m4_ops
 import contract_syscall.sysctl
 import core.epoch
 import core.exec_platform
@@ -29,8 +30,12 @@ import maps
 import proc.exec
 import proc.table
 import signals
+import svc_event.event
 import svc_geom.graph
+import svc_net.ipc
+import svc_net.socket
 import vfs.fd
+import vfs.pipe
 import vfs.tty
 import vfs.vnode
 
@@ -166,12 +171,17 @@ func handleMmap(addr: UInt64, len: UInt64, protRaw: UInt64, flags: UInt64, fdRaw
     var objId = mem_vmobj.VM_OBJ_NONE
     var off = pos
 
-    if !mapAnon && !mapGuard {
+    if !mapAnon && !mapGuard && !mapStack {
         if (pos & 4095) != 0 { throw errno.EINVAL }
         let fid = try table.procFdLookup(fdRaw.to[Int](), requiring: fd.CAP_MMAP)
         let f = if let desc = fd.fileGet(fid) { desc } else { throw errno.EBADF }
-        if f.kind != fd.FILE_VNODE { throw errno.ENODEV }
-        objId = vnode.vfsVnodeVmObj(f.vnodeId)
+        if f.kind == fd.FILE_SHM {
+            objId = f.auxId
+        } else if f.kind == fd.FILE_VNODE {
+            objId = vnode.vfsVnodeVmObj(f.vnodeId)
+        } else {
+            throw errno.ENODEV
+        }
         if objId == mem_vmobj.VM_OBJ_NONE { throw errno.ENODEV }
     } else {
         off = 0
@@ -309,6 +319,7 @@ func dispatchSyscall(_ req: SyscallReq, _ tf: inout trap.TrapFrame) using exec_s
     let a4 = req.args[4]
     let a5 = req.args[5]
 
+    exec_sched.schedIncSyscallCount()
     // 1. Validate against generated FreeBSD 16.0 syscall table & Capsicum mode.
     let descOpt = if n < 65536 { syscalls.syscallLookup(n.toWrapping[UInt16]()) } else { nil }
     let symName: StrConst = if let desc = descOpt {
@@ -357,7 +368,7 @@ func dispatchSyscall(_ req: SyscallReq, _ tf: inout trap.TrapFrame) using exec_s
         }
         if n == 532 {
             // wait6(idtype, id, status, options, wrusage, info)
-            let idtype = a0.to[Int]()
+            let idtype = a0.toWrapping[Int]()
             let wantPid: Int32 = if idtype == 0 {
                 a1.toWrapping[Int32]() // P_PID
             } else if idtype == 2 {
@@ -378,57 +389,114 @@ func dispatchSyscall(_ req: SyscallReq, _ tf: inout trap.TrapFrame) using exec_s
         if n == 25 { return .val(table.procGetEuid().to[UInt64]()) }
         if n == 47 { return .val(table.procGetGid().to[UInt64]()) }
         if n == 43 { return .val(table.procGetEgid().to[UInt64]()) }
-        if n == 253 { return .val(0) } // issetugid
+        if n == 253 { return .val(if table.procIssetugid() { 1 } else { 0 }) }
+        if n == 23 { try table.procSetUid(a0.toWrapping[UInt32]()); return .val(0) }
+        if n == 183 { try table.procSetEuid(a0.toWrapping[UInt32]()); return .val(0) }
+        if n == 126 { try table.procSetReUid(a0.toWrapping[UInt32](), a1.toWrapping[UInt32]()); return .val(0) }
+        if n == 311 { try table.procSetResUid(a0.toWrapping[UInt32](), a1.toWrapping[UInt32](), a2.toWrapping[UInt32]()); return .val(0) }
+        if n == 360 {
+            let (ru, eu, su) = table.procGetResUid()
+            if a0 != 0 && !uaccess.archCopyOutU32(a0, ru) { throw errno.EFAULT }
+            if a1 != 0 && !uaccess.archCopyOutU32(a1, eu) { throw errno.EFAULT }
+            if a2 != 0 && !uaccess.archCopyOutU32(a2, su) { throw errno.EFAULT }
+            return .val(0)
+        }
+        if n == 181 { try table.procSetGid(a0.toWrapping[UInt32]()); return .val(0) }
+        if n == 182 { try table.procSetEgid(a0.toWrapping[UInt32]()); return .val(0) }
+        if n == 127 { try table.procSetReGid(a0.toWrapping[UInt32](), a1.toWrapping[UInt32]()); return .val(0) }
+        if n == 312 { try table.procSetResGid(a0.toWrapping[UInt32](), a1.toWrapping[UInt32](), a2.toWrapping[UInt32]()); return .val(0) }
+        if n == 361 {
+            let (rg, eg, sg) = table.procGetResGid()
+            if a0 != 0 && !uaccess.archCopyOutU32(a0, rg) { throw errno.EFAULT }
+            if a1 != 0 && !uaccess.archCopyOutU32(a1, eg) { throw errno.EFAULT }
+            if a2 != 0 && !uaccess.archCopyOutU32(a2, sg) { throw errno.EFAULT }
+            return .val(0)
+        }
         if n == 81 { return .val((try table.procGetPgrp(0)).to[UInt64]()) }
         if n == 82 { try table.procSetPgrp(a0.toWrapping[UInt32](), a1.toWrapping[UInt32]()); return .val(0) }
         if n == 147 { return .val((try table.procSetSid()).to[UInt64]()) }
         if n == 310 { return .val((try table.procGetSid(a0.toWrapping[UInt32]())).to[UInt64]()) }
         if n == 60 { return .val(table.procUmask(a0.toWrapping[UInt32]()).to[UInt64]()) }
         if n == 49 {
-            // getlogin(namebuf, namelen)
-            let want = a1.to[Int]()
-            if a0 == 0 || want < 5 { throw errno.ERANGE }
-            let rootName: [5]UInt8 = [b'r', b'o', b'o', b't', 0]
-            if !uaccess.archCopyOut(a0, src: rootName.span(), len: 5) { throw errno.EFAULT }
+            let want = a1.toWrapping[Int]()
+            var lbuf: [32]UInt8 = [0; 32]
+            var lSpan = lbuf.mutSpan()
+            let llen = table.procGetLogin(&lSpan)
+            if a0 == 0 || want < llen &+ 1 { throw errno.ERANGE }
+            lbuf[llen] = 0
+            if !uaccess.archCopyOut(a0, src: lbuf.span(), len: llen &+ 1) { throw errno.EFAULT }
             return .val(0)
         }
-        if n == 595 || n == 79 {
-            // getgroups(gidsetsize, gidset)
-            let sz = a0.to[Int]()
-            if sz == 0 { return .val(1) }
-            if a1 != 0 && !uaccess.archCopyOutU32(a1, 0) { throw errno.EFAULT }
-            return .val(1)
+        if n == 50 {
+            var lbuf: [32]UInt8 = [0; 32]
+            var lSpan = lbuf.mutSpan()
+            let llen = try uaccess.archCopyInStr(a0, dst: &lSpan, maxLen: 32)
+            try table.procSetLogin(lbuf.span(), len: llen)
+            return .val(0)
+        }
+        if n == 524 {
+            var cbuf: [32]UInt8 = [0; 32]
+            var cSpan = cbuf.mutSpan()
+            let clen = try uaccess.archCopyInStr(a0, dst: &cSpan, maxLen: 32)
+            try table.procSetLoginClass(cbuf.span(), len: clen)
+            return .val(0)
+        }
+        if n == 595 || n == 79 { return .val(try m4_ops.sysGetGroups(gidsetsize: a0.toWrapping[Int](), gidsetPtr: a1)) }
+        if n == 596 || n == 80 { try m4_ops.sysSetGroups(gidsetsize: a0.toWrapping[Int](), gidsetPtr: a1); return .val(0) }
+        if n == 100 { return .val(table.procGetPriority().toWrapping[UInt64]()) }
+        if n == 96 { try table.procSetPriority(a2.toWrapping[Int32]()); return .val(0) }
+        if n == 61 { try m4_ops.sysChroot(pathPtr: a0); return .val(0) }
+        if n == 26 { return .val(try table.procPtrace(req: a0.toWrapping[Int32](), targetPid: a1.toWrapping[UInt32](), sig: a3.toWrapping[Int]())) }
+        if n == 518 {
+            let cpid = try m4_ops.sysPdfork(fdpPtr: a0, flags: a1.toWrapping[UInt32](), tf: copy tf)
+            return .pair(cpid, 0)
+        }
+        if n == 520 { try m4_ops.sysPdGetPid(fdNum: a0.toWrapping[Int](), pidPtr: a1); return .val(0) }
+        if n == 519 { try m4_ops.sysPdKill(fdNum: a0.toWrapping[Int](), sig: a1.toWrapping[Int]()); return .val(0) }
+        if n == 251 {
+            // rfork: RFPROC (1<<4) forks
+            if (a0 & 16) != 0 {
+                let cpid = try table.procFork(copy tf, isVfork: false)
+                return .pair(cpid.to[UInt64](), 0)
+            }
+            return .val(0)
         }
 
         // ---- Signals ----
         if n == 37 {
-            try table.procKill(target: a0.toWrapping[Int32](), sig: a1.to[Int]())
+            try table.procKill(target: a0.toWrapping[Int32](), sig: a1.toWrapping[Int]())
             return .val(0)
         }
         if n == 416 {
-            try handleSigAction(sig: a0.to[Int](), actPtr: a1, oactPtr: a2)
+            try handleSigAction(sig: a0.toWrapping[Int](), actPtr: a1, oactPtr: a2)
             return .val(0)
         }
         if n == 340 {
-            try handleSigProcmask(how: a0.to[Int](), setPtr: a1, osetPtr: a2)
+            try handleSigProcmask(how: a0.toWrapping[Int](), setPtr: a1, osetPtr: a2)
             return .val(0)
         }
         if n == 341 {
-            // sigsuspend(const sigset_t *sigmask)
             var tmpMask = signals.SigSet.empty()
             var i: Int = 0
             while i < 4 {
                 tmpMask.bits[i] = if let v = uaccess.archCopyInU32(a0 &+ (i * 4).to[UInt64]()) { v } else { throw errno.EFAULT }
                 i = i &+ 1
             }
-            let oldMask = try table.procSigProcmask(how: signals.SIG_SETMASK, newSet: tmpMask, applyNew: true)
-            let myPid = table.procGetPid()
-            while !table.procHasPendingSig() {
-                exec_sched.wchanSleep(key: 0x5741_4954_0000_0000 | myPid.to[UInt64](), timeoutMs: 20)
-            }
-            let _ = try table.procSigProcmask(how: signals.SIG_SETMASK, newSet: oldMask, applyNew: true)
-            throw errno.EINTR
+            try table.procSigSuspend(tmpMask)
+            return .val(0)
         }
+        if n == 345 { return .val(try m4_ops.sysSigTimedWait(setPtr: a0, infoPtr: a1, tsPtr: a2)) }
+        if n == 346 { return .val(try m4_ops.sysSigTimedWait(setPtr: a0, infoPtr: a1, tsPtr: 0)) }
+        if n == 429 {
+            let sig = try m4_ops.sysSigTimedWait(setPtr: a0, infoPtr: 0, tsPtr: 0)
+            if a1 != 0 && !uaccess.archCopyOutU32(a1, sig.toWrapping[UInt32]()) { throw errno.EFAULT }
+            return .val(0)
+        }
+        if n == 53 { try m4_ops.sysSigAltStack(ssPtr: a0, ossPtr: a1); return .val(0) }
+        if n == 83 { try m4_ops.sysSetItimer(which: a0.toWrapping[Int32](), valPtr: a1, ovalPtr: a2); return .val(0) }
+        if n == 86 { try m4_ops.sysSetItimer(which: a0.toWrapping[Int32](), valPtr: 0, ovalPtr: a1); return .val(0) }
+        if n == 421 { try m4_ops.sysGetContext(ucpPtr: a0); return .val(0) }
+        if n == 422 { return .val(0) }
         if n == 343 {
             let pend = table.procSigPending()
             if a0 != 0 {
@@ -445,7 +513,7 @@ func dispatchSyscall(_ req: SyscallReq, _ tf: inout trap.TrapFrame) using exec_s
             return .justReturn
         }
         if n == 573 {
-            // sigfastblock: acknowledge cleanly for libc/thr startup
+            try table.procSigFastblock(cmd: a0.toWrapping[Int32](), ptrVa: a1)
             return .val(0)
         }
 
@@ -498,21 +566,22 @@ func dispatchSyscall(_ req: SyscallReq, _ tf: inout trap.TrapFrame) using exec_s
         }
 
         // ---- File & VFS I/O ----
-        if n == 3 { return .val(try io_ops.sysRead(fdNum: a0.to[Int](), buf: a1, count: a2.to[Int]())) }
-        if n == 4 { return .val(try io_ops.sysWrite(fdNum: a0.to[Int](), buf: a1, count: a2.to[Int]())) }
-        if n == 475 { return .val(try io_ops.sysPread(fdNum: a0.to[Int](), buf: a1, count: a2.to[Int](), off: a3.toWrapping[Int64]())) }
-        if n == 476 { return .val(try io_ops.sysPwrite(fdNum: a0.to[Int](), buf: a1, count: a2.to[Int](), off: a3.toWrapping[Int64]())) }
-        if n == 120 { return .val(try io_ops.sysReadv(fdNum: a0.to[Int](), iovPtr: a1, iovCnt: a2.to[Int]())) }
-        if n == 121 { return .val(try io_ops.sysWritev(fdNum: a0.to[Int](), iovPtr: a1, iovCnt: a2.to[Int]())) }
+        if n == 3 { return .val(try io_ops.sysRead(fdNum: a0.toWrapping[Int](), buf: a1, count: a2.toWrapping[Int]())) }
+        if n == 4 { return .val(try io_ops.sysWrite(fdNum: a0.toWrapping[Int](), buf: a1, count: a2.toWrapping[Int]())) }
+        if n == 475 { return .val(try io_ops.sysPread(fdNum: a0.toWrapping[Int](), buf: a1, count: a2.toWrapping[Int](), off: a3.toWrapping[Int64]())) }
+        if n == 476 { return .val(try io_ops.sysPwrite(fdNum: a0.toWrapping[Int](), buf: a1, count: a2.toWrapping[Int](), off: a3.toWrapping[Int64]())) }
+        if n == 120 { return .val(try io_ops.sysReadv(fdNum: a0.toWrapping[Int](), iovPtr: a1, iovCnt: a2.toWrapping[Int]())) }
+        if n == 121 { return .val(try io_ops.sysWritev(fdNum: a0.toWrapping[Int](), iovPtr: a1, iovCnt: a2.toWrapping[Int]())) }
         if n == 5 { return .val(try io_ops.sysOpenAt(dirfd: io_ops.AT_FDCWD, pathPtr: a0, flags: a1.toWrapping[UInt32](), mode: a2.toWrapping[UInt32]())) }
         if n == 499 { return .val(try io_ops.sysOpenAt(dirfd: a0.toWrapping[Int32](), pathPtr: a1, flags: a2.toWrapping[UInt32](), mode: a3.toWrapping[UInt32]())) }
-        if n == 6 { try table.procFdClose(a0.to[Int]()); return .val(0) }
+        if n == 6 { try table.procFdClose(a0.toWrapping[Int]()); return .val(0) }
         if n == 575 {
-            // close_range(lowfd, highfd, flags)
-            let lo = a0.to[Int]()
-            let hiRaw = a1.to[Int]()
-            let hi = if hiRaw >= fd.MAX_FDS || hiRaw < 0 { fd.MAX_FDS &- 1 } else { hiRaw }
-            var cur = if lo < 0 { 0 } else { lo }
+            // close_range(lowfd, highfd, flags) — unsigned 32-bit fd bounds (may be sign-extended on riscv64)
+            let loU = a0.toWrapping[UInt32]()
+            let hiU = a1.toWrapping[UInt32]()
+            if loU > hiU { throw errno.EINVAL }
+            let hi = if hiU >= fd.MAX_FDS.to[UInt32]() { fd.MAX_FDS &- 1 } else { hiU.to[Int]() }
+            var cur = if loU >= fd.MAX_FDS.to[UInt32]() { fd.MAX_FDS } else { loU.to[Int]() }
             while cur <= hi {
                 if (a2 & 4) != 0 {
                     let _ = do { try table.procFdSetFlags(cur, fd.FD_CLOEXEC); true } catch _ { false }
@@ -523,23 +592,95 @@ func dispatchSyscall(_ req: SyscallReq, _ tf: inout trap.TrapFrame) using exec_s
             }
             return .val(0)
         }
-        if n == 41 { return .val((try table.procFdDupMin(oldFd: a0.to[Int](), minFd: 0, cloexec: false)).to[UInt64]()) }
-        if n == 90 { return .val((try table.procFdDup2(oldFd: a0.to[Int](), newFd: a1.to[Int](), cloexec: false)).to[UInt64]()) }
-        if n == 92 { return .val(try io_ops.sysFcntl(fdNum: a0.to[Int](), cmd: a1.to[Int](), arg: a2)) }
-        if n == 54 { return .val(try io_ops.sysIoctl(fdNum: a0.to[Int](), com: a1, dataPtr: a2)) }
+        if n == 41 { return .val((try table.procFdDupMin(oldFd: a0.toWrapping[Int](), minFd: 0, cloexec: false)).to[UInt64]()) }
+        if n == 90 { return .val((try table.procFdDup2(oldFd: a0.toWrapping[Int](), newFd: a1.toWrapping[Int](), cloexec: false)).to[UInt64]()) }
+        if n == 92 { return .val(try io_ops.sysFcntl(fdNum: a0.toWrapping[Int](), cmd: a1.toWrapping[Int](), arg: a2)) }
+        if n == 54 { return .val(try io_ops.sysIoctl(fdNum: a0.toWrapping[Int](), com: a1, dataPtr: a2)) }
         if n == 542 { try io_ops.sysPipe2(fildesPtr: a0, flags: a1.toWrapping[UInt32]()); return .val(0) }
-        if n == 478 { return .val(try io_ops.sysLseek(fdNum: a0.to[Int](), offset: a1.toWrapping[Int64](), whence: a2.to[Int]())) }
+        if n == 478 { return .val(try io_ops.sysLseek(fdNum: a0.toWrapping[Int](), offset: a1.toWrapping[Int64](), whence: a2.toWrapping[Int]())) }
+        if n == 479 { try io_ops.sysTruncate(pathPtr: a0, newSize: a1); return .val(0) }
         if n == 480 {
-            let fid = try table.procFdLookup(a0.to[Int](), requiring: fd.CAP_WRITE)
+            let fid = try table.procFdLookup(a0.toWrapping[Int](), requiring: fd.CAP_WRITE)
             let f = if let desc = fd.fileGet(fid) { desc } else { throw errno.EBADF }
-            try vnode.vfsTruncate(f.vnodeId, newSize: a1)
+            if f.kind == fd.FILE_SHM {
+                mem_vmobj.vmObjSetSize(f.auxId, a1)
+                fd.fileSetShmSize(fid, a1)
+            } else {
+                try vnode.vfsTruncate(f.vnodeId, newSize: a1)
+            }
             return .val(0)
         }
-        if n == 551 { try io_ops.sysFstat(fdNum: a0.to[Int](), statPtr: a1); return .val(0) }
+        if n == 131 { try m4_ops.sysFlock(fdNum: a0.toWrapping[Int](), op: a1.toWrapping[UInt32]()); return .val(0) }
+        if n == 504 { return .val(try m4_ops.sysPosixOpenpt(flags: a0.toWrapping[UInt32]())) }
+        if n == 56 { try m4_ops.sysRevoke(pathPtr: a0); return .val(0) }
+        if n == 555 { try m4_ops.sysStatfs(pathPtr: a0, outPtr: a1); return .val(0) }
+        if n == 556 { try m4_ops.sysFstatfs(fdNum: a0.toWrapping[Int](), outPtr: a1); return .val(0) }
+        if n == 557 { return .val(try m4_ops.sysGetfsstat(bufPtr: a0, bufSize: a1.toWrapping[Int64]())) }
+        if n == 378 { return .val(0) } // nmount (remount / /dev already active)
+        if n == 34 || n == 35 || n == 540 { return .val(0) } // chflags / fchflags / chflagsat
+
+        // ---- Event notification: kqueue / select / pselect / ppoll / inotify ----
+        if n == 362 { return .val(try m4_ops.sysKqueue(flags: 0)) }
+        if n == 583 { return .val(try m4_ops.sysKqueue(flags: a0.toWrapping[UInt32]())) }
+        if n == 560 { return .val(try m4_ops.sysKevent(kqFd: a0.toWrapping[Int](), changelist: a1, nchanges: a2.toWrapping[Int](), eventlist: a3, nevents: a4.toWrapping[Int](), timeoutPtr: a5)) }
+        if n == 93 { return .val(try m4_ops.sysSelect(nfds: a0.toWrapping[Int](), r: a1, w: a2, e: a3, tvPtr: a4)) }
+        if n == 522 { return .val(try m4_ops.sysPselect(nfds: a0.toWrapping[Int](), r: a1, w: a2, e: a3, tsPtr: a4, maskPtr: a5)) }
+        if n == 545 { return .val(try m4_ops.sysPpoll(fdsPtr: a0, nfds: a1.toWrapping[Int](), tsPtr: a2, maskPtr: a3)) }
+        if n == 577 { return .val(try m4_ops.sysSpecialFd(typeCode: a0.toWrapping[Int32](), reqPtr: a1, len: a2)) }
+        if n == 593 { return .val(try m4_ops.sysInotifyAddWatchAt(fdNum: a0.toWrapping[Int](), dfd: a1.toWrapping[Int32](), pathPtr: a2, mask: a3.toWrapping[UInt32]())) }
+        if n == 594 { return .val(try m4_ops.sysInotifyRmWatch(fdNum: a0.toWrapping[Int](), wd: a1.toWrapping[Int32]())) }
+
+        // ---- Sockets (AF_UNIX + SCM_RIGHTS + lo0 + NETLINK) ----
+        if n == 97 { return .val(try m4_ops.sysSocket(domain: a0.toWrapping[UInt32](), stypeRaw: a1.toWrapping[UInt32](), proto: a2.toWrapping[UInt32]())) }
+        if n == 135 { try m4_ops.sysSocketpair(domain: a0.toWrapping[UInt32](), stypeRaw: a1.toWrapping[UInt32](), proto: a2.toWrapping[UInt32](), svPtr: a3); return .val(0) }
+        if n == 104 { try m4_ops.sysBind(fdNum: a0.toWrapping[Int](), addrPtr: a1, addrLen: a2.toWrapping[Int]()); return .val(0) }
+        if n == 106 { try m4_ops.sysListen(fdNum: a0.toWrapping[Int](), backlog: a1.toWrapping[Int]()); return .val(0) }
+        if n == 30 { return .val(try m4_ops.sysAccept(fdNum: a0.toWrapping[Int](), addrPtr: a1, addrLenPtr: a2, flags: 0)) }
+        if n == 541 { return .val(try m4_ops.sysAccept(fdNum: a0.toWrapping[Int](), addrPtr: a1, addrLenPtr: a2, flags: a3.toWrapping[UInt32]())) }
+        if n == 98 { try m4_ops.sysConnect(fdNum: a0.toWrapping[Int](), addrPtr: a1, addrLen: a2.toWrapping[Int]()); return .val(0) }
+        if n == 133 { return .val(try m4_ops.sysSendto(fdNum: a0.toWrapping[Int](), bufPtr: a1, len: a2.toWrapping[Int](), flags: a3.toWrapping[UInt32](), toPtr: a4, toLen: a5.toWrapping[Int]())) }
+        if n == 29 { return .val(try m4_ops.sysRecvfrom(fdNum: a0.toWrapping[Int](), bufPtr: a1, len: a2.toWrapping[Int](), flags: a3.toWrapping[UInt32](), fromPtr: a4, fromLenPtr: a5)) }
+        if n == 28 { return .val(try m4_ops.sysSendmsg(fdNum: a0.toWrapping[Int](), msgPtr: a1, flags: a2.toWrapping[UInt32]())) }
+        if n == 27 { return .val(try m4_ops.sysRecvmsg(fdNum: a0.toWrapping[Int](), msgPtr: a1, flags: a2.toWrapping[UInt32]())) }
+        if n == 134 { try m4_ops.sysShutdown(fdNum: a0.toWrapping[Int](), how: a1.toWrapping[Int32]()); return .val(0) }
+        if n == 32 { try m4_ops.sysGetSockOrPeerName(fdNum: a0.toWrapping[Int](), isPeer: false, saPtr: a1, lenPtr: a2); return .val(0) }
+        if n == 31 { try m4_ops.sysGetSockOrPeerName(fdNum: a0.toWrapping[Int](), isPeer: true, saPtr: a1, lenPtr: a2); return .val(0) }
+        if n == 105 { return .val(0) } // setsockopt
+        if n == 118 { try m4_ops.sysGetsockopt(fdNum: a0.toWrapping[Int](), level: a1.toWrapping[Int32](), optname: a2.toWrapping[Int32](), valPtr: a3, lenPtr: a4); return .val(0) }
+
+        // ---- Kernel linker reporting (kldstat / modfind / modstat) ----
+        if n == 306 { return .val(try m4_ops.sysKldFind(filePtr: a0)) }
+        if n == 307 { return .val(m4_ops.sysKldNext(fileid: a0.toWrapping[Int32]())) }
+        if n == 308 { try m4_ops.sysKldStat(fileid: a0.toWrapping[Int32](), statPtr: a1); return .val(0) }
+        if n == 309 { return .val(0) } // kldfirstmod
+        if n == 303 { return .val(try m4_ops.sysModFind(namePtr: a0)) }
+        if n == 300 || n == 302 { return .val(0) } // modnext / modfnext
+        if n == 304 || n == 305 { throw errno.ENOENT } // kldload / kldunload (Track K)
+
+        // ---- POSIX SHM_ANON & SysV IPC (SHM / SEM / MSG) ----
+        if n == 571 { return .val(try m4_ops.sysShmOpen2(pathPtr: a0, flags: a1.toWrapping[UInt32]())) }
+        if n == 231 {
+            let cred = table.procGetCred()
+            return .val((try ipc.sysvShmget(key: a0.toWrapping[Int64](), size: a1, flg: a2.toWrapping[UInt32](), uid: cred.euid, gid: cred.egid)).toWrapping[UInt64]())
+        }
+        if n == 228 { return .val(try ipc.sysvShmat(vmSpaceId: table.procGetVmSpace(), shmid: a0.toWrapping[Int32](), shmaddr: a1, flg: a2.toWrapping[UInt32]())) }
+        if n == 230 { try ipc.sysvShmdt(vmSpaceId: table.procGetVmSpace(), shmaddr: a0); return .val(0) }
+        if n == 512 { return .val(try ipc.sysvShmctl(shmid: a0.toWrapping[Int32](), cmd: a1.toWrapping[Int32]())) }
+        if n == 221 { return .val((try ipc.sysvSemget(key: a0.toWrapping[Int64](), nsems: a1.toWrapping[Int](), flg: a2.toWrapping[UInt32]())).toWrapping[UInt64]()) }
+        if n == 222 { try m4_ops.sysSysvSemop(semid: a0.toWrapping[Int32](), sopsPtr: a1, nsops: a2.toWrapping[Int]()); return .val(0) }
+        if n == 510 {
+            let setV = if a3 != 0 { (uaccess.archCopyInU32(a3) ?? 0).toWrapping[Int32]() } else { 0 }
+            return .val((try ipc.sysvSemctl(semid: a0.toWrapping[Int32](), semnum: a1.toWrapping[Int](), cmd: a2.toWrapping[Int32](), setVal: setV)).toWrapping[UInt64]())
+        }
+        if n == 225 { return .val((try ipc.sysvMsgget(key: a0.toWrapping[Int64](), flg: a1.toWrapping[UInt32]())).toWrapping[UInt64]()) }
+        if n == 226 { try m4_ops.sysSysvMsgsnd(msqid: a0.toWrapping[Int32](), msgp: a1, msgsz: a2.toWrapping[Int](), msgflg: a3.toWrapping[Int32]()); return .val(0) }
+        if n == 227 { return .val(try m4_ops.sysSysvMsgrcv(msqid: a0.toWrapping[Int32](), msgp: a1, msgsz: a2.toWrapping[Int](), msgtyp: a3.toWrapping[Int64](), msgflg: a4.toWrapping[Int32]())) }
+        if n == 511 { try ipc.sysvMsgctl(msqid: a0.toWrapping[Int32](), cmd: a1.toWrapping[Int32]()); return .val(0) }
+        if n == 551 { try io_ops.sysFstat(fdNum: a0.toWrapping[Int](), statPtr: a1); return .val(0) }
         if n == 552 { try io_ops.sysFstatAt(dirfd: a0.toWrapping[Int32](), pathPtr: a1, statPtr: a2, flags: a3.toWrapping[UInt32]()); return .val(0) }
-        if n == 554 { return .val(try io_ops.sysGetDirentries(fdNum: a0.to[Int](), bufPtr: a1, nbytes: a2.to[Int](), basepPtr: a3)) }
-        if n == 209 { return .val(try io_ops.sysPoll(fdsPtr: a0, nfds: a1.to[Int](), timeoutMs: a2.toWrapping[Int32]())) }
-        if n == 569 { return .val(try io_ops.sysCopyFileRange(inFd: a0.to[Int](), inOffPtr: a1, outFd: a2.to[Int](), outOffPtr: a3, len: a4.to[Int]())) }
+        if n == 554 { return .val(try io_ops.sysGetDirentries(fdNum: a0.toWrapping[Int](), bufPtr: a1, nbytes: a2.toWrapping[Int](), basepPtr: a3)) }
+        if n == 209 { return .val(try io_ops.sysPoll(fdsPtr: a0, nfds: a1.toWrapping[Int](), timeoutMs: a2.toWrapping[Int32]())) }
+        if n == 569 { return .val(try io_ops.sysCopyFileRange(inFd: a0.toWrapping[Int](), inOffPtr: a1, outFd: a2.toWrapping[Int](), outOffPtr: a3, len: a4.toWrapping[Int]())) }
 
         // ---- Namespace mutations & path queries (delegated to io_ops to keep stack frame tiny) ----
         if n == 12 { try io_ops.sysChdir(pathPtr: a0); return .val(0) }
@@ -548,8 +689,8 @@ func dispatchSyscall(_ req: SyscallReq, _ tf: inout trap.TrapFrame) using exec_s
             table.procSetCwd(vid)
             return .val(0)
         }
-        if n == 326 { try io_ops.sysGetcwd(bufPtr: a0, want: a1.to[Int]()); return .val(0) }
-        if n == 574 { try io_ops.sysRealpathAt(dfd: a0.toWrapping[Int32](), pathPtr: a1, outPtr: a2, outSz: a3.to[Int]()); return .val(0) }
+        if n == 326 { try io_ops.sysGetcwd(bufPtr: a0, want: a1.toWrapping[Int]()); return .val(0) }
+        if n == 574 { try io_ops.sysRealpathAt(dfd: a0.toWrapping[Int32](), pathPtr: a1, outPtr: a2, outSz: a3.toWrapping[Int]()); return .val(0) }
         if n == 136 { try io_ops.sysMkdirAt(dfd: io_ops.AT_FDCWD, pathPtr: a0, mode: a1.toWrapping[UInt32]()); return .val(0) }
         if n == 496 { try io_ops.sysMkdirAt(dfd: a0.toWrapping[Int32](), pathPtr: a1, mode: a2.toWrapping[UInt32]()); return .val(0) }
         if n == 137 { try io_ops.sysRmdir(pathPtr: a0); return .val(0) }
@@ -559,14 +700,14 @@ func dispatchSyscall(_ req: SyscallReq, _ tf: inout trap.TrapFrame) using exec_s
         if n == 495 { try io_ops.sysLinkAt(odfd: a0.toWrapping[Int32](), op: a1, np: a3); return .val(0) }
         if n == 57 { try io_ops.sysSymlinkAt(tp: a0, dfd: io_ops.AT_FDCWD, lp: a1); return .val(0) }
         if n == 502 { try io_ops.sysSymlinkAt(tp: a0, dfd: a1.toWrapping[Int32](), lp: a2); return .val(0) }
-        if n == 58 { return .val(try io_ops.sysReadlinkAt(dfd: io_ops.AT_FDCWD, pathPtr: a0, bufPtr: a1, bufSz: a2.to[Int]())) }
-        if n == 500 { return .val(try io_ops.sysReadlinkAt(dfd: a0.toWrapping[Int32](), pathPtr: a1, bufPtr: a2, bufSz: a3.to[Int]())) }
+        if n == 58 { return .val(try io_ops.sysReadlinkAt(dfd: io_ops.AT_FDCWD, pathPtr: a0, bufPtr: a1, bufSz: a2.toWrapping[Int]())) }
+        if n == 500 { return .val(try io_ops.sysReadlinkAt(dfd: a0.toWrapping[Int32](), pathPtr: a1, bufPtr: a2, bufSz: a3.toWrapping[Int]())) }
         if n == 128 { try io_ops.sysRenameAt(odfd: io_ops.AT_FDCWD, op: a0, ndfd: io_ops.AT_FDCWD, np: a1); return .val(0) }
         if n == 501 { try io_ops.sysRenameAt(odfd: a0.toWrapping[Int32](), op: a1, ndfd: a2.toWrapping[Int32](), np: a3); return .val(0) }
         if n == 15 { try io_ops.sysChmodAt(dfd: io_ops.AT_FDCWD, pathPtr: a0, mode: a1.toWrapping[UInt32]()); return .val(0) }
         if n == 490 { try io_ops.sysChmodAt(dfd: a0.toWrapping[Int32](), pathPtr: a1, mode: a2.toWrapping[UInt32]()); return .val(0) }
         if n == 124 {
-            let fid = try table.procFdLookup(a0.to[Int](), requiring: 0)
+            let fid = try table.procFdLookup(a0.toWrapping[Int](), requiring: 0)
             let f = if let desc = fd.fileGet(fid) { desc } else { throw errno.EBADF }
             try vnode.vfsChmod(f.vnodeId, mode: a1.toWrapping[UInt32]())
             return .val(0)
@@ -574,7 +715,7 @@ func dispatchSyscall(_ req: SyscallReq, _ tf: inout trap.TrapFrame) using exec_s
         if n == 16 { try io_ops.sysChownAt(dfd: io_ops.AT_FDCWD, pathPtr: a0, uid: a1.toWrapping[UInt32](), gid: a2.toWrapping[UInt32]()); return .val(0) }
         if n == 491 { try io_ops.sysChownAt(dfd: a0.toWrapping[Int32](), pathPtr: a1, uid: a2.toWrapping[UInt32](), gid: a3.toWrapping[UInt32]()); return .val(0) }
         if n == 123 {
-            let fid = try table.procFdLookup(a0.to[Int](), requiring: 0)
+            let fid = try table.procFdLookup(a0.toWrapping[Int](), requiring: 0)
             let f = if let desc = fd.fileGet(fid) { desc } else { throw errno.EBADF }
             try vnode.vfsChown(f.vnodeId, uid: a1.toWrapping[UInt32](), gid: a2.toWrapping[UInt32]())
             return .val(0)
@@ -587,7 +728,7 @@ func dispatchSyscall(_ req: SyscallReq, _ tf: inout trap.TrapFrame) using exec_s
         }
         if n == 95 || n == 550 {
             // fsync / fdatasync
-            let fid = try table.procFdLookup(a0.to[Int](), requiring: 0)
+            let fid = try table.procFdLookup(a0.toWrapping[Int](), requiring: 0)
             let f = if let desc = fd.fileGet(fid) { desc } else { throw errno.EBADF }
             if f.kind == fd.FILE_VNODE {
                 try vnode.vfsFsync(f.vnodeId)
@@ -599,13 +740,13 @@ func dispatchSyscall(_ req: SyscallReq, _ tf: inout trap.TrapFrame) using exec_s
             try vnode.vfsSyncAll()
             return .val(0)
         }
-        if n == 56 || n == 546 || n == 547 {
-            // revoke / futimens / utimensat
+        if n == 546 || n == 547 {
+            // futimens / utimensat
             return .val(0)
         }
         if n == 191 || n == 192 || n == 513 {
             // pathconf / fpathconf / lpathconf
-            let name = a1.to[Int]()
+            let name = a1.toWrapping[Int]()
             if name == 3 { return .val(255) }  // _PC_NAME_MAX
             if name == 4 { return .val(1024) } // _PC_PATH_MAX
             if name == 5 { return .val(4096) } // _PC_PIPE_BUF
@@ -622,7 +763,7 @@ func dispatchSyscall(_ req: SyscallReq, _ tf: inout trap.TrapFrame) using exec_s
             return .val(0)
         }
         if n == 390 {
-            return .val(try sysctl.sysKenv(what: a0.to[Int](), namePtr: a1, valPtr: a2, valLen: a3.to[Int]()))
+            return .val(try sysctl.sysKenv(what: a0.toWrapping[Int](), namePtr: a1, valPtr: a2, valLen: a3.toWrapping[Int]()))
         }
         if n == 232 {
             try handleClockGettime(tsPtr: a1)
@@ -651,34 +792,61 @@ func dispatchSyscall(_ req: SyscallReq, _ tf: inout trap.TrapFrame) using exec_s
             return .val(0)
         }
         if n == 563 {
-            return .val(try io_ops.sysGetRandom(bufPtr: a0, want: a1.to[Int]()))
+            return .val(try io_ops.sysGetRandom(bufPtr: a0, want: a1.toWrapping[Int]()))
         }
         if n == 194 {
-            // getrlimit(which, rlp)
+            let (cur, max) = try table.procGetRlimit(a0.toWrapping[Int]())
             if a1 != 0 {
-                let lim: UInt64 = if a0 == 8 { fd.MAX_FDS.to[UInt64]() } else { 64 * 1024 * 1024 }
-                if !uaccess.archCopyOutU64(a1, lim) || !uaccess.archCopyOutU64(a1 &+ 8, lim) { throw errno.EFAULT }
+                if !uaccess.archCopyOutU64(a1, cur) || !uaccess.archCopyOutU64(a1 &+ 8, max) { throw errno.EFAULT }
             }
             return .val(0)
         }
         if n == 195 {
-            return .val(0) // setrlimit
+            if a1 == 0 { throw errno.EFAULT }
+            let cur = if let v = uaccess.archCopyInU64(a1) { v } else { throw errno.EFAULT }
+            let max = if let v = uaccess.archCopyInU64(a1 &+ 8) { v } else { throw errno.EFAULT }
+            try table.procSetRlimit(a0.toWrapping[Int](), cur: cur, max: max)
+            return .val(0)
         }
+        if n == 454 {
+            return .val(try table.procUmtxOp(objAddr: a0, op: a1.toWrapping[UInt32](), val: a2, uaddr1: a3, uaddr2: a4))
+        }
+        if n == 455 { try m4_ops.sysThrNew(paramPtr: a0, paramSize: a1.toWrapping[Int]()); return .val(0) }
+        if n == 431 { table.procThrExit(stateAddr: a0) }
         if n == 432 {
-            // thr_self(long *id)
-            if a0 != 0 && !uaccess.archCopyOutU64(a0, 100000 &+ table.procGetPid().to[UInt64]()) {
-                throw errno.EFAULT
+            let tid = table.procThrSelf()
+            if a0 != 0 && !uaccess.archCopyOutU64(a0, tid.toWrapping[UInt64]()) { throw errno.EFAULT }
+            return .val(0)
+        }
+        if n == 433 { try table.procThrKill(targetPid: 0, lwpid: a0.toWrapping[Int64](), sig: a1.toWrapping[Int]()); return .val(0) }
+        if n == 481 { try table.procThrKill(targetPid: a0.toWrapping[UInt32](), lwpid: a1.toWrapping[Int64](), sig: a2.toWrapping[Int]()); return .val(0) }
+        if n == 443 { try table.procThrWake(lwpid: a0.toWrapping[Int64]()); return .val(0) }
+        if n == 442 {
+            var hasTo = false
+            var dl: UInt64 = 0
+            if a0 != 0 {
+                let sec = uaccess.archCopyInU64(a0) ?? 0
+                let nsec = uaccess.archCopyInU64(a0 &+ 8) ?? 0
+                let freq = exec_sched.ticksFreq()
+                dl = exec_sched.ticksNow() &+ sec * freq &+ (nsec * freq) / 1_000_000_000
+                hasTo = true
+            }
+            try table.procThrSuspend(deadlineTicks: dl, hasTimeout: hasTo)
+            return .val(0)
+        }
+        if n == 464 {
+            if a1 != 0 {
+                var nbuf: [32]UInt8 = [0; 32]
+                var nSpan = nbuf.mutSpan()
+                let nlen = try uaccess.archCopyInStr(a1, dst: &nSpan, maxLen: 32)
+                table.procThrSetName(lwpid: a0.toWrapping[Int64](), name: nbuf.span(), len: nlen)
             }
             return .val(0)
         }
-        if n == 433 {
-            // thr_kill(long id, int sig)
-            try table.procKill(target: table.procGetPid().toWrapping[Int32](), sig: a1.to[Int]())
-            return .val(0)
-        }
+        if n == 466 { return .val(0) } // rtprio_thread
         if n == 487 {
             // cpuset_getaffinity(level, which, id, cpusetsize, mask)
-            let sz = a3.to[Int]()
+            let sz = a3.toWrapping[Int]()
             if sz <= 0 || a4 == 0 { throw errno.EINVAL }
             let ncpus = exec_platform.onlineCpuCount()
             let mask: UInt64 = if ncpus >= 64 { 0xffff_ffff_ffff_ffff } else { (1 << ncpus.to[UInt64]()) &- 1 }
@@ -716,9 +884,13 @@ func dispatchSyscall(_ req: SyscallReq, _ tf: inout trap.TrapFrame) using exec_s
             if a0 != 0 && !uaccess.archCopyOutU32(a0, m) { throw errno.EFAULT }
             return .val(0)
         }
-        if n == 533 || n == 534 || n == 536 {
-            // cap_rights_limit / cap_ioctls_limit / cap_fcntls_limit: verify valid fd
-            let _ = try table.procFdLookup(a0.to[Int](), requiring: 0)
+        if n == 515 { try m4_ops.sysCapRightsGet(fdNum: a1.toWrapping[Int](), rightsPtr: a2); return .val(0) }
+        if n == 533 { try m4_ops.sysCapRightsLimit(fdNum: a0.toWrapping[Int](), rightsPtr: a1); return .val(0) }
+        if n == 534 { try m4_ops.sysCapIoctlsLimit(fdNum: a0.toWrapping[Int](), cmdsPtr: a1, ncmds: a2.toWrapping[Int]()); return .val(0) }
+        if n == 536 { try table.procFdLimitFcntls(a0.toWrapping[Int](), mask: a1.toWrapping[UInt32]()); return .val(0) }
+        if n == 537 {
+            let m = try table.procFdGetFcntls(a0.toWrapping[Int]())
+            if a1 != 0 && !uaccess.archCopyOutU32(a1, m) { throw errno.EFAULT }
             return .val(0)
         }
         if n == 592 {
@@ -821,6 +993,15 @@ public func bootstrapSystem(_ info: boot_info.BootInfo) using exec_sched.Sleepab
     mem_vmspace.vmSpaceInit()
     sysctl.sysctlInit(envp: info.envp)
     table.procInit()
+    fd.fileRegisterHooks(onClose: m4_ops.m4OnFileClose, onFdClose: event.kqDetachFile)
+    vnode.vfsRegisterEventHooks(onVnodeNote: event.kqNotifyVnode, onInotify: event.inotifyEmit)
+    table.procRegisterEventHooks(
+        onProcEvent: event.kqNotifyProc,
+        onSignalEvent: event.kqNotifySignal,
+        onEventWake: event.eventWakeAll
+    )
+    event.eventRegisterHooks(sockPoll: socket.sockPollFlags, procExited: table.procIsExited)
+    pipe.pipeRegisterEventWake(event.eventWakeAll)
 
     if hasMfs {
         try vnode.vfsPopulateFromMfsRoot(mfsAddr: info.mfsRootAddr, mfsSize: info.mfsRootSize)
@@ -850,7 +1031,15 @@ public func bootstrapSystem(_ info: boot_info.BootInfo) using exec_sched.Sleepab
     } else {
         false
     }
+    var preferSbin = false
+    var msBuf: [32]UInt8 = [0; 32]
+    var msSpan = msBuf.mutSpan()
+    if let n = boot_info.bootEnvGet(info.envp, key: "vestrabsd.mode", out: &msSpan) {
+        if bufMatches(msBuf, n, "multiuser") {
+            preferSbin = true
+        }
+    }
 
-    try exec.procLaunchInit(interactive: interactive)
+    try exec.procLaunchInit(interactive: interactive, preferSbinInit: preferSbin)
     BOOT_MODE_USERLAND
 }

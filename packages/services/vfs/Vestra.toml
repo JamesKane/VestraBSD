@@ -26,6 +26,7 @@ svc_msdos  = { path = "../fs_msdos" }
 "vfs.vnode"     = ["src/vnode.vst"]
 "vfs.pipe"      = ["src/pipe.vst"]
 "vfs.tty"       = ["src/tty.vst"]
+"vfs.pty"       = ["src/pty.vst"]
 "vfs.fd"        = ["src/fd.vst"]
 
 [build]

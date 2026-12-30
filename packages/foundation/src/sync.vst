@@ -14,16 +14,23 @@ import foundation.errno
 @extern("C") func vb_platform_lock_check_release(_ rank: UInt8)
 @extern("C") func vb_platform_post_irq_enable()
 
-// Global WITNESS lock-order rank table (docs/lld/threads.md, docs/lld/leases.md).
+// Global WITNESS lock-order rank table (docs/lld/threads.md, docs/lld/leases.md, M4 LLDs).
 public const RANK_SLEEP_DEFAULT: UInt8 = 1
 public const RANK_KSPACE: UInt8 = 10
 public const RANK_LEASE: UInt8 = 12
 public const RANK_GEOM: UInt8 = 13
 public const RANK_VFS: UInt8 = 14
 public const RANK_VMSPACE: UInt8 = 15
+public const RANK_PROC: UInt8 = 15
 public const RANK_VMOBJ: UInt8 = 16
+public const RANK_FD: UInt8 = 16
 public const RANK_NAMECACHE: UInt8 = 17
+public const RANK_TTY: UInt8 = 18
+public const RANK_SOCKET: UInt8 = 18
+public const RANK_KQUEUE: UInt8 = 19
 public const RANK_PT: UInt8 = 20
+public const RANK_UMTX: UInt8 = 21
+public const RANK_IPC: UInt8 = 22
 public const RANK_DEFAULT: UInt8 = 30
 public const RANK_ZONE: UInt8 = 40
 public const RANK_EPOCH: UInt8 = 45

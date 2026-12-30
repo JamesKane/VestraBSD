@@ -112,11 +112,14 @@ public struct Thread {
     public var lockWaitNext: UInt16
     public var ownedLocksHead: UInt16
 
-    // M2 User process / address space / wait-channel fields.
+    // M2/M4 User process / address space / wait-channel / 1:1 thread & FPU fields.
     public var procId: UInt32
     public var vmSpaceId: UInt32
     public var tlsBase: UInt64
     public var wchanKey: UInt64
+    public var lwpid: Int64
+    public var fpuSaved: Bool
+    public var fpu: [70]UInt64
 
     comptime static func empty() -> Thread {
         Thread(
@@ -153,7 +156,10 @@ public struct Thread {
             procId: 0,
             vmSpaceId: 0,
             tlsBase: 0,
-            wchanKey: 0
+            wchanKey: 0,
+            lwpid: 0,
+            fpuSaved: false,
+            fpu: [0; 70]
         )
     }
 }
@@ -538,16 +544,27 @@ public func schedMakeReady(_ slot: UInt16) {
     }
 
     let target = chooseTargetCpu(slot)
-    // Safety: locks target run queue (rank 80) and enqueues `slot` in priority order.
-    with RawMemory {
+    // Safety: locks target run queue (rank 80) and enqueues `slot` once (atomic queuedOn claim prevents double-enqueue).
+    let enqueued: Bool = with RawMemory {
         var rq = MutSpan.raw(rqPtr(target), count: 1)
         rq[0].lock.lock()
         var tv = MutSpan.raw(threadPtr(slot), count: 1)
-        tv[0].state = TH_RUNNABLE
-        tv[0].queuedOn.store(target, order: .seqCst)
-        rqInsertSortedLocked(&rq[0], slot)
-        let _ = rq[0].readyCount.fetchAdd(1, order: .seqCst)
+        let (claimed, _) = tv[0].queuedOn.compareExchange(
+            expected: types.CPU_NONE,
+            desired: target,
+            success: .seqCst,
+            failure: .acquire
+        )
+        if claimed {
+            tv[0].state = TH_RUNNABLE
+            rqInsertSortedLocked(&rq[0], slot)
+            let _ = rq[0].readyCount.fetchAdd(1, order: .seqCst)
+        }
         rq[0].lock.unlock()
+        claimed
+    }
+    if !enqueued {
+        return
     }
 
     // Dekker barrier paired with idle loop's isIdle store (docs/lld/threads.md).
@@ -735,14 +752,34 @@ public func schedFinishSwitch(_ prevRaw: UInt64) {
         return
     }
     let prev = (prevRaw &- 1).toWrapping[UInt16]()
-    // Safety: clears `prev.onCpu` with `.release` AFTER leaving `prev`'s stack.
-    let isDead: Bool = with RawMemory {
+    // Safety: clears `prev.onCpu` AFTER leaving `prev`'s stack, then checks if a peer CPU
+    // already re-enqueued `prev` (early wakeup) so we never leave a runnable thread stranded on an idle peer.
+    let (isDead, qCpu): (Bool, UInt32) = with RawMemory {
         let pv = Span.raw(threadPtr(prev), count: 1)
-        pv[0].onCpu.store(types.CPU_NONE, order: .release)
-        pv[0].state == TH_DEAD
+        pv[0].onCpu.store(types.CPU_NONE, order: .seqCst)
+        atomicFence(.seqCst)
+        platform_hw.archFenceAfterSeqCst()
+        let dead = pv[0].state == TH_DEAD
+        let q = pv[0].queuedOn.load(order: .seqCst)
+        (dead, q)
     }
     if isDead {
         wakeJoinersAndReaper(prev)
+    } else if qCpu != types.CPU_NONE {
+        let myCpu = percpu.archCpuId()
+        if qCpu != myCpu {
+            // Safety: notifies peer CPU `qCpu` that `prev`'s stack is now free to run.
+            with RawMemory {
+                Span.raw(rqPtr(qCpu), count: 1)[0].needsResched.store(1, order: .release)
+            }
+            // Safety: sends reschedule IPI to peer CPU `qCpu` holding `prev`.
+            with Extern { vb_core_send_resched_ipi(qCpu) }
+        } else {
+            // Safety: requests local reschedule so `myCpu` picks up `prev` promptly.
+            with RawMemory {
+                Span.raw(rqPtr(myCpu), count: 1)[0].needsResched.store(1, order: .release)
+            }
+        }
     }
 }
 
@@ -764,15 +801,22 @@ public func schedReschedule(_ reason: UInt8) {
 
     if !curIdle {
         if reason == SCHED_PREEMPT || reason == SCHED_YIELD {
-            // Safety: re-enqueues current thread into local run queue (rank 80).
+            // Safety: re-enqueues current thread into local run queue (rank 80) if not already queued.
             with RawMemory {
                 var rq = MutSpan.raw(rqPtr(cid), count: 1)
                 rq[0].lock.lock()
                 var cv = MutSpan.raw(threadPtr(cur), count: 1)
-                cv[0].state = TH_RUNNABLE
-                cv[0].queuedOn.store(cid, order: .seqCst)
-                rqInsertSortedLocked(&rq[0], cur)
-                let _ = rq[0].readyCount.fetchAdd(1, order: .seqCst)
+                let (claimed, _) = cv[0].queuedOn.compareExchange(
+                    expected: types.CPU_NONE,
+                    desired: cid,
+                    success: .seqCst,
+                    failure: .acquire
+                )
+                if claimed {
+                    cv[0].state = TH_RUNNABLE
+                    rqInsertSortedLocked(&rq[0], cur)
+                    let _ = rq[0].readyCount.fetchAdd(1, order: .seqCst)
+                }
                 rq[0].lock.unlock()
             }
         } else if reason == SCHED_BLOCK {
@@ -826,23 +870,41 @@ public func schedReschedule(_ reason: UInt8) {
         return
     }
 
-    // Safety: updates `next` state, switches user VM space & TLS base, and updates PerCpu before switching stacks.
-    let (nextSp, nextStackTop, curVm, nextVm, nextTls): (UInt64, UInt64, UInt32, UInt32, UInt64) = with RawMemory {
+    // Safety: updates `next` state, switches user VM space, TLS base, and FPU state before switching stacks.
+    let (nextSp, nextStackTop, curVm, nextVm, nextTls, curFpuAddr, nextFpuAddr, nextFpuSaved): (UInt64, UInt64, UInt32, UInt32, UInt64, UInt64, UInt64, Bool) = with RawMemory {
         var cv = MutSpan.raw(threadPtr(cur), count: 1)
         let cvm = cv[0].vmSpaceId
+        var cfAddr: UInt64 = 0
         if cvm != 0 {
             cv[0].tlsBase = uaccess.archGetTlsBase()
+            let rawCf = cv[0].fpu.mutSpan().pointer.address.to[UInt64]()
+            cfAddr = (rawCf &+ 15) & ~15
+            cv[0].fpuSaved = true
         }
         var nv = MutSpan.raw(threadPtr(next), count: 1)
         nv[0].state = TH_RUNNING
         nv[0].onCpu.store(cid, order: .release)
-        (nv[0].savedSp, nv[0].stackTop, cvm, nv[0].vmSpaceId, nv[0].tlsBase)
+        let nvm = nv[0].vmSpaceId
+        var nfAddr: UInt64 = 0
+        let nfSaved = nv[0].fpuSaved
+        if nvm != 0 && nfSaved {
+            let rawNf = nv[0].fpu.span().pointer.address.to[UInt64]()
+            nfAddr = (rawNf &+ 15) & ~15
+        }
+        (nv[0].savedSp, nv[0].stackTop, cvm, nvm, nv[0].tlsBase, cfAddr, nfAddr, nfSaved)
     }
+    if curFpuAddr != 0 {
+        uaccess.archFpuSaveAddr(curFpuAddr)
+    }
+    let _ = gCtxSwitchCount.fetchAdd(1, order: .relaxed)
     if nextVm != curVm {
         mem_vmspace.vmSpaceActivate(nextVm)
     }
     if curVm != 0 || nextVm != 0 {
         uaccess.archSetTlsBase(nextTls)
+    }
+    if nextFpuAddr != 0 && nextFpuSaved {
+        uaccess.archFpuRestoreAddr(nextFpuAddr)
     }
     percpu.archSetCurrentThreadPtr(next.to[UInt64]() &+ 1, stackTop: nextStackTop)
 
@@ -1081,8 +1143,15 @@ public func timersIrq() {
                 th[0].heap[0] = th[0].heap[newCnt]
                 timerSiftDownLocked(&th[0], 0)
             }
-            MutSpan.raw(threadPtr(topSlot), count: 1)[0].hasTimer = false
-            if nExp < 64 {
+            var tv = MutSpan.raw(threadPtr(topSlot), count: 1)
+            let (won, _) = tv[0].waitState.compareExchange(
+                expected: WAIT_WAITING,
+                desired: WAIT_TIMED_OUT,
+                success: .acqRel,
+                failure: .acquire
+            )
+            tv[0].hasTimer = false
+            if won && nExp < 64 {
                 expired[nExp] = topSlot
                 nExp = nExp &+ 1
             }
@@ -1093,21 +1162,7 @@ public func timersIrq() {
 
     var i: Int = 0
     while i < nExp {
-        let s = expired[i]
-        // Safety: resolves wakeup vs timeout race with single .acqRel CAS outside timer lock.
-        let won: Bool = with RawMemory {
-            let tv = Span.raw(threadPtr(s), count: 1)
-            let (ok, _) = tv[0].waitState.compareExchange(
-                expected: WAIT_WAITING,
-                desired: WAIT_TIMED_OUT,
-                success: .acqRel,
-                failure: .acquire
-            )
-            ok
-        }
-        if won {
-            schedMakeReady(s)
-        }
+        schedMakeReady(expired[i])
         i = i &+ 1
     }
 
@@ -1681,9 +1736,34 @@ public func threadSpawn(
     slot
 }
 
-// MARK: - M2 User Thread & Generic Wait-Channel Helpers (zero-unsafe API for L5/L6)
+// MARK: - M2/M4 User Thread & Generic Wait-Channel Helpers (zero-unsafe API for L5/L6)
 
 static gWchanLock: sync.RawSpinLock = sync.RawSpinLock.make(rank: sync.RANK_WCHAN)
+static gCtxSwitchCount: Atomic[UInt64] = Atomic(0)
+static gSyscallCount: Atomic[UInt64] = Atomic(0)
+static gIrqCount: Atomic[UInt64] = Atomic(0)
+
+public func schedCtxSwitchCount() -> UInt64 { gCtxSwitchCount.load(order: .relaxed) }
+public func schedSyscallCount() -> UInt64 { gSyscallCount.load(order: .relaxed) }
+public func schedIncSyscallCount() { let _ = gSyscallCount.fetchAdd(1, order: .relaxed) }
+public func schedIrqCount() -> UInt64 { gIrqCount.load(order: .relaxed) }
+public func schedIncIrqCount() { let _ = gIrqCount.fetchAdd(1, order: .relaxed) }
+
+public func threadCurrentLwpid() -> Int64 {
+    let cur = currentThreadSlot()
+    // Safety: current thread reads its own lwpid.
+    with RawMemory {
+        Span.raw(threadPtr(cur), count: 1)[0].lwpid
+    }
+}
+
+public func threadSetCurrentLwpid(_ id: Int64) {
+    let cur = currentThreadSlot()
+    // Safety: current thread sets its own lwpid.
+    with RawMemory {
+        MutSpan.raw(threadPtr(cur), count: 1)[0].lwpid = id
+    }
+}
 
 public func threadCurrentProcId() -> UInt32 {
     let cur = currentThreadSlot()
@@ -1739,9 +1819,10 @@ public func threadSetCurrentTls(_ base: UInt64) {
     console.platformIrqRestore(saved)
 }
 
-public func threadSpawnUser(
+public func threadSpawnUserWithLwp(
     name: Str,
     procId: UInt32,
+    lwpid: Int64,
     vmSpaceId: UInt32,
     tlsBase: UInt64,
     entry: fn(UInt64) using Sleepable -> Unit,
@@ -1755,33 +1836,45 @@ public func threadSpawnUser(
         cpuBinding: types.CPU_NONE,
         joinable: false
     )
-    // Note: entry won't enter user mode until it calls threadSetCurrentVmSpace/procId if raced;
-    // set them immediately as well for debug snapshots.
-    // Safety: publishes procId/vmSpaceId/tlsBase on freshly spawned user thread slot.
+    // Safety: publishes procId/lwpid/vmSpaceId/tlsBase on freshly spawned user thread slot.
     with RawMemory {
         var tv = MutSpan.raw(threadPtr(slot), count: 1)
         tv[0].procId = procId
+        tv[0].lwpid = lwpid
         tv[0].vmSpaceId = vmSpaceId
         tv[0].tlsBase = tlsBase
+        tv[0].fpuSaved = false
     }
     slot
 }
 
-public func wchanSleep(key: UInt64, timeoutMs: UInt64) using Sleepable {
-    exec_rank.rankAssertNoSpinlocks("wchanSleep")
+public func threadSpawnUser(
+    name: Str,
+    procId: UInt32,
+    vmSpaceId: UInt32,
+    tlsBase: UInt64,
+    entry: fn(UInt64) using Sleepable -> Unit,
+    arg: UInt64
+) throws(errno.Errno) -> UInt16 {
+    try threadSpawnUserWithLwp(
+        name: name,
+        procId: procId,
+        lwpid: 0,
+        vmSpaceId: vmSpaceId,
+        tlsBase: tlsBase,
+        entry: entry,
+        arg: arg
+    )
+}
+
+// Sleep on wait channel `key` until woken or `deadlineTicks` (0 = infinite). Returns true if timed out.
+public func wchanSleepTicks(key: UInt64, deadlineTicks: UInt64) using Sleepable -> Bool {
+    exec_rank.rankAssertNoSpinlocks("wchanSleepTicks")
     if key == 0 {
         yield()
-        return
+        return false
     }
     let cur = currentThreadSlot()
-    var deadline: UInt64 = 0
-    if timeoutMs > 0 {
-        let freq = platform_hw.archTicksFreq()
-        var dt = (freq * timeoutMs) / 1000
-        if dt == 0 { dt = 1 }
-        deadline = platform_hw.archTicksNow() &+ dt
-    }
-
     gWchanLock.lock()
     // Safety: registers current thread on `key` under gWchanLock (rank 65).
     with RawMemory {
@@ -1789,24 +1882,40 @@ public func wchanSleep(key: UInt64, timeoutMs: UInt64) using Sleepable {
         tv[0].wchanKey = key
         tv[0].waitState.store(WAIT_WAITING, order: .release)
     }
-    let savedIrq = gWchanLock.unlockIrqMasked()
-    if deadline != 0 {
-        timerArmThread(cur, deadline: deadline)
+    if deadlineTicks != 0 {
+        timerArmThread(cur, deadline: deadlineTicks)
     }
+    let savedIrq = gWchanLock.unlockIrqMasked()
     schedReschedule(SCHED_BLOCK)
     console.platformIrqRestore(savedIrq)
 
-    if deadline != 0 {
+    if deadlineTicks != 0 {
         timerCancelThread(cur)
     }
+    var timedOut = false
     gWchanLock.lock()
-    // Safety: clears wchanKey and waitState after wakeup.
+    // Safety: reads waitState and clears wchanKey after wakeup.
     with RawMemory {
         var tv = MutSpan.raw(threadPtr(cur), count: 1)
+        if tv[0].waitState.load(order: .acquire) == WAIT_TIMED_OUT {
+            timedOut = true
+        }
         tv[0].wchanKey = 0
         tv[0].waitState.store(WAIT_NONE, order: .relaxed)
     }
     gWchanLock.unlock()
+    timedOut
+}
+
+public func wchanSleep(key: UInt64, timeoutMs: UInt64) using Sleepable {
+    var deadline: UInt64 = 0
+    if timeoutMs > 0 {
+        let freq = platform_hw.archTicksFreq()
+        var dt = (freq * timeoutMs) / 1000
+        if dt == 0 { dt = 1 }
+        deadline = platform_hw.archTicksNow() &+ dt
+    }
+    let _ = wchanSleepTicks(key: key, deadlineTicks: deadline)
 }
 
 public func wchanWakeAll(key: UInt64) {

@@ -343,6 +343,10 @@ public func frameFreeCount() -> UInt64 {
     gFreeFrames.load(order: .acquire)
 }
 
+public func frameTotalCount() -> UInt64 {
+    gFrameCount.load(order: .acquire)
+}
+
 public func frameAllocOrder(order: UInt32, use: UInt8) -> types.PhysAddr? {
     if gFramesVa.load(order: .acquire) == 0 || order > buddy.BUDDY_MAX_ORDER {
         return nil

@@ -2,7 +2,7 @@
 
 *Draft of 2026-12-30.* What is built, in what order, which low-level designs (LLDs) are written just-in-time before coding, and when each **Milestone Retrospective** is delivered to the Vestra language team. This is the single source of truth for milestone state.
 
-**Now: M4 (Multi-user). M3 (Disks and files) completed on 2026-12-30:** 100% pure-Vestra Unix kernel (37,604 LOC across 25 kernel packages + `check/`, 39,758 LOC including host tests & probes, zero `.S` assembly files, zero unsafe across all 22,083 LOC [58.7%] of `platform`/`abi`/all 11 `lib/*`/`machine`/`drivers/bus`/`services/{geom,fs_ufs,fs_msdos,vfs,proc}`/`contract/syscall`/`check`) boots unmodified FreeBSD 16.0-CURRENT userland directly from a **persistent GPT UFS2 root filesystem + FAT16/32 ESP (`msdosfs` at `/boot/efi`)** over **zero-unsafe PCIe ECAM `virtio-blk` + `virtio-rng`** on `amd64`, `arm64`, and `riscv64` in 4-CPU SMP QEMU under stock `loader.efi`, passing `./vb disktest` on all 3 ISAs (Stage 0: `tests/host_m3` + 100k parser fuzz & `check/` 12/12 clean / 18/18 bugs caught; Stage 1: 4-CPU forced `vtbd0` unbind with empty lease ledger `leaked_grants=0` + `ENXIO`, `virtio-rng`, `md0`, `kern.geom.confxml`, epoch/namecache/shrinker `VB_M3_UNBIND_OK`; Stage 2: bidirectional UFS2 + ESP `msdosfs` round-trip with stock FreeBSD 16.0-CURRENT `fsck_ffs -p` `FILE SYSTEM CLEAN` and `fsck_ffs -f -n` zero errors across all 5 phases; Stage 3: 3× random QEMU `SIGKILL` power cuts recovering cleanly under stock `fsck_ffs -p` + `fsck_ffs -f -n` with all `sync`'d commits intact), plus full M1/M2 regression parity (`./vb test`, `./vb boot`, `./vb compare tests/oracle/{shell,diff_calls}.sh`, `./vb interactive` on all 3 ISAs); and [M3 Retrospective](retrospectives/m3-disks-and-files.md) is published (Charter D17). VestraBSD mirrors [ModernBSD's](../../ModernBSD/docs/roadmap.md) milestone sequence (M0–M11 and Tracks C, G, H, K, Z).
+**Now: M5 (Network). M4 (Multi-user) completed on 2026-12-30:** 100% pure-Vestra Unix kernel (47,820 LOC across 28 kernel packages + `check/`, 50,137 LOC including host tests & probes, zero `.S` assembly files, zero unsafe across all 31,770 LOC [66.4%] of `platform`/`abi`/all 12 `lib/*` including `lib/auth`/`machine`/`drivers/bus`/all 7 `services/*` including `services/{event,net}`/`contract/syscall`/`check`) boots **unmodified stock FreeBSD 16.0-CURRENT disk images** (swapping ONLY `/boot/kernel/kernel`) in 4-CPU SMP QEMU under stock `loader.efi` to real `login:` on `amd64`, `arm64`, and `riscv64`, passing `./vb multiuser` on all 3 ISAs (PAM `root` login, `/vb/inspect.sh` verifying `sysctl`, `ps`, `top`, `procstat`, `mount`, `gpart`, `devinfo`, `dmesg`, `kldstat`, `ifconfig lo0`, `sockstat -u` via `libcasper`/Capsicum/`pdfork`, `script(1)` PTYs, `su(1)`, cross-compiled 11-subsystem `/vb/m4_suite` including `kqueue`, Capsicum, job-control signals, bidirectional pipes, `AF_UNIX` `SCM_RIGHTS` + cycle GC, `lo0`, 4-thread SMP `libthr`/`umtx`, FreeBSD 16 `inotify`, PTYs, POSIX/SysV IPC, `flock`/`ptrace`, plus unmodified FreeBSD `pipe_ino_test` and `pipe_wraparound_test` matching stock FreeBSD 16.0-CURRENT oracle 100%, and clean `halt -p` passing stock `fsck_ffs -f -n`), plus `check/` 15/15 clean / 22/22 planted bugs caught, `tests/host_m4`, and full M1–M3 regression parity (`./vb test`, `./vb boot`, `./vb compare`, `./vb interactive`, `./vb disktest` on all 3 ISAs); and [M4 Retrospective](retrospectives/m4-multi-user.md) is published (Charter D17). VestraBSD mirrors [ModernBSD's](../../ModernBSD/docs/roadmap.md) milestone sequence (M0–M11 and Tracks C, G, H, K, Z).
 
 ## How to read this
 
@@ -154,22 +154,21 @@ D1–D5, D6 (first half: UFS2 first), D7 (native Vestra AML), D8–D12, D16 (out
 
 **Exit test.** *Passed on 2026-12-30:* `./vb test`, `./vb disktest` across all 3 ISAs (`amd64`, `arm64`, `riscv64` — forced 4-CPU `vtbd0` unbind `leaked_grants=0`, bidirectional UFS2 + ESP `msdosfs` round-trip with stock FreeBSD 16 `fsck_ffs -p` + `fsck_ffs -f -n`, and 3× random `SIGKILL` power-cut survival), full M1/M2 regression parity (`./vb boot`, `./vb compare`, `./vb interactive` on all 3 ISAs), `unsafe-audit.tsv` locked (0 unsafe across all 22,083 LOC of zero-unsafe layers including all L4 drivers and L5 storage/filesystems, 0 `.S` files), and [`docs/retrospectives/m3-disks-and-files.md`](retrospectives/m3-disks-and-files.md) published.
 
-## M4: Multi-user
+## M4: Multi-user *(Complete — 2026-12-30)*
 
 **Goal.** Unmodified FreeBSD image boots to multi-user login.
 
-| Work | LLD first? |
-|---|---|
-| Full signals, job control, sessions, terminals, PTYs | ✎ **`signals-and-terminals`** (C, P) |
-| `kqueue`, `poll`, `select`, and `inotify` | ✎ **`kqueue`** (I, C) |
-| `umtx` and `libthr` multithreading (with FPU/SIMD switch & atomic user CAS) | ✎ **`umtx`** (C) |
-| `sysctl` tree projections (`kinfo_*`, `dev.*`, `hw.bus.*`, `vm.*`, `net.*`, stable opaque IDs) | ✎ **`sysctl-projection`** (I) |
-| Credentials, `AuthToken` / `authorize`, Capsicum rights, visibility iterators | ✎ **`authorization`** (I) |
-| Socket layer, UNIX-domain sockets (`SCM_RIGHTS` mark-and-sweep cycle GC) | ✎ **`sockets`** (I, C) |
-| Dynamic linking (`rtld`), `rc`, `getty`, `devd`, `lo0` loopback + `AF_ROUTE`/`NETLINK_ROUTE`/ioctl, `kld*` built-in reporting, POSIX/SysV IPC, `flock`, `ptrace`/`ktrace` | — |
-| M4 Retrospective (`docs/retrospectives/m4-multi-user.md`) | — |
+| Work | LLD first? | Status |
+|---|---|---|
+| Full signals, job control, sessions, terminals, PTYs (`vfs.{pty,tty,pipe}`, `proc.table`) | ✎ [**`signals-and-terminals`**](lld/signals-and-terminals.md) (C, P) | **Done (2026-12-30)** |
+| `kqueue`, `poll`, `select`, `ppoll`/`pselect`, and FreeBSD 16 `inotify` (`packages/services/event`) | ✎ [**`kqueue`**](lld/kqueue.md) (I, C) | **Done (2026-12-30)** |
+| `umtx` and `libthr` multithreading (with 3-ISA FPU/SIMD switch & `.fixups` `vb_arch_cas_user32`) | ✎ [**`umtx`**](lld/umtx.md) (C) | **Done (2026-12-30)** |
+| `sysctl` tree projections (`kinfo_*`, `xfile`, `xunpcb`/`xinpgen`, `hw.bus.*`, `vm.*`, `net.*`, `kern.geom.confxml`, `kern.msgbuf`) | ✎ [**`sysctl-projection`**](lld/sysctl-projection.md) (I) | **Done (2026-12-30)** |
+| Credentials, `AuthToken` / `authorize` (`packages/lib/auth`), Capsicum rights, `pdfork`, visibility iterators | ✎ [**`authorization`**](lld/authorization.md) (I) | **Done (2026-12-30)** |
+| Socket layer, `AF_UNIX` (`SCM_RIGHTS` + `SCM_CREDS` + mark-and-sweep cycle GC), `lo0` loopback, `AF_NETLINK`/`AF_ROUTE`, POSIX/SysV IPC (`packages/services/net`) | ✎ [**`sockets`**](lld/sockets.md) (I, C) | **Done (2026-12-30)** |
+| Dynamic linking (`rtld`), `/sbin/init`, `/etc/rc`, `getty`, `login`, `su`, `script`, `devd`, `syslogd`, `kld*` built-in reporting, `flock`, `ptrace`, M4 `check/` models (15/15 clean, 22/22 bugs caught), `tests/host_m4`, `./vb multiuser`, and M4 Retrospective ([`docs/retrospectives/m4-multi-user.md`](retrospectives/m4-multi-user.md)) | — [Retrospectives](retrospectives/README.md) | **Done (2026-12-30)** |
 
-**Exit test.** Unmodified FreeBSD 16.0-CURRENT image boots to `login:`, base tools (`ps`, `top`, `procstat`, `gpart`, `devinfo`, `sysctl`, `sockstat`) and selected `/usr/tests` match oracle on all 3 ISAs, clean `halt -p` passes `fsck_ffs`, and M4 retrospective published.
+**Exit test.** *Passed on 2026-12-30:* `./vb test`, `./vb multiuser` across all 3 ISAs (`amd64`, `arm64`, `riscv64` — unmodified stock FreeBSD 16.0-CURRENT disk image boots to `login:`, logs in as `root`, runs `/vb/inspect.sh` covering `sysctl`, `ps`, `top`, `procstat`, `mount`, `gpart`, `devinfo`, `dmesg`, `kldstat`, `ifconfig lo0`, `sockstat -u`, `script`, `su`, 11-subsystem `/vb/m4_suite`, and unmodified FreeBSD `pipe_ino_test`/`pipe_wraparound_test` matching stock FreeBSD oracle 100%, clean `halt -p` passing stock `fsck_ffs -f -n`), full M1–M3 regression parity (`./vb boot`, `./vb compare`, `./vb interactive`, `./vb disktest` on all 3 ISAs), `unsafe-audit.tsv` locked (0 unsafe across all 31,770 LOC [66.4%] of zero-unsafe layers, 0 `.S` files), and [`docs/retrospectives/m4-multi-user.md`](retrospectives/m4-multi-user.md) published.
 
 ## M5: Network
 

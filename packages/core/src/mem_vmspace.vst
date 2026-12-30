@@ -23,7 +23,7 @@ import memlib.walker
 import mmu
 
 public const VMSPACE_NONE: UInt32 = 0
-public const MAX_VMSPACES: Int = 80
+public const MAX_VMSPACES: Int = 128
 
 struct VmSpaceSlot {
     var inUse: Bool
@@ -37,7 +37,7 @@ struct VmSpaceSlot {
 }
 
 static gVmSpaceLock: sync.RawSpinLock = sync.RawSpinLock.make(rank: sync.RANK_VMSPACE)
-static gVmSpaces: sync.StaticCell[[80]VmSpaceSlot] = sync.StaticCell[[80]VmSpaceSlot].make([VmSpaceSlot.empty(); 80])
+static gVmSpaces: sync.StaticCell[[128]VmSpaceSlot] = sync.StaticCell[[128]VmSpaceSlot].make([VmSpaceSlot.empty(); 128])
 static gSharedPagePa: Atomic[UInt64] = Atomic(0)
 static gArm64EmptyTtbr0Pa: Atomic[UInt64] = Atomic(0)
 
@@ -706,4 +706,96 @@ public func vmSpaceWriteBytes(_ id: UInt32, va: UInt64, src: Span[UInt8], len: I
         done = done &+ chunk
     }
     true
+}
+
+public struct VmRegionInfo {
+    public var start: UInt64
+    public var end: UInt64
+    public var offset: UInt64
+    public var prot: UInt8
+    public var isShared: Bool
+    public var objId: UInt32
+}
+
+public func vmSpaceRegionCount(_ id: UInt32) -> Int {
+    if !validSpace(id) { return 0 }
+    gVmSpaceLock.lock()
+    var cnt: Int = 0
+    // Safety: reads region count from mapFramePa under gVmSpaceLock.
+    with RawMemory {
+        let v = Span.raw(gVmSpaces.ptr().cast[VmSpaceSlot]().offset(by: (id &- 1).to[Int]()), count: 1)
+        if v[0].inUse {
+            let mp = Span.raw(mapPtr(v[0].mapFramePa), count: 1)
+            cnt = mp[0].count
+        }
+    }
+    gVmSpaceLock.unlock()
+    cnt
+}
+
+public func vmSpaceGetRegion(_ id: UInt32, index: Int) -> VmRegionInfo? {
+    if !validSpace(id) || index < 0 { return nil }
+    gVmSpaceLock.lock()
+    var out: VmRegionInfo? = nil
+    // Safety: reads region `index` from mapFramePa under gVmSpaceLock.
+    with RawMemory {
+        let v = Span.raw(gVmSpaces.ptr().cast[VmSpaceSlot]().offset(by: (id &- 1).to[Int]()), count: 1)
+        if v[0].inUse {
+            let mp = Span.raw(mapPtr(v[0].mapFramePa), count: 1)
+            if index < mp[0].count {
+                let e = mp[0].entries[index]
+                out = VmRegionInfo(
+                    start: e.start,
+                    end: e.end,
+                    offset: e.offset,
+                    prot: e.prot,
+                    isShared: e.isShared,
+                    objId: e.objId
+                )
+            }
+        }
+    }
+    gVmSpaceLock.unlock()
+    out
+}
+
+public func vmSpaceTotalBytes(_ id: UInt32) -> UInt64 {
+    if !validSpace(id) { return 0 }
+    gVmSpaceLock.lock()
+    var total: UInt64 = 0
+    // Safety: sums mapped region lengths under gVmSpaceLock.
+    with RawMemory {
+        let v = Span.raw(gVmSpaces.ptr().cast[VmSpaceSlot]().offset(by: (id &- 1).to[Int]()), count: 1)
+        if v[0].inUse {
+            let mp = Span.raw(mapPtr(v[0].mapFramePa), count: 1)
+            var i: Int = 0
+            while i < mp[0].count {
+                total = total &+ (mp[0].entries[i].end &- mp[0].entries[i].start)
+                i = i &+ 1
+            }
+        }
+    }
+    gVmSpaceLock.unlock()
+    total
+}
+
+public func vmSpaceLookupSharedKey(_ id: UInt32, va: UInt64) -> (UInt32, UInt64)? {
+    if !validSpace(id) { return nil }
+    gVmSpaceLock.lock()
+    var res: (UInt32, UInt64)? = nil
+    // Safety: resolves shared VmObject key for cross-process umtx under gVmSpaceLock.
+    with RawMemory {
+        let v = Span.raw(gVmSpaces.ptr().cast[VmSpaceSlot]().offset(by: (id &- 1).to[Int]()), count: 1)
+        if v[0].inUse {
+            let mp = Span.raw(mapPtr(v[0].mapFramePa), count: 1)
+            if let idx = maps.mapLookup(mp[0], va: va & ~4095) {
+                let e = mp[0].entries[idx]
+                if e.isShared && e.objId != mem_vmobj.VM_OBJ_NONE {
+                    res = (e.objId, e.offset &+ (va &- e.start))
+                }
+            }
+        }
+    }
+    gVmSpaceLock.unlock()
+    res
 }

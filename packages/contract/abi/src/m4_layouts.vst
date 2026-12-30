@@ -1,0 +1,263 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Zero-unsafe FreeBSD 16.0-CURRENT M4 ABI layout constants and @repr(C) structs
+// verified against Clang 23 targeting x86_64/aarch64/riscv64-unknown-freebsd16.0.
+
+module abi.m4
+forbid RawMemory, Mmio, Asm, Extern
+
+// MARK: - Pinned FreeBSD 16 ABI sizes (identical across amd64, arm64, riscv64)
+
+public const SIZEOF_KINFO_PROC: Int = 1088
+public const SIZEOF_KINFO_FILE: Int = 1392
+public const SIZEOF_KINFO_VMENTRY: Int = 1160
+public const SIZEOF_U_BUSINFO: Int = 8
+public const SIZEOF_U_DEVICE: Int = 3104
+public const SIZEOF_U_RMAN: Int = 64
+public const SIZEOF_VMTOTAL: Int = 88
+public const SIZEOF_LOADAVG: Int = 24
+public const SIZEOF_CLOCKINFO: Int = 20
+public const SIZEOF_XVFSCONF: Int = 48
+public const SIZEOF_XUNPGEN: Int = 32
+public const SIZEOF_XUNPCB: Int = 904
+public const SIZEOF_XFILE: Int = 128
+public const SIZEOF_STATFS: Int = 2344
+public const SIZEOF_THR_PARAM: Int = 104
+public const SIZEOF_INOTIFY_EVENT: Int = 16
+public const SIZEOF_XUCRED: Int = 88
+public const SIZEOF_MSGHDR: Int = 48
+public const SIZEOF_CMSGHDR: Int = 12
+public const SIZEOF_KLD_FILE_STAT: Int = 2080
+public const SIZEOF_MODULE_STAT: Int = 1048
+public const SIZEOF_UMUTEX: Int = 32
+public const SIZEOF_UCOND: Int = 16
+public const SIZEOF_URWLOCK: Int = 32
+public const SIZEOF_USEM2: Int = 8
+public const SIZEOF_UMTX_TIME: Int = 24
+public const SIZEOF_NLMSGHDR: Int = 16
+public const SIZEOF_IFINFOMSG: Int = 16
+public const SIZEOF_IFADDRMSG: Int = 8
+public const SIZEOF_RTMSG: Int = 12
+public const SIZEOF_IFREQ: Int = 32
+public const SIZEOF_IF_MSGHDR: Int = 168
+public const SIZEOF_IF_DATA: Int = 152
+public const SIZEOF_SHMID_DS: Int = 80
+public const SIZEOF_SEMID_DS: Int = 64
+public const SIZEOF_MSQID_DS: Int = 104
+
+// MARK: - Pinned kinfo_proc offsets (FreeBSD 16 sys/user.h)
+
+public const OFF_KP_STRUCTSIZE: Int = 0
+public const OFF_KP_LAYOUT: Int = 4
+public const OFF_KP_PID: Int = 72
+public const OFF_KP_PPID: Int = 76
+public const OFF_KP_PGID: Int = 80
+public const OFF_KP_TPGID: Int = 84
+public const OFF_KP_SID: Int = 88
+public const OFF_KP_UID: Int = 168
+public const OFF_KP_RUID: Int = 172
+public const OFF_KP_SVUID: Int = 176
+public const OFF_KP_RGID: Int = 180
+public const OFF_KP_SVGID: Int = 184
+public const OFF_KP_NGROUPS: Int = 188
+public const OFF_KP_GROUPS: Int = 192
+public const OFF_KP_SIZE: Int = 256
+public const OFF_KP_RSSIZE: Int = 264
+public const OFF_KP_RUNTIME: Int = 328
+public const OFF_KP_START: Int = 336
+public const OFF_KP_FLAG: Int = 368
+public const OFF_KP_STAT: Int = 388
+public const OFF_KP_NICE: Int = 389
+public const OFF_KP_TDNAME: Int = 394
+public const OFF_KP_LOGIN: Int = 420
+public const OFF_KP_COMM: Int = 447
+public const OFF_KP_LOGINCLASS: Int = 484
+public const OFF_KP_TDEV: Int = 560
+public const OFF_KP_NUMTHREADS: Int = 596
+public const OFF_KP_TID: Int = 600
+public const OFF_KP_PRI: Int = 604
+
+// MARK: - Pinned kinfo_file / kinfo_vmentry / u_device / xvfsconf / xunpcb / xfile / statfs / kld offsets
+
+public const OFF_KF_STRUCTSIZE: Int = 0
+public const OFF_KF_TYPE: Int = 4
+public const OFF_KF_FD: Int = 8
+public const OFF_KF_FLAGS: Int = 16
+public const OFF_KF_OFFSET: Int = 24
+public const OFF_KF_VNODE_TYPE: Int = 32
+public const OFF_KF_SOCK_DOMAIN: Int = 36
+public const OFF_KF_SOCK_TYPE: Int = 40
+public const OFF_KF_PATH: Int = 368
+
+public const OFF_KVE_STRUCTSIZE: Int = 0
+public const OFF_KVE_TYPE: Int = 4
+public const OFF_KVE_START: Int = 8
+public const OFF_KVE_END: Int = 16
+public const OFF_KVE_OFFSET: Int = 24
+public const OFF_KVE_PROTECTION: Int = 56
+public const OFF_KVE_PATH: Int = 136
+
+public const OFF_UD_HANDLE: Int = 0
+public const OFF_UD_PARENT: Int = 8
+public const OFF_UD_STATE: Int = 24
+public const OFF_UD_FIELDS: Int = 28
+
+public const OFF_XVFS_NAME: Int = 8
+public const OFF_XVFS_TYPENUM: Int = 24
+public const OFF_XVFS_REFCOUNT: Int = 28
+public const OFF_XVFS_FLAGS: Int = 32
+
+public const OFF_XUNP_LEN: Int = 0
+public const OFF_XUNP_UNPP: Int = 8
+public const OFF_XUNP_ADDR: Int = 152
+public const OFF_XUNP_SOCKET: Int = 664
+
+public const OFF_XF_SIZE: Int = 0
+public const OFF_XF_PID: Int = 8
+public const OFF_XF_UID: Int = 12
+public const OFF_XF_FD: Int = 16
+public const OFF_XF_TYPE: Int = 32
+public const OFF_XF_DATA: Int = 56
+
+public const OFF_SFS_VERSION: Int = 0
+public const OFF_SFS_TYPE: Int = 4
+public const OFF_SFS_FLAGS: Int = 8
+public const OFF_SFS_BSIZE: Int = 16
+public const OFF_SFS_IOSIZE: Int = 24
+public const OFF_SFS_BLOCKS: Int = 32
+public const OFF_SFS_BFREE: Int = 40
+public const OFF_SFS_BAVAIL: Int = 48
+public const OFF_SFS_FILES: Int = 56
+public const OFF_SFS_FFREE: Int = 64
+public const OFF_SFS_FSTYPENAME: Int = 280
+public const OFF_SFS_MNTFROMNAME: Int = 296
+public const OFF_SFS_MNTONNAME: Int = 1320
+
+public const OFF_KLD_VERSION: Int = 0
+public const OFF_KLD_NAME: Int = 4
+public const OFF_KLD_REFS: Int = 1028
+public const OFF_KLD_ID: Int = 1032
+public const OFF_KLD_ADDRESS: Int = 1040
+public const OFF_KLD_SIZE: Int = 1048
+public const OFF_KLD_PATHNAME: Int = 1056
+
+// MARK: - Verified @repr(C) M4 ABI structs
+
+@repr(C)
+public struct Loadavg {
+    public var ldavg: [3]UInt32
+    public var pad0: UInt32
+    public var fscale: UInt64
+}
+
+@repr(C)
+public struct Clockinfo {
+    public var hz: Int32
+    public var tick: Int32
+    public var spare: Int32
+    public var stathz: Int32
+    public var profhz: Int32
+}
+
+@repr(C)
+public struct UBusinfo {
+    public var ubVersion: UInt32
+    public var ubGeneration: UInt32
+}
+
+@repr(C)
+public struct InotifyEvent {
+    public var wd: Int32
+    public var mask: UInt32
+    public var cookie: UInt32
+    public var len: UInt32
+}
+
+@repr(C)
+public struct Xucred {
+    public var crVersion: UInt32
+    public var crUid: UInt32
+    public var crNgroups: Int16
+    public var pad0: Int16
+    public var crGroups: [16]UInt32
+    public var pad1: UInt32
+    public var crPid: Int32
+    public var pad2: UInt32
+}
+
+@repr(C)
+public struct Msghdr {
+    public var msgName: UInt64
+    public var msgNamelen: UInt32
+    public var pad0: UInt32
+    public var msgIov: UInt64
+    public var msgIovlen: Int32
+    public var pad1: UInt32
+    public var msgControl: UInt64
+    public var msgControllen: UInt32
+    public var msgFlags: Int32
+}
+
+@repr(C)
+public struct Cmsghdr {
+    public var cmsgLen: UInt32
+    public var cmsgLevel: Int32
+    public var cmsgType: Int32
+}
+
+@repr(C)
+public struct Nlmsghdr {
+    public var nlmsgLen: UInt32
+    public var nlmsgType: UInt16
+    public var nlmsgFlags: UInt16
+    public var nlmsgSeq: UInt32
+    public var nlmsgPid: UInt32
+}
+
+@repr(C)
+public struct Ifinfomsg {
+    public var ifiFamily: UInt8
+    public var ifiPad: UInt8
+    public var ifiType: UInt16
+    public var ifiIndex: Int32
+    public var ifiFlags: UInt32
+    public var ifiChange: UInt32
+}
+
+@repr(C)
+public struct Ifaddrmsg {
+    public var ifaFamily: UInt8
+    public var ifaPrefixlen: UInt8
+    public var ifaFlags: UInt8
+    public var ifaScope: UInt8
+    public var ifaIndex: UInt32
+}
+
+@repr(C)
+public struct Rtmsg {
+    public var rtmFamily: UInt8
+    public var rtmDstLen: UInt8
+    public var rtmSrcLen: UInt8
+    public var rtmTos: UInt8
+    public var rtmTable: UInt8
+    public var rtmProtocol: UInt8
+    public var rtmScope: UInt8
+    public var rtmType: UInt8
+    public var rtmFlags: UInt32
+}
+
+comptime {
+    assert(Type.of(Loadavg).size == SIZEOF_LOADAVG, "loadavg size mismatch")
+    assert(Type.of(Clockinfo).size == SIZEOF_CLOCKINFO, "clockinfo size mismatch")
+    assert(Type.of(UBusinfo).size == SIZEOF_U_BUSINFO, "u_businfo size mismatch")
+    assert(Type.of(InotifyEvent).size == SIZEOF_INOTIFY_EVENT, "inotify_event size mismatch")
+    assert(Type.of(Xucred).size == SIZEOF_XUCRED, "xucred size mismatch")
+    assert(Type.of(Xucred).field("crPid").offset == 80, "xucred.cr_pid offset mismatch")
+    assert(Type.of(Msghdr).size == SIZEOF_MSGHDR, "msghdr size mismatch")
+    assert(Type.of(Cmsghdr).size == SIZEOF_CMSGHDR, "cmsghdr size mismatch")
+    assert(Type.of(Nlmsghdr).size == SIZEOF_NLMSGHDR, "nlmsghdr size mismatch")
+    assert(Type.of(Ifinfomsg).size == SIZEOF_IFINFOMSG, "ifinfomsg size mismatch")
+    assert(Type.of(Ifaddrmsg).size == SIZEOF_IFADDRMSG, "ifaddrmsg size mismatch")
+    assert(Type.of(Rtmsg).size == SIZEOF_RTMSG, "rtmsg size mismatch")
+}

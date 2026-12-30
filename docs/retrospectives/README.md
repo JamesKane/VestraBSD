@@ -23,7 +23,7 @@ VestraBSD is both an operating system and a real-world, production-scale stress 
 | [m1-core-kernel.md](m1-core-kernel.md) | M1 Core kernel (3-ISA 4-CPU SMP, W^X MMU, ACPI/FDT graph, scheduler+PI, crash dumps, model checker — 0 ICEs, 2 minor bugs, 5 ergonomic notes) | 2026-12-30 | Published |
 | [m2-first-program.md](m2-first-program.md) | M2 First program (syscalls, VM spaces/COW, processes/ELF/`ld-elf.so.1`, VFS/tmpfs/devfs/pipes/TTY, `/rescue/init` & `/rescue/sh` exact oracle match on 3 ISAs — 0 ICEs, P1 stack-slot coloring feedback) | 2026-12-30 | Published |
 | [m3-disks-and-files.md](m3-disks-and-files.md) | M3 Disks and files (leases, `[Brand]` + `linear` DMA loans, zero-unsafe PCIe/virtio-blk/virtio-rng, GEOM, epoch namecache, page cache, crash-consistent UFS2 + ESP msdosfs, 3-ISA power-cut + stock `fsck_ffs` clean — 0 ICEs, 1 rank-2 forwarding bug `BUG-M3-01`) | 2026-12-30 | Published |
-| `m4-multi-user.md` | M4 Multi-user (signals, PTYs, kqueue, umtx, sysctl, Capsicum, sockets) | TBD | Planned |
+| [m4-multi-user.md](m4-multi-user.md) | M4 Multi-user (unmodified stock FreeBSD 16.0-CURRENT boot to `login:` on 3 ISAs, job control/PTYs, kqueue/inotify, umtx/`libthr`, sysctl projections, `lib/auth` + Capsicum/`pdfork`, AF_UNIX + `SCM_RIGHTS` cycle GC + `lo0`/NETLINK, `check/` 15/15 & 22/22 — 0 ICEs, 0 new compiler bugs, 66.4% zero-unsafe across 47.8k kernel LOC) | 2026-12-30 | Published |
 | `m5-network.md` | M5 Network (`Packet`, `lib.netparse`, `NetStack`, TCP, `virtio-net`) | TBD | Planned |
 | `m6-first-metal.md` | M6 First metal (AML, IOMMUs, xHCI, NVMe, NICs, first benchmarks vs ModernBSD & stock) | TBD | Planned |
 | `m7-power-proof.md` | M7 Power proof (`PowerHold`/`LiveRegs`, islands, thermal budgets, D12 bar) | TBD | Planned |

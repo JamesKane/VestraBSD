@@ -17,12 +17,12 @@ import foundation.sync
 import foundation.types
 import platform
 
-const LOG_RING_SIZE: Int = 8192
+const LOG_RING_SIZE: Int = 32768
 const DUMP_BUF_BYTES: Int = 16384
 
 static gLogHead: Atomic[UInt32] = Atomic(0)
 static gLogUsed: Atomic[UInt32] = Atomic(0)
-static gLogRing: sync.StaticCell[[8192]UInt8] = sync.StaticCell[[8192]UInt8].make([0; 8192])
+static gLogRing: sync.StaticCell[[32768]UInt8] = sync.StaticCell[[32768]UInt8].make([0; 32768])
 
 @repr(align(4096))
 static gDumpBuf: sync.StaticCell[[16384]UInt8] = sync.StaticCell[[16384]UInt8].make([0; 16384])
@@ -73,15 +73,38 @@ public func debugLogAppend(_ buf: Ptr[UInt8], _ len: UInt) {
         var i: Int = 0
         while i < count {
             let b = buf.byteOffset(by: i).load()
-            let pos = gLogHead.fetchAdd(1, order: .relaxed) & 8191
+            let pos = gLogHead.fetchAdd(1, order: .relaxed) & 32767
             ring.byteOffset(by: pos.toWrapping[Int]()).store(b)
             let curUsed = gLogUsed.load(order: .relaxed)
-            if curUsed < 8192 {
+            if curUsed < 32768 {
                 let _ = gLogUsed.fetchAdd(1, order: .relaxed)
             }
             i = i &+ 1
         }
     }
+}
+
+// Zero-unsafe-friendly reader for `kern.msgbuf` (`dmesg`).
+public func debugReadMsgbuf(dst: inout MutSpan[UInt8]) -> Int {
+    let used = gLogUsed.load(order: .acquire).to[Int]()
+    let head = gLogHead.load(order: .acquire).to[Int]()
+    let total = if used > LOG_RING_SIZE { LOG_RING_SIZE } else { used }
+    let toCopy = if total < dst.count { total } else { dst.count }
+    if toCopy <= 0 {
+        return 0
+    }
+    let start = (head &- total) & 32767
+    // Safety: copies chronological bytes out of `gLogRing` into caller's bounded MutSpan.
+    with RawMemory {
+        let ring = gLogRing.ptr().cast[UInt8]()
+        var i: Int = 0
+        while i < toCopy {
+            let idx = (start &+ i) & 32767
+            dst[i] = ring.byteOffset(by: idx).load()
+            i = i &+ 1
+        }
+    }
+    toCopy
 }
 
 public func backtraceCapture(fp: UInt64, pc: UInt64, out: inout [16]UInt64) -> Int {
@@ -220,18 +243,18 @@ public func crashDumpWrite(reason: Str, pc: UInt64, sp: UInt64, fp: UInt64) -> U
         base.byteOffset(by: 24).cast[UInt32]().store(thCount)
 
         // Copy log ring tail into dump buffer at `logOff`.
-        let head = (gLogHead.load(order: .relaxed) & 8191).to[Int]()
+        let head = (gLogHead.load(order: .relaxed) & 32767).to[Int]()
         var used = gLogUsed.load(order: .relaxed).to[Int]()
         if used > LOG_RING_SIZE { used = LOG_RING_SIZE }
-        var start = (head &+ LOG_RING_SIZE &- used) & 8191
+        var start = (head &+ LOG_RING_SIZE &- used) & 32767
         if used > logCap {
-            start = (start &+ (used &- logCap)) & 8191
+            start = (start &+ (used &- logCap)) & 32767
             used = logCap
         }
         let ring = gLogRing.ptr().cast[UInt8]()
         var li: Int = 0
         while li < used {
-            let b = ring.byteOffset(by: (start &+ li) & 8191).load()
+            let b = ring.byteOffset(by: (start &+ li) & 32767).load()
             base.byteOffset(by: logOff &+ li).store(b)
             li = li &+ 1
         }

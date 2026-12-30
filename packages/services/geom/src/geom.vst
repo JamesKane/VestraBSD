@@ -804,6 +804,18 @@ func classXmlName(_ cls: UInt8) -> Str {
     "DEV"
 }
 
+func partKindXmlName(_ k: geom_part.PartKind) -> Str {
+    match k {
+        case .efi: "efi"
+        case .freebsdUfs: "freebsd-ufs"
+        case .freebsdSwap: "freebsd-swap"
+        case .freebsdBoot: "freebsd-boot"
+        case .freebsdZfs: "freebsd-zfs"
+        case .msdos: "ms-basic-data"
+        case .unknown: "unknown"
+    }
+}
+
 public func geomRenderConfXml(_ dst: inout MutSpan[UInt8]) -> Int {
     var pos: Int = 0
     xmlAppendStr(&dst, &pos, "<mesh>\n")
@@ -811,26 +823,118 @@ public func geomRenderConfXml(_ dst: inout MutSpan[UInt8]) -> Int {
     var ci: Int = 0
     while ci < 4 {
         let cls = classes[ci]
-        xmlAppendStr(&dst, &pos, "  <class><name>")
+        xmlAppendStr(&dst, &pos, "  <class id=\"0x")
+        xmlAppendDec(&dst, &pos, (10 &+ ci).to[UInt64]())
+        xmlAppendStr(&dst, &pos, "\"><name>")
         xmlAppendStr(&dst, &pos, classXmlName(cls))
         xmlAppendStr(&dst, &pos, "</name>\n")
-        var i: Int = 0
-        while i < MAX_PROVIDERS {
-            let pOpt = geomGetProvider((i &+ 1).toWrapping[UInt32]())
-            if let p = pOpt {
-                if p.cls == cls {
-                    xmlAppendStr(&dst, &pos, "    <geom><name>")
-                    xmlAppendBytes(&dst, &pos, p.name, p.nameLen)
-                    xmlAppendStr(&dst, &pos, "</name><provider><name>")
-                    xmlAppendBytes(&dst, &pos, p.name, p.nameLen)
-                    xmlAppendStr(&dst, &pos, "</name><mediasize>")
-                    xmlAppendDec(&dst, &pos, p.mediaSize)
-                    xmlAppendStr(&dst, &pos, "</mediasize><sectorsize>")
-                    xmlAppendDec(&dst, &pos, p.sectorSize.to[UInt64]())
-                    xmlAppendStr(&dst, &pos, "</sectorsize></provider></geom>\n")
+
+        if cls == CLASS_PART {
+            // Emit one PART geom per parent disk with GPT scheme + all partition providers inside.
+            var di: Int = 0
+            while di < MAX_PROVIDERS {
+                if let d = geomGetProvider((di &+ 1).toWrapping[UInt32]()) {
+                    if d.cls == CLASS_DISK {
+                        var hasParts = false
+                        var pi: Int = 0
+                        while pi < MAX_PROVIDERS {
+                            if let p = geomGetProvider((pi &+ 1).toWrapping[UInt32]()) {
+                                if p.cls == CLASS_PART && p.parentId == d.id {
+                                    hasParts = true
+                                    break
+                                }
+                            }
+                            pi = pi &+ 1
+                        }
+                        if hasParts {
+                            let ssz: UInt64 = if d.sectorSize > 0 { d.sectorSize.to[UInt64]() } else { 512 }
+                            let totalSectors = d.mediaSize / ssz
+                            let lastLba: UInt64 = if totalSectors > 34 { totalSectors &- 34 } else { 34 }
+                            let geomId: UInt64 = 300 &+ d.id.to[UInt64]()
+                            let diskProvId: UInt64 = 200 &+ d.id.to[UInt64]()
+                            xmlAppendStr(&dst, &pos, "    <geom id=\"0x")
+                            xmlAppendDec(&dst, &pos, geomId)
+                            xmlAppendStr(&dst, &pos, "\"><class ref=\"0x12\"/><name>")
+                            xmlAppendBytes(&dst, &pos, d.name, d.nameLen)
+                            xmlAppendStr(&dst, &pos, "</name><rank>2</rank><config><scheme>GPT</scheme><entries>128</entries><first>34</first><last>")
+                            xmlAppendDec(&dst, &pos, lastLba)
+                            xmlAppendStr(&dst, &pos, "</last><state>OK</state></config><consumer id=\"0x")
+                            xmlAppendDec(&dst, &pos, 400 &+ d.id.to[UInt64]())
+                            xmlAppendStr(&dst, &pos, "\"><geom ref=\"0x")
+                            xmlAppendDec(&dst, &pos, geomId)
+                            xmlAppendStr(&dst, &pos, "\"/><provider ref=\"0x")
+                            xmlAppendDec(&dst, &pos, diskProvId)
+                            xmlAppendStr(&dst, &pos, "\"/><mode>r1w1e1</mode></consumer>\n")
+
+                            pi = 0
+                            while pi < MAX_PROVIDERS {
+                                if let p = geomGetProvider((pi &+ 1).toWrapping[UInt32]()) {
+                                    if p.cls == CLASS_PART && p.parentId == d.id {
+                                        let pssz: UInt64 = if p.sectorSize > 0 { p.sectorSize.to[UInt64]() } else { 512 }
+                                        let startLba = p.partOffset / pssz
+                                        let lenSectors = p.mediaSize / pssz
+                                        let endLba = if lenSectors > 0 { startLba &+ lenSectors &- 1 } else { startLba }
+                                        xmlAppendStr(&dst, &pos, "      <provider id=\"0x")
+                                        xmlAppendDec(&dst, &pos, 200 &+ p.id.to[UInt64]())
+                                        xmlAppendStr(&dst, &pos, "\"><geom ref=\"0x")
+                                        xmlAppendDec(&dst, &pos, geomId)
+                                        xmlAppendStr(&dst, &pos, "\"/><mode>r0w0e0</mode><name>")
+                                        xmlAppendBytes(&dst, &pos, p.name, p.nameLen)
+                                        xmlAppendStr(&dst, &pos, "</name><mediasize>")
+                                        xmlAppendDec(&dst, &pos, p.mediaSize)
+                                        xmlAppendStr(&dst, &pos, "</mediasize><sectorsize>")
+                                        xmlAppendDec(&dst, &pos, pssz)
+                                        xmlAppendStr(&dst, &pos, "</sectorsize><config><start>")
+                                        xmlAppendDec(&dst, &pos, startLba)
+                                        xmlAppendStr(&dst, &pos, "</start><end>")
+                                        xmlAppendDec(&dst, &pos, endLba)
+                                        xmlAppendStr(&dst, &pos, "</end><index>")
+                                        xmlAppendDec(&dst, &pos, p.partIndex.to[UInt64]())
+                                        xmlAppendStr(&dst, &pos, "</index><type>")
+                                        xmlAppendStr(&dst, &pos, partKindXmlName(p.partKind))
+                                        xmlAppendStr(&dst, &pos, "</type><offset>")
+                                        xmlAppendDec(&dst, &pos, p.partOffset)
+                                        xmlAppendStr(&dst, &pos, "</offset><length>")
+                                        xmlAppendDec(&dst, &pos, p.mediaSize)
+                                        xmlAppendStr(&dst, &pos, "</length></config></provider>\n")
+                                    }
+                                }
+                                pi = pi &+ 1
+                            }
+                            xmlAppendStr(&dst, &pos, "    </geom>\n")
+                        }
+                    }
                 }
+                di = di &+ 1
             }
-            i = i &+ 1
+        } else {
+            var i: Int = 0
+            while i < MAX_PROVIDERS {
+                if let p = geomGetProvider((i &+ 1).toWrapping[UInt32]()) {
+                    if p.cls == cls {
+                        let gid: UInt64 = 100 &+ p.id.to[UInt64]()
+                        let pid: UInt64 = 200 &+ p.id.to[UInt64]()
+                        xmlAppendStr(&dst, &pos, "    <geom id=\"0x")
+                        xmlAppendDec(&dst, &pos, gid)
+                        xmlAppendStr(&dst, &pos, "\"><class ref=\"0x")
+                        xmlAppendDec(&dst, &pos, (10 &+ ci).to[UInt64]())
+                        xmlAppendStr(&dst, &pos, "\"/><name>")
+                        xmlAppendBytes(&dst, &pos, p.name, p.nameLen)
+                        xmlAppendStr(&dst, &pos, "</name><rank>1</rank><provider id=\"0x")
+                        xmlAppendDec(&dst, &pos, pid)
+                        xmlAppendStr(&dst, &pos, "\"><geom ref=\"0x")
+                        xmlAppendDec(&dst, &pos, gid)
+                        xmlAppendStr(&dst, &pos, "\"/><mode>r0w0e0</mode><name>")
+                        xmlAppendBytes(&dst, &pos, p.name, p.nameLen)
+                        xmlAppendStr(&dst, &pos, "</name><mediasize>")
+                        xmlAppendDec(&dst, &pos, p.mediaSize)
+                        xmlAppendStr(&dst, &pos, "</mediasize><sectorsize>")
+                        xmlAppendDec(&dst, &pos, p.sectorSize.to[UInt64]())
+                        xmlAppendStr(&dst, &pos, "</sectorsize></provider></geom>\n")
+                    }
+                }
+                i = i &+ 1
+            }
         }
         xmlAppendStr(&dst, &pos, "  </class>\n")
         ci = ci &+ 1

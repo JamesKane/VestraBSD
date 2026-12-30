@@ -1,0 +1,284 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Zero-unsafe FreeBSD Credentials, structural AuthToken authorization, and
+// POSIX/BSD UID/GID transition rules (docs/lld/authorization.md).
+
+module auth
+forbid RawMemory, Mmio, Asm, Extern
+
+import foundation.errno
+
+public const MAX_GROUPS: Int = 64
+
+public enum PrivAction: UInt16 {
+    case none = 0
+    case procSetCred = 1
+    case procSignal = 2
+    case procDebug = 3
+    case procLimit = 4
+    case procPriority = 5
+    case vfsMount = 6
+    case vfsChroot = 7
+    case vfsChown = 8
+    case vfsAdmin = 9
+    case netAdmin = 10
+    case sysctlWrite = 11
+    case reboot = 12
+    case kldLoad = 13
+}
+
+derive(Eq) for PrivAction
+
+// Opaque value token minted exclusively by `authorize()`.
+// Privileged L5 service entry points take an `AuthToken`, making unchecked
+// privilege escalation a compile-time error.
+public struct AuthToken {
+    private let action: PrivAction
+    private let actorEuid: UInt32
+
+    public func kind() -> PrivAction { self.action }
+    public func actor() -> UInt32 { self.actorEuid }
+}
+
+public struct Cred {
+    public var uid: UInt32
+    public var euid: UInt32
+    public var svuid: UInt32
+    public var gid: UInt32
+    public var egid: UInt32
+    public var svgid: UInt32
+    public var ngroups: UInt32
+    public var groups: [64]UInt32
+    public var jailId: UInt32
+    public var issetugid: Bool
+    public var loginclass: [32]UInt8
+    public var loginclassLen: Int
+
+    public comptime static func root() -> Cred {
+        Cred(
+            uid: 0,
+            euid: 0,
+            svuid: 0,
+            gid: 0,
+            egid: 0,
+            svgid: 0,
+            ngroups: 1,
+            groups: [0; 64],
+            jailId: 0,
+            issetugid: false,
+            loginclass: [
+                b'd', b'e', b'f', b'a', b'u', b'l', b't', 0,
+                0, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 0, 0,
+            ],
+            loginclassLen: 7
+        )
+    }
+}
+
+derive(Clone) for Cred
+
+public func authorize(
+    action: PrivAction,
+    cred: Cred,
+    targetUid: UInt32
+) throws(errno.Errno) -> AuthToken {
+    // 1. Root / owner privilege evaluation (FreeBSD priv_check_cred order).
+    let isRoot = cred.euid == 0
+    if action == .procSignal {
+        if !isRoot && cred.euid != targetUid && cred.uid != targetUid {
+            throw errno.EPERM
+        }
+    } else if action == .procDebug {
+        if !isRoot && cred.euid != targetUid {
+            throw errno.EPERM
+        }
+    } else {
+        if !isRoot {
+            throw errno.EPERM
+        }
+    }
+    // 2. Host jail scope check for host-only operations.
+    if cred.jailId != 0 {
+        if action == .reboot || action == .kldLoad || action == .vfsMount {
+            throw errno.EPERM
+        }
+    }
+    AuthToken(action: action, actorEuid: cred.euid)
+}
+
+public func credInGroup(_ cred: Cred, gid: UInt32) -> Bool {
+    if cred.egid == gid || cred.gid == gid {
+        return true
+    }
+    var i: Int = 0
+    let n = cred.ngroups.to[Int]()
+    while i < n && i < MAX_GROUPS {
+        if cred.groups[i] == gid {
+            return true
+        }
+        i = i &+ 1
+    }
+    false
+}
+
+public func credCanSee(_ viewer: Cred, target: Cred) -> Bool {
+    if viewer.jailId != 0 && viewer.jailId != target.jailId {
+        return false
+    }
+    true
+}
+
+// MARK: - Validated POSIX/FreeBSD UID/GID transitions
+
+public func credSetUid(_ c: inout Cred, newUid: UInt32) throws(errno.Errno) {
+    if c.euid == 0 {
+        c.uid = newUid
+        c.euid = newUid
+        c.svuid = newUid
+        return
+    }
+    if newUid != c.uid && newUid != c.svuid {
+        let _ = try authorize(action: .procSetCred, cred: c, targetUid: newUid)
+    }
+    c.euid = newUid
+}
+
+public func credSetEuid(_ c: inout Cred, newEuid: UInt32) throws(errno.Errno) {
+    if c.euid != 0 && newEuid != c.uid && newEuid != c.euid && newEuid != c.svuid {
+        let _ = try authorize(action: .procSetCred, cred: c, targetUid: newEuid)
+    }
+    c.euid = newEuid
+}
+
+public func credSetReUid(_ c: inout Cred, ruid: UInt32, euid: UInt32) throws(errno.Errno) {
+    let noChange: UInt32 = 0xffff_ffff
+    if c.euid != 0 {
+        if ruid != noChange && ruid != c.uid && ruid != c.euid {
+            let _ = try authorize(action: .procSetCred, cred: c, targetUid: ruid)
+        }
+        if euid != noChange && euid != c.uid && euid != c.euid && euid != c.svuid {
+            let _ = try authorize(action: .procSetCred, cred: c, targetUid: euid)
+        }
+    }
+    if ruid != noChange {
+        c.uid = ruid
+    }
+    if euid != noChange {
+        c.euid = euid
+    }
+    if ruid != noChange || (euid != noChange && euid != c.uid) {
+        c.svuid = c.euid
+    }
+}
+
+public func credSetResUid(_ c: inout Cred, ruid: UInt32, euid: UInt32, svuid: UInt32) throws(errno.Errno) {
+    let noChange: UInt32 = 0xffff_ffff
+    if c.euid != 0 {
+        if ruid != noChange && ruid != c.uid && ruid != c.euid && ruid != c.svuid {
+            throw errno.EPERM
+        }
+        if euid != noChange && euid != c.uid && euid != c.euid && euid != c.svuid {
+            throw errno.EPERM
+        }
+        if svuid != noChange && svuid != c.uid && svuid != c.euid && svuid != c.svuid {
+            throw errno.EPERM
+        }
+    }
+    if ruid != noChange { c.uid = ruid }
+    if euid != noChange { c.euid = euid }
+    if svuid != noChange { c.svuid = svuid }
+}
+
+public func credSetGid(_ c: inout Cred, newGid: UInt32) throws(errno.Errno) {
+    if c.euid == 0 {
+        c.gid = newGid
+        c.egid = newGid
+        c.svgid = newGid
+        if c.ngroups > 0 { c.groups[0] = newGid }
+        return
+    }
+    if newGid != c.gid && newGid != c.svgid {
+        let _ = try authorize(action: .procSetCred, cred: c, targetUid: 0)
+    }
+    c.egid = newGid
+    if c.ngroups > 0 { c.groups[0] = newGid }
+}
+
+public func credSetEgid(_ c: inout Cred, newEgid: UInt32) throws(errno.Errno) {
+    if c.euid != 0 && newEgid != c.gid && newEgid != c.egid && newEgid != c.svgid {
+        let _ = try authorize(action: .procSetCred, cred: c, targetUid: 0)
+    }
+    c.egid = newEgid
+    if c.ngroups > 0 { c.groups[0] = newEgid }
+}
+
+public func credSetReGid(_ c: inout Cred, rgid: UInt32, egid: UInt32) throws(errno.Errno) {
+    let noChange: UInt32 = 0xffff_ffff
+    if c.euid != 0 {
+        if rgid != noChange && rgid != c.gid && rgid != c.egid {
+            throw errno.EPERM
+        }
+        if egid != noChange && egid != c.gid && egid != c.egid && egid != c.svgid {
+            throw errno.EPERM
+        }
+    }
+    if rgid != noChange { c.gid = rgid }
+    if egid != noChange {
+        c.egid = egid
+        if c.ngroups > 0 { c.groups[0] = egid }
+    }
+    if rgid != noChange || (egid != noChange && egid != c.gid) {
+        c.svgid = c.egid
+    }
+}
+
+public func credSetResGid(_ c: inout Cred, rgid: UInt32, egid: UInt32, svgid: UInt32) throws(errno.Errno) {
+    let noChange: UInt32 = 0xffff_ffff
+    if c.euid != 0 {
+        if rgid != noChange && rgid != c.gid && rgid != c.egid && rgid != c.svgid {
+            throw errno.EPERM
+        }
+        if egid != noChange && egid != c.gid && egid != c.egid && egid != c.svgid {
+            throw errno.EPERM
+        }
+        if svgid != noChange && svgid != c.gid && svgid != c.egid && svgid != c.svgid {
+            throw errno.EPERM
+        }
+    }
+    if rgid != noChange { c.gid = rgid }
+    if egid != noChange {
+        c.egid = egid
+        if c.ngroups > 0 { c.groups[0] = egid }
+    }
+    if svgid != noChange { c.svgid = svgid }
+}
+
+public func credSetGroups(_ c: inout Cred, groups: Span[UInt32], count: Int) throws(errno.Errno) {
+    let _ = try authorize(action: .procSetCred, cred: c, targetUid: 0)
+    if count < 0 || count > MAX_GROUPS {
+        throw errno.EINVAL
+    }
+    c.ngroups = count.toWrapping[UInt32]()
+    var i: Int = 0
+    while i < count {
+        c.groups[i] = groups.get(i) ?? 0
+        i = i &+ 1
+    }
+    if count > 0 {
+        c.egid = c.groups[0]
+    }
+}
+
+public func credSetLoginClass(_ c: inout Cred, name: Span[UInt8], len: Int) throws(errno.Errno) {
+    let _ = try authorize(action: .procSetCred, cred: c, targetUid: 0)
+    let clamped = if len > 31 { 31 } else if len < 0 { 0 } else { len }
+    var i: Int = 0
+    while i < 32 {
+        c.loginclass[i] = if i < clamped { name.get(i) ?? 0 } else { 0 }
+        i = i &+ 1
+    }
+    c.loginclassLen = clamped
+}

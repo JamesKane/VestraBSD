@@ -1,0 +1,759 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Zero-unsafe FreeBSD `_umtx_op` user-space synchronization engine using the
+// two-step arm-before-load wait protocol (zero lost wakeups, zero page faults
+// under spinlock) (docs/lld/umtx.md).
+
+module proc.umtx
+forbid RawMemory, Mmio, Asm, Extern
+
+import arch.uaccess
+import core.exec_sched
+import core.mem_vmspace
+import foundation.errno
+import foundation.sync
+
+// FreeBSD sys/umtx.h operations
+public const UMTX_OP_LOCK: UInt32 = 0
+public const UMTX_OP_UNLOCK: UInt32 = 1
+public const UMTX_OP_WAIT: UInt32 = 2
+public const UMTX_OP_WAKE: UInt32 = 3
+public const UMTX_OP_MUTEX_TRYLOCK: UInt32 = 4
+public const UMTX_OP_MUTEX_LOCK: UInt32 = 5
+public const UMTX_OP_MUTEX_UNLOCK: UInt32 = 6
+public const UMTX_OP_SET_CEILING: UInt32 = 7
+public const UMTX_OP_CV_WAIT: UInt32 = 8
+public const UMTX_OP_CV_SIGNAL: UInt32 = 9
+public const UMTX_OP_CV_BROADCAST: UInt32 = 10
+public const UMTX_OP_WAIT_UINT: UInt32 = 11
+public const UMTX_OP_RW_RDLOCK: UInt32 = 12
+public const UMTX_OP_RW_WRLOCK: UInt32 = 13
+public const UMTX_OP_RW_UNLOCK: UInt32 = 14
+public const UMTX_OP_WAIT_UINT_PRIVATE: UInt32 = 15
+public const UMTX_OP_WAKE_PRIVATE: UInt32 = 16
+public const UMTX_OP_MUTEX_WAIT: UInt32 = 17
+public const UMTX_OP_MUTEX_WAKE: UInt32 = 18
+public const UMTX_OP_SEM_WAIT: UInt32 = 19
+public const UMTX_OP_SEM_WAKE: UInt32 = 20
+public const UMTX_OP_NWAKE_PRIVATE: UInt32 = 21
+public const UMTX_OP_MUTEX_WAKE2: UInt32 = 22
+public const UMTX_OP_SEM2_WAIT: UInt32 = 23
+public const UMTX_OP_SEM2_WAKE: UInt32 = 24
+public const UMTX_OP_SHM: UInt32 = 25
+public const UMTX_OP_ROBUST_LISTS: UInt32 = 26
+public const UMTX_OP_GET_MIN_TIMEOUT: UInt32 = 27
+public const UMTX_OP_SET_MIN_TIMEOUT: UInt32 = 28
+
+// FreeBSD umutex / urwlock / usem2 flag bits (sys/umtx.h)
+const UMUTEX_UNOWNED: UInt32 = 0x0000_0000
+const UMUTEX_CONTESTED: UInt32 = 0x8000_0000
+const UMUTEX_OWNER_DEAD: UInt32 = 0x4000_0000
+const UMUTEX_RB_OWNERDEAD: UInt32 = 0x8000_0010
+const UMUTEX_RB_NOTRECOV: UInt32 = 0x8000_0011
+const UMUTEX_OWNER_MASK: UInt32 = 0x3fff_ffff
+
+const URWLOCK_WRITE_OWNER: UInt32 = 0x8000_0000
+const URWLOCK_WRITE_WAITERS: UInt32 = 0x4000_0000
+const URWLOCK_READ_WAITERS: UInt32 = 0x2000_0000
+const URWLOCK_MAX_READERS: UInt32 = 0x1fff_ffff
+
+const USEM_HAS_WAITERS: UInt32 = 0x8000_0000
+const USEM_COUNT_MASK: UInt32 = 0x7fff_ffff
+
+const UMTX_ABSTIME: UInt32 = 0x01
+
+const MAX_UMTX_WAITERS: Int = 128
+const WCHAN_UMTX_BASE: UInt64 = 0x554d_5458_0000_0000
+
+const WAITER_FREE: UInt8 = 0
+const WAITER_ARMED: UInt8 = 1
+const WAITER_SLEEPING: UInt8 = 2
+
+public struct UmtxKey {
+    public var spaceId: UInt64
+    public var addr: UInt64
+}
+
+struct UmtxWaiter {
+    var state: UInt8
+    var woken: Bool
+    var isWriter: Bool
+    var spaceId: UInt64
+    var addr: UInt64
+
+    comptime static func empty() -> UmtxWaiter {
+        UmtxWaiter(state: WAITER_FREE, woken: false, isWriter: false, spaceId: 0, addr: 0)
+    }
+}
+
+struct UmtxTable {
+    var waiters: [128]UmtxWaiter
+    var minTimeoutNs: UInt64
+
+    comptime static func empty() -> UmtxTable {
+        UmtxTable(waiters: [UmtxWaiter.empty(); 128], minTimeoutNs: 0)
+    }
+}
+
+static gUmtx: sync.SpinLock[UmtxTable] = sync.SpinLock[UmtxTable].make(UmtxTable.empty())
+
+public func umtxMakeKey(vmSpaceId: UInt32, userAddr: UInt64, isPrivate: Bool) -> UmtxKey {
+    if !isPrivate {
+        if let (objId, off) = mem_vmspace.vmSpaceLookupSharedKey(vmSpaceId, va: userAddr) {
+            return UmtxKey(spaceId: (objId.to[UInt64]() << 32) | 1, addr: off)
+        }
+    }
+    UmtxKey(spaceId: vmSpaceId.to[UInt64]() << 1, addr: userAddr)
+}
+
+func armWaiter(key: UmtxKey, isWriter: Bool) throws(errno.Errno) -> Int {
+    let slot: Int = gUmtx.withLock({ tbl =>
+        var i: Int = 0
+        while i < MAX_UMTX_WAITERS {
+            if tbl.waiters[i].state == WAITER_FREE {
+                tbl.waiters[i] = UmtxWaiter(
+                    state: WAITER_ARMED,
+                    woken: false,
+                    isWriter: isWriter,
+                    spaceId: key.spaceId,
+                    addr: key.addr
+                )
+                return i
+            }
+            i = i &+ 1
+        }
+        -1
+    })
+    if slot < 0 { throw errno.EAGAIN }
+    slot
+}
+
+func disarmWaiter(_ slot: Int) {
+    if slot < 0 || slot >= MAX_UMTX_WAITERS { return }
+    gUmtx.withLock({ tbl =>
+        tbl.waiters[slot] = UmtxWaiter.empty()
+    })
+}
+
+func hasWaiters(_ key: UmtxKey) -> Bool {
+    gUmtx.withLock({ tbl =>
+        var i: Int = 0
+        while i < MAX_UMTX_WAITERS {
+            let w = tbl.waiters[i]
+            if w.state != WAITER_FREE && !w.woken && w.spaceId == key.spaceId && w.addr == key.addr {
+                return true
+            }
+            i = i &+ 1
+        }
+        false
+    })
+}
+
+func countWaiters(_ key: UmtxKey) -> (Int, Int) {
+    gUmtx.withLock({ tbl =>
+        var rd: Int = 0
+        var wr: Int = 0
+        var i: Int = 0
+        while i < MAX_UMTX_WAITERS {
+            let w = tbl.waiters[i]
+            if w.state != WAITER_FREE && !w.woken && w.spaceId == key.spaceId && w.addr == key.addr {
+                if w.isWriter { wr = wr &+ 1 } else { rd = rd &+ 1 }
+            }
+            i = i &+ 1
+        }
+        (rd, wr)
+    })
+}
+
+public func umtxWake(key: UmtxKey, maxWake: Int) -> Int {
+    if maxWake <= 0 { return 0 }
+    var slots: [32]Int = [-1; 32]
+    var n: Int = 0
+    gUmtx.withLock({ tbl =>
+        var i: Int = 0
+        while i < MAX_UMTX_WAITERS && n < maxWake && n < 32 {
+            if tbl.waiters[i].state != WAITER_FREE && !tbl.waiters[i].woken
+                && tbl.waiters[i].spaceId == key.spaceId && tbl.waiters[i].addr == key.addr
+            {
+                tbl.waiters[i].woken = true
+                slots[n] = i
+                n = n &+ 1
+            }
+            i = i &+ 1
+        }
+    })
+    var k: Int = 0
+    while k < n {
+        exec_sched.wchanWakeAll(key: WCHAN_UMTX_BASE | slots[k].to[UInt64]())
+        k = k &+ 1
+    }
+    n
+}
+
+func umtxWakeKind(key: UmtxKey, maxWake: Int, wantWriter: Bool) -> Int {
+    if maxWake <= 0 { return 0 }
+    var slots: [32]Int = [-1; 32]
+    var n: Int = 0
+    gUmtx.withLock({ tbl =>
+        var i: Int = 0
+        while i < MAX_UMTX_WAITERS && n < maxWake && n < 32 {
+            if tbl.waiters[i].state != WAITER_FREE && !tbl.waiters[i].woken
+                && tbl.waiters[i].isWriter == wantWriter
+                && tbl.waiters[i].spaceId == key.spaceId && tbl.waiters[i].addr == key.addr
+            {
+                tbl.waiters[i].woken = true
+                slots[n] = i
+                n = n &+ 1
+            }
+            i = i &+ 1
+        }
+    })
+    var k: Int = 0
+    while k < n {
+        exec_sched.wchanWakeAll(key: WCHAN_UMTX_BASE | slots[k].to[UInt64]())
+        k = k &+ 1
+    }
+    n
+}
+
+func parseDeadlineTicks(uaddr1: UInt64, uaddr2: UInt64) throws(errno.Errno) -> UInt64 {
+    if uaddr2 == 0 { return 0 }
+    // FreeBSD passes either struct timespec (size 16 or uaddr1==0) or struct _umtx_time (size 24).
+    let sec = if let v = uaccess.archCopyInU64(uaddr2) { v.toWrapping[Int64]() } else { throw errno.EFAULT }
+    let nsec = if let v = uaccess.archCopyInU64(uaddr2 &+ 8) { v.toWrapping[Int64]() } else { throw errno.EFAULT }
+    if sec < 0 || nsec < 0 || nsec >= 1_000_000_000 {
+        throw errno.EINVAL
+    }
+    var flags: UInt32 = 0
+    if uaddr1 >= 24 {
+        flags = if let f = uaccess.archCopyInU32(uaddr2 &+ 16) { f } else { throw errno.EFAULT }
+    }
+    let freq = exec_sched.ticksFreq()
+    let now = exec_sched.ticksNow()
+    let totalNs: UInt64 = sec.to[UInt64]() * 1_000_000_000 &+ nsec.to[UInt64]()
+    if (flags & UMTX_ABSTIME) != 0 {
+        // Approximate clock offset: monotonic since boot (ticks * 1e9 / freq).
+        let nowNs = (now / freq) * 1_000_000_000 &+ ((now % freq) * 1_000_000_000) / freq
+        if totalNs <= nowNs { return now }
+        let remNs = totalNs &- nowNs
+        let dt = (remNs * freq) / 1_000_000_000
+        return now &+ (if dt == 0 { 1 } else { dt })
+    }
+    if totalNs == 0 { return now }
+    var dt = (totalNs * freq) / 1_000_000_000
+    if dt == 0 { dt = 1 }
+    now &+ dt
+}
+
+func commitOrSleep(slot: Int, deadlineTicks: UInt64) using exec_sched.Sleepable throws(errno.Errno) {
+    let sliceTicks = exec_sched.ticksFreq() / 200
+    let step: UInt64 = if sliceTicks > 0 { sliceTicks } else { 1 }
+    while true {
+        let alreadyWoken: Bool = gUmtx.withLock({ tbl =>
+            if tbl.waiters[slot].woken {
+                tbl.waiters[slot] = UmtxWaiter.empty()
+                return true
+            }
+            tbl.waiters[slot].state = WAITER_SLEEPING
+            false
+        })
+        if alreadyWoken { return }
+
+        let now = exec_sched.ticksNow()
+        if deadlineTicks != 0 && now >= deadlineTicks {
+            let wasWoken: Bool = gUmtx.withLock({ tbl =>
+                let w = tbl.waiters[slot].woken
+                tbl.waiters[slot] = UmtxWaiter.empty()
+                w
+            })
+            if !wasWoken { throw errno.ETIMEDOUT }
+            return
+        }
+        var wakeAt = now &+ step
+        if deadlineTicks != 0 && deadlineTicks < wakeAt {
+            wakeAt = deadlineTicks
+        }
+        let _ = exec_sched.wchanSleepTicks(key: WCHAN_UMTX_BASE | slot.to[UInt64](), deadlineTicks: wakeAt)
+    }
+}
+
+func doWaitWord(
+    vmSpaceId: UInt32,
+    objAddr: UInt64,
+    expected: UInt64,
+    is32: Bool,
+    isPrivate: Bool,
+    uaddr1: UInt64,
+    uaddr2: UInt64
+) using exec_sched.Sleepable throws(errno.Errno) {
+    let deadline = try parseDeadlineTicks(uaddr1: uaddr1, uaddr2: uaddr2)
+    let key = umtxMakeKey(vmSpaceId: vmSpaceId, userAddr: objAddr, isPrivate: isPrivate)
+    // Step A: arm waiter BEFORE reading user memory (eliminates lost wakeups).
+    let slot = try armWaiter(key: key, isWriter: false)
+    // Step B: read user memory outside spinlock (page-fault safe).
+    var matches = false
+    if is32 {
+        if let v = uaccess.archCopyInU32(objAddr) {
+            matches = v == (expected & 0xffff_ffff).toWrapping[UInt32]()
+        } else {
+            disarmWaiter(slot)
+            throw errno.EFAULT
+        }
+    } else {
+        if let v = uaccess.archCopyInU64(objAddr) {
+            matches = v == expected
+        } else {
+            disarmWaiter(slot)
+            throw errno.EFAULT
+        }
+    }
+    if !matches {
+        disarmWaiter(slot)
+        return
+    }
+    // Step C: commit to sleep unless already woken.
+    try commitOrSleep(slot: slot, deadlineTicks: deadline)
+}
+
+func doMutexLock(
+    vmSpaceId: UInt32,
+    myTid: UInt32,
+    objAddr: UInt64,
+    tryOnly: Bool,
+    waitOnly: Bool,
+    uaddr1: UInt64,
+    uaddr2: UInt64
+) using exec_sched.Sleepable throws(errno.Errno) {
+    let deadline = try parseDeadlineTicks(uaddr1: uaddr1, uaddr2: uaddr2)
+    let key = umtxMakeKey(vmSpaceId: vmSpaceId, userAddr: objAddr, isPrivate: true)
+
+    while true {
+        if !waitOnly {
+            let (rc, old) = uaccess.archCasUserU32(objAddr, expected: UMUTEX_UNOWNED, desired: myTid)
+            if rc == 2 { throw errno.EFAULT }
+            if rc == 0 { return }
+            if old == UMUTEX_CONTESTED {
+                let (rcC, _) = uaccess.archCasUserU32(objAddr, expected: UMUTEX_CONTESTED, desired: myTid | UMUTEX_CONTESTED)
+                if rcC == 2 { throw errno.EFAULT }
+                if rcC == 0 { return }
+                continue
+            }
+            if tryOnly { throw errno.EBUSY }
+            if (old & UMUTEX_OWNER_MASK) == myTid {
+                throw errno.EDEADLK
+            }
+            // Arm BEFORE marking contested bit.
+            let slot = try armWaiter(key: key, isWriter: false)
+            var cur = old
+            if (cur & UMUTEX_CONTESTED) == 0 {
+                let (rc2, _) = uaccess.archCasUserU32(objAddr, expected: cur, desired: cur | UMUTEX_CONTESTED)
+                if rc2 == 2 {
+                    disarmWaiter(slot)
+                    throw errno.EFAULT
+                }
+                if rc2 != 0 {
+                    disarmWaiter(slot)
+                    continue
+                }
+                cur = cur | UMUTEX_CONTESTED
+            }
+            let _ = cur
+            try commitOrSleep(slot: slot, deadlineTicks: deadline)
+        } else {
+            // UMTX_OP_MUTEX_WAIT: user already attempted lock and expects kernel wait while contested.
+            let slot = try armWaiter(key: key, isWriter: false)
+            let cur = if let v = uaccess.archCopyInU32(objAddr) { v } else {
+                disarmWaiter(slot)
+                throw errno.EFAULT
+            }
+            if cur == UMUTEX_UNOWNED || cur == UMUTEX_CONTESTED {
+                disarmWaiter(slot)
+                return
+            }
+            if (cur & UMUTEX_CONTESTED) == 0 {
+                let (rc, _) = uaccess.archCasUserU32(objAddr, expected: cur, desired: cur | UMUTEX_CONTESTED)
+                if rc == 2 {
+                    disarmWaiter(slot)
+                    throw errno.EFAULT
+                }
+                if rc != 0 {
+                    disarmWaiter(slot)
+                    return
+                }
+            }
+            try commitOrSleep(slot: slot, deadlineTicks: deadline)
+            return
+        }
+    }
+}
+
+func doMutexUnlock(vmSpaceId: UInt32, myTid: UInt32, objAddr: UInt64) throws(errno.Errno) {
+    let key = umtxMakeKey(vmSpaceId: vmSpaceId, userAddr: objAddr, isPrivate: true)
+    while true {
+        let cur = if let v = uaccess.archCopyInU32(objAddr) { v } else { throw errno.EFAULT }
+        let owner = cur & UMUTEX_OWNER_MASK
+        if owner != myTid && owner != 0 {
+            throw errno.EPERM
+        }
+        let (rd, wr) = countWaiters(key)
+        let cnt = rd &+ wr
+        let nextVal: UInt32 = if cnt > 1 { UMUTEX_CONTESTED } else { UMUTEX_UNOWNED }
+        let (rc, _) = uaccess.archCasUserU32(objAddr, expected: cur, desired: nextVal)
+        if rc == 2 { throw errno.EFAULT }
+        if rc == 0 {
+            if cnt > 0 {
+                let _ = umtxWake(key: key, maxWake: 1)
+            }
+            return
+        }
+    }
+}
+
+func doMutexWake(vmSpaceId: UInt32, objAddr: UInt64, wake2: Bool) throws(errno.Errno) {
+    let key = umtxMakeKey(vmSpaceId: vmSpaceId, userAddr: objAddr, isPrivate: true)
+    if !wake2 {
+        let (rd, wr) = countWaiters(key)
+        let cnt = rd &+ wr
+        if cnt <= 1 {
+            let _ = uaccess.archCasUserU32(objAddr, expected: UMUTEX_CONTESTED, desired: UMUTEX_UNOWNED)
+        }
+        if cnt > 0 {
+            let _ = umtxWake(key: key, maxWake: 1)
+        }
+        return
+    }
+    // FreeBSD do_wake2_umutex: repair UMUTEX_CONTESTED bit whenever >1 waiters remain
+    // (or 1 waiter remains while another thread already acquired the mutex without CONTESTED),
+    // then wake 1 waiter if the lock is currently unowned.
+    let (rd, wr) = countWaiters(key)
+    let cnt = rd &+ wr
+    if cnt == 0 { return }
+    var owner = if let v = uaccess.archCopyInU32(objAddr) { v } else { throw errno.EFAULT }
+    while (owner & UMUTEX_CONTESTED) == 0 && (cnt > 1 || (cnt == 1 && (owner & ~UMUTEX_CONTESTED) != 0)) {
+        let (rc, actual) = uaccess.archCasUserU32(objAddr, expected: owner, desired: owner | UMUTEX_CONTESTED)
+        if rc == 2 { throw errno.EFAULT }
+        if rc == 0 {
+            owner = owner | UMUTEX_CONTESTED
+            break
+        }
+        owner = actual
+    }
+    if (owner & ~UMUTEX_CONTESTED) == 0 || owner == UMUTEX_RB_OWNERDEAD || owner == UMUTEX_RB_NOTRECOV {
+        let _ = umtxWake(key: key, maxWake: 1)
+    }
+}
+
+func doCvWait(
+    vmSpaceId: UInt32,
+    myTid: UInt32,
+    cvAddr: UInt64,
+    mtxAddr: UInt64,
+    uaddr2: UInt64
+) using exec_sched.Sleepable throws(errno.Errno) {
+    let deadline = try parseDeadlineTicks(uaddr1: 16, uaddr2: uaddr2)
+    let cvKey = umtxMakeKey(vmSpaceId: vmSpaceId, userAddr: cvAddr, isPrivate: true)
+    // Arm on CV BEFORE releasing the associated mutex (eliminates lost signal!).
+    let slot = try armWaiter(key: cvKey, isWriter: false)
+    // Set c_has_waiters = 1 in user struct ucond (offset 0).
+    let _ = uaccess.archCopyOutU32(cvAddr, 1)
+    // Release associated mutex (if provided).
+    if mtxAddr != 0 {
+        let _ = do { try doMutexUnlock(vmSpaceId: vmSpaceId, myTid: myTid, objAddr: mtxAddr); true } catch _ { false }
+    }
+    try commitOrSleep(slot: slot, deadlineTicks: deadline)
+    if !hasWaiters(cvKey) {
+        let _ = uaccess.archCopyOutU32(cvAddr, 0)
+    }
+}
+
+func doRwRdlock(
+    vmSpaceId: UInt32,
+    objAddr: UInt64,
+    uaddr1: UInt64,
+    uaddr2: UInt64
+) using exec_sched.Sleepable throws(errno.Errno) {
+    let deadline = try parseDeadlineTicks(uaddr1: uaddr1, uaddr2: uaddr2)
+    let key = umtxMakeKey(vmSpaceId: vmSpaceId, userAddr: objAddr, isPrivate: true)
+    while true {
+        let cur = if let v = uaccess.archCopyInU32(objAddr) { v } else { throw errno.EFAULT }
+        if (cur & (URWLOCK_WRITE_OWNER | URWLOCK_WRITE_WAITERS)) == 0 {
+            let cnt = cur & URWLOCK_MAX_READERS
+            if cnt < URWLOCK_MAX_READERS {
+                let (rc, _) = uaccess.archCasUserU32(objAddr, expected: cur, desired: cur &+ 1)
+                if rc == 2 { throw errno.EFAULT }
+                if rc == 0 { return }
+                continue
+            }
+        }
+        let slot = try armWaiter(key: key, isWriter: false)
+        let (rc2, _) = uaccess.archCasUserU32(objAddr, expected: cur, desired: cur | URWLOCK_READ_WAITERS)
+        if rc2 == 2 {
+            disarmWaiter(slot)
+            throw errno.EFAULT
+        }
+        if rc2 != 0 {
+            disarmWaiter(slot)
+            continue
+        }
+        try commitOrSleep(slot: slot, deadlineTicks: deadline)
+    }
+}
+
+func doRwWrlock(
+    vmSpaceId: UInt32,
+    objAddr: UInt64,
+    uaddr1: UInt64,
+    uaddr2: UInt64
+) using exec_sched.Sleepable throws(errno.Errno) {
+    let deadline = try parseDeadlineTicks(uaddr1: uaddr1, uaddr2: uaddr2)
+    let key = umtxMakeKey(vmSpaceId: vmSpaceId, userAddr: objAddr, isPrivate: true)
+    while true {
+        let cur = if let v = uaccess.archCopyInU32(objAddr) { v } else { throw errno.EFAULT }
+        if (cur & (URWLOCK_WRITE_OWNER | URWLOCK_MAX_READERS)) == 0 {
+            let (rc, _) = uaccess.archCasUserU32(objAddr, expected: cur, desired: cur | URWLOCK_WRITE_OWNER)
+            if rc == 2 { throw errno.EFAULT }
+            if rc == 0 { return }
+            continue
+        }
+        let slot = try armWaiter(key: key, isWriter: true)
+        let (rc2, _) = uaccess.archCasUserU32(objAddr, expected: cur, desired: cur | URWLOCK_WRITE_WAITERS)
+        if rc2 == 2 {
+            disarmWaiter(slot)
+            throw errno.EFAULT
+        }
+        if rc2 != 0 {
+            disarmWaiter(slot)
+            continue
+        }
+        try commitOrSleep(slot: slot, deadlineTicks: deadline)
+    }
+}
+
+func doRwUnlock(vmSpaceId: UInt32, objAddr: UInt64) throws(errno.Errno) {
+    let key = umtxMakeKey(vmSpaceId: vmSpaceId, userAddr: objAddr, isPrivate: true)
+    while true {
+        let cur = if let v = uaccess.archCopyInU32(objAddr) { v } else { throw errno.EFAULT }
+        let (rdWait, wrWait) = countWaiters(key)
+        var nextVal: UInt32 = cur
+        if (cur & URWLOCK_WRITE_OWNER) != 0 {
+            nextVal = cur & ~URWLOCK_WRITE_OWNER
+        } else if (cur & URWLOCK_MAX_READERS) > 0 {
+            nextVal = cur &- 1
+        } else {
+            throw errno.EPERM
+        }
+        if wrWait == 0 { nextVal = nextVal & ~URWLOCK_WRITE_WAITERS }
+        if rdWait == 0 { nextVal = nextVal & ~URWLOCK_READ_WAITERS }
+        let (rc, _) = uaccess.archCasUserU32(objAddr, expected: cur, desired: nextVal)
+        if rc == 2 { throw errno.EFAULT }
+        if rc == 0 {
+            if (nextVal & (URWLOCK_WRITE_OWNER | URWLOCK_MAX_READERS)) == 0 {
+                if wrWait > 0 {
+                    let _ = umtxWakeKind(key: key, maxWake: 1, wantWriter: true)
+                } else if rdWait > 0 {
+                    let _ = umtxWakeKind(key: key, maxWake: 64, wantWriter: false)
+                }
+            }
+            return
+        }
+    }
+}
+
+func doSem2Wait(
+    vmSpaceId: UInt32,
+    objAddr: UInt64,
+    uaddr1: UInt64,
+    uaddr2: UInt64
+) using exec_sched.Sleepable throws(errno.Errno) {
+    let deadline = try parseDeadlineTicks(uaddr1: uaddr1, uaddr2: uaddr2)
+    let key = umtxMakeKey(vmSpaceId: vmSpaceId, userAddr: objAddr, isPrivate: true)
+    while true {
+        let cur = if let v = uaccess.archCopyInU32(objAddr) { v } else { throw errno.EFAULT }
+        if (cur & USEM_COUNT_MASK) > 0 {
+            let (rc, _) = uaccess.archCasUserU32(objAddr, expected: cur, desired: cur &- 1)
+            if rc == 2 { throw errno.EFAULT }
+            if rc == 0 { return }
+            continue
+        }
+        let slot = try armWaiter(key: key, isWriter: false)
+        let (rc2, _) = uaccess.archCasUserU32(objAddr, expected: cur, desired: cur | USEM_HAS_WAITERS)
+        if rc2 == 2 {
+            disarmWaiter(slot)
+            throw errno.EFAULT
+        }
+        if rc2 != 0 {
+            disarmWaiter(slot)
+            continue
+        }
+        try commitOrSleep(slot: slot, deadlineTicks: deadline)
+    }
+}
+
+func doSem2Wake(vmSpaceId: UInt32, objAddr: UInt64) throws(errno.Errno) {
+    let key = umtxMakeKey(vmSpaceId: vmSpaceId, userAddr: objAddr, isPrivate: true)
+    let _ = umtxWake(key: key, maxWake: 1)
+    if !hasWaiters(key) {
+        let cur = if let v = uaccess.archCopyInU32(objAddr) { v } else { return }
+        if (cur & USEM_HAS_WAITERS) != 0 {
+            let _ = uaccess.archCasUserU32(objAddr, expected: cur, desired: cur & ~USEM_HAS_WAITERS)
+        }
+    }
+}
+
+// Walk user-space robust mutex list on thr_exit (bounded to 1024 nodes).
+public func umtxHandleRobustExit(vmSpaceId: UInt32, myTid: UInt32, headVa: UInt64, inactVa: UInt64) {
+    var cur = headVa
+    var steps: Int = 0
+    while cur != 0 && steps < 1024 {
+        let nextPtr = if let v = uaccess.archCopyInU64(cur) { v } else { break }
+        // struct umutex: m_owner is at offset 0 (robust link is at offset 16 -> m_rb_lnk).
+        // FreeBSD stores the umutex address directly in the list node pointer!
+        let word = if let w = uaccess.archCopyInU32(cur) { w } else { break }
+        if (word & UMUTEX_OWNER_MASK) == myTid {
+            let _ = uaccess.archCopyOutU32(cur, UMUTEX_OWNER_DEAD | UMUTEX_CONTESTED)
+            let key = umtxMakeKey(vmSpaceId: vmSpaceId, userAddr: cur, isPrivate: true)
+            let _ = umtxWake(key: key, maxWake: 1)
+        }
+        if nextPtr == cur { break }
+        cur = nextPtr
+        steps = steps &+ 1
+    }
+    if inactVa != 0 {
+        let word = if let w = uaccess.archCopyInU32(inactVa) { w } else { return }
+        if (word & UMUTEX_OWNER_MASK) == myTid {
+            let _ = uaccess.archCopyOutU32(inactVa, UMUTEX_OWNER_DEAD | UMUTEX_CONTESTED)
+            let key = umtxMakeKey(vmSpaceId: vmSpaceId, userAddr: inactVa, isPrivate: true)
+            let _ = umtxWake(key: key, maxWake: 1)
+        }
+    }
+}
+
+public func umtxOp(
+    vmSpaceId: UInt32,
+    myTid: UInt32,
+    objAddr: UInt64,
+    op: UInt32,
+    val: UInt64,
+    uaddr1: UInt64,
+    uaddr2: UInt64,
+    onRobustSet: nonescaping (UInt64, UInt64) -> Unit
+) using exec_sched.Sleepable throws(errno.Errno) -> UInt64 {
+    if op == UMTX_OP_WAIT {
+        try doWaitWord(vmSpaceId: vmSpaceId, objAddr: objAddr, expected: val, is32: false, isPrivate: false, uaddr1: uaddr1, uaddr2: uaddr2)
+        return 0
+    }
+    if op == UMTX_OP_WAIT_UINT {
+        try doWaitWord(vmSpaceId: vmSpaceId, objAddr: objAddr, expected: val, is32: true, isPrivate: false, uaddr1: uaddr1, uaddr2: uaddr2)
+        return 0
+    }
+    if op == UMTX_OP_WAIT_UINT_PRIVATE {
+        try doWaitWord(vmSpaceId: vmSpaceId, objAddr: objAddr, expected: val, is32: true, isPrivate: true, uaddr1: uaddr1, uaddr2: uaddr2)
+        return 0
+    }
+    if op == UMTX_OP_WAKE || op == UMTX_OP_WAKE_PRIVATE {
+        let priv = op == UMTX_OP_WAKE_PRIVATE
+        let key = umtxMakeKey(vmSpaceId: vmSpaceId, userAddr: objAddr, isPrivate: priv)
+        let n: Int = if val > 128 { 128 } else { val.to[Int]() }
+        let _ = umtxWake(key: key, maxWake: n)
+        return 0
+    }
+    if op == UMTX_OP_NWAKE_PRIVATE {
+        let count: Int = if val > 64 { 64 } else { val.to[Int]() }
+        var i: Int = 0
+        while i < count {
+            let ptr = if let p = uaccess.archCopyInU64(objAddr &+ (i * 8).to[UInt64]()) { p } else { throw errno.EFAULT }
+            let key = umtxMakeKey(vmSpaceId: vmSpaceId, userAddr: ptr, isPrivate: true)
+            let _ = umtxWake(key: key, maxWake: 1)
+            i = i &+ 1
+        }
+        return 0
+    }
+    if op == UMTX_OP_MUTEX_TRYLOCK {
+        try doMutexLock(vmSpaceId: vmSpaceId, myTid: myTid, objAddr: objAddr, tryOnly: true, waitOnly: false, uaddr1: uaddr1, uaddr2: uaddr2)
+        return 0
+    }
+    if op == UMTX_OP_MUTEX_LOCK {
+        try doMutexLock(vmSpaceId: vmSpaceId, myTid: myTid, objAddr: objAddr, tryOnly: false, waitOnly: false, uaddr1: uaddr1, uaddr2: uaddr2)
+        return 0
+    }
+    if op == UMTX_OP_MUTEX_WAIT {
+        try doMutexLock(vmSpaceId: vmSpaceId, myTid: myTid, objAddr: objAddr, tryOnly: false, waitOnly: true, uaddr1: uaddr1, uaddr2: uaddr2)
+        return 0
+    }
+    if op == UMTX_OP_MUTEX_UNLOCK {
+        try doMutexUnlock(vmSpaceId: vmSpaceId, myTid: myTid, objAddr: objAddr)
+        return 0
+    }
+    if op == UMTX_OP_MUTEX_WAKE {
+        try doMutexWake(vmSpaceId: vmSpaceId, objAddr: objAddr, wake2: false)
+        return 0
+    }
+    if op == UMTX_OP_MUTEX_WAKE2 {
+        try doMutexWake(vmSpaceId: vmSpaceId, objAddr: objAddr, wake2: true)
+        return 0
+    }
+    if op == UMTX_OP_SET_CEILING {
+        if uaddr1 != 0 {
+            let old = uaccess.archCopyInU32(objAddr &+ 8) ?? 0
+            let _ = uaccess.archCopyOutU32(uaddr1, old)
+        }
+        let _ = uaccess.archCopyOutU32(objAddr &+ 8, (val & 0xffff_ffff).toWrapping[UInt32]())
+        return 0
+    }
+    if op == UMTX_OP_CV_WAIT {
+        try doCvWait(vmSpaceId: vmSpaceId, myTid: myTid, cvAddr: objAddr, mtxAddr: uaddr1, uaddr2: uaddr2)
+        return 0
+    }
+    if op == UMTX_OP_CV_SIGNAL {
+        let key = umtxMakeKey(vmSpaceId: vmSpaceId, userAddr: objAddr, isPrivate: true)
+        let _ = umtxWake(key: key, maxWake: 1)
+        if !hasWaiters(key) { let _ = uaccess.archCopyOutU32(objAddr, 0) }
+        return 0
+    }
+    if op == UMTX_OP_CV_BROADCAST {
+        let key = umtxMakeKey(vmSpaceId: vmSpaceId, userAddr: objAddr, isPrivate: true)
+        let _ = umtxWake(key: key, maxWake: MAX_UMTX_WAITERS)
+        let _ = uaccess.archCopyOutU32(objAddr, 0)
+        return 0
+    }
+    if op == UMTX_OP_RW_RDLOCK {
+        try doRwRdlock(vmSpaceId: vmSpaceId, objAddr: objAddr, uaddr1: uaddr1, uaddr2: uaddr2)
+        return 0
+    }
+    if op == UMTX_OP_RW_WRLOCK {
+        try doRwWrlock(vmSpaceId: vmSpaceId, objAddr: objAddr, uaddr1: uaddr1, uaddr2: uaddr2)
+        return 0
+    }
+    if op == UMTX_OP_RW_UNLOCK {
+        try doRwUnlock(vmSpaceId: vmSpaceId, objAddr: objAddr)
+        return 0
+    }
+    if op == UMTX_OP_SEM2_WAIT || op == UMTX_OP_SEM_WAIT {
+        try doSem2Wait(vmSpaceId: vmSpaceId, objAddr: objAddr, uaddr1: uaddr1, uaddr2: uaddr2)
+        return 0
+    }
+    if op == UMTX_OP_SEM2_WAKE || op == UMTX_OP_SEM_WAKE {
+        try doSem2Wake(vmSpaceId: vmSpaceId, objAddr: objAddr)
+        return 0
+    }
+    if op == UMTX_OP_ROBUST_LISTS {
+        if uaddr1 == 0 { return 0 }
+        let headVa = uaccess.archCopyInU64(uaddr1) ?? 0
+        let inactVa = uaccess.archCopyInU64(uaddr1 &+ 8) ?? 0
+        onRobustSet(headVa, inactVa)
+        return 0
+    }
+    if op == UMTX_OP_GET_MIN_TIMEOUT {
+        let ns = gUmtx.withLock({ tbl => tbl.minTimeoutNs })
+        if uaddr1 != 0 {
+            let _ = uaccess.archCopyOutU64(uaddr1, ns)
+        }
+        return 0
+    }
+    if op == UMTX_OP_SET_MIN_TIMEOUT {
+        gUmtx.withLock({ tbl => tbl.minTimeoutNs = val })
+        return 0
+    }
+    throw errno.EINVAL
+}

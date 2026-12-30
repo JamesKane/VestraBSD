@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: BSD-2-Clause
+# Copyright (c) 2026, James R Kane
+#
+# Layer 5 Socket & IPC Service: zero-unsafe AF_UNIX (STREAM/DGRAM/SEQPACKET +
+# SCM_RIGHTS mark-and-sweep cycle GC), lo0 loopback, boot AF_NETLINK/AF_ROUTE,
+# POSIX SHM_ANON, and SysV SHM/SEM/MSG (docs/lld/sockets.md). Strictly zero-unsafe!
+
+[package]
+name = "svc_net"
+targets = ["vestrabsd-amd64", "vestrabsd-arm64", "vestrabsd-riscv64"]
+forbid = ["RawMemory", "Mmio", "Asm", "Extern"]
+
+[dependencies]
+platform   = { path = "../../platform" }
+foundation = { path = "../../foundation" }
+maps       = { path = "../../lib/maps" }
+core       = { path = "../../core" }
+vfs        = { path = "../vfs" }
+svc_event  = { path = "../event" }
+
+[modules]
+"svc_net.socket" = ["src/socket.vst"]
+"svc_net.ipc"    = ["src/ipc.vst"]
+
+[build]
+nofp = true

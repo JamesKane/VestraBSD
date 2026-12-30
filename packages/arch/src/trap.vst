@@ -337,7 +337,8 @@ public func tfRewindSyscall(_ tf: inout TrapFrame) {
 
 public func tfSetTlsReg(_ tf: inout TrapFrame, _ base: UInt64) {
     comptime if cfg.arch == .riscv64 {
-        tf.tp = base
+        // FreeBSD riscv64 TLS Variant I: tp points past struct tcb (+16 bytes, vm_machdep.c TP_OFFSET).
+        tf.tp = base &+ 16
     } else {
         let _ = base
     }

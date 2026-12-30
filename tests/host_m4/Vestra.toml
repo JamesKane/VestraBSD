@@ -1,0 +1,28 @@
+# SPDX-License-Identifier: BSD-2-Clause
+# Copyright (c) 2026, James R Kane
+#
+# Native host unit tests for M4 zero-unsafe subsystems:
+#   - proc.auth (AuthToken, authorize, jail scoping, POSIX/BSD UID/GID/group transitions)
+#   - abi.m4 (FreeBSD 16.0-CURRENT M4 ABI struct sizes and offsets)
+#   - signals (job-control SIGSTOP/SIGTSTP/SIGCONT, masks, SA_RESTART/SA_RESETHAND)
+
+[package]
+name = "host_m4"
+targets = ["x86_64-linux", "aarch64-macos"]
+
+[dependencies]
+platform   = { path = "../../packages/platform" }
+foundation = { path = "../../packages/foundation" }
+abi        = { path = "../../packages/contract/abi" }
+signals    = { path = "../../packages/lib/signals" }
+auth       = { path = "../../packages/lib/auth" }
+std        = { toolchain = true }
+
+[modules]
+"host_m4"   = ["src/main.vst"]
+
+[[image]]
+name = "test_m4"
+kind = "program"
+main = "host_m4.main"
+panic = "abort"

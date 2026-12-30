@@ -360,10 +360,12 @@ public func coreBeforeReturn(_ tf: inout trap.TrapFrame) {
     if percpu.archCurrentThreadPtr() == 0 || exec_rank.rankDepth() != 0 {
         return
     }
+    let saved = console.platformIrqSave()
     let cid = percpu.archCpuId()
     if exec_sched.schedNeedsResched(cid) {
         exec_sched.schedReschedule(exec_sched.SCHED_PREEMPT)
     }
+    console.platformIrqRestore(saved)
     if trap.tfFromUser(tf) {
         // Safety: reads registered L5 user-return signal delivery callback (immutable after boot).
         let handler = with RawMemory { gUserReturnHandler.ptr().load() }

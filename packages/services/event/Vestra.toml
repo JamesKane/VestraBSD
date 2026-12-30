@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: BSD-2-Clause
+# Copyright (c) 2026, James R Kane
+#
+# Layer 5 Event Notification Service: zero-unsafe kqueue/kevent, FreeBSD 16
+# inotify, /dev/devctl queue, and unified poll/select wakeups
+# (docs/lld/kqueue.md). Strictly zero-unsafe!
+
+[package]
+name = "svc_event"
+targets = ["vestrabsd-amd64", "vestrabsd-arm64", "vestrabsd-riscv64"]
+forbid = ["RawMemory", "Mmio", "Asm", "Extern"]
+
+[dependencies]
+platform   = { path = "../../platform" }
+foundation = { path = "../../foundation" }
+core       = { path = "../../core" }
+vfs        = { path = "../vfs" }
+proc       = { path = "../proc" }
+
+[modules]
+"svc_event.event" = ["src/event.vst"]
+
+[build]
+nofp = true

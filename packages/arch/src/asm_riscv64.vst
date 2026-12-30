@@ -323,6 +323,134 @@ asm {
         .quad .Lcopy_st
         .quad .Lcopy_fail
 
+    /* ---------------- Fault-recovering atomic user 32-bit CAS & FPU save/restore ---------------- */
+    .section .text.probe, "ax", @progbits
+    .globl vb_arch_cas_user32
+    .type vb_arch_cas_user32, @function
+    vb_arch_cas_user32:
+        li t2, 1
+        slli t2, t2, 18
+        csrs sstatus, t2
+        sext.w t3, a1
+    .Lcas32_loop:
+    .Lcas32_ld:
+        lr.w.aqrl t0, (a0)
+        bne t0, t3, .Lcas32_ne
+    .Lcas32_st:
+        sc.w.aqrl t1, a2, (a0)
+        bnez t1, .Lcas32_loop
+        csrc sstatus, t2
+        sw t0, 0(a3)
+        li a0, 0
+        ret
+    .Lcas32_ne:
+        csrc sstatus, t2
+        sw t0, 0(a3)
+        li a0, 1
+        ret
+    .Lcas32_fault:
+        li t2, 1
+        slli t2, t2, 18
+        csrc sstatus, t2
+        li a0, 2
+        ret
+    .size vb_arch_cas_user32, . - vb_arch_cas_user32
+
+    .section .fixups, "a", @progbits
+    .balign 8
+        .quad .Lcas32_ld
+        .quad .Lcas32_fault
+        .quad .Lcas32_st
+        .quad .Lcas32_fault
+
+    .section .text.switch, "ax", @progbits
+    .option push
+    .option arch, +f, +d
+    .globl vb_arch_fpu_save
+    .type vb_arch_fpu_save, @function
+    vb_arch_fpu_save:
+        li t0, 0x6000
+        csrs sstatus, t0
+        fsd f0,   0(a0)
+        fsd f1,   8(a0)
+        fsd f2,   16(a0)
+        fsd f3,   24(a0)
+        fsd f4,   32(a0)
+        fsd f5,   40(a0)
+        fsd f6,   48(a0)
+        fsd f7,   56(a0)
+        fsd f8,   64(a0)
+        fsd f9,   72(a0)
+        fsd f10,  80(a0)
+        fsd f11,  88(a0)
+        fsd f12,  96(a0)
+        fsd f13,  104(a0)
+        fsd f14,  112(a0)
+        fsd f15,  120(a0)
+        fsd f16,  128(a0)
+        fsd f17,  136(a0)
+        fsd f18,  144(a0)
+        fsd f19,  152(a0)
+        fsd f20,  160(a0)
+        fsd f21,  168(a0)
+        fsd f22,  176(a0)
+        fsd f23,  184(a0)
+        fsd f24,  192(a0)
+        fsd f25,  200(a0)
+        fsd f26,  208(a0)
+        fsd f27,  216(a0)
+        fsd f28,  224(a0)
+        fsd f29,  232(a0)
+        fsd f30,  240(a0)
+        fsd f31,  248(a0)
+        frcsr t1
+        sd t1, 256(a0)
+        ret
+    .size vb_arch_fpu_save, . - vb_arch_fpu_save
+
+    .globl vb_arch_fpu_restore
+    .type vb_arch_fpu_restore, @function
+    vb_arch_fpu_restore:
+        li t0, 0x6000
+        csrs sstatus, t0
+        fld f0,   0(a0)
+        fld f1,   8(a0)
+        fld f2,   16(a0)
+        fld f3,   24(a0)
+        fld f4,   32(a0)
+        fld f5,   40(a0)
+        fld f6,   48(a0)
+        fld f7,   56(a0)
+        fld f8,   64(a0)
+        fld f9,   72(a0)
+        fld f10,  80(a0)
+        fld f11,  88(a0)
+        fld f12,  96(a0)
+        fld f13,  104(a0)
+        fld f14,  112(a0)
+        fld f15,  120(a0)
+        fld f16,  128(a0)
+        fld f17,  136(a0)
+        fld f18,  144(a0)
+        fld f19,  152(a0)
+        fld f20,  160(a0)
+        fld f21,  168(a0)
+        fld f22,  176(a0)
+        fld f23,  184(a0)
+        fld f24,  192(a0)
+        fld f25,  200(a0)
+        fld f26,  208(a0)
+        fld f27,  216(a0)
+        fld f28,  224(a0)
+        fld f29,  232(a0)
+        fld f30,  240(a0)
+        fld f31,  248(a0)
+        ld t1, 256(a0)
+        fscsr t1
+        ret
+    .size vb_arch_fpu_restore, . - vb_arch_fpu_restore
+    .option pop
+
     /* ---------------- SBI HSM secondary hart entry (in .text.boot) ---------------- */
     .section .text.boot, "ax", @progbits
     .balign 16

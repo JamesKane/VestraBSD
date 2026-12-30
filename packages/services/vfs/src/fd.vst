@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: BSD-2-Clause
 // Copyright (c) 2026, James R Kane
 //
-// Zero-unsafe Open File Descriptions & Capsicum-checked per-process FdTable
-// (docs/lld/vnode-layer.md).
+// Zero-unsafe Open File Descriptions & full FreeBSD 16 Capsicum-checked per-process
+// FdTable (128-bit cap_rights_t, fcntl rights, ioctl allowlist, advisory flock,
+// and typed M4 file kinds) (docs/lld/vnode-layer.md, docs/lld/authorization.md).
 
 module vfs.fd
 forbid RawMemory, Mmio, Asm, Extern
@@ -10,16 +11,26 @@ forbid RawMemory, Mmio, Asm, Extern
 import foundation.errno
 import foundation.sync
 import vfs.pipe
+import vfs.pty
 import vfs.vnode
 
 public const FILE_NONE: UInt32 = 0
-public const MAX_OPEN_FILES: Int = 256
+public const MAX_OPEN_FILES: Int = 512
 public const MAX_FDS: Int = 64
 
 public const FILE_VNODE: UInt8 = 1
 public const FILE_PIPE_RD: UInt8 = 2
 public const FILE_PIPE_WR: UInt8 = 3
 public const FILE_TTY: UInt8 = 4
+public const FILE_PTY_MASTER: UInt8 = 5
+public const FILE_PTY_SLAVE: UInt8 = 6
+public const FILE_VT_TTY: UInt8 = 7
+public const FILE_KQUEUE: UInt8 = 8
+public const FILE_INOTIFY: UInt8 = 9
+public const FILE_SOCKET: UInt8 = 10
+public const FILE_PROCDESC: UInt8 = 11
+public const FILE_DEVCTL: UInt8 = 12
+public const FILE_SHM: UInt8 = 13
 
 // Open flags (FreeBSD sys/fcntl.h)
 public const O_RDONLY: UInt32 = 0x0000
@@ -28,24 +39,57 @@ public const O_RDWR: UInt32 = 0x0002
 public const O_ACCMODE: UInt32 = 0x0003
 public const O_NONBLOCK: UInt32 = 0x0004
 public const O_APPEND: UInt32 = 0x0008
+public const O_SHLOCK: UInt32 = 0x0010
+public const O_EXLOCK: UInt32 = 0x0020
+public const O_NOFOLLOW: UInt32 = 0x0100
 public const O_CREAT: UInt32 = 0x0200
 public const O_TRUNC: UInt32 = 0x0400
 public const O_EXCL: UInt32 = 0x0800
-public const O_NOFOLLOW: UInt32 = 0x0100
+public const O_NOCTTY: UInt32 = 0x8000
 public const O_DIRECTORY: UInt32 = 0x0002_0000
 public const O_CLOEXEC: UInt32 = 0x0010_0000
 
 public const FD_CLOEXEC: UInt32 = 1
 
-// Capsicum right bitmask (simplified capability set; monotonically narrowed)
-public const CAP_READ: UInt64 = 1 << 0
-public const CAP_WRITE: UInt64 = 1 << 1
-public const CAP_SEEK: UInt64 = 1 << 2
-public const CAP_FSTAT: UInt64 = 1 << 3
-public const CAP_IOCTL: UInt64 = 1 << 4
-public const CAP_LOOKUP: UInt64 = 1 << 5
-public const CAP_MMAP: UInt64 = 1 << 6
-public const CAP_ALL: UInt64 = 0xffff_ffff_ffff_ffff
+// Exact FreeBSD 16 Capsicum right bits (sys/capsicum.h, lower 57 bits of cr_rights[0])
+public const CAP_MASK_BITS: UInt64 = 0x01ff_ffff_ffff_ffff
+public const CAP_READ: UInt64 = 0x0000_0000_0000_0001
+public const CAP_WRITE: UInt64 = 0x0000_0000_0000_0002
+public const CAP_SEEK_TELL: UInt64 = 0x0000_0000_0000_0004
+public const CAP_SEEK: UInt64 = 0x0000_0000_0000_000c
+public const CAP_MMAP: UInt64 = 0x0000_0000_0000_0010
+public const CAP_FSYNC: UInt64 = 0x0000_0000_0000_0100
+public const CAP_FTRUNCATE: UInt64 = 0x0000_0000_0000_0200
+public const CAP_LOOKUP: UInt64 = 0x0000_0000_0000_0400
+public const CAP_FCHDIR: UInt64 = 0x0000_0000_0000_0800
+public const CAP_FCNTL: UInt64 = 0x0000_0000_0000_8000
+public const CAP_FLOCK: UInt64 = 0x0000_0000_0001_0000
+public const CAP_FSTAT: UInt64 = 0x0000_0000_0008_0000
+public const CAP_ALL: UInt64 = 0x0000_0fff_ffff_ffff
+
+// Word 1 Capsicum rights (cr_rights[1], lower 57 bits)
+public const CAP1_EVENT: UInt64 = 0x0000_0000_0000_0020
+public const CAP1_KQUEUE_EVENT: UInt64 = 0x0000_0000_0000_0040
+public const CAP1_IOCTL: UInt64 = 0x0000_0000_0000_0080
+public const CAP1_PDGETPID: UInt64 = 0x0000_0000_0000_0200
+public const CAP1_PDWAIT: UInt64 = 0x0000_0000_0000_0400
+public const CAP1_PDKILL: UInt64 = 0x0000_0000_0000_0800
+public const CAP1_ALL: UInt64 = 0x0000_0000_00ff_ffff
+
+// Legacy alias for CAP_IOCTL (mapped to CAP_NONE on word 0, checked via fdLookupIoctl on word 1)
+public const CAP_IOCTL: UInt64 = 0
+
+// FreeBSD CAP_FCNTL_* masks (sys/capsicum.h)
+public const CAP_FCNTL_GETFL: UInt32 = 1 << 3
+public const CAP_FCNTL_SETFL: UInt32 = 1 << 4
+public const CAP_FCNTL_GETOWN: UInt32 = 1 << 5
+public const CAP_FCNTL_SETOWN: UInt32 = 1 << 6
+public const CAP_FCNTL_ALL: UInt32 = CAP_FCNTL_GETFL | CAP_FCNTL_SETFL | CAP_FCNTL_GETOWN | CAP_FCNTL_SETOWN
+
+// Advisory flock modes
+public const FLOCK_NONE: UInt8 = 0
+public const FLOCK_SH: UInt8 = 1
+public const FLOCK_EX: UInt8 = 2
 
 public struct FileDesc {
     public var inUse: Bool
@@ -53,8 +97,11 @@ public struct FileDesc {
     public var kind: UInt8
     public var vnodeId: UInt32
     public var pipeId: UInt32
+    public var auxId: UInt32
     public var flags: UInt32
     public var offset: UInt64
+    public var flockMode: UInt8
+    public var shmSize: UInt64
 
     public comptime static func empty() -> FileDesc {
         FileDesc(
@@ -63,29 +110,95 @@ public struct FileDesc {
             kind: 0,
             vnodeId: vnode.VNODE_NONE,
             pipeId: pipe.PIPE_NONE,
+            auxId: 0,
             flags: 0,
-            offset: 0
+            offset: 0,
+            flockMode: FLOCK_NONE,
+            shmSize: 0
         )
     }
 }
 
+struct FileHooks {
+    var onClose: (fn(UInt8, UInt32, UInt32) -> Unit)? // (kind, fileId, auxId)
+    var onFdClose: (fn(UInt32) -> Unit)?              // (fileId) detach knotes
+
+    comptime static func empty() -> FileHooks {
+        FileHooks(onClose: nil, onFdClose: nil)
+    }
+}
+
 struct FileTable {
-    var files: [256]FileDesc
+    var files: [512]FileDesc
+    var hooks: FileHooks
 
     comptime static func empty() -> FileTable {
-        FileTable(files: [FileDesc.empty(); 256])
+        FileTable(files: [FileDesc.empty(); 512], hooks: FileHooks.empty())
     }
 }
 
 static gFiles: sync.SpinLock[FileTable] = sync.SpinLock[FileTable].make(FileTable.empty())
 
+public func fileRegisterHooks(
+    onClose: fn(UInt8, UInt32, UInt32) -> Unit,
+    onFdClose: fn(UInt32) -> Unit
+) {
+    gFiles.withLock({ tbl =>
+        tbl.hooks.onClose = onClose
+        tbl.hooks.onFdClose = onFdClose
+    })
+}
+
+const MAX_IOCTL_LIMITS: Int = 32
+
+struct IoctlLimitSlot {
+    var inUse: Bool
+    var count: UInt8
+    var cmds: [16]UInt64
+
+    comptime static func empty() -> IoctlLimitSlot {
+        IoctlLimitSlot(inUse: false, count: 0, cmds: [0; 16])
+    }
+}
+
+struct IoctlLimitTable {
+    var slots: [32]IoctlLimitSlot
+
+    comptime static func empty() -> IoctlLimitTable {
+        IoctlLimitTable(slots: [IoctlLimitSlot.empty(); 32])
+    }
+}
+
+static gIoctlLimits: sync.SpinLock[IoctlLimitTable] = sync.SpinLock[IoctlLimitTable].make(IoctlLimitTable.empty())
+
 public struct FdSlot {
     public var fileId: UInt32
     public var fdFlags: UInt32
-    public var rights: UInt64
+    public var rightsLo: UInt64
+    public var rightsHi: UInt64
+    public var fcntlRights: UInt32
+    public var ioctlLimitId: UInt32
 
     public comptime static func empty() -> FdSlot {
-        FdSlot(fileId: FILE_NONE, fdFlags: 0, rights: CAP_ALL)
+        FdSlot(
+            fileId: FILE_NONE,
+            fdFlags: 0,
+            rightsLo: CAP_ALL,
+            rightsHi: CAP1_ALL,
+            fcntlRights: CAP_FCNTL_ALL,
+            ioctlLimitId: 0
+        )
+    }
+
+    public comptime static func makeFull(fileId: UInt32, cloexec: Bool) -> FdSlot {
+        FdSlot(
+            fileId: fileId,
+            fdFlags: if cloexec { FD_CLOEXEC } else { 0 },
+            rightsLo: CAP_ALL,
+            rightsHi: CAP1_ALL,
+            fcntlRights: CAP_FCNTL_ALL,
+            ioctlLimitId: 0
+        )
     }
 }
 
@@ -101,7 +214,13 @@ func validFile(_ id: UInt32) -> Bool {
     id >= 1 && id.to[Int]() <= MAX_OPEN_FILES
 }
 
-public func fileAlloc(kind: UInt8, vnodeId: UInt32, pipeId: UInt32, flags: UInt32) throws(errno.Errno) -> UInt32 {
+public func fileAllocAux(
+    kind: UInt8,
+    vnodeId: UInt32,
+    pipeId: UInt32,
+    auxId: UInt32,
+    flags: UInt32
+) throws(errno.Errno) -> UInt32 {
     let id: UInt32 = gFiles.withLock({ tbl =>
         var i: Int = 0
         while i < MAX_OPEN_FILES {
@@ -112,8 +231,11 @@ public func fileAlloc(kind: UInt8, vnodeId: UInt32, pipeId: UInt32, flags: UInt3
                     kind: kind,
                     vnodeId: vnodeId,
                     pipeId: pipeId,
+                    auxId: auxId,
                     flags: flags,
-                    offset: 0
+                    offset: 0,
+                    flockMode: FLOCK_NONE,
+                    shmSize: 0
                 )
                 return (i &+ 1).toWrapping[UInt32]()
             }
@@ -130,6 +252,10 @@ public func fileAlloc(kind: UInt8, vnodeId: UInt32, pipeId: UInt32, flags: UInt3
     id
 }
 
+public func fileAlloc(kind: UInt8, vnodeId: UInt32, pipeId: UInt32, flags: UInt32) throws(errno.Errno) -> UInt32 {
+    try fileAllocAux(kind: kind, vnodeId: vnodeId, pipeId: pipeId, auxId: 0, flags: flags)
+}
+
 public func fileRetain(_ id: UInt32) {
     if !validFile(id) { return }
     let idx = (id &- 1).to[Int]()
@@ -140,29 +266,55 @@ public func fileRetain(_ id: UInt32) {
     })
 }
 
+public func fileRefCount(_ id: UInt32) -> UInt32 {
+    if !validFile(id) { return 0 }
+    let idx = (id &- 1).to[Int]()
+    gFiles.withLock({ tbl =>
+        if tbl.files[idx].inUse { tbl.files[idx].refs } else { 0 }
+    })
+}
+
 public func fileRelease(_ id: UInt32) {
     if !validFile(id) { return }
     let idx = (id &- 1).to[Int]()
-    let (dropped, kind, vid, pid): (Bool, UInt8, UInt32, UInt32) = gFiles.withLock({ tbl =>
+    let (dropped, kind, vid, pid, aux, closeHook, fdCloseHook): (
+        Bool, UInt8, UInt32, UInt32, UInt32,
+        (fn(UInt8, UInt32, UInt32) -> Unit)?,
+        (fn(UInt32) -> Unit)?
+    ) = gFiles.withLock({ tbl =>
         let zeroKind: UInt8 = 0
         if !tbl.files[idx].inUse || tbl.files[idx].refs == 0 {
-            return (false, zeroKind, vnode.VNODE_NONE, pipe.PIPE_NONE)
+            return (false, zeroKind, vnode.VNODE_NONE, pipe.PIPE_NONE, 0, nil, nil)
         }
         tbl.files[idx].refs = tbl.files[idx].refs &- 1
         if tbl.files[idx].refs == 0 {
             let k = tbl.files[idx].kind
             let v = tbl.files[idx].vnodeId
             let p = tbl.files[idx].pipeId
+            let a = tbl.files[idx].auxId
             tbl.files[idx] = FileDesc.empty()
-            return (true, k, v, p)
+            return (true, k, v, p, a, tbl.hooks.onClose, tbl.hooks.onFdClose)
         }
-        (false, zeroKind, vnode.VNODE_NONE, pipe.PIPE_NONE)
+        (false, zeroKind, vnode.VNODE_NONE, pipe.PIPE_NONE, 0, nil, nil)
     })
     if dropped {
+        if let fdc = fdCloseHook {
+            fdc(id)
+        }
         if kind == FILE_PIPE_RD {
             pipe.pipeRelease(pid, isWriter: false)
+            if aux != pipe.PIPE_NONE { pipe.pipeRelease(aux, isWriter: true) }
         } else if kind == FILE_PIPE_WR {
             pipe.pipeRelease(pid, isWriter: true)
+            if aux != pipe.PIPE_NONE { pipe.pipeRelease(aux, isWriter: false) }
+        } else if kind == FILE_PTY_MASTER {
+            pty.ptyRelease(unit: aux, isMaster: true)
+        } else if kind == FILE_PTY_SLAVE {
+            pty.ptyRelease(unit: aux, isMaster: false)
+        } else if kind == FILE_KQUEUE || kind == FILE_INOTIFY || kind == FILE_SOCKET || kind == FILE_PROCDESC || kind == FILE_SHM {
+            if let ch = closeHook {
+                ch(kind, id, aux)
+            }
         }
         if vid != vnode.VNODE_NONE {
             vnode.vnodeRelease(vid)
@@ -199,6 +351,50 @@ public func fileSetFlags(_ id: UInt32, _ flags: UInt32) {
     })
 }
 
+public func fileSetShmSize(_ id: UInt32, _ size: UInt64) {
+    if !validFile(id) { return }
+    let idx = (id &- 1).to[Int]()
+    gFiles.withLock({ tbl =>
+        if tbl.files[idx].inUse {
+            tbl.files[idx].shmSize = size
+        }
+    })
+}
+
+// Advisory flock(2): LOCK_SH=1, LOCK_EX=2, LOCK_NB=4, LOCK_UN=8.
+public func fileFlock(_ id: UInt32, op: UInt32) throws(errno.Errno) {
+    if !validFile(id) { throw errno.EBADF }
+    let idx = (id &- 1).to[Int]()
+    let nonblock = (op & 4) != 0
+    let modeOp = op & ~4
+    if modeOp == 8 {
+        gFiles.withLock({ tbl =>
+            if tbl.files[idx].inUse { tbl.files[idx].flockMode = FLOCK_NONE }
+        })
+        return
+    }
+    let want: UInt8 = if modeOp == 1 { FLOCK_SH } else if modeOp == 2 { FLOCK_EX } else { throw errno.EINVAL }
+    let err: errno.Errno = gFiles.withLock({ tbl =>
+        if !tbl.files[idx].inUse { return errno.EBADF }
+        let targetVid = tbl.files[idx].vnodeId
+        if targetVid != vnode.VNODE_NONE {
+            var i: Int = 0
+            while i < MAX_OPEN_FILES {
+                if i != idx && tbl.files[i].inUse && tbl.files[i].vnodeId == targetVid {
+                    let other = tbl.files[i].flockMode
+                    if other != FLOCK_NONE && (want == FLOCK_EX || other == FLOCK_EX) {
+                        return if nonblock { errno.EAGAIN } else { errno.EAGAIN }
+                    }
+                }
+                i = i &+ 1
+            }
+        }
+        tbl.files[idx].flockMode = want
+        errno.OK
+    })
+    if err != errno.OK { throw err }
+}
+
 // MARK: - Capsicum-checked per-process FdTable operations
 
 public func fdLookup(_ fdt: FdTable, fd: Int, requiring: UInt64) throws(errno.Errno) -> UInt32 {
@@ -209,10 +405,148 @@ public func fdLookup(_ fdt: FdTable, fd: Int, requiring: UInt64) throws(errno.Er
     if sl.fileId == FILE_NONE {
         throw errno.EBADF
     }
-    if (sl.rights & requiring) != requiring {
+    let req = requiring & CAP_MASK_BITS
+    if (sl.rightsLo & req) != req {
         throw errno.ENOTCAPABLE
     }
     sl.fileId
+}
+
+public func fdLookupCap1(_ fdt: FdTable, fd: Int, req0: UInt64, req1: UInt64) throws(errno.Errno) -> UInt32 {
+    if fd < 0 || fd >= MAX_FDS {
+        throw errno.EBADF
+    }
+    let sl = fdt.slots[fd]
+    if sl.fileId == FILE_NONE {
+        throw errno.EBADF
+    }
+    let r0 = req0 & CAP_MASK_BITS
+    let r1 = req1 & CAP_MASK_BITS
+    if (sl.rightsLo & r0) != r0 || (sl.rightsHi & r1) != r1 {
+        throw errno.ENOTCAPABLE
+    }
+    sl.fileId
+}
+
+public func fdCheckFcntl(_ fdt: FdTable, fd: Int, fcntlBit: UInt32) throws(errno.Errno) -> UInt32 {
+    let fid = try fdLookup(fdt, fd: fd, requiring: CAP_FCNTL)
+    if (fdt.slots[fd].fcntlRights & fcntlBit) != fcntlBit {
+        throw errno.ENOTCAPABLE
+    }
+    fid
+}
+
+public func fdCheckIoctl(_ fdt: FdTable, fd: Int, cmd: UInt64) throws(errno.Errno) -> UInt32 {
+    let fid = try fdLookupCap1(fdt, fd: fd, req0: 0, req1: CAP1_IOCTL)
+    let limId = fdt.slots[fd].ioctlLimitId
+    if limId != 0 && limId.to[Int]() <= MAX_IOCTL_LIMITS {
+        let idx = (limId &- 1).to[Int]()
+        let found: Bool = gIoctlLimits.withLock({ tbl =>
+            if !tbl.slots[idx].inUse { return true }
+            var i: Int = 0
+            let cnt = tbl.slots[idx].count.to[Int]()
+            while i < cnt && i < 16 {
+                if tbl.slots[idx].cmds[i] == cmd { return true }
+                i = i &+ 1
+            }
+            false
+        })
+        if !found {
+            throw errno.ENOTCAPABLE
+        }
+    }
+    fid
+}
+
+public func fdLimitRights(_ fdt: inout FdTable, fd: Int, newLo: UInt64, newHi: UInt64) throws(errno.Errno) {
+    if fd < 0 || fd >= MAX_FDS || fdt.slots[fd].fileId == FILE_NONE {
+        throw errno.EBADF
+    }
+    let n0 = newLo & CAP_MASK_BITS
+    let n1 = newHi & CAP_MASK_BITS
+    // Strict monotonicity: cannot add rights not currently held.
+    if (n0 & ~fdt.slots[fd].rightsLo) != 0 || (n1 & ~fdt.slots[fd].rightsHi) != 0 {
+        throw errno.ENOTCAPABLE
+    }
+    fdt.slots[fd].rightsLo = n0
+    fdt.slots[fd].rightsHi = n1
+}
+
+public func fdGetRights(_ fdt: FdTable, fd: Int) throws(errno.Errno) -> (UInt64, UInt64) {
+    if fd < 0 || fd >= MAX_FDS || fdt.slots[fd].fileId == FILE_NONE {
+        throw errno.EBADF
+    }
+    let sl = fdt.slots[fd]
+    // Encode FreeBSD CAP_RIGHTS_VERSION_00 index bits (bit 57 for word 0, bit 58 for word 1)
+    let w0 = (sl.rightsLo & CAP_MASK_BITS) | (1 << 57)
+    let w1 = (sl.rightsHi & CAP_MASK_BITS) | (1 << 58)
+    (w0, w1)
+}
+
+public func fdLimitFcntls(_ fdt: inout FdTable, fd: Int, newFcntls: UInt32) throws(errno.Errno) {
+    if fd < 0 || fd >= MAX_FDS || fdt.slots[fd].fileId == FILE_NONE {
+        throw errno.EBADF
+    }
+    if (newFcntls & ~fdt.slots[fd].fcntlRights) != 0 {
+        throw errno.ENOTCAPABLE
+    }
+    fdt.slots[fd].fcntlRights = newFcntls
+}
+
+public func fdGetFcntls(_ fdt: FdTable, fd: Int) throws(errno.Errno) -> UInt32 {
+    if fd < 0 || fd >= MAX_FDS || fdt.slots[fd].fileId == FILE_NONE {
+        throw errno.EBADF
+    }
+    fdt.slots[fd].fcntlRights
+}
+
+public func fdLimitIoctls(_ fdt: inout FdTable, fd: Int, cmds: Span[UInt64], count: Int) throws(errno.Errno) {
+    if fd < 0 || fd >= MAX_FDS || fdt.slots[fd].fileId == FILE_NONE {
+        throw errno.EBADF
+    }
+    if count < 0 || count > 16 {
+        throw errno.EINVAL
+    }
+    let oldId = fdt.slots[fd].ioctlLimitId
+    let (newId, err): (UInt32, errno.Errno) = gIoctlLimits.withLock({ tbl =>
+        if oldId != 0 && oldId.to[Int]() <= MAX_IOCTL_LIMITS {
+            let oidx = (oldId &- 1).to[Int]()
+            if tbl.slots[oidx].inUse {
+                var i: Int = 0
+                while i < count {
+                    let c = cmds.get(i) ?? 0
+                    var found = false
+                    var j: Int = 0
+                    while j < tbl.slots[oidx].count.to[Int]() {
+                        if tbl.slots[oidx].cmds[j] == c { found = true; break }
+                        j = j &+ 1
+                    }
+                    if !found { return (0, errno.ENOTCAPABLE) }
+                    i = i &+ 1
+                }
+            }
+        }
+        var targetIdx: Int = -1
+        var k: Int = 0
+        while k < MAX_IOCTL_LIMITS {
+            if !tbl.slots[k].inUse {
+                targetIdx = k
+                break
+            }
+            k = k &+ 1
+        }
+        if targetIdx < 0 { return (0, errno.ENOMEM) }
+        tbl.slots[targetIdx].inUse = true
+        tbl.slots[targetIdx].count = count.toWrapping[UInt8]()
+        var i: Int = 0
+        while i < count {
+            tbl.slots[targetIdx].cmds[i] = cmds.get(i) ?? 0
+            i = i &+ 1
+        }
+        ((targetIdx &+ 1).toWrapping[UInt32](), errno.OK)
+    })
+    if err != errno.OK { throw err }
+    fdt.slots[fd].ioctlLimitId = newId
 }
 
 public func fdAllocAt(_ fdt: inout FdTable, minFd: Int, fileId: UInt32, cloexec: Bool) throws(errno.Errno) -> Int {
@@ -222,11 +556,7 @@ public func fdAllocAt(_ fdt: inout FdTable, minFd: Int, fileId: UInt32, cloexec:
     var i = minFd
     while i < MAX_FDS {
         if fdt.slots[i].fileId == FILE_NONE {
-            fdt.slots[i] = FdSlot(
-                fileId: fileId,
-                fdFlags: if cloexec { FD_CLOEXEC } else { 0 },
-                rights: CAP_ALL
-            )
+            fdt.slots[i] = FdSlot.makeFull(fileId: fileId, cloexec: cloexec)
             return i
         }
         i = i &+ 1
@@ -239,11 +569,7 @@ public func fdInstall(_ fdt: inout FdTable, fd: Int, fileId: UInt32, cloexec: Bo
         throw errno.EBADF
     }
     let old = fdt.slots[fd].fileId
-    fdt.slots[fd] = FdSlot(
-        fileId: fileId,
-        fdFlags: if cloexec { FD_CLOEXEC } else { 0 },
-        rights: CAP_ALL
-    )
+    fdt.slots[fd] = FdSlot.makeFull(fileId: fileId, cloexec: cloexec)
     if old != FILE_NONE {
         fileRelease(old)
     }
@@ -274,11 +600,9 @@ public func fdDup2(_ fdt: inout FdTable, oldFd: Int, newFd: Int, cloexec: Bool) 
     }
     fileRetain(sl.fileId)
     let prev = fdt.slots[newFd].fileId
-    fdt.slots[newFd] = FdSlot(
-        fileId: sl.fileId,
-        fdFlags: if cloexec { FD_CLOEXEC } else { 0 },
-        rights: sl.rights
-    )
+    var copySlot = sl
+    copySlot.fdFlags = if cloexec { FD_CLOEXEC } else { 0 }
+    fdt.slots[newFd] = copySlot
     if prev != FILE_NONE {
         fileRelease(prev)
     }

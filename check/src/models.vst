@@ -1031,3 +1031,267 @@ extension GeomOrphanIoModel: engine.Model {
         true
     }
 }
+
+// =========================================================================
+// Model 13 (M4): kqueue EV_ADD / Poll vs Producer Wakeup vs fd-Close Detach
+// =========================================================================
+
+public struct KqueueCloseModel {
+    public let bugSkipDetachOnClose: Bool
+}
+
+// Words:
+//   0: fdOpen    (1=OPEN, 0=CLOSED/FREED)
+//   1: knLinked  (0=UNLINKED, 1=LINKED to fd)
+//   2: ready     (0=EMPTY, 1=DATA_READY)
+//   3: lock      (0=FREE, 1=HELD)
+//   4: violation (0=OK, 1=UAF on closed fd knote)
+extension KqueueCloseModel: engine.Model {
+    public func initWorld(_ w: inout engine.WorldState) {
+        w.actorCount = 3
+        w.actors[0].cpu = 0 // kqueue thread: EV_ADD then poll knote
+        w.actors[1].cpu = 1 // producer: writes data + wakes kqueue
+        w.actors[2].cpu = 2 // closer: closes fd + detaches knotes
+        let _ = engine.wordAlloc(&w, initial: 1) // 0: fdOpen
+        let _ = engine.wordAlloc(&w, initial: 0) // 1: knLinked
+        let _ = engine.wordAlloc(&w, initial: 0) // 2: ready
+        let _ = engine.wordAlloc(&w, initial: 0) // 3: lock
+        let _ = engine.wordAlloc(&w, initial: 0) // 4: violation
+    }
+
+    public func stepActor(_ w: inout engine.WorldState, actorId: Int) -> UInt8 {
+        let pc = w.actors[actorId].pc
+        let cpu = w.actors[actorId].cpu
+        if actorId == 0 {
+            if pc == 0 {
+                // Acquire lock to register knote if fd is still open
+                if !engine.wordCas(&w, cpu: cpu, 3, expected: 0, desired: 1, mo: engine.MO_ACQ_REL) {
+                    return engine.STEP_CONT
+                }
+                if engine.wordLoad(&w, cpu: cpu, 0, mo: engine.MO_ACQUIRE) == 1 {
+                    engine.wordStore(&w, cpu: cpu, 1, value: 1, mo: engine.MO_RELEASE)
+                }
+                engine.wordStore(&w, cpu: cpu, 3, value: 0, mo: engine.MO_RELEASE)
+                w.actors[0].pc = 1
+                return engine.STEP_CONT
+            } else {
+                // Poll active knote under lock: if still linked, fd MUST NOT be freed!
+                if !engine.wordCas(&w, cpu: cpu, 3, expected: 0, desired: 1, mo: engine.MO_ACQ_REL) {
+                    return engine.STEP_CONT
+                }
+                if engine.wordLoad(&w, cpu: cpu, 1, mo: engine.MO_ACQUIRE) == 1 {
+                    if engine.wordLoad(&w, cpu: cpu, 0, mo: engine.MO_ACQUIRE) == 0 {
+                        engine.wordStore(&w, cpu: cpu, 4, value: 1, mo: engine.MO_SEQ_CST)
+                    }
+                }
+                engine.wordStore(&w, cpu: cpu, 3, value: 0, mo: engine.MO_RELEASE)
+                return engine.STEP_DONE
+            }
+        } else if actorId == 1 {
+            // Producer sets ready under lock if fd is open
+            if !engine.wordCas(&w, cpu: cpu, 3, expected: 0, desired: 1, mo: engine.MO_ACQ_REL) {
+                return engine.STEP_CONT
+            }
+            if engine.wordLoad(&w, cpu: cpu, 0, mo: engine.MO_ACQUIRE) == 1 {
+                engine.wordStore(&w, cpu: cpu, 2, value: 1, mo: engine.MO_RELEASE)
+            }
+            engine.wordStore(&w, cpu: cpu, 3, value: 0, mo: engine.MO_RELEASE)
+            return engine.STEP_DONE
+        } else {
+            // Closer closes fd and detaches any linked knote atomically under lock
+            if !engine.wordCas(&w, cpu: cpu, 3, expected: 0, desired: 1, mo: engine.MO_ACQ_REL) {
+                return engine.STEP_CONT
+            }
+            if !self.bugSkipDetachOnClose {
+                engine.wordStore(&w, cpu: cpu, 1, value: 0, mo: engine.MO_RELEASE)
+            }
+            engine.wordStore(&w, cpu: cpu, 0, value: 0, mo: engine.MO_RELEASE)
+            engine.wordStore(&w, cpu: cpu, 3, value: 0, mo: engine.MO_RELEASE)
+            return engine.STEP_DONE
+        }
+    }
+
+    public func checkInvariant(_ w: engine.WorldState, atEnd: Bool) -> Bool {
+        let _ = atEnd
+        if engine.wordPeek(w, 4) != 0 { return false }
+        if !self.bugSkipDetachOnClose && engine.wordPeek(w, 0) == 0 && engine.wordPeek(w, 1) != 0 {
+            return false
+        }
+        true
+    }
+}
+
+// =========================================================================
+// Model 14 (M4): _umtx_op Two-Step Arm-Before-Load vs Store-Then-Wake (Weak Memory)
+// =========================================================================
+
+public struct UmtxArmLoadModel {
+    public let bugLoadBeforeArm: Bool
+    public let bugRelaxed: Bool
+}
+
+// Words:
+//   0: userWord   (0=LOCKED/WAIT, 1=UNLOCKED/CHANGED)
+//   1: waiterArm  (0=NOT_ARMED, 1=ARMED on sleepq)
+//   2: progress   (0=SLEEPING/LOST, 1=AWAKE_OR_OBSERVED)
+extension UmtxArmLoadModel: engine.Model {
+    public func initWorld(_ w: inout engine.WorldState) {
+        w.actorCount = 2
+        w.actors[0].cpu = 0 // waiter calling UMTX_OP_WAIT_UINT_PRIVATE(expected=0)
+        w.actors[1].cpu = 1 // waker storing userWord=1 then UMTX_OP_WAKE_PRIVATE
+        let _ = engine.wordAlloc(&w, initial: 0) // 0: userWord
+        let _ = engine.wordAlloc(&w, initial: 0) // 1: waiterArm
+        let _ = engine.wordAlloc(&w, initial: 0) // 2: progress
+    }
+
+    public func stepActor(_ w: inout engine.WorldState, actorId: Int) -> UInt8 {
+        let pc = w.actors[actorId].pc
+        let cpu = w.actors[actorId].cpu
+        let mo = if self.bugRelaxed { engine.MO_RELAXED } else { engine.MO_SEQ_CST }
+        if actorId == 0 {
+            if self.bugLoadBeforeArm {
+                // BUG: read userWord BEFORE arming on sleep queue!
+                if pc == 0 {
+                    w.actors[0].reg0 = engine.wordLoad(&w, cpu: cpu, 0, mo: mo)
+                    w.actors[0].pc = 1
+                    return engine.STEP_CONT
+                } else {
+                    if w.actors[0].reg0 != 0 {
+                        engine.wordStore(&w, cpu: cpu, 2, value: 1, mo: engine.MO_SEQ_CST)
+                    } else {
+                        engine.wordStore(&w, cpu: cpu, 1, value: 1, mo: mo)
+                    }
+                    return engine.STEP_DONE
+                }
+            } else {
+                // Correct Dekker arm-before-load: publish waiterArm, THEN re-read userWord
+                if pc == 0 {
+                    engine.wordStore(&w, cpu: cpu, 1, value: 1, mo: mo)
+                    w.actors[0].pc = 1
+                    return engine.STEP_CONT
+                } else {
+                    if engine.wordLoad(&w, cpu: cpu, 0, mo: mo) != 0 {
+                        engine.wordStore(&w, cpu: cpu, 2, value: 1, mo: engine.MO_SEQ_CST)
+                    }
+                    return engine.STEP_DONE
+                }
+            }
+        } else {
+            if pc == 0 {
+                // Store userWord = 1 first
+                engine.wordStore(&w, cpu: cpu, 0, value: 1, mo: mo)
+                w.actors[1].pc = 1
+                return engine.STEP_CONT
+            } else {
+                // Wake armed waiter if present
+                if engine.wordLoad(&w, cpu: cpu, 1, mo: mo) == 1 {
+                    engine.wordStore(&w, cpu: cpu, 2, value: 1, mo: engine.MO_SEQ_CST)
+                }
+                return engine.STEP_DONE
+            }
+        }
+    }
+
+    public func checkInvariant(_ w: engine.WorldState, atEnd: Bool) -> Bool {
+        if !atEnd { return true }
+        engine.wordPeek(w, 2) == 1
+    }
+}
+
+// =========================================================================
+// Model 15 (M4): AF_UNIX Cyclic SCM_RIGHTS Mark-and-Sweep GC
+// =========================================================================
+
+public struct UnixScmGcModel {
+    public let bugSkipExternalRootCheck: Bool
+}
+
+// Two paired sockets (S0, S1) hold each other in flight via SCM_RIGHTS (inflightRef = 1 each).
+// Actor 1 holds an external fd-table reference to S0 (totalRef(S0) = 2 while held, 1 after close),
+// while S1 has only the in-flight ref (totalRef(S1) = 1).
+// Words:
+//   0: lock       (0=FREE, 1=HELD)
+//   1: s0ExtRef   (1=fd still open, 0=closed)
+//   2: s0Alive    (1=ALIVE, 0=SWEPT)
+//   3: s1Alive    (1=ALIVE, 0=SWEPT)
+//   4: violation  (0=OK, 1=LIVE_SOCKET_SWEPT)
+extension UnixScmGcModel: engine.Model {
+    public func initWorld(_ w: inout engine.WorldState) {
+        w.actorCount = 2
+        w.actors[0].cpu = 0 // GC mark-and-sweep pass (runs twice: once before/during, once after close)
+        w.actors[1].cpu = 1 // process using S0 then closing its last external fd
+        let _ = engine.wordAlloc(&w, initial: 0) // 0: lock
+        let _ = engine.wordAlloc(&w, initial: 1) // 1: s0ExtRef
+        let _ = engine.wordAlloc(&w, initial: 1) // 2: s0Alive
+        let _ = engine.wordAlloc(&w, initial: 1) // 3: s1Alive
+        let _ = engine.wordAlloc(&w, initial: 0) // 4: violation
+    }
+
+    func runGcPass(_ w: inout engine.WorldState, cpu: Int) {
+        let s0Ext = engine.wordLoad(&w, cpu: cpu, 1, mo: engine.MO_ACQUIRE)
+        // External root: totalRef > inflightRef <=> s0Ext > 0.
+        // Reachability BFS from S0 marks S1 because S0 queues S1.
+        let reachable = if self.bugSkipExternalRootCheck { false } else { s0Ext > 0 }
+        if !reachable {
+            // Unreachable cycle {S0, S1}: sweep both!
+            engine.wordStore(&w, cpu: cpu, 2, value: 0, mo: engine.MO_RELEASE)
+            engine.wordStore(&w, cpu: cpu, 3, value: 0, mo: engine.MO_RELEASE)
+        }
+    }
+
+    public func stepActor(_ w: inout engine.WorldState, actorId: Int) -> UInt8 {
+        let pc = w.actors[actorId].pc
+        let cpu = w.actors[actorId].cpu
+        if actorId == 0 {
+            if !engine.wordCas(&w, cpu: cpu, 0, expected: 0, desired: 1, mo: engine.MO_ACQ_REL) {
+                return engine.STEP_CONT
+            }
+            self.runGcPass(&w, cpu: cpu)
+            engine.wordStore(&w, cpu: cpu, 0, value: 0, mo: engine.MO_RELEASE)
+            if pc == 0 {
+                w.actors[0].pc = 1
+                return engine.STEP_CONT
+            }
+            // Wait until actor 1 finished closing S0, then run final GC sweep
+            if !w.actors[1].done {
+                return engine.STEP_CONT
+            }
+            return engine.STEP_DONE
+        } else {
+            if pc == 0 {
+                // Use S0 while holding external fd ref: S0 and S1 MUST both be alive!
+                if !engine.wordCas(&w, cpu: cpu, 0, expected: 0, desired: 1, mo: engine.MO_ACQ_REL) {
+                    return engine.STEP_CONT
+                }
+                if engine.wordLoad(&w, cpu: cpu, 2, mo: engine.MO_ACQUIRE) == 0 ||
+                   engine.wordLoad(&w, cpu: cpu, 3, mo: engine.MO_ACQUIRE) == 0 {
+                    engine.wordStore(&w, cpu: cpu, 4, value: 1, mo: engine.MO_SEQ_CST)
+                }
+                engine.wordStore(&w, cpu: cpu, 0, value: 0, mo: engine.MO_RELEASE)
+                w.actors[1].pc = 1
+                return engine.STEP_CONT
+            } else {
+                // Close last external fd to S0
+                if !engine.wordCas(&w, cpu: cpu, 0, expected: 0, desired: 1, mo: engine.MO_ACQ_REL) {
+                    return engine.STEP_CONT
+                }
+                engine.wordStore(&w, cpu: cpu, 1, value: 0, mo: engine.MO_RELEASE)
+                engine.wordStore(&w, cpu: cpu, 0, value: 0, mo: engine.MO_RELEASE)
+                return engine.STEP_DONE
+            }
+        }
+    }
+
+    public func checkInvariant(_ w: engine.WorldState, atEnd: Bool) -> Bool {
+        if engine.wordPeek(w, 4) != 0 { return false }
+        // Never sweep a socket while external ref > 0
+        if engine.wordPeek(w, 1) > 0 && (engine.wordPeek(w, 2) == 0 || engine.wordPeek(w, 3) == 0) {
+            return false
+        }
+        // Once external ref is dropped and final GC finishes, unreachable cycle MUST be swept (no leak)
+        if atEnd && (engine.wordPeek(w, 2) != 0 || engine.wordPeek(w, 3) != 0) {
+            return false
+        }
+        true
+    }
+}
