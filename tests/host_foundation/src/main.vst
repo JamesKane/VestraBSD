@@ -79,8 +79,8 @@ public func main() -> Int32 {
         let _ = scOld.symbol
     }
 
-    // Verify generated errno name lookup
-    if errno.ENOENT.code != 2 {
+    // Verify generated errno constants (both extension associated `Errno.ENOENT` and module alias)
+    if !errno.Errno.OK.isOk() || errno.Errno.ENOENT.code != 2 || errno.ENOENT.code != 2 {
         io.printError("FAIL: ENOENT != 2")
         return 5
     }

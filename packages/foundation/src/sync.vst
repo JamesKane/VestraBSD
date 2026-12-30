@@ -207,8 +207,7 @@ public struct RefCount {
     }
 
     // Returns `true` when the last reference was dropped (1 -> 0 transition).
-    // VB-WORKAROUND-02: `@nopanic` omitted due to vestrac MIR rule 8 ICE on `atomicFence(.acquire)`.
-    public func release() -> Bool {
+    @nopanic public func release() -> Bool {
         var cur = self.count.load(order: .relaxed)
         if cur >= REFCOUNT_SATURATED {
             return false

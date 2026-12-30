@@ -261,11 +261,19 @@ def _emit_errno_vst(errnos: List[Tuple[str, int]]) -> str:
         "}",
         "derive(Eq, Hash, Clone) for Errno",
         "",
-        "// VB-WORKAROUND-01: module-level constants (vestrac MIR hits [unimplemented] on cross-module Type.CONST).",
-        "public const OK: Errno = Errno(code: 0)",
+        "extension Errno {",
+        "    public const OK: Errno = Errno(code: 0)",
     ]
     for name, val in errnos:
-        lines.append(f"public const {name}: Errno = Errno(code: {val})")
+        lines.append(f"    public const {name}: Errno = Errno(code: {val})")
+    lines.extend([
+        "}",
+        "",
+        "// Module-level aliases for concise `errno.EINVAL` call sites alongside `errno.Errno.EINVAL`.",
+        "public const OK: Errno = Errno.OK",
+    ])
+    for name, _val in errnos:
+        lines.append(f"public const {name}: Errno = Errno.{name}")
     lines.extend([
         "",
         "@nopanic public func errnoName(_ err: Errno) -> StrConst {",

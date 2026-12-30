@@ -11,16 +11,17 @@ forbid = ["RawMemory", "Mmio", "Asm", "Extern"]
 [[target]]
 name = "vestrabsd-amd64"
 base = "x86_64-freestanding"
+guard-size = 16384
 
 [[target]]
 name = "vestrabsd-arm64"
 base = "aarch64-freestanding"
-# Note: LLVMCreateTargetMachine expects a CPU name (e.g. "neoverse-n1" or "generic"),
-# not the -march string "armv8.2-a" (see docs/retrospectives/m0-foundations.md BUG-M0-06).
+guard-size = 16384
 
 [[target]]
 name = "vestrabsd-riscv64"
 base = "riscv64-freestanding"
+guard-size = 16384
 
 [modules]
 "platform" = ["src/platform.vst"]

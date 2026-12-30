@@ -1,7 +1,7 @@
 # Milestone M1 Retrospective: Core Kernel
 
 - **Date:** 2026-12-30
-- **Vestra commit:** `9db651b2146b` (`vestrac 0.5.0-phase5`, debug build)
+- **Vestra commit:** `9db651b2146b` (authoring) → verified on **`b45aef0`** (`vestrac 0.5.0-phase5`, release build, including `e4fcccf` M0 fixes and `9eba882` build-in-place)
 - **Host environment(s):** Fedora Linux 45 `x86_64` (Swift 6.3.1 via swiftly, LLVM/Clang 23.1.8, LLD 23.1.8, QEMU 11.1.3)
 - **Kernel targets verified:** `vestrabsd-amd64`, `vestrabsd-arm64`, `vestrabsd-riscv64` (4-CPU SMP booted under unmodified FreeBSD 16.0-CURRENT `loader.efi` in QEMU)
 - **VestraBSD packages built:** 9 kernel packages (`platform`, `abi`, `foundation`, `lib/mmu`, `lib/mem`, `machine`, `arch`, `core`, `image`), zero-unsafe stateless model checker (`check/`), and host test suites (`host_foundation`, `host_m1`) — **16,722 lines of pure Vestra, 0 `.S` assembly files**
@@ -74,21 +74,25 @@ M1 scaled VestraBSD from a 1,500-line M0 bring-up stub to a full 4-CPU SMP core 
   - Negative compiler probe runs (`[forbidden-capability]`, `[linear-not-consumed]`, `[moved-while-borrowed]`, `[missing-capability]`)
 - **Error clarity:** Diagnostics for `Span.count` vs `.len`, `Ptr.address` property vs method, `match` keyword collision, `comptime static func` requirement for non-copy repeat literals, and `x86_64` `1:` label ambiguity all pointed directly at the offending token with actionable explanations.
 - **Check & build performance:**
-  - `vestrac check --all-targets` across 9 packages (6 configs each) currently takes **75 seconds** using a debug `vestrac` binary (up from ~15s in M0), dominated by `packages/core` (large static array repeat initializers) and re-checking shared dependencies (`foundation`, `arch`, `machine`) for every downstream package.
-  - Full 3-ISA kernel build + `CheckLinked` + 3-ISA 4-CPU QEMU SMP boot + 3-ISA stock FreeBSD oracle runs in **2m 07s** total (only ~13–14s per QEMU 4-CPU SMP boot!).
-  - Switching `./vb` to a `--release` `vestrac` build and adding workspace-level dependency check caching in `vestrac` will be high-leverage before M2/M3 grow to 15+ packages.
+  - On the initial debug `vestrac` (`9db651b2146b`), `vestrac check --all-targets` across 9 packages (6 configs each) took ~75s.
+  - After upgrading to the **release build of `vestrac` (`b45aef0`) with build-in-place (`9eba882`)**, the entire `./vb abi && ./vb test && ./vb boot` pipeline (running `vestrac check --all-targets` twice across 9 packages, ABI check, 12 probes, `host_foundation`, `host_m1`, `check/`, `test_dump.py`, 9 negative build checks, 3-ISA ELF builds + `CheckLinked`, and 3-ISA 4-CPU SMP QEMU boots!) finished in **44 seconds total** — a ~5× speedup!
+  - Caching checked dependency packages across workspace invocations will still help as M2/M3 grow to 15+ packages.
 
 ---
 
 ## 5. Active Workarounds Carried Forward
 
-All M0 workarounds (`VB-WORKAROUND-01`..`03`) remain active (same `vestrac` commit `9db651b2146b`), plus two minor M1 items:
+All three M0 workarounds (`VB-WORKAROUND-01`..`03`) were **verified fixed and deleted** on `vestrac` `b45aef0` (`e4fcccf`):
+- `BUG-M0-01` (`guard-size = 16384` enabled on all 3 targets in `packages/platform/Vestra.toml`)
+- `BUG-M0-02` & `BUG-M0-03` (`extension Errno { public const ... }` emitted by `tools/vb/abi.py` and verified at runtime across modules in `tests/host_foundation`)
+- `BUG-M0-04` (`@nopanic` restored on `RefCount.release()` with `atomicFence(.acquire)` in `packages/foundation/src/sync.vst`)
+- `BUG-M0-05` (`cpu = "armv8.2-a"` verified to produce a clean `error[build]` diagnostic instead of SIGSEGV)
+- `BUG-M0-06` clarified as **by design** (RV64 baseline is `lp64d` per the Vestra spec).
+
+Only two minor M1 workarounds remain active:
 
 | Workaround ID | Location(s) | Reason | Removal Trigger |
 |---|---|---|---|
-| `VB-WORKAROUND-01` | `tools/vb/abi.py` → `packages/foundation/src/errno.vst` | `BUG-M0-02` & `BUG-M0-03`: cross-module `mod.Type.CONST` fails MIR lowering | Fix associated `const` lowering across modules |
-| `VB-WORKAROUND-02` | `packages/foundation/src/sync.vst` (`RefCount.release`) | `BUG-M0-04`: MIR verifier rule 8 ICE on `atomicFence(.acquire)` in `@nopanic` | Fix MIR lowering to omit `atomicOrder` check for constant `MemoryOrder` |
-| `VB-WORKAROUND-03` | `packages/platform/Vestra.toml` + `packages/arch/src/start_arm64.vst` | `BUG-M0-05`: `cpu = "armv8.2-a"` causes LLVM SIGSEGV | Validate `cpu` cleanly and/or support `arch` feature baseline in `[[target]]` |
 | `VB-WORKAROUND-04` | `packages/arch/src/asm_amd64.vst` | `BUG-M1-01`: `1:` local label rejected under `.att_syntax prefix` | Exempt `.att_syntax prefix` blocks from Intel binary-literal label check |
 | `VB-WORKAROUND-05` | `packages/lib/{mmu,mem}/Vestra.toml` | `ERG-M1-05`: module names must match single-segment package name (`mmu`, `memlib`) | Optional dotted package namespaces in `Vestra.toml` |
 
@@ -96,9 +100,9 @@ All M0 workarounds (`VB-WORKAROUND-01`..`03`) remain active (same `vestrac` comm
 
 ## 6. Prioritized Recommendations for the Vestra Team
 
-### P0 — Compiler bugs / target blockers (carried from M0; zero new P0s in M1!)
-1. Fix `BUG-M0-04` (`atomicFence(.acquire)` MIR rule 8 ICE in `@nopanic`), `BUG-M0-05` (`cpu = "armv8.2-a"` LLVM SIGSEGV), `BUG-M0-06` (`riscv64` `nofp = true` emitting `lp64d` ELF ABI flag), and `BUG-M0-03` (cross-module associated `const` MIR lowering).
-2. Fix `BUG-M1-01`: skip the x86-64 Intel-syntax `1:` label check when `.att_syntax prefix` is active in module-level `asm`.
+### P0 — Compiler bugs / target blockers
+1. **Zero P0 blockers remaining!** All M0 compiler bugs (`BUG-M0-01`..`05`) were fixed in `e4fcccf` and verified on `b45aef0` (`BUG-M0-06` is by design: RV64 `lp64d` baseline per spec).
+2. Minor (`BUG-M1-01`): skip the x86-64 Intel-syntax `1:` label check when `.att_syntax prefix` is active in module-level `asm`.
 
 ### P1 — Diagnostics, tooling & build performance (no spec freeze impact)
 1. **Prune untaken `comptime if` branches in `vestrac audit --target` (`BUG-M1-02`):** makes per-ISA `unsafe-audit.tsv` exact instead of counting all 3 ISAs' `asm`/`unsafe` blocks on every target.
