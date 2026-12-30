@@ -1,0 +1,190 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// L0 synchronization primitives: SpinLock[T], RefCount, and LateInit[T] (docs/lld/foundation.md).
+
+module foundation.sync
+
+import foundation.errno
+
+@extern("C") func vb_platform_irq_save() -> UInt64
+@extern("C") func vb_platform_irq_restore(_ saved: UInt64)
+@extern("C") func vb_platform_cpu_relax()
+
+// MARK: - SpinLock[T]
+
+public struct SpinLock[T: Sendable & Escapable] {
+    private var locked: Atomic[UInt32]
+    private var data: RawCell[T]
+
+    public comptime static func make(_ initial: sink T) -> SpinLock[T] {
+        SpinLock[T](locked: Atomic(0), data: RawCell(initial))
+    }
+
+    private func acquireRaw() -> UInt64 {
+        // Safety: L1/host platform hook saves and disables local CPU interrupts.
+        let saved = with Extern { vb_platform_irq_save() }
+        while true {
+            if self.locked.load(order: .relaxed) == 0 {
+                let (ok, _) = self.locked.compareExchangeWeak(
+                    expected: 0,
+                    desired: 1,
+                    success: .acquire,
+                    failure: .relaxed
+                )
+                if ok {
+                    return saved
+                }
+            }
+            // Safety: L1/host platform spin-wait hint (pause / yield).
+            with Extern { vb_platform_cpu_relax() }
+        }
+    }
+
+    private func releaseRaw(_ saved: UInt64) {
+        self.locked.store(0, order: .release)
+        // Safety: restores the exact interrupt state saved in `acquireRaw`.
+        with Extern { vb_platform_irq_restore(saved) }
+    }
+
+    public func withLock[R: Escapable, using C, throws E: Escapable](
+        _ body: sink nonescaping linear (inout T) using C throws(E) -> R
+    ) using C throws(E) -> R {
+        let saved = self.acquireRaw()
+        defer { self.releaseRaw(saved) }
+        // Safety: `acquireRaw` established exclusive ownership of `self.data` with
+        // `.acquire` ordering and masked local IRQs; `R: Escapable` and `E: Escapable`
+        // prevent any view of `self.data` from escaping `body`.
+        with RawMemory {
+            var view = MutSpan.raw(self.data.ptr(), count: 1)
+            try body(&view[0])
+        }
+    }
+}
+
+// Safety: `SpinLock[T]` serializes all concurrent access to `RawCell[T]` through
+// `Atomic[UInt32]` acquire/release synchronization, and requires `T: Sendable`.
+@asserted extension[T: Sendable & Escapable] SpinLock[T]: Shareable {}
+
+// MARK: - RefCount (32-bit saturating, modeled on FreeBSD refcount(9))
+
+public const REFCOUNT_SATURATED: UInt32 = 0x8000_0000
+
+public struct RefCount {
+    private var count: Atomic[UInt32]
+
+    public comptime static func make(_ initial: UInt32) -> RefCount {
+        RefCount(count: Atomic(initial))
+    }
+
+    @nopanic public func load() -> UInt32 {
+        self.count.load(order: .relaxed)
+    }
+
+    @nopanic public func isSaturated() -> Bool {
+        self.count.load(order: .relaxed) >= REFCOUNT_SATURATED
+    }
+
+    @nopanic public func acquire() -> Bool {
+        let old = self.count.fetchAdd(1, order: .relaxed)
+        if old >= REFCOUNT_SATURATED {
+            self.count.store(REFCOUNT_SATURATED, order: .relaxed)
+            return false
+        }
+        true
+    }
+
+    @nopanic public func acquireUnlessZero() -> Bool {
+        var cur = self.count.load(order: .relaxed)
+        while true {
+            if cur == 0 || cur >= REFCOUNT_SATURATED {
+                return false
+            }
+            let (ok, actual) = self.count.compareExchangeWeak(
+                expected: cur,
+                desired: cur &+ 1,
+                success: .relaxed,
+                failure: .relaxed
+            )
+            if ok {
+                return true
+            }
+            cur = actual
+        }
+    }
+
+    // Returns `true` when the last reference was dropped (1 -> 0 transition).
+    // VB-WORKAROUND-02: `@nopanic` omitted due to vestrac MIR rule 8 ICE on `atomicFence(.acquire)`.
+    public func release() -> Bool {
+        var cur = self.count.load(order: .relaxed)
+        if cur >= REFCOUNT_SATURATED {
+            return false
+        }
+        let old = self.count.fetchSub(1, order: .release)
+        if old == 1 {
+            atomicFence(.acquire)
+            return true
+        }
+        false
+    }
+}
+
+// MARK: - LateInit[T] (explicit once-initialized boot global)
+
+const LATE_UNINIT: UInt32 = 0
+const LATE_INITING: UInt32 = 1
+const LATE_READY: UInt32 = 2
+
+public struct LateInit[T: Sendable & Shareable & Escapable & Discardable] {
+    private var state: Atomic[UInt32]
+    private var slot: RawCell[T?]
+
+    public comptime static func empty() -> LateInit[T] {
+        LateInit[T](state: Atomic(LATE_UNINIT), slot: RawCell(nil))
+    }
+
+    @nopanic public func isReady() -> Bool {
+        self.state.load(order: .acquire) == LATE_READY
+    }
+
+    public func initOnce(_ value: sink T) throws(errno.Errno) {
+        let (ok, _) = self.state.compareExchange(
+            expected: LATE_UNINIT,
+            desired: LATE_INITING,
+            success: .acquire,
+            failure: .relaxed
+        )
+        if !ok {
+            throw errno.EBUSY
+        }
+        // Safety: CAS transition `LATE_UNINIT -> LATE_INITING` grants exclusive write access
+        // to `self.slot` before publishing `LATE_READY` with `.release` ordering.
+        with RawMemory {
+            var view = MutSpan.raw(self.slot.ptr(), count: 1)
+            view[0] = value
+        }
+        self.state.store(LATE_READY, order: .release)
+    }
+
+    public func withValue[R: Escapable](
+        _ body: nonescaping (T) -> R
+    ) -> R? {
+        if self.state.load(order: .acquire) != LATE_READY {
+            return nil
+        }
+        // Safety: `LATE_READY` observed with `.acquire` guarantees `self.slot` was written
+        // once and is immutable thereafter; `T: Shareable` allows concurrent reads.
+        with RawMemory {
+            let view = Span.raw(self.slot.ptr(), count: 1)
+            if let v = view[0] {
+                body(v)
+            } else {
+                nil
+            }
+        }
+    }
+}
+
+// Safety: `LateInit[T]` publishes `slot` once via atomic state transition `0 -> 1 -> 2`
+// with acquire/release ordering and requires `T: Shareable`.
+@asserted extension[T: Sendable & Shareable & Escapable & Discardable] LateInit[T]: Shareable {}

@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: BSD-2-Clause
+# Copyright (c) 2026, James R Kane
+#
+# Verified C-to-Vestra FreeBSD ABI definitions (docs/lld/abi-bridge.md).
+# Pure @repr(C) data layouts and compile-time assertions — zero unsafe code.
+
+[package]
+name = "abi"
+targets = ["vestrabsd-amd64", "vestrabsd-arm64", "vestrabsd-riscv64"]
+forbid = ["RawMemory", "Mmio", "Asm", "Extern"]
+
+[dependencies]
+platform = { path = "../../platform" }
+
+[modules]
+"abi.loader" = ["src/loader.vst"]
+"abi.syscalls" = ["src/syscalls.vst"]
+"abi.freebsd" = ["src/freebsd_layouts.vst"]
+
+[build]
+nofp = true

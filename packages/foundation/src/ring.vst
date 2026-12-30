@@ -1,0 +1,49 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Fixed-capacity zero-allocation byte ring buffer (L0, zero unsafe, @nopanic).
+
+module foundation.ring
+forbid RawMemory, Mmio, Asm, Extern
+
+public struct ByteRing[const N: Int] where N > 0 {
+    private var buf: [N]UInt8
+    private var head: Int
+    private var len: Int
+
+    @nopanic public static func empty() -> ByteRing[N] {
+        ByteRing[N](buf: [0; N], head: 0, len: 0)
+    }
+
+    @nopanic public func count() -> Int { self.len }
+    @nopanic public func capacity() -> Int { N }
+    @nopanic public func isEmpty() -> Bool { self.len == 0 }
+    @nopanic public func isFull() -> Bool { self.len == N }
+
+    @nopanic public inout func push(_ byte: UInt8) -> Bool {
+        if self.len >= N {
+            return false
+        }
+        let rawIdx = self.head &+ self.len
+        let tail = if rawIdx >= N { rawIdx &- N } else { rawIdx }
+        let wrote = self.buf.mutSpan().withMutElement(at: tail, { slot =>
+            slot = byte
+        })
+        if wrote == nil {
+            return false
+        }
+        self.len = self.len &+ 1
+        true
+    }
+
+    @nopanic public inout func pop() -> UInt8? {
+        if self.len == 0 {
+            return nil
+        }
+        let val = self.buf.span().get(self.head)
+        let next = self.head &+ 1
+        self.head = if next >= N { 0 } else { next }
+        self.len = self.len &- 1
+        val
+    }
+}

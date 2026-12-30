@@ -1,0 +1,22 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+// expect-error: [forbidden-capability]
+// Negative probe: @without(Sleepable) rejects calling a sleepable helper.
+
+module probe_neg_without_sleepable
+
+public capability struct Sleepable { private let token: Unit }
+
+func maySleep() using Sleepable -> UInt32 { 1 }
+
+@without(Sleepable)
+func fenceSignalPath() -> UInt32 {
+    with Sleepable = Sleepable(token: ()) {     // ERROR: @without(Sleepable) forbids binding Sleepable
+        maySleep()
+    }
+}
+
+func main() -> Int32 {
+    let _ = fenceSignalPath()
+    0
+}

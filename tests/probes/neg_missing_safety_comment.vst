@@ -1,0 +1,17 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+// expect-error: [forbidden-capability]
+// Negative probe: unsafe capability discharge without a `// Safety:` comment is rejected.
+
+module probe_neg_missing_safety_comment
+
+func bad(_ addr: UInt) -> UInt32 {
+    with RawMemory {    // ERROR: missing `// Safety:` comment
+        Ptr[UInt32].fromAddress(addr).load()
+    }
+}
+
+func main() -> Int32 {
+    let _ = bad(0x1000)
+    0
+}

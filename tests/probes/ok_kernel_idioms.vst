@@ -1,0 +1,150 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+// Positive probe: core VestraBSD kernel idioms compile cleanly:
+//   - capability struct BootPhase & Sleepable
+//   - linear struct PowerHold + nonescaping LiveRegs (@bounded)
+//   - linear struct DmaLoan in [4]DmaLoan? table drained with `for in sink`
+//   - rank-2 [Brand] device isolation
+//   - @repr(C), @repr(packed) @bits, comptime layout assertions
+
+module probe_ok_kernel_idioms
+
+public capability struct BootPhase {
+    private let token: Unit
+}
+
+public capability struct Sleepable {
+    private let token: Unit
+}
+
+public unique struct DmaBuffer {
+    private var addr: UInt64
+    public func address() -> UInt64 { self.addr }
+}
+
+public linear struct DmaLoan {
+    private var buf: DmaBuffer
+
+    public sink func retire() -> DmaBuffer {
+        let DmaLoan(buf: b) = self
+        b
+    }
+}
+
+public nonescaping struct LiveRegs {
+    private let base: UInt64
+
+    public func readStatus() -> UInt32 {
+        (self.base & 0xffff_ffff).toWrapping[UInt32]()
+    }
+}
+
+public linear struct PowerHold {
+    private let base: UInt64
+
+    @bounded(by: self)
+    public func regs() -> LiveRegs {
+        LiveRegs(base: self.base)
+    }
+
+    public sink func release() {
+        let PowerHold(base: _) = self
+    }
+}
+
+@repr(C)
+public struct AbiHeader {
+    public var magic: UInt32
+    public var version: UInt16
+    public var flags: UInt16
+    public var length: UInt64
+}
+
+comptime {
+    assert(Type.of(AbiHeader).size == 16, "AbiHeader size must be 16")
+    assert(Type.of(AbiHeader).field("length").offset == 8, "AbiHeader.length offset must be 8")
+}
+
+@repr(packed)
+public struct PteBits {
+    @bits(1) public var valid: Bool
+    @bits(1) public var writable: Bool
+    @bits(6) public var reserved: UInt8
+}
+
+comptime {
+    assert(Type.of(PteBits).size == 1, "PteBits size must be 1")
+}
+
+public struct Device[Brand] {
+    private let id: UInt32
+}
+
+public struct Queue[Brand] {
+    private let id: UInt32
+}
+
+extension[Brand] Device[Brand] {
+    public func makeQueue() -> Queue[Brand] {
+        Queue[Brand](id: self.id)
+    }
+
+    public func submit(_ q: Queue[Brand]) -> UInt32 {
+        q.id
+    }
+}
+
+func withDevice(_ id: UInt32, _ body: sink nonescaping linear [Brand](Device[Brand]) -> UInt32) -> UInt32 {
+    body(Device(id: id))
+}
+
+func earlyBootInit() using BootPhase -> UInt32 {
+    1
+}
+
+func acquirePower(_ base: UInt64) using Sleepable -> PowerHold {
+    PowerHold(base: base)
+}
+
+func exercise() -> UInt32 {
+    var acc: UInt32 = 0
+    with BootPhase = BootPhase(token: ()) {
+        acc &+= earlyBootInit()
+    }
+    with Sleepable = Sleepable(token: ()) {
+        let hold = acquirePower(0x1000)
+        let regs = hold.regs()
+        acc &+= regs.readStatus()
+        // `regs` is no longer live here, so `hold.release()` is legal.
+        hold.release()
+    }
+
+    var loans: [4]DmaLoan? = [nil, nil, nil, nil]
+    loans[0] = DmaLoan(buf: DmaBuffer(addr: 0x2000))
+    if let loan = loans[0].take() {
+        let b = loan.retire()
+        acc &+= (b.address() & 0xff).toWrapping[UInt32]()
+    }
+    for slot in sink loans {
+        if let loan = sink slot {
+            _ = loan.retire()
+        }
+    }
+
+    acc &+= withDevice(7, { [Brand] dev =>
+        let q = dev.makeQueue()
+        dev.submit(q)
+    })
+
+    let bits: UInt8 = 0x03
+    let pte = bits as PteBits
+    if pte.valid && pte.writable {
+        acc &+= 1
+    }
+    acc
+}
+
+func main() -> Int32 {
+    let _ = exercise()
+    0
+}

@@ -1,0 +1,217 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// L1 early serial console, IRQ save/restore, CPU relax, and halt primitives (3 ISAs).
+
+module arch.console
+
+const ARM64_PL011_BASE: UInt = 0x0900_0000
+
+@nopanic public func earlyPutc(_ byte: UInt8) {
+    comptime if cfg.arch == .x86_64 {
+        let lsrPort: UInt16 = 0x3fd
+        let thrPort: UInt16 = 0x3f8
+        var status: UInt8 = 0
+        while (status & 0x20) == 0 {
+            // Safety: COM1 LSR port 0x3fd is the PC/QEMU q35 early UART status port.
+            with Asm {
+                asm(in: ["dx": lsrPort], out: ["al": &status], options: [nomem, preservesFlags]) {
+                    "in al, dx"
+                }
+            }
+        }
+        // Safety: COM1 THR port 0x3f8 transmits one byte once LSR bit 5 (THRE) is set.
+        with Asm {
+            asm(in: ["dx": thrPort, "al": byte], options: [nomem, preservesFlags]) {
+                "out dx, al"
+            }
+        }
+    } else if cfg.arch == .aarch64 {
+        // Safety: QEMU virt PL011 UART MMIO base (identity-mapped by arm64/start.S).
+        with RawMemory, Mmio {
+            let flagReg = Ptr[UInt32].fromAddress(ARM64_PL011_BASE &+ 0x18)
+            while (volatileLoad(flagReg) & 0x20) != 0 {}
+            volatileStore(MutPtr[UInt32].fromAddress(ARM64_PL011_BASE), byte.to[UInt32]())
+        }
+    } else {
+        var a0: UInt64 = byte.to[UInt64]()
+        var a1: UInt64 = 0
+        let a6: UInt64 = 2
+        let a7: UInt64 = 0x4442_434e
+        // Safety: RISC-V SBI DBCN extension (EID 0x4442434e, FID 2) writes one console byte.
+        with Asm {
+            asm(
+                inout: ["a0": &a0],
+                out: ["a1": &a1],
+                in: ["a6": a6, "a7": a7]
+            ) {
+                "ecall"
+            }
+        }
+        let _ = a0
+        let _ = a1
+    }
+}
+
+@nopanic public func earlyPuts(_ s: Str) {
+    for b in s.bytes() {
+        if b == b'\n' {
+            earlyPutc(b'\r')
+        }
+        earlyPutc(b)
+    }
+}
+
+@nopanic public func earlyPutDec(_ value: UInt64) {
+    if value == 0 {
+        earlyPutc(b'0')
+        return
+    }
+    var digits: [24]UInt8 = [0; 24]
+    var n: Int = 0
+    var v = value
+    while v > 0 && n < 24 {
+        let rem = (v % 10).toWrapping[UInt8]()
+        let _ = digits.mutSpan().withMutElement(at: n, { slot => slot = b'0' &+ rem })
+        v = v / 10
+        n = n &+ 1
+    }
+    while n > 0 {
+        n = n &- 1
+        if let d = digits.span().get(n) {
+            earlyPutc(d)
+        }
+    }
+}
+
+@nopanic public func haltForever() -> Never {
+    while true {
+        comptime if cfg.arch == .x86_64 {
+            // Safety: terminal halt loop in L1.
+            with Asm {
+                asm {
+                    """
+                    cli
+                    hlt
+                    """
+                }
+            }
+        } else if cfg.arch == .aarch64 {
+            // Safety: terminal wait-for-interrupt loop in L1.
+            with Asm {
+                asm {
+                    """
+                    msr daifset, #0xf
+                    wfi
+                    """
+                }
+            }
+        } else {
+            // Safety: terminal wait-for-interrupt loop in L1.
+            with Asm {
+                asm {
+                    """
+                    csrci sstatus, 2
+                    wfi
+                    """
+                }
+            }
+        }
+    }
+}
+
+// MARK: - L0 foundation platform hooks
+
+@extern("C")
+@symbol("vb_platform_irq_save")
+@nopanic
+public func platformIrqSave() -> UInt64 {
+    var flags: UInt64 = 0
+    comptime if cfg.arch == .x86_64 {
+        // Safety: saves RFLAGS and clears IF atomically on the current CPU.
+        with Asm {
+            asm(out: [f: &flags]) {
+                """
+                pushfq
+                pop {f}
+                cli
+                """
+            }
+        }
+    } else if cfg.arch == .aarch64 {
+        // Safety: saves DAIF and masks IRQ/FIQ on the current CPU.
+        with Asm {
+            asm(out: [f: &flags]) {
+                """
+                mrs {f}, daif
+                msr daifset, #0x3
+                """
+            }
+        }
+    } else {
+        // Safety: clears SSTATUS.SIE and returns prior SSTATUS atomically.
+        with Asm {
+            asm(out: [f: &flags]) {
+                "csrrci {f}, sstatus, 2"
+            }
+        }
+    }
+    flags
+}
+
+@extern("C")
+@symbol("vb_platform_irq_restore")
+@nopanic
+public func platformIrqRestore(_ saved: UInt64) {
+    comptime if cfg.arch == .x86_64 {
+        if (saved & (1 << 9)) != 0 {
+            // Safety: restores previously enabled IF bit on the current CPU.
+            with Asm { asm { "sti" } }
+        }
+    } else if cfg.arch == .aarch64 {
+        // Safety: restores prior DAIF mask saved by platformIrqSave.
+        with Asm {
+            asm(in: [f: saved]) { "msr daif, {f}" }
+        }
+    } else {
+        if (saved & 2) != 0 {
+            // Safety: restores prior SSTATUS.SIE bit saved by platformIrqSave.
+            with Asm { asm { "csrsi sstatus, 2" } }
+        }
+    }
+}
+
+@extern("C")
+@symbol("vb_platform_cpu_relax")
+@nopanic
+public func platformCpuRelax() {
+    comptime if cfg.arch == .x86_64 {
+        // Safety: architectural spin-wait hint (PAUSE).
+        with Asm { asm(options: [nomem, preservesFlags]) { "pause" } }
+    } else if cfg.arch == .aarch64 {
+        // Safety: architectural spin-wait hint (YIELD).
+        with Asm { asm(options: [nomem, preservesFlags]) { "yield" } }
+    } else {
+        // Safety: compiler barrier / spin-wait hint on RV64GC.
+        with Asm { asm(options: [nomem, preservesFlags]) { "nop" } }
+    }
+}
+
+@extern("C")
+@symbol("vb_platform_log_write")
+@nopanic
+public func platformLogWrite(_ buf: Ptr[UInt8], _ len: UInt) {
+    // Safety: `buf` points to `len` valid bytes from `foundation.log.LogBuf`.
+    with RawMemory {
+        let count = len.toWrapping[Int]()
+        var i: Int = 0
+        while i < count {
+            let b = buf.byteOffset(by: i).load()
+            if b == b'\n' {
+                earlyPutc(b'\r')
+            }
+            earlyPutc(b)
+            i = i &+ 1
+        }
+    }
+}

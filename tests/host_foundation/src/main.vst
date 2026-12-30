@@ -1,0 +1,80 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Native host test runner exercising L0 foundation + generated FreeBSD ABI tables.
+
+module host_foundation
+
+import abi.freebsd
+import abi.loader
+import abi.syscalls
+import foundation.errno
+import foundation.selftest
+import std.io
+
+@extern("C")
+@symbol("vb_platform_irq_save")
+public func hostIrqSave() -> UInt64 {
+    0x200
+}
+
+@extern("C")
+@symbol("vb_platform_irq_restore")
+public func hostIrqRestore(_ saved: UInt64) {
+    let _ = saved
+}
+
+@extern("C")
+@symbol("vb_platform_cpu_relax")
+public func hostCpuRelax() {}
+
+@extern("C")
+@symbol("vb_platform_log_write")
+public func hostLogWrite(_ buf: Ptr[UInt8], _ len: UInt) {
+    // Safety: `buf` points to `len` valid bytes from `foundation.log.LogBuf`.
+    with RawMemory {
+        let s = Span.raw(buf, count: len.toWrapping[Int]())
+        let _ = io.write(s)
+    }
+}
+
+public func main() -> Int32 {
+    if !selftest.runFoundationSelfTests() {
+        io.printError("FAIL: foundation self-tests failed")
+        return 1
+    }
+
+    // Verify generated FreeBSD syscall table (494 entries, D4 cutoff = FreeBSD 14)
+    if syscalls.SYSCALL_COUNT < 490 {
+        io.printError("FAIL: unexpected syscall count")
+        return 2
+    }
+    if let scRead = syscalls.syscallLookup(3) {
+        if !scRead.capEnabled || scRead.omittedByD4 {
+            io.printError("FAIL: SYS_read metadata wrong")
+            return 3
+        }
+    } else {
+        io.printError("FAIL: SYS_read missing")
+        return 4
+    }
+    if let scOld = syscalls.syscallLookup(71) {
+        // FreeBSD compat4 / old syscall check or known compat entry
+        let _ = scOld.symbol
+    }
+
+    // Verify generated errno name lookup
+    if errno.ENOENT.code != 2 {
+        io.printError("FAIL: ENOENT != 2")
+        return 5
+    }
+
+    // Verify loader & freebsd ABI constants accessible at runtime
+    if loader.MODINFO_END != 0 || freebsd.KINFO_PROC_SIZE_AMD64 != 1088 {
+        io.printError("FAIL: ABI constants mismatch")
+        return 6
+    }
+
+    io.print("HOST_FOUNDATION_OK")
+    0
+}

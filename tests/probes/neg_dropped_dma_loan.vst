@@ -1,0 +1,27 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+// expect-error: [linear-not-consumed]
+// Negative probe (Sky1 E07): linear DmaLoan cannot be dropped unretired.
+
+module probe_neg_dropped_dma_loan
+
+public linear struct DmaLoan {
+    private let addr: UInt64
+    public sink func retire() -> UInt64 {
+        let DmaLoan(addr: a) = self
+        a
+    }
+}
+
+func bad(_ fail: Bool) -> UInt64 {
+    let loan = DmaLoan(addr: 0x4000)
+    if fail {
+        return 0    // ERROR: linear `loan` not consumed on early return
+    }
+    loan.retire()
+}
+
+func main() -> Int32 {
+    let _ = bad(true)
+    0
+}

@@ -1,0 +1,25 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+// expect-error: [missing-capability]
+// Negative probe (Sky1 E13): sleeping function cannot be called in @interrupt / IrqCtx.
+
+module probe_neg_sleep_in_irq
+
+public capability struct Sleepable {
+    private let token: Unit
+}
+
+func allocWait() using Sleepable -> UInt32 { 42 }
+
+@repr(C)
+public struct TrapFrame {
+    public var pc: UInt64
+}
+
+@interrupt
+func irqHandler(_ frame: inout TrapFrame) {
+    let _ = allocWait()     // ERROR: Sleepable is not in @interrupt's empty row
+    frame.pc = frame.pc
+}
+
+func main() -> Int32 { 0 }

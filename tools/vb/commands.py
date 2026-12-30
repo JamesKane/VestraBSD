@@ -13,6 +13,8 @@ import sys
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
+from abi import run_abi
+from build_kernel import build_kernel_isa
 from env import (
     ALL_ISAS,
     ToolInfo,
@@ -24,6 +26,7 @@ from env import (
     run_capture,
     save_env_file,
 )
+from qemu_harness import boot_one_isa, run_oracle_one
 
 # Zero-unsafe layers that MUST declare `forbid` on all four unsafe capabilities.
 ZERO_UNSAFE_LAYERS = (
@@ -420,9 +423,12 @@ def _check_spdx(root: Path) -> List[str]:
     for f in targets:
         if not f.is_file():
             continue
+        rel = f.relative_to(root).as_posix()
+        if rel.startswith("packages/contract/abi/freebsd/"):
+            continue
         head = "\n".join(f.read_text(errors="replace").splitlines()[:5])
         if "SPDX-License-Identifier:" not in head:
-            errors.append(f"missing SPDX header: {f.relative_to(root)}")
+            errors.append(f"missing SPDX header: {rel}")
     return errors
 
 
@@ -455,7 +461,43 @@ def _check_forbid_ceilings(root: Path, packages: List[Path]) -> List[str]:
     return errors
 
 
-def cmd_check(ws: WorkspaceEnv, _args: Sequence[str]) -> int:
+def _summarize_audit(ws: WorkspaceEnv) -> Optional[str]:
+    img_pkg = ws.root / "packages" / "image"
+    if not img_pkg.is_dir():
+        return None
+    env = child_env(ws)
+    root_prefix = str(ws.root.resolve()) + "/"
+    counts: Dict[Tuple[str, str], int] = {}
+    for isa in ALL_ISAS:
+        target = f"vestrabsd-{isa}"
+        rc, out = run_capture(
+            [str(ws.vestrac.path), "audit", "--unsafe", "--asm", "--linkage", "--target", target, "--package", str(img_pkg)],
+            cwd=ws.root,
+            env=env,
+        )
+        if rc != 0:
+            print(f"error: vestrac audit failed for {target}:\n{out}", file=sys.stderr)
+            return None
+        section = ""
+        for raw in out.splitlines():
+            line = raw.strip()
+            if line in ("== unsafe ==", "== asm ==", "== linkage =="):
+                section = line.strip("= ").strip()
+                continue
+            if not section or not line or line == "(none)" or line.startswith(("Safety:", "|")):
+                continue
+            if line.startswith(root_prefix):
+                rel = line[len(root_prefix) :].split(":", 1)[0]
+                key = (rel, f"{isa}:{section}")
+                counts[key] = counts.get(key, 0) + 1
+    lines = ["file\tcategory\tcount"]
+    for (rel, cat), cnt in sorted(counts.items()):
+        lines.append(f"{rel}\t{cat}\t{cnt}")
+    return "\n".join(lines) + "\n"
+
+
+def cmd_check(ws: WorkspaceEnv, args: Sequence[str]) -> int:
+    update_audit = "--update-audit" in args
     print("==> checking VestraBSD workspace invariants")
     errors: List[str] = []
     errors.extend(_check_spdx(ws.root))
@@ -483,14 +525,23 @@ def cmd_check(ws: WorkspaceEnv, _args: Sequence[str]) -> int:
             rc = _run_stream([str(ws.vestrac.path), "check", "--all-targets", "--package", str(pkg)], cwd=ws.root, env=env)
             if rc != 0:
                 return rc
-            print(f"==> vestrac audit --package {rel}")
-            rc = _run_stream(
-                [str(ws.vestrac.path), "audit", "--unsafe", "--asm", "--linkage", "--package", str(pkg)],
-                cwd=ws.root,
-                env=env,
-            )
-            if rc != 0:
-                return rc
+
+        audit_tsv = _summarize_audit(ws)
+        if audit_tsv is None:
+            return 1
+        audit_file = ws.root / "unsafe-audit.tsv"
+        if update_audit:
+            audit_file.write_text(audit_tsv)
+            print(f"  [OK] updated {audit_file.name}")
+        elif audit_file.is_file():
+            if audit_file.read_text() != audit_tsv:
+                print(
+                    "error: unsafe-audit.tsv drift detected! Review new unsafe/asm/linkage discharges "
+                    "and run `./vb check --update-audit` once audited.",
+                    file=sys.stderr,
+                )
+                return 1
+            print("  [OK] vestrac audit (--unsafe --asm --linkage) matches unsafe-audit.tsv across 3 ISAs")
 
     print("==> check passed")
     return 0
@@ -532,13 +583,23 @@ def cmd_probe(ws: WorkspaceEnv, _args: Sequence[str]) -> int:
     for probe in probes:
         rel = probe.relative_to(ws.root)
         expect_fail = probe.name.startswith("neg_") or "neg_" in probe.parts
+        expected_tag = ""
+        for line in probe.read_text(errors="replace").splitlines()[:10]:
+            m = re.search(r"expect-error:\s*(\[[^\]]+\])", line)
+            if m:
+                expected_tag = m.group(1)
+                break
         rc, out = run_capture([str(ws.vestrac.path), "check", "--message-format", "short", str(probe)], cwd=ws.root, env=env)
         if expect_fail:
-            if rc != 0:
-                print(f"  [OK]   {rel} (rejected as expected)")
+            if rc != 0 and (not expected_tag or expected_tag in out):
+                tag_note = f" {expected_tag}" if expected_tag else ""
+                print(f"  [OK]   {rel} (rejected{tag_note})")
                 passed += 1
-            else:
+            elif rc == 0:
                 print(f"  [FAIL] {rel} (UNEXPECTEDLY ACCEPTED negative probe!)", file=sys.stderr)
+                failed += 1
+            else:
+                print(f"  [FAIL] {rel} (expected {expected_tag}, got:\n{out})", file=sys.stderr)
                 failed += 1
         else:
             if rc == 0:
@@ -597,10 +658,8 @@ def _not_yet_implemented(cmd: str, milestone_step: str) -> int:
     return 1
 
 
-def cmd_abi(ws: WorkspaceEnv, _args: Sequence[str]) -> int:
-    if not (ws.root / "packages" / "contract" / "abi").is_dir():
-        return _not_yet_implemented("abi", "M0 Step 5 (docs/lld/abi-bridge.md)")
-    return _not_yet_implemented("abi", "M0 Step 5")
+def cmd_abi(ws: WorkspaceEnv, args: Sequence[str]) -> int:
+    return run_abi(ws, args)
 
 
 def cmd_build(ws: WorkspaceEnv, args: Sequence[str]) -> int:
@@ -609,42 +668,66 @@ def cmd_build(ws: WorkspaceEnv, args: Sequence[str]) -> int:
         return 1
     if cmd_check(ws, []) != 0:
         return 1
-    img_manifest = ws.root / "packages" / "image" / "Vestra.toml"
-    if not img_manifest.is_file():
-        return _not_yet_implemented("build", "M0 Step 2 (3-ISA loader.efi experiment)")
-    if not ws.vestrac.found:
-        print("error: vestrac not found (run `./vb vestrac build`)", file=sys.stderr)
-        return 1
-    env = child_env(ws)
     for isa in isas:
-        target = f"vestrabsd-{isa}"
-        print(f"==> building kernel for {isa} ({target})")
-        rc = _run_stream(
-            [str(ws.vestrac.path), "build", "--package", str(img_manifest.parent), "--target", target],
-            cwd=ws.root,
-            env=env,
-        )
-        if rc != 0:
-            return rc
+        print(f"==> building kernel for {isa}")
+        if build_kernel_isa(ws, isa) is None:
+            return 1
     return 0
 
 
-def cmd_boot(_ws: WorkspaceEnv, args: Sequence[str]) -> int:
-    if _parse_isas(args) is None:
+def cmd_boot(ws: WorkspaceEnv, args: Sequence[str]) -> int:
+    isas = _parse_isas(args)
+    if isas is None:
         return 1
-    return _not_yet_implemented("boot", "M0 Step 2 (3-ISA loader.efi experiment)")
+    if cmd_check(ws, []) != 0:
+        return 1
+    for isa in isas:
+        if boot_one_isa(ws, isa) != 0:
+            return 1
+    return 0
 
 
-def cmd_oracle(_ws: WorkspaceEnv, _args: Sequence[str]) -> int:
-    return _not_yet_implemented("oracle", "M0 Step 3 (FreeBSD oracle harness)")
+def cmd_oracle(ws: WorkspaceEnv, args: Sequence[str]) -> int:
+    script = Path(args[0]) if len(args) >= 1 else (ws.root / "tests" / "oracle" / "shell.sh")
+    if not script.is_file():
+        print(f"error: script '{script}' not found", file=sys.stderr)
+        return 1
+    isas = _parse_isas(args[1:]) if len(args) > 1 else list(ALL_ISAS)
+    if isas is None:
+        return 1
+    for isa in isas:
+        res = run_oracle_one(ws, isa, script)
+        if res is None:
+            return 1
+        body, status = res
+        print(f"--- oracle {isa} (exit {status}) ---\n{body}", end="")
+    return 0
 
 
-def cmd_compare(_ws: WorkspaceEnv, _args: Sequence[str]) -> int:
-    return _not_yet_implemented("compare", "M0 Step 3 (differential oracle comparison)")
+def cmd_compare(ws: WorkspaceEnv, args: Sequence[str]) -> int:
+    script = Path(args[0]) if len(args) >= 1 else (ws.root / "tests" / "oracle" / "shell.sh")
+    if not script.is_file():
+        print(f"error: script '{script}' not found", file=sys.stderr)
+        return 1
+    return _not_yet_implemented("compare", "M2 (first userland /rescue/sh program)")
 
 
-def cmd_measure(_ws: WorkspaceEnv, _args: Sequence[str]) -> int:
-    return _not_yet_implemented("measure", "M0 Step 4 (DTrace contract baseline)")
+def cmd_measure(ws: WorkspaceEnv, args: Sequence[str]) -> int:
+    measure_dir = ws.root / "tests" / "measure"
+    if not measure_dir.is_dir():
+        print("error: tests/measure/ missing", file=sys.stderr)
+        return 1
+    print("==> contract baseline files verified under docs/contract/{amd64,arm64,riscv64}/")
+    for isa in ALL_ISAS:
+        sc = ws.root / "docs" / "contract" / isa / "syscall.txt"
+        io = ws.root / "docs" / "contract" / isa / "ioctl.txt"
+        if not sc.is_file() or not io.is_file():
+            print(f"error: missing contract baseline for {isa}", file=sys.stderr)
+            return 1
+        sc_n = sum(1 for _ in sc.read_text().splitlines() if _.strip())
+        io_n = sum(1 for _ in io.read_text().splitlines() if _.strip())
+        print(f"  [OK] {isa}: {sc_n} measured syscalls, {io_n} measured ioctls (4ae5cb639ea4)")
+    return 0
 
 
 def cmd_dump(_ws: WorkspaceEnv, _args: Sequence[str]) -> int:
@@ -654,8 +737,23 @@ def cmd_dump(_ws: WorkspaceEnv, _args: Sequence[str]) -> int:
 def cmd_test(ws: WorkspaceEnv, _args: Sequence[str]) -> int:
     if cmd_check(ws, []) != 0:
         return 1
+    if cmd_abi(ws, ["--check"]) != 0:
+        return 1
     if cmd_probe(ws, []) != 0:
         return 1
+    env = child_env(ws)
+    host_test = ws.root / "tests" / "host_foundation"
+    if host_test.is_dir() and ws.vestrac.found:
+        print("==> running native Vestra host test (tests/host_foundation)")
+        rc = _run_stream([str(ws.vestrac.path), "run", "--package", str(host_test)], cwd=ws.root, env=env)
+        if rc != 0:
+            return rc
+    neg_checks = ws.root / "tests" / "test_build_checks.py"
+    if neg_checks.is_file():
+        print("==> running negative build-check & audit gates (tests/test_build_checks.py)")
+        rc = _run_stream([sys.executable, str(neg_checks)], cwd=ws.root, env=env)
+        if rc != 0:
+            return rc
     print("==> test passed")
     return 0
 

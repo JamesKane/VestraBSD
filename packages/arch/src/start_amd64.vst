@@ -1,0 +1,67 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Why module-level asm: kernel ELF entry symbol (_start) called directly by
+// FreeBSD's loader.efi on amd64 in long mode at KERNBASE + 2 MiB; must mask
+// interrupts, reconstruct 64-bit metadata/kernend addresses from loader.efi's
+// 32-bit stack arguments, walk loader CR3 for physical load base, export
+// kernphys, establish the boot stack, and enter Vestra vb_kernel_main.
+
+@when(cfg.arch == .x86_64)
+module arch.start
+
+// Safety: L1 amd64 boot entry called once by FreeBSD loader.efi before any Vestra
+// frame or stack exists; transfers directly to vb_kernel_main with a valid 16 KiB stack.
+asm {
+    """
+    .att_syntax prefix
+    .set KERNBASE, 0xffffffff80000000
+
+    .section .text.boot, "ax", @progbits
+    .globl _start
+    .type _start, @function
+    _start:
+        cli
+        cld
+        movl 4(%rsp), %edi
+        movl 8(%rsp), %esi
+        movq $KERNBASE, %rax
+        addq %rax, %rdi
+        addq %rax, %rsi
+
+        movabsq $0x000ffffffffff000, %rcx
+        movq %cr3, %rdx
+        andq %rcx, %rdx
+        movq 511 * 8(%rdx), %rdx
+        andq %rcx, %rdx
+        movq 510 * 8(%rdx), %rdx
+        andq %rcx, %rdx
+        movq 1 * 8(%rdx), %rdx
+        andq %rcx, %rdx
+        andq $-0x200000, %rdx
+
+        leaq boot_stack_top - 16(%rip), %rsp
+        xorl %ebp, %ebp
+        call vb_kernel_main
+    2:
+        cli
+        hlt
+        jmp 2b
+    .size _start, . - _start
+
+    .section .data.kernphys, "awR", @progbits
+    .globl kernphys
+    .type kernphys, @object
+    .size kernphys, 8
+    .balign 8
+    kernphys:
+        .quad 0
+
+    .section .bss.boot, "aw", @nobits
+    .balign 32768
+    .skip 16384
+    boot_stack_bottom:
+    .skip 16384
+    boot_stack_top:
+    """
+}

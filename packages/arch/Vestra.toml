@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: BSD-2-Clause
+# Copyright (c) 2026, James R Kane
+#
+# L1 Architecture package (docs/design/02-arch-boot.md).
+
+[package]
+name = "arch"
+targets = ["vestrabsd-amd64", "vestrabsd-arm64", "vestrabsd-riscv64"]
+
+[dependencies]
+platform   = { path = "../platform" }
+foundation = { path = "../foundation" }
+abi        = { path = "../contract/abi" }
+
+[modules]
+"arch.start"     = ["src/start_amd64.vst", "src/start_arm64.vst", "src/start_riscv64.vst"]
+"arch.console"   = ["src/console.vst"]
+"arch.boot_info" = ["src/boot_info.vst"]
+"arch.boot"      = ["src/boot.vst"]
+
+[build]
+nofp = true

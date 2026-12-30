@@ -1,0 +1,13 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+// expect-error: [type-mismatch]
+// Negative probe: @nofp function cannot use floating-point operations.
+
+module probe_neg_nofp_float
+
+@nofp
+func bad(_ x: Float64) -> Float64 {
+    x + 1.0    // ERROR: floating-point banned under @nofp
+}
+
+func main() -> Int32 { 0 }

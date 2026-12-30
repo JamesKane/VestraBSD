@@ -1,0 +1,16 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+// expect-error: [nopanic]
+// Negative probe: @nopanic rejects potentially-trapping arithmetic `+`.
+
+module probe_neg_nopanic_trap
+
+@nopanic
+func bad(_ a: UInt64, _ b: UInt64) -> UInt64 {
+    a + b   // ERROR: `+` can trap on overflow; use `&+` in @nopanic
+}
+
+func main() -> Int32 {
+    let _ = bad(1, 2)
+    0
+}

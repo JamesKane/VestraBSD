@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: BSD-2-Clause
+# Copyright (c) 2026, James R Kane
+#
+# Native host unit tests for foundation + abi packages (runs on Fedora Linux & macOS).
+
+[package]
+name = "host_foundation"
+targets = ["x86_64-linux", "aarch64-macos"]
+
+[dependencies]
+platform   = { path = "../../packages/platform" }
+foundation = { path = "../../packages/foundation" }
+abi        = { path = "../../packages/contract/abi" }
+std        = { toolchain = true }
+
+[modules]
+"host_foundation" = ["src/main.vst"]
+
+[[image]]
+name = "test_foundation"
+kind = "program"
+main = "host_foundation.main"
+panic = "abort"

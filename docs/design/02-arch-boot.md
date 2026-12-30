@@ -28,7 +28,7 @@ Inside `packages/arch/`, per-ISA implementation files use file-level `@when(cfg.
 
 | Code | Form |
 |---|---|
-| Entry (`start.S`), trap vectors (`trap.S`), secondary CPU trampoline (`smp.S`), context switch (`switch.S`), user-copy fixup (`uaccess.S`) | Minimal `.S` objects in `packages/arch/<isa>/` linked via `objects = [...]` in `packages/image/Vestra.toml` (or `@naked` / module-level `asm` where clean). Every `.S` file opens with a header comment explaining why ordinary Vestra cannot express it |
+| Entry (`start_{amd64,arm64,riscv64}.vst`), trap vectors, secondary CPU trampoline, context switch, user-copy fixup | Pure Vestra `@when(cfg.arch == ...)` module-level `asm { """ ... """ }` (or `@naked` functions) inside `packages/arch/src/`, keeping zero raw `.S` files in the repository and 100% visibility in `vestrac audit --asm`. Each block opens with a `// Safety:` + rationale header explaining why ordinary Vestra cannot express it |
 | System register reads/writes, memory/device barriers, interrupt masking, `cpuid`, cache maintenance | Audited Vestra functions using inline `asm(...)` with `const:` generic register names (`SPEC.md` §12.3), reviewed via `vestrac audit --asm` |
 | `TrapFrame`, per-CPU layouts shared with assembly | `@repr(C)` Vestra structs with `comptime { assert(Type.of(TrapFrame).field("...").offset == ...) }` verifying every assembly-visible offset at compile time |
 | Everything else (fault decode, feature parsing, controller logic, PTE helpers) | Pure Vestra in `packages/arch/src/` |

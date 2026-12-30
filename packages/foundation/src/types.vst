@@ -1,0 +1,71 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Strong address spaces, typed IDs, and execution context capabilities (L0, zero unsafe).
+
+module foundation.types
+forbid RawMemory, Mmio, Asm, Extern
+
+public struct PhysAddr {
+    public let raw: UInt64
+}
+derive(Eq, Ord, Hash, Clone) for PhysAddr
+
+extension PhysAddr {
+    @nopanic public func checkedAdd(_ offset: UInt64) -> PhysAddr? {
+        let (sum, ovf) = self.raw.addingChecked(offset)
+        if ovf { nil } else { PhysAddr(raw: sum) }
+    }
+
+    @nopanic public func isAligned(to align: UInt64) -> Bool {
+        if align == 0 { return false }
+        (self.raw & (align &- 1)) == 0
+    }
+}
+
+public struct KernVAddr {
+    public let raw: UInt64
+}
+derive(Eq, Ord, Hash, Clone) for KernVAddr
+
+extension KernVAddr {
+    @nopanic public func checkedAdd(_ offset: UInt64) -> KernVAddr? {
+        let (sum, ovf) = self.raw.addingChecked(offset)
+        if ovf { nil } else { KernVAddr(raw: sum) }
+    }
+}
+
+public struct UserVAddr {
+    public let raw: UInt64
+}
+derive(Eq, Ord, Hash, Clone) for UserVAddr
+
+public struct BusAddr {
+    public let raw: UInt64
+}
+derive(Eq, Ord, Hash, Clone) for BusAddr
+
+public struct BlockId {
+    public let raw: UInt32
+}
+derive(Eq, Ord, Hash, Clone) for BlockId
+
+public struct IslandId {
+    public let raw: UInt32
+}
+derive(Eq, Ord, Hash, Clone) for IslandId
+
+public struct LeaseId {
+    public let raw: UInt32
+}
+derive(Eq, Ord, Hash, Clone) for LeaseId
+
+// Execution context capabilities (SPEC.md §8.1–§8.3).
+// Each is a `capability struct` with a `private let` field: cannot be forged outside
+// this file and cannot be stored in any `static` or `const`.
+public capability struct Sleepable      { private let token: Unit }
+public capability struct IrqCtx         { private let token: Unit }
+public capability struct SpinCtx        { private let token: Unit }
+public capability struct EpochCtx       { private let token: Unit }
+public capability struct FenceSignalCtx { private let token: Unit }
+public capability struct BootPhase      { private let token: Unit }

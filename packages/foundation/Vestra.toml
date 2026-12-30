@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: BSD-2-Clause
+# Copyright (c) 2026, James R Kane
+#
+# L0 Foundation package (docs/lld/foundation.md).
+
+[package]
+name = "foundation"
+targets = ["vestrabsd-amd64", "vestrabsd-arm64", "vestrabsd-riscv64"]
+
+[dependencies]
+platform = { path = "../platform" }
+
+[modules]
+"foundation.errno"    = ["src/errno.vst"]
+"foundation.types"    = ["src/types.vst"]
+"foundation.sync"     = ["src/sync.vst"]
+"foundation.ring"     = ["src/ring.vst"]
+"foundation.log"      = ["src/log.vst"]
+"foundation.abi_zero" = ["src/abi_zero.vst"]
+"foundation.mmio"     = ["src/mmio.vst"]
+"foundation.mem"      = ["src/mem.vst"]
+"foundation.selftest" = ["src/selftest.vst"]
+
+[build]
+nofp = true

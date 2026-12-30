@@ -1,0 +1,32 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+// expect-error: [type-mismatch]
+// Negative probe (Sky1 E17): rank-2 [Brand] rejects submitting Device A's queue to Device B.
+
+module probe_neg_wrong_device_brand
+
+public struct Device[Brand] { private let id: UInt32 }
+public struct Queue[Brand]  { private let id: UInt32 }
+
+extension[Brand] Device[Brand] {
+    public func makeQueue() -> Queue[Brand] { Queue[Brand](id: self.id) }
+    public func submit(_ q: Queue[Brand]) -> UInt32 { q.id }
+}
+
+func withDevice(_ id: UInt32, _ body: sink nonescaping linear [Brand](Device[Brand]) -> UInt32) -> UInt32 {
+    body(Device(id: id))
+}
+
+func bad() -> UInt32 {
+    withDevice(1, { [BrandA] devA =>
+        let qA = devA.makeQueue()
+        withDevice(2, { [BrandB] devB =>
+            devB.submit(qA)     // ERROR: BrandA != BrandB
+        })
+    })
+}
+
+func main() -> Int32 {
+    let _ = bad()
+    0
+}

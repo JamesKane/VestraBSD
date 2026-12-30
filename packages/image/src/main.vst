@@ -1,0 +1,82 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// VestraBSD M0 kernel entry (`vb_kernel_main`) and `@panic_handler`.
+
+module image
+
+import abi.syscalls
+import arch.boot
+import arch.boot_info
+import arch.console
+import foundation.errno
+import foundation.log
+import foundation.selftest
+
+@panic_handler
+@nopanic
+public func onPanic(_ file: StrConst, _ line: UInt32) -> Never {
+    console.earlyPuts("PANIC: ")
+    console.earlyPuts(file.str())
+    console.earlyPuts(":")
+    console.earlyPutDec(line.to[UInt64]())
+    console.earlyPuts("\nVB_BOOT_FAIL\n")
+    console.haltForever()
+}
+
+func runEarlyBoot(
+    metadataVa: UInt64,
+    kernendVa: UInt64,
+    physBase: UInt64
+) using boot.BootPhase -> Bool {
+    let ok = do {
+        let info = try boot_info.parseBootInfo(
+            metadataVa: metadataVa,
+            kernendVa: kernendVa,
+            physBase: physBase
+        )
+        boot_info.printBootInfo(info)
+        true
+    } catch let e {
+        var lb = log.LogBuf.empty()
+        lb.appendStr("ERROR: parseBootInfo failed: ")
+        lb.appendStr(errno.errnoName(e))
+        lb.flush()
+        false
+    }
+    if !ok {
+        return false
+    }
+
+    if !selftest.runFoundationSelfTests() {
+        log.logLine("ERROR: foundation self-tests failed")
+        return false
+    }
+
+    if let sc = syscalls.syscallLookup(3) {
+        var lb = log.LogBuf.empty()
+        lb.appendStr("  abi: syscalls=")
+        lb.appendDec(syscalls.SYSCALL_COUNT.to[UInt64]())
+        lb.appendStr(" sys[3]=")
+        lb.appendStr(sc.symbol)
+        lb.flush()
+    } else {
+        log.logLine("ERROR: syscallLookup(3) failed")
+        return false
+    }
+    true
+}
+
+@extern("C")
+@symbol("vb_kernel_main")
+public func kernelMain(_ metadataVa: UInt64, _ kernendVa: UInt64, _ physBase: UInt64) -> Never {
+    let passed = boot.withBootPhase({
+        runEarlyBoot(metadataVa: metadataVa, kernendVa: kernendVa, physBase: physBase)
+    })
+    if passed {
+        log.logLine("VB_BOOT_OK")
+    } else {
+        log.logLine("VB_BOOT_FAIL")
+    }
+    console.haltForever()
+}

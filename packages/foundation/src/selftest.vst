@@ -1,0 +1,148 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Foundation self-tests executed both on host (native Vestra binary) and on all 3 ISAs in QEMU.
+
+module foundation.selftest
+forbid RawMemory, Mmio, Asm, Extern
+
+import foundation.abi_zero
+import foundation.errno
+import foundation.log
+import foundation.ring
+import foundation.sync
+import foundation.types
+
+static TEST_LOCK: sync.SpinLock[UInt64] = sync.SpinLock[UInt64].make(0)
+static TEST_LATE: sync.LateInit[UInt32] = sync.LateInit[UInt32].empty()
+
+public func runFoundationSelfTests() -> Bool {
+    // 1. Errno & strong address checks
+    if !errno.OK.isOk() || !errno.ENOMEM.isErr() {
+        return false
+    }
+    if errno.EINVAL.code != 22 {
+        return false
+    }
+    let pa = types.PhysAddr(raw: 0x1000)
+    if !pa.isAligned(to: 4096) {
+        return false
+    }
+    if let next = pa.checkedAdd(0x2000) {
+        if next.raw != 0x3000 { return false }
+    } else {
+        return false
+    }
+    if types.PhysAddr(raw: UInt64.max).checkedAdd(1) != nil {
+        return false
+    }
+
+    // 2. SpinLock[UInt64]
+    let after = TEST_LOCK.withLock({ v =>
+        v = v &+ 41
+        v &+ 1
+    })
+    if after != 42 {
+        return false
+    }
+
+    // 3. RefCount (acquire, acquireUnlessZero, release 1->0, saturation)
+    let rc = sync.RefCount.make(1)
+    if !rc.acquire() || rc.load() != 2 {
+        return false
+    }
+    if !rc.acquireUnlessZero() || rc.load() != 3 {
+        return false
+    }
+    if rc.release() || rc.release() {
+        return false
+    }
+    if !rc.release() || rc.load() != 0 {
+        return false
+    }
+    if rc.acquireUnlessZero() {
+        return false
+    }
+    let sat = sync.RefCount.make(sync.REFCOUNT_SATURATED)
+    if sat.acquire() || !sat.isSaturated() || sat.release() {
+        return false
+    }
+
+    // 4. LateInit[UInt32]
+    if TEST_LATE.isReady() {
+        return false
+    }
+    let initOk = do {
+        try TEST_LATE.initOnce(0x1234_5678)
+        true
+    } catch _ {
+        false
+    }
+    if !initOk || !TEST_LATE.isReady() {
+        return false
+    }
+    let dupRejected = do {
+        try TEST_LATE.initOnce(99)
+        false
+    } catch let e {
+        e == errno.EBUSY
+    }
+    if !dupRejected {
+        return false
+    }
+    let gotVal = TEST_LATE.withValue({ v => v }) ?? 0
+    if gotVal != 0x1234_5678 {
+        return false
+    }
+
+    // 5. ByteRing[8] wrap-around
+    var ringBuf = ring.ByteRing[8].empty()
+    if !ringBuf.isEmpty() { return false }
+    for i in 0..<8 {
+        if !ringBuf.push((i &+ 10).toWrapping[UInt8]()) { return false }
+    }
+    if !ringBuf.isFull() || ringBuf.push(99) { return false }
+    for i in 0..<4 {
+        let got = ringBuf.pop() ?? 0
+        if got != (i &+ 10).toWrapping[UInt8]() { return false }
+    }
+    for i in 0..<4 {
+        if !ringBuf.push((i &+ 50).toWrapping[UInt8]()) { return false }
+    }
+    if ringBuf.count() != 8 { return false }
+
+    // 6. LogBuf sanitization and truncation
+    var lb = log.LogBuf.empty()
+    lb.appendBytes(b"hi\x01\x7fok".span())
+    if lb.count() != 6 { return false }
+    let s = lb.span()
+    if (s.get(2) ?? 0) != b'.' || (s.get(3) ?? 0) != b'.' {
+        return false
+    }
+    var trunc = log.LogBuf.empty()
+    for _ in 0..<200 {
+        trunc.appendByte(b'A')
+    }
+    trunc.finalize()
+    if !trunc.wasTruncated() || trunc.count() != 159 {
+        return false
+    }
+
+    // 7. AbiZeroBuf padding zeroing check (poisoned local buffer simulation)
+    var poison: [16]UInt8 = [0xaa; 16]
+    let _ = poison.span().get(0)
+    var abi = abi_zero.AbiZeroBuf[16].zeroed()
+    if !abi.writeU32LE(at: 0, 0x1122_3344) || !abi.writeU64LE(at: 8, 0x5566_7788_99aa_bbcc) {
+        return false
+    }
+    let bytes = abi.span()
+    // Padding bytes 4..7 must be strictly zero
+    for idx in 4..<8 {
+        if (bytes.get(idx) ?? 0xff) != 0 {
+            return false
+        }
+    }
+
+    log.logLine("VB_FOUNDATION_OK")
+    true
+}

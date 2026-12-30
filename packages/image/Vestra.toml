@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: BSD-2-Clause
+# Copyright (c) 2026, James R Kane
+#
+# Kernel image package linking platform + foundation + abi + arch (M0).
+
+[package]
+name = "image"
+targets = ["vestrabsd-amd64", "vestrabsd-arm64", "vestrabsd-riscv64"]
+
+[dependencies]
+platform   = { path = "../platform" }
+foundation = { path = "../foundation" }
+abi        = { path = "../contract/abi" }
+arch       = { path = "../arch" }
+
+[modules]
+"image" = ["src/main.vst"]
+
+[build]
+nofp = true
+
+[[image]]
+name = "kernel"
+kind = "program"
+entry = "_start"
+pie = true

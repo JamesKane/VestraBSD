@@ -1,0 +1,14 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+// expect-error: [forbidden-capability]
+// Negative probe: capability struct BootPhase cannot be stored in a static (SPEC §8.3).
+
+module probe_neg_bootphase_static
+
+public capability struct BootPhase {
+    private let token: Unit
+}
+
+static LEAKED: BootPhase = BootPhase(token: ())   // ERROR: capability struct cannot live in static
+
+func main() -> Int32 { 0 }

@@ -19,7 +19,7 @@ VestraBSD is both an operating system and a real-world, production-scale stress 
 |---|---|---|---|
 | [TEMPLATE.md](TEMPLATE.md) | Standard template copied at the end of each milestone | 2026-12-30 | Active |
 | [m0-baseline.md](m0-baseline.md) | Pre-M0 compiler & spec readiness baseline (day-0 audit of `vestrac` vs VestraBSD needs) | 2026-12-30 | Published |
-| `m0-foundations.md` | M0 Foundations (3-ISA `loader.efi` boot, ABI bridge, `foundation`, probes) | TBD | Planned |
+| [m0-foundations.md](m0-foundations.md) | M0 Foundations (3-ISA `loader.efi` boot, ABI bridge, `foundation`, probes — 7 bugs & 4 ergonomic notes filed) | 2026-12-30 | Published |
 | `m1-core-kernel.md` | M1 Core kernel (traps, MMU, SMP, threads, model checker) | TBD | Planned |
 | `m2-first-program.md` | M2 First program (syscalls, VM spaces, processes, VFS, `/rescue/sh`) | TBD | Planned |
 | `m3-disks-and-files.md` | M3 Disks and files (leases, DMA loans, zero-unsafe virtio, GEOM, UFS2) | TBD | Planned |

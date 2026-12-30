@@ -1,0 +1,2 @@
+# SPDX-License-Identifier: BSD-2-Clause
+daemon -f -o /mnt/scenario.log sh /mb/scenario

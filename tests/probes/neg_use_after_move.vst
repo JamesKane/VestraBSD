@@ -1,0 +1,23 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+// expect-error: [use-after-move]
+// Negative probe (Sky1 E03): use-after-move on unique struct Packet.
+
+module probe_neg_use_after_move
+
+public unique struct Packet {
+    public var len: UInt32
+}
+
+func transmit(_ pkt: sink Packet) -> UInt32 { pkt.len }
+
+func bad() -> UInt32 {
+    let p = Packet(len: 64)
+    let n = transmit(p)
+    n &+ p.len      // ERROR: `p` was moved into `transmit`
+}
+
+func main() -> Int32 {
+    let _ = bad()
+    0
+}

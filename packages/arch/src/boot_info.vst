@@ -1,0 +1,260 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// FreeBSD loader.efi metadata record parser (L1 edge, docs/design/02-arch-boot.md).
+
+module arch.boot_info
+
+import abi.loader
+import foundation.errno
+import foundation.log
+import foundation.types
+import platform
+
+public struct BootInfo {
+    public var physBase: types.PhysAddr
+    public var kernend: types.KernVAddr
+    public var kernelAddr: types.KernVAddr
+    public var kernelSize: UInt64
+    public var envp: types.KernVAddr
+    public var boothowto: UInt32
+    public var recordCount: UInt32
+    public var moduleCount: UInt32
+    public var hasFwHandle: Bool
+    public var fwHandle: UInt64
+    public var hasEfiMap: Bool
+    public var efiDescCount: UInt32
+    public var efiDescSize: UInt64
+    public var efiDescVersion: UInt32
+    public var hasEfiFb: Bool
+    public var fbAddr: UInt64
+    public var fbSize: UInt64
+    public var fbWidth: UInt32
+    public var fbHeight: UInt32
+    public var fbStride: UInt32
+    public var hasDtb: Bool
+    public var dtbAddr: UInt64
+    public var hasBootHartId: Bool
+    public var bootHartId: UInt64
+}
+
+func align8(_ n: Int) -> Int {
+    (n &+ 7) & ~7
+}
+
+func normalizeLoaderVa(_ addr: UInt64) -> UInt64 {
+    comptime if cfg.arch == .x86_64 {
+        let amd64Kernbase: UInt64 = 0xffffffff_80000000
+        if addr != 0 && addr < amd64Kernbase {
+            return addr &+ amd64Kernbase
+        }
+        addr
+    } else {
+        addr
+    }
+}
+
+func readU32LE(_ s: Span[UInt8], at off: Int) -> UInt32 {
+    let b0 = (s.get(off) ?? 0).to[UInt32]()
+    let b1 = (s.get(off &+ 1) ?? 0).to[UInt32]()
+    let b2 = (s.get(off &+ 2) ?? 0).to[UInt32]()
+    let b3 = (s.get(off &+ 3) ?? 0).to[UInt32]()
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+func readU64LE(_ s: Span[UInt8], at off: Int) -> UInt64 {
+    let lo = readU32LE(s, at: off).to[UInt64]()
+    let hi = readU32LE(s, at: off &+ 4).to[UInt64]()
+    lo | (hi << 32)
+}
+
+public func parseBootInfo(
+    metadataVa: UInt64,
+    kernendVa: UInt64,
+    physBase: UInt64
+) throws(errno.Errno) -> BootInfo {
+    var info = BootInfo(
+        physBase: types.PhysAddr(raw: physBase),
+        kernend: types.KernVAddr(raw: kernendVa),
+        kernelAddr: types.KernVAddr(raw: 0),
+        kernelSize: 0,
+        envp: types.KernVAddr(raw: 0),
+        boothowto: 0,
+        recordCount: 0,
+        moduleCount: 0,
+        hasFwHandle: false,
+        fwHandle: 0,
+        hasEfiMap: false,
+        efiDescCount: 0,
+        efiDescSize: 0,
+        efiDescVersion: 0,
+        hasEfiFb: false,
+        fbAddr: 0,
+        fbSize: 0,
+        fbWidth: 0,
+        fbHeight: 0,
+        fbStride: 0,
+        hasDtb: false,
+        dtbAddr: 0,
+        hasBootHartId: false,
+        bootHartId: 0
+    )
+
+    if metadataVa == 0 || (metadataVa & 7) != 0 {
+        throw errno.EINVAL
+    }
+
+    let maxBytes: Int = 16 * 1024 * 1024
+    let maxRecords: UInt32 = 4096
+
+    // Safety: `metadataVa` is the mapped high-half preload table passed by FreeBSD's loader.efi.
+    with RawMemory {
+        let basePtr = Ptr[UInt8].fromAddress(metadataVa.toWrapping[UInt]())
+        var consumed: Int = 0
+        var inKernel = false
+        var rec: UInt32 = 0
+
+        while rec < maxRecords {
+            if consumed &+ 8 > maxBytes {
+                throw errno.EINVAL
+            }
+            let hdrSpan = Span.raw(basePtr.byteOffset(by: consumed), count: 8)
+            let recType = readU32LE(hdrSpan, at: 0)
+            let recLen = readU32LE(hdrSpan, at: 4)
+            if recType == loader.MODINFO_END && recLen == 0 {
+                return info
+            }
+            let lenInt = recLen.to[Int]()
+            let padded = align8(lenInt)
+            if lenInt > maxBytes || consumed &+ 8 &+ padded > maxBytes {
+                throw errno.EINVAL
+            }
+            let payload = Span.raw(basePtr.byteOffset(by: consumed &+ 8), count: lenInt)
+            info.recordCount = info.recordCount &+ 1
+
+            if recType == loader.MODINFO_NAME {
+                info.moduleCount = info.moduleCount &+ 1
+                inKernel = (info.moduleCount == 1)
+            } else if recType == loader.MODINFO_ADDR && lenInt == 8 {
+                let a = normalizeLoaderVa(readU64LE(payload, at: 0))
+                if inKernel {
+                    info.kernelAddr = types.KernVAddr(raw: a)
+                }
+            } else if recType == loader.MODINFO_SIZE && lenInt == 8 {
+                let sz = readU64LE(payload, at: 0)
+                if inKernel {
+                    info.kernelSize = sz
+                }
+            } else if (recType & loader.MODINFO_METADATA) != 0 {
+                let md = recType & ~loader.MODINFO_METADATA
+                if md == loader.MODINFOMD_ENVP && lenInt == 8 {
+                    info.envp = types.KernVAddr(raw: normalizeLoaderVa(readU64LE(payload, at: 0)))
+                } else if md == loader.MODINFOMD_HOWTO && lenInt == 4 {
+                    info.boothowto = readU32LE(payload, at: 0)
+                } else if md == loader.MODINFOMD_KERNEND && lenInt == 8 {
+                    info.kernend = types.KernVAddr(raw: normalizeLoaderVa(readU64LE(payload, at: 0)))
+                } else if md == loader.MODINFOMD_FW_HANDLE && lenInt == 8 {
+                    info.hasFwHandle = true
+                    info.fwHandle = readU64LE(payload, at: 0)
+                } else if md == loader.MODINFOMD_EFI_MAP() && lenInt >= Type.of(loader.EfiMapHeader).size {
+                    if let hdr = payload.loadAs[loader.EfiMapHeader](at: 0) {
+                        let hdrAligned = (Type.of(loader.EfiMapHeader).size &+ 15) & ~15
+                        if lenInt >= hdrAligned && hdr.descriptorSize > 0 {
+                            let avail = (lenInt &- hdrAligned).to[UInt64]()
+                            let mapBytes = if hdr.memorySize < avail { hdr.memorySize } else { avail }
+                            info.hasEfiMap = true
+                            info.efiDescSize = hdr.descriptorSize
+                            info.efiDescVersion = hdr.descriptorVersion
+                            info.efiDescCount = (mapBytes / hdr.descriptorSize).toWrapping[UInt32]()
+                        }
+                    }
+                } else if md == loader.MODINFOMD_EFI_FB() && lenInt >= Type.of(loader.EfiFb).size {
+                    if let fb = payload.loadAs[loader.EfiFb](at: 0) {
+                        info.hasEfiFb = true
+                        info.fbAddr = fb.fbAddr
+                        info.fbSize = fb.fbSize
+                        info.fbWidth = fb.fbWidth
+                        info.fbHeight = fb.fbHeight
+                        info.fbStride = fb.fbStride
+                    }
+                } else if md == loader.MODINFOMD_DTBP() && lenInt >= 8 {
+                    info.hasDtb = true
+                    info.dtbAddr = readU64LE(payload, at: 0)
+                } else {
+                    comptime if cfg.arch == .riscv64 {
+                        if md == loader.MODINFOMD_BOOT_HARTID && lenInt == 8 {
+                            info.hasBootHartId = true
+                            info.bootHartId = readU64LE(payload, at: 0)
+                        }
+                    }
+                }
+            }
+
+            consumed = consumed &+ 8 &+ padded
+            rec = rec &+ 1
+        }
+    }
+
+    throw errno.EINVAL
+}
+
+@nopanic public func printBootInfo(_ info: BootInfo) {
+    var lb = log.LogBuf.empty()
+    lb.appendStr("VestraBSD M0 booting on ")
+    lb.appendStr(platform.isaName())
+    lb.flush()
+
+    lb.appendStr("  kernel: addr=")
+    lb.appendHex(info.kernelAddr.raw)
+    lb.appendStr(" size=")
+    lb.appendHex(info.kernelSize)
+    lb.appendStr(" phys_base=")
+    lb.appendHex(info.physBase.raw)
+    lb.flush()
+
+    lb.appendStr("  layout: kernend=")
+    lb.appendHex(info.kernend.raw)
+    lb.appendStr(" envp=")
+    lb.appendHex(info.envp.raw)
+    lb.appendStr(" records=")
+    lb.appendDec(info.recordCount.to[UInt64]())
+    lb.appendStr(" modules=")
+    lb.appendDec(info.moduleCount.to[UInt64]())
+    lb.flush()
+
+    if info.hasEfiMap {
+        lb.appendStr("  efi_map: descriptors=")
+        lb.appendDec(info.efiDescCount.to[UInt64]())
+        lb.appendStr(" desc_size=")
+        lb.appendDec(info.efiDescSize)
+        lb.appendStr(" version=")
+        lb.appendDec(info.efiDescVersion.to[UInt64]())
+        lb.flush()
+    }
+    if info.hasEfiFb {
+        lb.appendStr("  efi_fb: ")
+        lb.appendDec(info.fbWidth.to[UInt64]())
+        lb.appendStr("x")
+        lb.appendDec(info.fbHeight.to[UInt64]())
+        lb.appendStr(" stride=")
+        lb.appendDec(info.fbStride.to[UInt64]())
+        lb.appendStr(" addr=")
+        lb.appendHex(info.fbAddr)
+        lb.flush()
+    }
+    if info.hasFwHandle {
+        lb.appendStr("  fw_handle: ")
+        lb.appendHex(info.fwHandle)
+        lb.flush()
+    }
+    if info.hasDtb {
+        lb.appendStr("  dtb: addr=")
+        lb.appendHex(info.dtbAddr)
+        lb.flush()
+    }
+    if info.hasBootHartId {
+        lb.appendStr("  boot_hartid: ")
+        lb.appendDec(info.bootHartId)
+        lb.flush()
+    }
+}

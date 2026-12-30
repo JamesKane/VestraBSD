@@ -1,0 +1,128 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Bounded @nopanic stack log formatter (160-byte line buffer, zero allocation).
+
+module foundation.log
+
+@extern("C") @nopanic func vb_platform_log_write(_ buf: Ptr[UInt8], _ len: UInt)
+
+const LOG_CAP: Int = 160
+const LOG_MAX: Int = 156
+
+public struct LogBuf {
+    private var data: [160]UInt8
+    private var len: Int
+    private var truncated: Bool
+
+    @nopanic public static func empty() -> LogBuf {
+        LogBuf(data: [0; 160], len: 0, truncated: false)
+    }
+
+    @nopanic public func count() -> Int { self.len }
+    @nopanic public func wasTruncated() -> Bool { self.truncated }
+
+    @nopanic public func span() -> Span[UInt8] {
+        self.data.span().slice(from: 0, to: self.len) ?? self.data.span()
+    }
+
+    @nopanic public inout func appendByte(_ b: UInt8) {
+        if self.len >= LOG_MAX {
+            self.truncated = true
+            return
+        }
+        let _ = self.data.mutSpan().withMutElement(at: self.len, { slot =>
+            slot = b
+        })
+        self.len = self.len &+ 1
+    }
+
+    @nopanic public inout func appendSanitized(_ b: UInt8) {
+        let clean: UInt8 = if (b >= 0x20 && b <= 0x7e) || b == b'\n' || b == b'\t' {
+            b
+        } else {
+            b'.'
+        }
+        self.appendByte(clean)
+    }
+
+    @nopanic public inout func appendBytes(_ bytes: Span[UInt8]) {
+        for b in bytes {
+            self.appendSanitized(b)
+        }
+    }
+
+    @nopanic public inout func appendStr(_ s: Str) {
+        for b in s.bytes() {
+            self.appendByte(b)
+        }
+    }
+
+    @nopanic public inout func appendHex(_ value: UInt64) {
+        self.appendStr("0x")
+        var started = false
+        var shift: Int = 60
+        while shift >= 0 {
+            let nib = (value.shiftedWrapping(right: shift) & 0xf).toWrapping[UInt8]()
+            if nib != 0 || started || shift == 0 {
+                started = true
+                let ch: UInt8 = if nib < 10 { b'0' &+ nib } else { b'a' &+ (nib &- 10) }
+                self.appendByte(ch)
+            }
+            shift = shift &- 4
+        }
+    }
+
+    @nopanic public inout func appendDec(_ value: UInt64) {
+        if value == 0 {
+            self.appendByte(b'0')
+            return
+        }
+        var digits: [24]UInt8 = [0; 24]
+        var n: Int = 0
+        var v = value
+        while v > 0 && n < 24 {
+            let rem = (v % 10).toWrapping[UInt8]()
+            let _ = digits.mutSpan().withMutElement(at: n, { slot =>
+                slot = b'0' &+ rem
+            })
+            v = v / 10
+            n = n &+ 1
+        }
+        while n > 0 {
+            n = n &- 1
+            if let d = digits.span().get(n) {
+                self.appendByte(d)
+            }
+        }
+    }
+
+    @nopanic public inout func finalize() {
+        if self.truncated {
+            let base = self.len
+            let _ = self.data.mutSpan().withMutElement(at: base, { s => s = b'.' })
+            let _ = self.data.mutSpan().withMutElement(at: base &+ 1, { s => s = b'.' })
+            let _ = self.data.mutSpan().withMutElement(at: base &+ 2, { s => s = b'.' })
+            self.len = base &+ 3
+        }
+    }
+
+    @nopanic public inout func flush() {
+        self.finalize()
+        let _ = self.data.mutSpan().withMutElement(at: self.len, { s => s = b'\n' })
+        let outLen = self.len &+ 1
+        // Safety: `self.data` is live on the stack for the duration of this synchronous call
+        // and `outLen <= 160`.
+        with Extern {
+            vb_platform_log_write(self.data.span().pointer, outLen.toWrapping[UInt]())
+        }
+        self.len = 0
+        self.truncated = false
+    }
+}
+
+@nopanic public func logLine(_ msg: Str) {
+    var lb = LogBuf.empty()
+    lb.appendStr(msg)
+    lb.flush()
+}

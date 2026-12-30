@@ -1,0 +1,84 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Single audited MMIO register-access primitive (L0, docs/design/04-power.md, 08-drivers.md).
+// Drivers (`forbid RawMemory, Mmio, Asm, Extern`) receive `nonescaping struct LiveRegs`
+// tied to an active `PowerHold` or `Lease` and can never touch raw addresses or volatile ops.
+
+module foundation.mmio
+
+public struct RegRO32 { public let offset: UInt }
+public struct RegRW32 { public let offset: UInt }
+public struct RegWO32 { public let offset: UInt }
+public struct RegRO64 { public let offset: UInt }
+public struct RegRW64 { public let offset: UInt }
+public struct RegWO64 { public let offset: UInt }
+
+// Audited descriptor for a mapped hardware MMIO window; only constructible under `RawMemory`.
+public unique struct RegWindow {
+    private let base: UInt
+    private let size: UInt
+
+    @nopanic public static func make(base: UInt, size: UInt) using RawMemory -> RegWindow {
+        let checked = Ptr[UInt8].fromAddress(base)
+        RegWindow(base: checked.address, size: size)
+    }
+
+    @bounded(by: self)
+    @nopanic public func live() -> LiveRegs {
+        LiveRegs(base: self.base, size: self.size)
+    }
+}
+
+public nonescaping struct LiveRegs {
+    private let base: UInt
+    private let size: UInt
+
+    @nopanic public func read32(_ reg: RegRO32) -> UInt32 {
+        if reg.offset &+ 4 > self.size { return 0 }
+        // Safety: `LiveRegs` was minted for a powered, mapped `[base, base + size)` MMIO window.
+        with RawMemory, Mmio {
+            volatileLoad(Ptr[UInt32].fromAddress(self.base &+ reg.offset))
+        }
+    }
+
+    @nopanic public func readRW32(_ reg: RegRW32) -> UInt32 {
+        if reg.offset &+ 4 > self.size { return 0 }
+        // Safety: `LiveRegs` was minted for a powered, mapped `[base, base + size)` MMIO window.
+        with RawMemory, Mmio {
+            volatileLoad(Ptr[UInt32].fromAddress(self.base &+ reg.offset))
+        }
+    }
+
+    @nopanic public func write32(_ reg: RegRW32, _ value: UInt32) {
+        if reg.offset &+ 4 > self.size { return }
+        // Safety: `LiveRegs` was minted for a powered, mapped `[base, base + size)` MMIO window.
+        with RawMemory, Mmio {
+            volatileStore(MutPtr[UInt32].fromAddress(self.base &+ reg.offset), value)
+        }
+    }
+
+    @nopanic public func writeWO32(_ reg: RegWO32, _ value: UInt32) {
+        if reg.offset &+ 4 > self.size { return }
+        // Safety: `LiveRegs` was minted for a powered, mapped `[base, base + size)` MMIO window.
+        with RawMemory, Mmio {
+            volatileStore(MutPtr[UInt32].fromAddress(self.base &+ reg.offset), value)
+        }
+    }
+
+    @nopanic public func read64(_ reg: RegRO64) -> UInt64 {
+        if reg.offset &+ 8 > self.size { return 0 }
+        // Safety: `LiveRegs` was minted for a powered, mapped `[base, base + size)` MMIO window.
+        with RawMemory, Mmio {
+            volatileLoad(Ptr[UInt64].fromAddress(self.base &+ reg.offset))
+        }
+    }
+
+    @nopanic public func write64(_ reg: RegRW64, _ value: UInt64) {
+        if reg.offset &+ 8 > self.size { return }
+        // Safety: `LiveRegs` was minted for a powered, mapped `[base, base + size)` MMIO window.
+        with RawMemory, Mmio {
+            volatileStore(MutPtr[UInt64].fromAddress(self.base &+ reg.offset), value)
+        }
+    }
+}

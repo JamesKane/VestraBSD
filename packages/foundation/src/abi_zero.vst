@@ -1,0 +1,60 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Zero-padded ABI copyout buffer (L0, zero unsafe, @nopanic).
+// Ensures struct padding bytes are deterministically zero before copyout to userland.
+
+module foundation.abi_zero
+forbid RawMemory, Mmio, Asm, Extern
+
+public struct AbiZeroBuf[const N: Int] where N > 0 {
+    private var bytes: [N]UInt8
+
+    @nopanic public static func zeroed() -> AbiZeroBuf[N] {
+        AbiZeroBuf[N](bytes: [0; N])
+    }
+
+    @nopanic public func span() -> Span[UInt8] {
+        self.bytes.span()
+    }
+
+    @nopanic public inout func writeU8(at offset: Int, _ val: UInt8) -> Bool {
+        if offset < 0 || offset >= N {
+            return false
+        }
+        self.bytes.mutSpan().withMutElement(at: offset, { s => s = val }) != nil
+    }
+
+    @nopanic public inout func writeU16LE(at offset: Int, _ val: UInt16) -> Bool {
+        if offset < 0 || offset > N &- 2 {
+            return false
+        }
+        let ok0 = self.writeU8(at: offset, (val & 0xff).toWrapping[UInt8]())
+        let ok1 = self.writeU8(at: offset &+ 1, (val.shiftedWrapping(right: 8) & 0xff).toWrapping[UInt8]())
+        ok0 && ok1
+    }
+
+    @nopanic public inout func writeU32LE(at offset: Int, _ val: UInt32) -> Bool {
+        if offset < 0 || offset > N &- 4 {
+            return false
+        }
+        var ok = true
+        for i in 0..<4 {
+            let b = (val.shiftedWrapping(right: i &* 8) & 0xff).toWrapping[UInt8]()
+            ok = ok && self.writeU8(at: offset &+ i, b)
+        }
+        ok
+    }
+
+    @nopanic public inout func writeU64LE(at offset: Int, _ val: UInt64) -> Bool {
+        if offset < 0 || offset > N &- 8 {
+            return false
+        }
+        var ok = true
+        for i in 0..<8 {
+            let b = (val.shiftedWrapping(right: i &* 8) & 0xff).toWrapping[UInt8]()
+            ok = ok && self.writeU8(at: offset &+ i, b)
+        }
+        ok
+    }
+}

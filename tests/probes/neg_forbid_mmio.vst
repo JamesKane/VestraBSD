@@ -1,0 +1,19 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+// expect-error: [forbidden-capability]
+// Negative probe (Sky1 E18): module with `forbid RawMemory, Mmio, Asm, Extern` cannot use Mmio.
+
+module probe_neg_forbid_mmio
+forbid RawMemory, Mmio, Asm, Extern
+
+func bad(_ addr: UInt) -> UInt32 {
+    // Safety: intentionally forbidden in a zero-unsafe driver module
+    with RawMemory, Mmio {
+        volatileLoad(Ptr[UInt32].fromAddress(addr))
+    }
+}
+
+func main() -> Int32 {
+    let _ = bad(0x1000)
+    0
+}

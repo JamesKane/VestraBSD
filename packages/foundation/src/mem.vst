@@ -1,0 +1,87 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Freestanding @nofp runtime memory primitives (`memcpy`, `memmove`, `memset`, `memcmp`)
+// required by SPEC.md §13 when building with `--emit-object` and `[build] nofp = true`.
+
+@when(cfg.os == .freestanding)
+module foundation.mem
+
+@extern("C")
+@symbol("memcpy")
+@nopanic
+public func vbMemcpy(_ dst: MutPtr[UInt8], _ src: Ptr[UInt8], _ n: UInt) -> MutPtr[UInt8] {
+    // Safety: C ABI `memcpy` contract guarantees `dst` and `src` are valid non-overlapping
+    // regions of `n` bytes.
+    with RawMemory {
+        var i: Int = 0
+        let count = n.toWrapping[Int]()
+        while i < count {
+            dst.byteOffset(by: i).store(src.byteOffset(by: i).load())
+            i = i &+ 1
+        }
+    }
+    dst
+}
+
+@extern("C")
+@symbol("memmove")
+@nopanic
+public func vbMemmove(_ dst: MutPtr[UInt8], _ src: Ptr[UInt8], _ n: UInt) -> MutPtr[UInt8] {
+    // Safety: C ABI `memmove` contract guarantees valid regions of `n` bytes; copying
+    // backwards when `dst > src` handles overlapping ranges safely.
+    with RawMemory {
+        let count = n.toWrapping[Int]()
+        if dst.address < src.address {
+            var i: Int = 0
+            while i < count {
+                dst.byteOffset(by: i).store(src.byteOffset(by: i).load())
+                i = i &+ 1
+            }
+        } else if dst.address > src.address {
+            var i = count
+            while i > 0 {
+                i = i &- 1
+                dst.byteOffset(by: i).store(src.byteOffset(by: i).load())
+            }
+        }
+    }
+    dst
+}
+
+@extern("C")
+@symbol("memset")
+@nopanic
+public func vbMemset(_ dst: MutPtr[UInt8], _ c: Int32, _ n: UInt) -> MutPtr[UInt8] {
+    // Safety: C ABI `memset` contract guarantees `dst` is writable for `n` bytes.
+    with RawMemory {
+        let byte = (c & 0xff).toWrapping[UInt8]()
+        var i: Int = 0
+        let count = n.toWrapping[Int]()
+        while i < count {
+            dst.byteOffset(by: i).store(byte)
+            i = i &+ 1
+        }
+    }
+    dst
+}
+
+@extern("C")
+@symbol("memcmp")
+@nopanic
+public func vbMemcmp(_ a: Ptr[UInt8], _ b: Ptr[UInt8], _ n: UInt) -> Int32 {
+    // Safety: C ABI `memcmp` contract guarantees both buffers are readable for `n` bytes.
+    with RawMemory {
+        var i: Int = 0
+        let count = n.toWrapping[Int]()
+        while i < count {
+            let ca = a.byteOffset(by: i).load()
+            let cb = b.byteOffset(by: i).load()
+            if ca != cb {
+                return ca.to[Int32]() &- cb.to[Int32]()
+            }
+            i = i &+ 1
+        }
+    }
+    0
+}
