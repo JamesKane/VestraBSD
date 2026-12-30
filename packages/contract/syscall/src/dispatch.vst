@@ -956,7 +956,6 @@ func bufMatches(_ b: [32]UInt8, _ len: Int, _ s: Str) -> Bool {
     true
 }
 
-@inline(.never)
 public func bootstrapSystem(_ info: boot_info.BootInfo) using exec_sched.Sleepable throws(errno.Errno) -> UInt8 {
     // Always bring up Epoch/SMR, GEOM, VFS, and PCIe drivers (virtio-blk, virtio-rng).
     epoch.epochInit()

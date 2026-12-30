@@ -213,7 +213,6 @@ func vrngRead(_ ctx: UInt64, dst: inout MutSpan[UInt8], len: Int) using exec_sch
     }
 }
 
-@inline(.never)
 public func virtioRngAttach(_ d: pci_types.PciDev) using exec_sched.Sleepable throws(errno.Errno) {
     let already = gVrng.withLock({ r => r.inUse })
     if already { return }

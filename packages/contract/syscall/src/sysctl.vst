@@ -306,7 +306,6 @@ func nameStartsWith(_ buf: Span[UInt8], _ len: Int, _ prefix: Str) -> Bool {
 
 // MARK: - kinfo_proc / kinfo_file / kinfo_vmentry / u_device / xunpcb Renderers
 
-@inline(.never)
 func writeOneKinfoProc(userAddr: UInt64, snap: table.ProcSnapshot) throws(errno.Errno) {
     try zeroUserRange(userAddr: userAddr, len: m4.SIZEOF_KINFO_PROC)
     let _ = uaccess.archCopyOutU32(userAddr &+ m4.OFF_KP_STRUCTSIZE.to[UInt64](), m4.SIZEOF_KINFO_PROC.toWrapping[UInt32]())
@@ -349,7 +348,6 @@ func writeOneKinfoProc(userAddr: UInt64, snap: table.ProcSnapshot) throws(errno.
     let _ = uaccess.archCopyOutU32(userAddr &+ m4.OFF_KP_TID.to[UInt64](), snap.mainLwpid.toWrapping[UInt32]())
 }
 
-@inline(.never)
 func handleKernProc(mib: [8]Int32, namelen: Int, oldp: UInt64, oldlenp: UInt64) throws(errno.Errno) {
     if namelen < 3 { throw errno.EINVAL }
     let sub = mib[2]
@@ -478,7 +476,6 @@ func handleKernProc(mib: [8]Int32, namelen: Int, oldp: UInt64, oldlenp: UInt64) 
     if oldp != 0 && avail < needBytes { throw errno.ENOMEM }
 }
 
-@inline(.never)
 func writeOneUDevice(userAddr: UInt64, handle: UInt64, parent: UInt64, name: Str, desc: Str, drv: Str) throws(errno.Errno) {
     try zeroUserRange(userAddr: userAddr, len: m4.SIZEOF_U_DEVICE)
     let _ = uaccess.archCopyOutU64(userAddr &+ m4.OFF_UD_HANDLE.to[UInt64](), handle)
@@ -498,7 +495,6 @@ func writeOneUDevice(userAddr: UInt64, handle: UInt64, parent: UInt64, name: Str
     if !uaccess.archCopyOut(userAddr &+ m4.OFF_UD_FIELDS.to[UInt64](), src: fbuf.span(), len: pos) { throw errno.EFAULT }
 }
 
-@inline(.never)
 func handleHwBusDevices(mib: [8]Int32, namelen: Int, oldp: UInt64, oldlenp: UInt64) throws(errno.Errno) {
     let idx: Int = if namelen >= 4 { mib[3].to[Int]() } else if namelen == 3 { mib[2].to[Int]() } else { 0 }
     if idx < 0 || idx >= 8 { throw errno.ENOENT }
@@ -518,7 +514,6 @@ func handleHwBusDevices(mib: [8]Int32, namelen: Int, oldp: UInt64, oldlenp: UInt
     else { try writeOneUDevice(userAddr: oldp, handle: 8, parent: 3, name: "uart0", desc: "Serial Console UART", drv: "uart") }
 }
 
-@inline(.never)
 func handleUnixPcblist(sockType: UInt8, oldp: UInt64, oldlenp: UInt64) throws(errno.Errno) {
     if oldlenp == 0 { return }
     let avail = if let v = uaccess.archCopyInU64(oldlenp) { v } else { throw errno.EFAULT }
@@ -579,7 +574,6 @@ func handleUnixPcblist(sockType: UInt8, oldp: UInt64, oldlenp: UInt64) throws(er
     if !uaccess.archCopyOut(tailOff, src: hdr.span(), len: m4.SIZEOF_XUNPGEN) { throw errno.EFAULT }
 }
 
-@inline(.never)
 func handleKernFile(oldp: UInt64, oldlenp: UInt64) throws(errno.Errno) {
     if oldlenp == 0 { return }
     let avail = if let v = uaccess.archCopyInU64(oldlenp) { v } else { throw errno.EFAULT }
@@ -647,7 +641,6 @@ func handleKernFile(oldp: UInt64, oldlenp: UInt64) throws(errno.Errno) {
     if faulted { throw errno.EFAULT }
 }
 
-@inline(.never)
 func handleVfsConflist(oldp: UInt64, oldlenp: UInt64) throws(errno.Errno) {
     let nFs: Int = 4
     let need = (nFs * m4.SIZEOF_XVFSCONF).to[UInt64]()
@@ -671,7 +664,6 @@ func handleVfsConflist(oldp: UInt64, oldlenp: UInt64) throws(errno.Errno) {
     }
 }
 
-@inline(.never)
 func handleKernMsgbuf(oldp: UInt64, oldlenp: UInt64) throws(errno.Errno) {
     var mb: [2048]UInt8 = [0; 2048]
     var mSpan = mb.mutSpan()
@@ -681,7 +673,6 @@ func handleKernMsgbuf(oldp: UInt64, oldlenp: UInt64) throws(errno.Errno) {
     try writeOutBytes(oldp: oldp, oldlenp: oldlenp, data: mb.span(), dataLen: outLen)
 }
 
-@inline(.never)
 func handleKernGeomConfxml(oldp: UInt64, oldlenp: UInt64) throws(errno.Errno) {
     var xbuf: [3072]UInt8 = [0; 3072]
     var xSpan = xbuf.mutSpan()
@@ -787,7 +778,6 @@ func nameToOid(_ name: Span[UInt8], _ len: Int, out: inout [4]Int32) -> Int {
     0
 }
 
-@inline(.never)
 func dispatchMib(
     mib: [8]Int32,
     namelen: Int,

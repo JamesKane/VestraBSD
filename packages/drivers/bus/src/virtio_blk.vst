@@ -436,7 +436,6 @@ func vblkSubmitAndWait(
     }
 }
 
-@inline(.never)
 public func virtioBlkAttach(_ d: pci_types.PciDev) using exec_sched.Sleepable throws(errno.Errno) {
     let cCap = if let c = pci_types.pciFindVirtioCap(d, cfgType: 1) { c } else { throw errno.ENOENT }
     let nCap = if let c = pci_types.pciFindVirtioCap(d, cfgType: 2) { c } else { throw errno.ENOENT }

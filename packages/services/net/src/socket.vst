@@ -232,43 +232,6 @@ struct NetTable {
 
 static gNet: sync.SpinLock[NetTable] = sync.SpinLock[NetTable].make(NetTable.empty())
 
-@inline(.never)
-func resetSockSlot(_ s: inout SockSlot) {
-    s.inUse = false
-    s.serial = 0
-    s.fileId = fd.FILE_NONE
-    s.domain = 0
-    s.sockType = 0
-    s.proto = 0
-    s.state = ST_UNBOUND
-    s.shutRd = false
-    s.shutWr = false
-    s.wantCreds = false
-    s.peerId = 0
-    s.ownerPid = 0
-    s.ownerUid = 0
-    s.ownerGid = 0
-    s.peerPid = 0
-    s.peerUid = 0
-    s.peerGid = 0
-    s.boundPath[0] = 0
-    s.boundPathLen = 0
-    s.boundAddr4 = 0
-    s.boundPort = 0
-    s.peerAddr4 = 0
-    s.peerPort = 0
-    s.acceptCount = 0
-    s.msgHead = 0
-    s.msgTail = 0
-    s.msgCount = 0
-    var i: Int = 0
-    while i < MAX_MSGS_PER_SOCK {
-        s.msgs[i].inUse = false
-        s.msgs[i].nrights = 0
-        i = i &+ 1
-    }
-}
-
 func validSock(_ id: UInt32) -> Bool {
     id >= 1 && id.to[Int]() <= MAX_SOCKETS
 }
@@ -300,7 +263,7 @@ public func sockCreate(
         var i: Int = 0
         while i < MAX_SOCKETS {
             if !tbl.socks[i].inUse {
-                resetSockSlot(&tbl.socks[i])
+                tbl.socks[i] = SockSlot.empty()
                 tbl.socks[i].inUse = true
                 tbl.socks[i].serial = tbl.nextSerial
                 tbl.nextSerial = tbl.nextSerial &+ 1
@@ -465,7 +428,7 @@ public func sockConnectUnix(
         }
         if accIdx < 0 { return (errno.ENOBUFS, 0) }
         let accId = (accIdx &+ 1).toWrapping[UInt32]()
-        resetSockSlot(&tbl.socks[accIdx])
+        tbl.socks[accIdx] = SockSlot.empty()
         tbl.socks[accIdx].inUse = true
         tbl.socks[accIdx].serial = tbl.nextSerial
         tbl.nextSerial = tbl.nextSerial &+ 1
@@ -1035,7 +998,6 @@ public func sockShutdown(_ sockId: UInt32, how: Int32) throws(errno.Errno) {
 }
 
 // Mark-and-sweep cycle GC for unreachable AF_UNIX SCM_RIGHTS reference cycles!
-@inline(.never)
 public func sockUnixGc() {
     var discard: [64]UInt32 = [fd.FILE_NONE; 64]
     var nDiscard: Int = 0
@@ -1215,7 +1177,7 @@ public func sockClose(_ sockId: UInt32) {
             m = m &+ 1
         }
         runGc = tbl.inflightRights > 0
-        resetSockSlot(&tbl.socks[idx])
+        tbl.socks[idx] = SockSlot.empty()
     })
 
     var d: Int = 0

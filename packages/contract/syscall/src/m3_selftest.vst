@@ -73,7 +73,6 @@ func unbindIoWorker(_ arg: UInt64) using exec_sched.Sleepable {
     let _ = gUnbindSt.withLock({ s => s.doneCount.fetchAdd(1, order: .acqRel) })
 }
 
-@inline(.never)
 public func runM3UnbindSelfTest() using exec_sched.Sleepable -> Bool {
     log.logLine("==> M3 self-test: virtio-rng, md0, confxml, epoch/shrinker, 4-CPU forced unbind")
 

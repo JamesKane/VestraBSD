@@ -130,7 +130,6 @@ func writeU64ToSpace(_ vmId: UInt32, _ va: UInt64, _ v: UInt64) -> Bool {
     mem_vmspace.vmSpaceWriteBytes(vmId, va: va, src: buf.span(), len: 8)
 }
 
-@inline(.never)
 func mapElfImage(
     vmId: UInt32,
     vid: UInt32,
@@ -190,7 +189,6 @@ func mapElfImage(
     (maxEnd, phdrVa)
 }
 
-@inline(.never)
 func buildInitialStack(
     vmId: UInt32,
     execPath: Span[UInt8],
@@ -366,7 +364,6 @@ func buildInitialStack(
     initialSp
 }
 
-@inline(.never)
 func loadInterpreter(vmId: UInt32, mainVid: UInt32, interpOff: UInt64, interpLen: UInt64) using exec_sched.Sleepable throws(errno.Errno) -> UInt64 {
     var interpPath: [256]UInt8 = [0; 256]
     var ipSpan = interpPath.mutSpan()
@@ -388,7 +385,6 @@ func loadInterpreter(vmId: UInt32, mainVid: UInt32, interpOff: UInt64, interpLen
     iInfo.entry &+ ibase
 }
 
-@inline(.never)
 func rewriteShebangArgv(
     sb: elf.ShebangInfo,
     curPath: Span[UInt8],
@@ -413,7 +409,6 @@ func rewriteShebangArgv(
     argvIn = copy newArgv
 }
 
-@inline(.never)
 func buildExecImage(
     startDir: UInt32,
     pathIn: Span[UInt8],
@@ -597,7 +592,6 @@ public func procExecve(
     tf = trap.tfInitUser(entryPc: entryPc, userSp: initialSp, arg0: initialSp)
 }
 
-@inline(.never)
 public func procLaunchInit(interactive: Bool, preferSbinInit: Bool = false) using exec_sched.Sleepable throws(errno.Errno) {
     let root = vnode.vfsRootId()
     let consPath = "/dev/console"

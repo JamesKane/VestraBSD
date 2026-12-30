@@ -809,7 +809,6 @@ func getOrCacheMsdosVnode(info: msdos_fs.MsdosNodeInfo, parentId: UInt32) throws
 
 // MARK: - Mount Root UFS2 & Subtree MSDOSFS
 
-@inline(.never)
 public func vfsMountRootUfs(_ providerId: UInt32) using exec_sched.Sleepable throws(errno.Errno) {
     vfsInit()
     try ufs_fs.ufsMount(providerId, readOnly: false)
@@ -838,7 +837,6 @@ public func vfsMountRootUfs(_ providerId: UInt32) using exec_sched.Sleepable thr
     log.logLine("  vfs: mounted UFS2 root (/) and devfs (/dev)")
 }
 
-@inline(.never)
 public func vfsMountMsdosAt(mountPath: Str, providerId: UInt32) using exec_sched.Sleepable throws(errno.Errno) {
     try msdos_fs.msdosMount(providerId)
     let root = vfsRootId()
@@ -1952,7 +1950,6 @@ struct TarPopulateScratch {
 
 static gTarScratch: sync.SpinLock[TarPopulateScratch] = sync.SpinLock[TarPopulateScratch].make(TarPopulateScratch.empty())
 
-@inline(.never)
 public func vfsPopulateFromMfsRoot(mfsAddr: UInt64, mfsSize: UInt64) using exec_sched.Sleepable throws(errno.Errno) {
     vfsInit()
     let root = vfsRootId()

@@ -68,7 +68,6 @@ func getPager(_ objId: UInt32) -> PagerOps {
     ops
 }
 
-@inline(.never)
 func fetchPageViaPager(_ objId: UInt32, pageIdx: UInt64, pager: PagerOps) using exec_sched.Sleepable throws(errno.Errno) {
     if mem_vmobj.vmObjHasResidentPage(objId, pageIdx: pageIdx) {
         return
@@ -181,7 +180,6 @@ public func pcacheWrite(
     wrote
 }
 
-@inline(.never)
 public func pcacheSync(
     _ objId: UInt32,
     startPage: UInt64,

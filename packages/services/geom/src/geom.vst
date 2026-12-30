@@ -514,7 +514,6 @@ func formatGptLabelName(lbl: [40]UInt8, lblLen: Int) -> ([48]UInt8, Int) {
     (out, n)
 }
 
-@inline(.never)
 public func geomTaste(_ diskProviderId: UInt32) using exec_sched.Sleepable {
     let diskInfo = if let d = geomGetProvider(diskProviderId) { d } else { return }
     if diskInfo.mediaSize < 18432 || diskInfo.sectorSize < 512 {

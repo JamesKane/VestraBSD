@@ -169,17 +169,6 @@ func classifyGptGuid(_ s: Span[UInt8], at off: Int) -> PartKind {
     PartKind.unknown
 }
 
-func resetPartTable(_ tbl: inout PartTable) {
-    tbl.scheme = .none
-    tbl.sectorSize = 512
-    tbl.totalSectors = 0
-    tbl.firstUsableLba = 0
-    tbl.lastUsableLba = 0
-    var i: Int = 0
-    while i < 16 { tbl.diskGuid[i] = 0; i = i &+ 1 }
-    tbl.count = 0
-}
-
 func rangeOverlaps(_ tbl: inout PartTable, start: UInt64, count: UInt64) -> Bool {
     if count == 0 {
         return true
@@ -284,7 +273,7 @@ func parseGpt(
         throw errno.EINVAL
     }
 
-    resetPartTable(&out)
+    out = PartTable.empty()
     out.scheme = .gpt
     out.sectorSize = sectorSize
     out.totalSectors = totalSectors
@@ -342,14 +331,13 @@ func classifyMbrType(_ t: UInt8) -> PartKind {
     PartKind.unknown
 }
 
-@inline(.never)
 public func parsePartTable(
     _ headSectors: Span[UInt8],
     sectorSize: UInt32,
     totalSectors: UInt64,
     out: inout PartTable
 ) throws(errno.Errno) {
-    resetPartTable(&out)
+    out = PartTable.empty()
     if sectorSize < 512 || (sectorSize & (sectorSize &- 1)) != 0 || sectorSize > 4096 {
         throw errno.EINVAL
     }
@@ -376,7 +364,7 @@ public func parsePartTable(
     }
 
     var hasProtective = false
-    resetPartTable(&out)
+    out = PartTable.empty()
     out.scheme = .mbr
     out.sectorSize = sectorSize
     out.totalSectors = totalSectors
@@ -398,15 +386,15 @@ public func parsePartTable(
             continue
         }
         if lbaStart == 0 {
-            resetPartTable(&out)
+            out = PartTable.empty()
             throw errno.EINVAL
         }
         if totalSectors > 0 && (lbaStart &+ lbaLen) > totalSectors {
-            resetPartTable(&out)
+            out = PartTable.empty()
             throw errno.EINVAL
         }
         if rangeOverlaps(&out, start: lbaStart, count: lbaLen) {
-            resetPartTable(&out)
+            out = PartTable.empty()
             throw errno.EINVAL
         }
         let idx = out.count
@@ -419,7 +407,7 @@ public func parsePartTable(
     }
 
     if out.count == 0 {
-        resetPartTable(&out)
+        out = PartTable.empty()
         if hasProtective {
             if let ge = gptErr {
                 throw ge

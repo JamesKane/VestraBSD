@@ -124,7 +124,6 @@ public func ufsIsMounted() -> Bool {
 // MARK: - Low-level Disk I/O Helpers (via 4 KiB stack chunk into UfsMountData buffers)
 
 // bufSel: 0=sbRaw, 1=csRaw, 2=blkBuf, 3=cgBuf, 4=indirBuf, 5=indirBuf2, 6=iblkBuf
-@inline(.never)
 func diskReadIntoBuf(pid: UInt32, diskOff: UInt64, bufSel: Int, byteLen: Int) using exec_sched.Sleepable throws(errno.Errno) {
     var chunk: [512]UInt8 = [0; 512]
     var done: Int = 0
@@ -150,7 +149,6 @@ func diskReadIntoBuf(pid: UInt32, diskOff: UInt64, bufSel: Int, byteLen: Int) us
     }
 }
 
-@inline(.never)
 func diskWriteFromBuf(pid: UInt32, diskOff: UInt64, bufSel: Int, byteLen: Int) using exec_sched.Sleepable throws(errno.Errno) {
     var chunk: [512]UInt8 = [0; 512]
     var done: Int = 0
@@ -340,7 +338,6 @@ func writeDinodeLocked(ino: UInt32, di: fs_ufs.Ufs2Dinode) using exec_sched.Slee
     try graph.geomWrite(pid, offset: blkOff &+ secOff, src: secBuf.span(), len: 512)
 }
 
-@inline(.never)
 func zeroDiskRegionLocked(pid: UInt32, diskOff: UInt64, byteLen: Int) using exec_sched.Sleepable throws(errno.Errno) {
     let zeros: [512]UInt8 = [0; 512]
     var done: Int = 0
@@ -717,7 +714,6 @@ func reconcileSummariesLocked() using exec_sched.Sleepable throws(errno.Errno) {
 
 // MARK: - Mount & Unmount
 
-@inline(.never)
 public func ufsMount(_ providerId: UInt32, readOnly: Bool) using exec_sched.Sleepable throws(errno.Errno) {
     let lock = try acquireUfsMeta()
     defer { exec_sched.sleepLockUnlock(lock) }

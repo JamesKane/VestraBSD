@@ -113,7 +113,6 @@ public func sysKqueue(flags: UInt32) throws(errno.Errno) -> UInt64 {
     fdNum.to[UInt64]()
 }
 
-@inline(.never)
 public func sysKevent(
     kqFd: Int,
     changelist: UInt64,
@@ -239,7 +238,6 @@ public func sysInotifyRmWatch(fdNum: Int, wd: Int32) throws(errno.Errno) -> UInt
 
 // MARK: - select / pselect / ppoll
 
-@inline(.never)
 public func sysSelectCommon(
     nfds: Int,
     readfdsPtr: UInt64,
@@ -349,7 +347,6 @@ public func sysPselect(nfds: Int, r: UInt64, w: UInt64, e: UInt64, tsPtr: UInt64
     try sysSelectCommon(nfds: nfds, readfdsPtr: r, writefdsPtr: w, exceptfdsPtr: e, hasTimeout: hasTo, deadlineTicks: dl, sigmaskPtr: maskPtr)
 }
 
-@inline(.never)
 public func sysPpoll(fdsPtr: UInt64, nfds: Int, tsPtr: UInt64, maskPtr: UInt64) using exec_sched.Sleepable throws(errno.Errno) -> UInt64 {
     if nfds < 0 || nfds > 64 { throw errno.EINVAL }
     if nfds > 0 && fdsPtr == 0 { throw errno.EFAULT }
@@ -573,7 +570,6 @@ public func sysConnect(fdNum: Int, addrPtr: UInt64, addrLen: Int) throws(errno.E
     }
 }
 
-@inline(.never)
 public func sysSendto(fdNum: Int, bufPtr: UInt64, len: Int, flags: UInt32, toPtr: UInt64, toLen: Int) using exec_sched.Sleepable throws(errno.Errno) -> UInt64 {
     let (sid, f) = try lookupSockFd(fdNum)
     let nb = (f.flags & fd.O_NONBLOCK) != 0 || (flags & socket.MSG_DONTWAIT) != 0
@@ -611,7 +607,6 @@ public func sysSendto(fdNum: Int, bufPtr: UInt64, len: Int, flags: UInt32, toPtr
     sent.to[UInt64]()
 }
 
-@inline(.never)
 public func sysRecvfrom(fdNum: Int, bufPtr: UInt64, len: Int, flags: UInt32, fromPtr: UInt64, fromLenPtr: UInt64) using exec_sched.Sleepable throws(errno.Errno) -> UInt64 {
     let (sid, f) = try lookupSockFd(fdNum)
     let want = if len > 512 { 512 } else if len < 0 { 0 } else { len }
@@ -653,7 +648,6 @@ public func sysRecvfrom(fdNum: Int, bufPtr: UInt64, len: Int, flags: UInt32, fro
     res.bytesRead.to[UInt64]()
 }
 
-@inline(.never)
 public func sysSendmsg(fdNum: Int, msgPtr: UInt64, flags: UInt32) using exec_sched.Sleepable throws(errno.Errno) -> UInt64 {
     let (sid, f) = try lookupSockFd(fdNum)
     let nb = (f.flags & fd.O_NONBLOCK) != 0 || (flags & socket.MSG_DONTWAIT) != 0
@@ -751,7 +745,6 @@ public func sysSendmsg(fdNum: Int, msgPtr: UInt64, flags: UInt32) using exec_sch
     sent.to[UInt64]()
 }
 
-@inline(.never)
 public func sysRecvmsg(fdNum: Int, msgPtr: UInt64, flags: UInt32) using exec_sched.Sleepable throws(errno.Errno) -> UInt64 {
     let (sid, f) = try lookupSockFd(fdNum)
     var mbuf: [48]UInt8 = [0; 48]
@@ -972,7 +965,6 @@ func writeStrInto(_ dst: inout [256]UInt8, _ off: Int, _ s: Str) {
 }
 
 // Writes exact 2344-byte FreeBSD 16 `struct statfs` directly to userAddr in small zeroed chunks (no 2.3 KiB stack array!).
-@inline(.never)
 func copyOutStatfs(userAddr: UInt64, fsType: Str, mntFrom: Str, mntOn: Str, fsId: UInt32) throws(errno.Errno) {
     if userAddr == 0 { throw errno.EFAULT }
     var zero: [256]UInt8 = [0; 256]
@@ -1067,7 +1059,6 @@ public func sysKldFind(filePtr: UInt64) throws(errno.Errno) -> UInt64 {
     throw errno.ENOENT
 }
 
-@inline(.never)
 public func sysKldStat(fileid: Int32, statPtr: UInt64) throws(errno.Errno) {
     if fileid != 1 { throw errno.ENOENT }
     if statPtr == 0 { throw errno.EFAULT }

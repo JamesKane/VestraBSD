@@ -203,7 +203,7 @@ public func withBrandedLease[R: Escapable](
     _ leaseId: UInt32,
     _ body: sink nonescaping linear [Brand](lease_core.BrandedLease[Brand]) -> R
 ) -> R {
-    body(lease_core.BrandedLease(leaseId: leaseId))
+    lease_core.withBrandedLease(leaseId, body)
 }
 
 // MARK: - Resource Grants (Regs, IRQ, Pub, DMA Ledger Hooks)

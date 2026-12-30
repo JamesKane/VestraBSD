@@ -123,7 +123,6 @@ func logStepErr(_ msg: Str, _ e: errno.Errno) {
     lb.flush()
 }
 
-@inline(.never)
 func runEarlyBoot(
     metadataVa: UInt64,
     kernendVa: UInt64,
@@ -223,7 +222,6 @@ func runEarlyBoot(
     smpOk
 }
 
-@inline(.never)
 func runM2OrM3Boot() -> UInt8 {
     // Safety: gBootInfo is immutable read-only state after runEarlyBoot.
     with RawMemory {
@@ -239,7 +237,6 @@ func runM2OrM3Boot() -> UInt8 {
     }
 }
 
-@inline(.never)
 func runM1Boot() -> Bool {
     // Safety: gMachineGraph is immutable read-only state after runEarlyBoot.
     with RawMemory {

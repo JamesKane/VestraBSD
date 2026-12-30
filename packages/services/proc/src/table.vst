@@ -154,8 +154,26 @@ public struct ProcSlot {
             mainLwpid: 0,
             itimerDeadline: 0,
             itimerInterval: 0,
-            rlimCur: [0x7fff_ffff_ffff_ffff; 17],
-            rlimMax: [0x7fff_ffff_ffff_ffff; 17],
+            rlimCur: [
+                0x7fff_ffff_ffff_ffff, 0x7fff_ffff_ffff_ffff, 0x7fff_ffff_ffff_ffff,
+                8 * 1024 * 1024, // RLIMIT_STACK
+                0x7fff_ffff_ffff_ffff, 0x7fff_ffff_ffff_ffff, 0x7fff_ffff_ffff_ffff,
+                0x7fff_ffff_ffff_ffff,
+                64, // RLIMIT_NOFILE
+                0x7fff_ffff_ffff_ffff, 0x7fff_ffff_ffff_ffff, 0x7fff_ffff_ffff_ffff,
+                0x7fff_ffff_ffff_ffff, 0x7fff_ffff_ffff_ffff, 0x7fff_ffff_ffff_ffff,
+                0x7fff_ffff_ffff_ffff, 0x7fff_ffff_ffff_ffff,
+            ],
+            rlimMax: [
+                0x7fff_ffff_ffff_ffff, 0x7fff_ffff_ffff_ffff, 0x7fff_ffff_ffff_ffff,
+                64 * 1024 * 1024, // RLIMIT_STACK
+                0x7fff_ffff_ffff_ffff, 0x7fff_ffff_ffff_ffff, 0x7fff_ffff_ffff_ffff,
+                0x7fff_ffff_ffff_ffff,
+                64, // RLIMIT_NOFILE
+                0x7fff_ffff_ffff_ffff, 0x7fff_ffff_ffff_ffff, 0x7fff_ffff_ffff_ffff,
+                0x7fff_ffff_ffff_ffff, 0x7fff_ffff_ffff_ffff, 0x7fff_ffff_ffff_ffff,
+                0x7fff_ffff_ffff_ffff, 0x7fff_ffff_ffff_ffff,
+            ],
             loginName: [b'r', b'o', b'o', b't', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
             loginNameLen: 4,
             comm: [0; 32],
@@ -269,91 +287,6 @@ struct ProcTable {
 
 static gProcs: sync.SpinLock[ProcTable] = sync.SpinLock[ProcTable].make(ProcTable.empty())
 
-// In-place reset avoids placing a ~5 KiB ProcSlot temporary on the 16 KiB kernel stack (BUG-M2-01).
-@inline(.never)
-func resetProcSlot(_ s: inout ProcSlot) {
-    s.stage = STAGE_FREE
-    s.pid = 0
-    s.ppid = 0
-    s.pgrp = 0
-    s.sid = 0
-    s.cred = auth.Cred.root()
-    s.umask = 0o022
-    s.capMode = false
-    s.vmSpaceId = mem_vmspace.VMSPACE_NONE
-    s.cwdVnode = vnode.VNODE_NONE
-    s.rootVnode = vnode.VNODE_NONE
-    s.brkBase = 0
-    s.brkAddr = 0
-    s.exitStatus = 0
-    s.stopSig = 0
-    s.stopReported = false
-    s.continued = false
-    s.vforkParentPid = 0
-    s.tlsBase = 0
-    s.cttyKind = CTTY_NONE
-    s.cttyUnit = 0
-    s.nice = 0
-    s.startTicks = 0
-    s.tracedBy = 0
-    s.procdescActive = false
-    s.procdescDaemon = false
-    s.liveThreads = 0
-    s.mainLwpid = 0
-    s.itimerDeadline = 0
-    s.itimerInterval = 0
-    var r: Int = 0
-    while r < 17 {
-        s.rlimCur[r] = 0x7fff_ffff_ffff_ffff
-        s.rlimMax[r] = 0x7fff_ffff_ffff_ffff
-        r = r &+ 1
-    }
-    s.rlimCur[8] = 64 // RLIMIT_NOFILE
-    s.rlimMax[8] = 64
-    s.rlimCur[3] = 8 * 1024 * 1024 // RLIMIT_STACK
-    s.rlimMax[3] = 64 * 1024 * 1024
-    s.loginName[0] = b'r'; s.loginName[1] = b'o'; s.loginName[2] = b'o'; s.loginName[3] = b't'; s.loginName[4] = 0
-    s.loginNameLen = 4
-    s.comm[0] = 0
-    s.execPath[0] = 0
-    s.execPathLen = 0
-    s.savedArgs[0] = 0
-    s.savedArgsLen = 0
-    var si: Int = 0
-    while si < signals.MAX_SIG {
-        s.sig.actions[si] = signals.SigAction.dflt()
-        si = si &+ 1
-    }
-    s.sig.pending = signals.SigSet.empty()
-    s.sig.mask = signals.SigSet.empty()
-    var fi: Int = 0
-    while fi < fd.MAX_FDS {
-        s.fdt.slots[fi] = fd.FdSlot.empty()
-        fi = fi &+ 1
-    }
-    s.initTf = trap.tfEmpty()
-}
-
-@inline(.never)
-func resetProcThread(_ t: inout ProcThread) {
-    t.inUse = false
-    t.pid = 0
-    t.lwpid = 0
-    t.tlsBase = 0
-    t.sigfastblockVa = 0
-    t.robustListVa = 0
-    t.robustInactVa = 0
-    t.childTidVa = 0
-    t.sigMask = signals.SigSet.empty()
-    t.sigPending = signals.SigSet.empty()
-    t.altStackSp = 0
-    t.altStackSize = 0
-    t.altStackFlags = 4 // SS_DISABLE
-    t.thrWoken = false
-    t.name[0] = 0
-    t.initTf = trap.tfEmpty()
-}
-
 public func procInit() {
     tty.ttyRegisterSignalCallback(procKillPgrp)
 }
@@ -415,7 +348,7 @@ func allocThreadLocked(_ tbl: inout ProcTable, pid: UInt32, tlsBase: UInt64) -> 
     var i: Int = 0
     while i < MAX_PROC_THREADS {
         if !tbl.threads[i].inUse {
-            resetProcThread(&tbl.threads[i])
+            tbl.threads[i] = ProcThread.empty()
             let lwp = tbl.nextLwpid
             tbl.nextLwpid = tbl.nextLwpid &+ 1
             tbl.threads[i].inUse = true
@@ -1628,7 +1561,7 @@ public func procThrNew(
 
     if !ok {
         gProcs.withLock({ tbl =>
-            if let ti = findThreadByLwpLocked(tbl, lwp) { resetProcThread(&tbl.threads[ti]) }
+            if let ti = findThreadByLwpLocked(tbl, lwp) { tbl.threads[ti] = ProcThread.empty() }
             if let pi = findSlotByPidLocked(tbl, pid) {
                 if tbl.slots[pi].liveThreads > 0 { tbl.slots[pi].liveThreads = tbl.slots[pi].liveThreads &- 1 }
             }
@@ -1666,7 +1599,7 @@ public func procThrExit(stateAddr: UInt64) -> Never {
 
     let lastThread: Bool = gProcs.withLock({ tbl =>
         if let ti = findThreadByLwpLocked(tbl, lwp) {
-            resetProcThread(&tbl.threads[ti])
+            tbl.threads[ti] = ProcThread.empty()
         }
         if let pi = findSlotByPidLocked(tbl, pid) {
             if tbl.slots[pi].liveThreads > 1 {
@@ -1882,7 +1815,7 @@ public func procFork(_ parentTf: trap.TrapFrame, isVfork: Bool) using exec_sched
         let lwp = tbl.threads[ti].lwpid
         tbl.threads[ti].sigMask = tbl.slots[pIdx].sig.mask
 
-        resetProcSlot(&tbl.slots[freeIdx])
+        tbl.slots[freeIdx] = ProcSlot.empty()
         tbl.slots[freeIdx].stage = STAGE_ALIVE
         tbl.slots[freeIdx].pid = pid
         tbl.slots[freeIdx].ppid = parentPid
@@ -1961,8 +1894,8 @@ public func procFork(_ parentTf: trap.TrapFrame, isVfork: Bool) using exec_sched
     }
     if !spawned {
         gProcs.withLock({ tbl =>
-            if let ti = findThreadByLwpLocked(tbl, childLwp) { resetProcThread(&tbl.threads[ti]) }
-            if let ci = findSlotByPidLocked(tbl, childPid) { resetProcSlot(&tbl.slots[ci]) }
+            if let ti = findThreadByLwpLocked(tbl, childLwp) { tbl.threads[ti] = ProcThread.empty() }
+            if let ci = findSlotByPidLocked(tbl, childPid) { tbl.slots[ci] = ProcSlot.empty() }
         })
         ri = 0
         while ri < nRetain {
@@ -2129,7 +2062,7 @@ public func procExit(code: Int32, signaled: Bool) -> Never {
         var ti: Int = 0
         while ti < MAX_PROC_THREADS {
             if tbl.threads[ti].inUse && tbl.threads[ti].pid == myPid {
-                resetProcThread(&tbl.threads[ti])
+                tbl.threads[ti] = ProcThread.empty()
             }
             ti = ti &+ 1
         }
@@ -2240,7 +2173,7 @@ public func procWait4(
                         matchedAny = true
                         if st == STAGE_ZOMBIE {
                             let es = tbl.slots[i].exitStatus
-                            resetProcSlot(&tbl.slots[i])
+                            tbl.slots[i] = ProcSlot.empty()
                             return (cpid, es, true)
                         }
                         if st == STAGE_STOPPED && !tbl.slots[i].stopReported
@@ -2414,7 +2347,7 @@ public func procAllocInitSlot(
     fd.fileRetain(consFileId)
 
     let (pid, lwp): (UInt32, Int64) = gProcs.withLock({ tbl =>
-        resetProcSlot(&tbl.slots[0])
+        tbl.slots[0] = ProcSlot.empty()
         let ti = allocThreadLocked(&tbl, pid: 1, tlsBase: 0) ?? 0
         let mainLwp = tbl.threads[ti].lwpid
         tbl.slots[0].stage = STAGE_ALIVE

@@ -162,7 +162,6 @@ public func pciDeviceCount() -> Int {
     gPciBus.withLock({ st => st.devCount })
 }
 
-@inline(.never)
 public func pciProbeAll() using exec_sched.Sleepable throws(errno.Errno) {
     let (ecamPa, ecamSize) = exec_platform.busPciEcamRange()
     if ecamPa == 0 || ecamSize == 0 {

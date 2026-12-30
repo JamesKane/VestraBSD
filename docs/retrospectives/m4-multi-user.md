@@ -44,8 +44,8 @@ Specific Vestra wins in M4:
 
 | ID | Host / Target | Phase | Summary | Minimal Repro | Workaround | Upstream Status |
 |---|---|---|---|---|---|---|
-| `BUG-M2-01` | All / All 3 ISAs | Codegen (`VestraLLVM` IR lowering) | Carried over from M2/M3: **No `llvm.lifetime.start`/`end` for lexical-scope locals + no placement-init for `out = T.empty()`**, requiring manual `@inline(.never)` + `reset*(&slot)` helpers to stay under 16 KiB kernel stacks (`llvm-objdump` max M4 frames: `runEarlyBoot` 8192 B, `procForEachVisible` 5888 B, `sysPosixOpenpt` 5624 B, `ptyRelease` 5504 B, `sockForEachUnix` 4632 B) | See M2/M3 retrospectives | In-place `reset*(&slot)` helpers + `@inline(.never)` on heavy handlers (`VB-WORKAROUND-06`) | Open |
-| `BUG-M3-01` | All / All 3 ISAs | Sema (rank-2 type checker) | Carried over from M3: **Cannot forward a rank-2 `[Brand]` closure parameter directly to another function expecting an identical rank-2 `[Brand]` closure** | See M3 retrospective | Direct `body(...)` invocation in `core.lease.withBrandedLease` (`VB-WORKAROUND-07`) | Open |
+| `BUG-M2-01` | All / All 3 ISAs | Codegen (`VestraLLVM` IR lowering) | Carried over from M2/M3: No `llvm.lifetime.start`/`end` for lexical-scope locals + no placement-init for `out = T.empty()` + inlining large frames in freestanding builds | See M2/M3 retrospectives | **Removed** (deleted `resetProcSlot`, `resetProcThread`, `resetSockSlot`, `resetPartTable`, and all 44 `@inline(.never)` annotations; `sysPosixOpenpt` 5624 B → <1 KiB, `ptyRelease` 5504 B → <1 KiB, `sysRenameAt` 4408 B → <1 KiB, `dispatchMib` 2712 B → <1 KiB, `geomTaste` 1832 B) | **Fixed** (`0bf3033` `frame-lifetimes`, `8575da9` `large-frames`, `ffbf3d7` `in-place-constants`) |
+| `BUG-M3-01` | All / All 3 ISAs | Sema (rank-2 type checker) | Carried over from M3: Could not forward a rank-2 `[Brand]` closure parameter directly to another function expecting an identical rank-2 `[Brand]` closure | See M3 retrospective | **Removed** (`core.lease.withBrandedLease` now forwards directly to `lease_core.withBrandedLease`) | **Fixed** (`32d9a3e` `rank2-forward`) |
 
 ---
 
@@ -77,11 +77,11 @@ Specific Vestra wins in M4:
 
 ## 5. Active Workarounds Carried Forward
 
+`VB-WORKAROUND-06` (`BUG-M2-01`: 44 `@inline(.never)` annotations + `resetProcSlot`/`resetProcThread`/`resetSockSlot`/`resetPartTable`) and `VB-WORKAROUND-07` (`BUG-M3-01`: rank-2 `[Brand]` forwarding in `core.lease.withBrandedLease`) were **both deleted** after verifying upstream commits `0bf3033`, `32d9a3e`, `8575da9`, and `ffbf3d7`. Only one naming-convention workaround remains:
+
 | Workaround ID | Location(s) | Reason | Removal Trigger |
 |---|---|---|---|
 | `VB-WORKAROUND-05` | `packages/lib/*/Vestra.toml`, `packages/contract/syscall/Vestra.toml` | `ERG-M1-05` / `ERG-M2-05`: single-segment package names | Optional dotted package namespaces in `Vestra.toml` |
-| `VB-WORKAROUND-06` | `packages/services/{vfs,geom,fs_ufs,fs_msdos,proc,event,net}`, `packages/contract/syscall` | `BUG-M2-01`: missing `llvm.lifetime.start`/`end` & no placement-init for `out = T.empty()` | Emit `llvm.lifetime.start`/`end` for lexical-scope locals & placement-init in `VestraLLVM` |
-| `VB-WORKAROUND-07` | `packages/core/src/lease.vst` (`withBrandedLease`) | `BUG-M3-01`: rank-2 `[Brand]` closure forwarding alpha-equivalence | Fix alpha-equivalence when forwarding rank-2 polymorphic function values |
 
 ---
 
@@ -90,11 +90,10 @@ Specific Vestra wins in M4:
 ### P0 — Compiler bugs / target blockers
 - **Zero P0 blockers!** Release `vestrac 941ec0b` compiled **50,137 LOC** across 28 kernel packages, host tests, and 3 freestanding ISAs with **zero ICEs** and **zero miscompilations**, booting unmodified stock FreeBSD 16.0-CURRENT multi-user installations to `login:` and matching the stock oracle 100% on `amd64`, `arm64`, and `riscv64`.
 
-### P1 — High-impact developer velocity, safety & codegen
-1. **Symbolic `[v; N]` repeat literals & combined/cached `check` + `audit` (`ERG-M4-01`):** Checking only DAG roots in `./vb check` already cut 3-ISA check+audit from ~170s to **29.2s**; symbolic `[v; N]` expansion and avoiding double-checking between `vestrac check` and `vestrac audit` will drop it under 10s for M5+.
+### P1 — High-impact developer velocity & safety
+1. **Symbolic `[v; N]` repeat literals & combined/cached `check` + `audit` (`ERG-M4-01`):** Checking only DAG roots in `./vb check` (plus upstream `13ad237` `check-speed`) already cut 3-ISA check+audit from ~170s to **29.2s**; symbolic `[v; N]` expansion and avoiding double-checking between `vestrac check` and `vestrac audit` will drop it under 10s for M5+.
 2. **Allow `comptime` constants (including imported `const`) in fixed-size array types `[pkg.N]T` (`ERG-M4-03`):** Would have statically prevented M4's only memory-corruption bug (`gPagers` `[512]` drifting from `mem_vmobj.MAX_VM_OBJS = 4096`).
-3. **Emit `llvm.lifetime.start`/`end` for lexical-scope locals + placement-init (`BUG-M2-01`)** and consider a compile-time `[build] max-frame-size` warning for freestanding 16 KiB kernel stacks.
-4. **Fix rank-2 `[Brand]` closure forwarding alpha-equivalence (`BUG-M3-01`).**
+3. **Optional `[build] max-frame-size` warning** for freestanding kernels (nice-to-have guardrail alongside the now-fixed `frame-lifetimes`/`large-frames`/`in-place-constants` passes).
 
 ### P2 — Language / Spec RFD candidates (post-freeze)
 1. **Module import aliasing (`import pkg.mod as alias`, `ERG-M3-02`).**
