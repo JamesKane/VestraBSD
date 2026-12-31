@@ -43,6 +43,8 @@ import foundation.types
 import machine.acpi
 import maps
 import powerlib
+import jaillib
+import proc.jail
 import proc.table
 import svc_geom.graph
 import svc_net.netstack
@@ -295,6 +297,11 @@ const NET_VTNET_UNBIND: Int32 = 209
 
 // CTL_SECURITY sub-OIDs
 const SEC_JAIL_JAILED: Int32 = 200
+const SEC_JAIL_VNET: Int32 = 201
+const SEC_JAIL_LIST: Int32 = 202
+const SEC_JAIL_PARAM: Int32 = 210
+const SEC_JAIL_PARAM_COUNT: Int32 = 29
+const NET_INET_IP_FORWARDING: Int32 = 260
 
 struct SysctlState {
     var hostname: [64]UInt8
@@ -1086,8 +1093,17 @@ func nameToOid(_ name: Span[UInt8], _ len: Int, out: inout [4]Int32) -> Int {
     if nameEquals(name, len, "net.inet.tcp.cc.algorithm") { out[0] = CTL_NET; out[1] = NET_TCP_CC_ALGO; return 2 }
     if nameEquals(name, len, "net.inet.tcp.cc.available") { out[0] = CTL_NET; out[1] = NET_TCP_CC_AVAIL; return 2 }
     if nameEquals(name, len, "net.vestrabsd.vtnet_unbind") { out[0] = CTL_NET; out[1] = NET_VTNET_UNBIND; return 2 }
+    if nameEquals(name, len, "net.inet.ip.forwarding") { out[0] = CTL_NET; out[1] = NET_INET_IP_FORWARDING; return 2 }
 
     if nameEquals(name, len, "security.jail.jailed") { out[0] = CTL_SECURITY; out[1] = SEC_JAIL_JAILED; return 2 }
+    if nameEquals(name, len, "security.jail.vnet") { out[0] = CTL_SECURITY; out[1] = SEC_JAIL_VNET; return 2 }
+    if nameEquals(name, len, "security.jail.list") { out[0] = CTL_SECURITY; out[1] = SEC_JAIL_LIST; return 2 }
+    if nameEquals(name, len, "security.jail.param") { out[0] = CTL_SECURITY; out[1] = SEC_JAIL_PARAM; return 2 }
+    if nameStartsWith(name, len, "security.jail.param.") {
+        if let pid = jailParamNameToId(name, len) {
+            out[0] = CTL_SECURITY; out[1] = SEC_JAIL_PARAM; out[2] = pid; return 3
+        }
+    }
     if nameEquals(name, len, "user.localbase") { out[0] = CTL_USER; out[1] = 21; return 2 }
     0
 }
@@ -1245,10 +1261,37 @@ func dispatchMib(
                 try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "vm.overcommit"); return
             } else if t0 == CTL_SECURITY && t1 == SEC_JAIL_JAILED {
                 try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "security.jail.jailed"); return
+            } else if t0 == CTL_SECURITY && t1 == SEC_JAIL_VNET {
+                try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "security.jail.vnet"); return
+            } else if t0 == CTL_SECURITY && t1 == SEC_JAIL_PARAM && namelen >= 5 {
+                let pstr = jailParamIdToName(mib[4])
+                if pstr.bytes().count > 0 { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: pstr); return }
+            } else if t0 == CTL_NET && t1 == NET_INET_IP_FORWARDING {
+                try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "net.inet.ip.forwarding"); return
             }
             throw errno.ENOENT
         }
         if sub == CTL_SYSCTL_NEXT || sub == CTL_SYSCTL_NEXTNOSKIP {
+            // Walk security.jail.param.* sub-tree for unmodified libjail / jail(8) / jls(8)!
+            if namelen >= 4 && mib[2] == CTL_SECURITY && mib[3] == SEC_JAIL_PARAM {
+                let curP: Int32 = if namelen >= 5 { mib[4] } else { 0 }
+                let nxtP = curP &+ 1
+                if nxtP <= SEC_JAIL_PARAM_COUNT {
+                    var out3: [12]UInt8 = [0; 12]
+                    let u0 = CTL_SECURITY.toWrapping[UInt32]()
+                    let u1 = SEC_JAIL_PARAM.toWrapping[UInt32]()
+                    let u2 = nxtP.toWrapping[UInt32]()
+                    out3[0] = (u0 & 0xff).toWrapping[UInt8](); out3[1] = ((u0 >> 8) & 0xff).toWrapping[UInt8]()
+                    out3[2] = ((u0 >> 16) & 0xff).toWrapping[UInt8](); out3[3] = ((u0 >> 24) & 0xff).toWrapping[UInt8]()
+                    out3[4] = (u1 & 0xff).toWrapping[UInt8](); out3[5] = ((u1 >> 8) & 0xff).toWrapping[UInt8]()
+                    out3[6] = ((u1 >> 16) & 0xff).toWrapping[UInt8](); out3[7] = ((u1 >> 24) & 0xff).toWrapping[UInt8]()
+                    out3[8] = (u2 & 0xff).toWrapping[UInt8](); out3[9] = ((u2 >> 8) & 0xff).toWrapping[UInt8]()
+                    out3[10] = ((u2 >> 16) & 0xff).toWrapping[UInt8](); out3[11] = ((u2 >> 24) & 0xff).toWrapping[UInt8]()
+                    try writeOutBytes(oldp: oldp, oldlenp: oldlenp, data: out3.span(), dataLen: 12)
+                    return
+                }
+                throw errno.ENOENT
+            }
             // Simple ordered walk over core showcase OIDs for `sysctl -a`
             let cur0: Int32 = if namelen >= 3 { mib[2] } else { 0 }
             let cur1: Int32 = if namelen >= 4 { mib[3] } else { 0 }
@@ -1299,6 +1342,10 @@ func dispatchMib(
         if sub == CTL_SYSCTL_OIDFMT && namelen >= 4 {
             let t0 = mib[2]
             let t1 = mib[3]
+            if t0 == CTL_SECURITY && t1 == SEC_JAIL_PARAM && namelen >= 5 {
+                try writeJailParamFmt(paramId: mib[4], oldp: oldp, oldlenp: oldlenp)
+                return
+            }
             var isStr = false
             var isU64 = false
             var isIk = false
@@ -1562,19 +1609,33 @@ func dispatchMib(
             return
         }
         if sub == KERN_HOSTNAME {
+            let curJid = table.procCurrentJailId()
             if newp != 0 && newlen > 0 && newlen < 64 {
                 var hbuf: [64]UInt8 = [0; 64]
                 var hSpan = hbuf.mutSpan()
                 if !uaccess.archCopyIn(newp, dst: &hSpan, len: newlen.to[Int]()) { throw errno.EFAULT }
-                gSysctl.withLock({ st =>
-                    var k: Int = 0
-                    while k < newlen.to[Int]() && k < 63 {
-                        st.hostname[k] = hbuf[k]
-                        k = k &+ 1
-                    }
-                    st.hostname[k] = 0
-                    st.hostnameLen = k
-                })
+                if curJid != 0 {
+                    let cred = table.procGetCred()
+                    if (cred.jailAllow & jaillib.PR_ALLOW_SET_HOSTNAME) == 0 { throw errno.EPERM }
+                    jail.jailSetHostname(jid: curJid, name: hbuf.span(), len: newlen.to[Int]())
+                } else {
+                    jail.jailSetHostname(jid: 0, name: hbuf.span(), len: newlen.to[Int]())
+                    gSysctl.withLock({ st =>
+                        var k: Int = 0
+                        while k < newlen.to[Int]() && k < 63 {
+                            st.hostname[k] = hbuf[k]
+                            k = k &+ 1
+                        }
+                        st.hostname[k] = 0
+                        st.hostnameLen = k
+                    })
+                }
+            }
+            if curJid != 0 {
+                if let rec = jail.jailGetRecord(jid: curJid, includeDying: true) {
+                    try writeOutBytes(oldp: oldp, oldlenp: oldlenp, data: rec.hostname.span(), dataLen: rec.hostnameLen &+ 1)
+                    return
+                }
             }
             var outH: [64]UInt8 = [0; 64]
             let hlen: Int = gSysctl.withLock({ st =>
@@ -2134,6 +2195,15 @@ func dispatchMib(
         if sub == NET_TCP_CC_ALGO { try m5_net_ops.handleTcpCcAlgo(oldp: oldp, oldlenp: oldlenp, newp: newp, newlen: newlen); return }
         if sub == NET_TCP_CC_AVAIL { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "cubic newreno"); return }
         if sub == NET_VTNET_UNBIND { try m5_net_ops.handleVtnetUnbindSysctl(oldp: oldp, oldlenp: oldlenp, newp: newp, newlen: newlen); return }
+        if sub == NET_INET_IP_FORWARDING {
+            let vid = table.procCurrentVnetId()
+            if newp != 0 && newlen >= 4 {
+                let v = uaccess.archCopyInU32(newp) ?? 0
+                netstack.netSetForwarding4V(vnetId: vid, on: v != 0)
+            }
+            try writeOutU32(oldp: oldp, oldlenp: oldlenp, val: if netstack.netGetForwarding4V(vnetId: vid) { 1 } else { 0 })
+            return
+        }
         if sub == NET_ROUTETABLE {
             try m5_net_ops.handleNetRoutetable(mib: mib, namelen: namelen, oldp: oldp, oldlenp: oldlenp)
             return
@@ -2145,9 +2215,24 @@ func dispatchMib(
         }
     }
 
-    if top == CTL_SECURITY && sub == SEC_JAIL_JAILED {
-        try writeOutU32(oldp: oldp, oldlenp: oldlenp, val: 0)
-        return
+    if top == CTL_SECURITY {
+        if sub == SEC_JAIL_JAILED {
+            let jid = table.procCurrentJailId()
+            try writeOutU32(oldp: oldp, oldlenp: oldlenp, val: if jid != 0 { 1 } else { 0 })
+            return
+        }
+        if sub == SEC_JAIL_VNET {
+            try writeOutU32(oldp: oldp, oldlenp: oldlenp, val: 1)
+            return
+        }
+        if sub == SEC_JAIL_PARAM && namelen >= 3 {
+            try handleJailParamRead(paramId: mib[2], oldp: oldp, oldlenp: oldlenp)
+            return
+        }
+        if sub == SEC_JAIL_LIST {
+            try handleSecurityJailList(oldp: oldp, oldlenp: oldlenp)
+            return
+        }
     }
 
     if top == CTL_USER {
@@ -2231,4 +2316,184 @@ public func sysKenv(what: Int, namePtr: UInt64, valPtr: UInt64, valLen: Int) thr
         return outN.to[UInt64]()
     }
     throw errno.ENOENT
+}
+
+// MARK: - Track C1: security.jail.param.* Metadata & security.jail.list
+
+func jailParamNameToId(_ name: Span[UInt8], _ len: Int) -> Int32? {
+    if nameEquals(name, len, "security.jail.param.jid") { return 1 }
+    if nameEquals(name, len, "security.jail.param.parent") { return 2 }
+    if nameEquals(name, len, "security.jail.param.name") { return 3 }
+    if nameEquals(name, len, "security.jail.param.path") { return 4 }
+    if nameEquals(name, len, "security.jail.param.persist") { return 5 }
+    if nameEquals(name, len, "security.jail.param.dying") { return 6 }
+    if nameEquals(name, len, "security.jail.param.vnet") { return 7 }
+    if nameEquals(name, len, "security.jail.param.host") { return 8 }
+    if nameEquals(name, len, "security.jail.param.host.hostname") { return 9 }
+    if nameEquals(name, len, "security.jail.param.host.domainname") { return 10 }
+    if nameEquals(name, len, "security.jail.param.host.hostuuid") { return 11 }
+    if nameEquals(name, len, "security.jail.param.host.hostid") { return 12 }
+    if nameEquals(name, len, "security.jail.param.ip4") { return 13 }
+    if nameEquals(name, len, "security.jail.param.ip4.addr") { return 14 }
+    if nameEquals(name, len, "security.jail.param.ip6") { return 15 }
+    if nameEquals(name, len, "security.jail.param.ip6.addr") { return 16 }
+    if nameEquals(name, len, "security.jail.param.children.cur") { return 17 }
+    if nameEquals(name, len, "security.jail.param.children.max") { return 18 }
+    if nameEquals(name, len, "security.jail.param.enforce_statfs") { return 19 }
+    if nameEquals(name, len, "security.jail.param.securelevel") { return 20 }
+    if nameEquals(name, len, "security.jail.param.devfs_ruleset") { return 21 }
+    if nameEquals(name, len, "security.jail.param.cpuset.id") { return 22 }
+    if nameEquals(name, len, "security.jail.param.osrelease") { return 23 }
+    if nameEquals(name, len, "security.jail.param.osreldate") { return 24 }
+    if nameEquals(name, len, "security.jail.param.allow.set_hostname") { return 25 }
+    if nameEquals(name, len, "security.jail.param.allow.raw_sockets") { return 26 }
+    if nameEquals(name, len, "security.jail.param.allow.sysvipc") { return 27 }
+    if nameEquals(name, len, "security.jail.param.allow.chflags") { return 28 }
+    if nameEquals(name, len, "security.jail.param.allow.mount") { return 29 }
+    nil
+}
+
+func jailParamIdToName(_ id: Int32) -> StrConst {
+    if id == 1 { return "security.jail.param.jid" }
+    if id == 2 { return "security.jail.param.parent" }
+    if id == 3 { return "security.jail.param.name" }
+    if id == 4 { return "security.jail.param.path" }
+    if id == 5 { return "security.jail.param.persist" }
+    if id == 6 { return "security.jail.param.dying" }
+    if id == 7 { return "security.jail.param.vnet" }
+    if id == 8 { return "security.jail.param.host" }
+    if id == 9 { return "security.jail.param.host.hostname" }
+    if id == 10 { return "security.jail.param.host.domainname" }
+    if id == 11 { return "security.jail.param.host.hostuuid" }
+    if id == 12 { return "security.jail.param.host.hostid" }
+    if id == 13 { return "security.jail.param.ip4" }
+    if id == 14 { return "security.jail.param.ip4.addr" }
+    if id == 15 { return "security.jail.param.ip6" }
+    if id == 16 { return "security.jail.param.ip6.addr" }
+    if id == 17 { return "security.jail.param.children.cur" }
+    if id == 18 { return "security.jail.param.children.max" }
+    if id == 19 { return "security.jail.param.enforce_statfs" }
+    if id == 20 { return "security.jail.param.securelevel" }
+    if id == 21 { return "security.jail.param.devfs_ruleset" }
+    if id == 22 { return "security.jail.param.cpuset.id" }
+    if id == 23 { return "security.jail.param.osrelease" }
+    if id == 24 { return "security.jail.param.osreldate" }
+    if id == 25 { return "security.jail.param.allow.set_hostname" }
+    if id == 26 { return "security.jail.param.allow.raw_sockets" }
+    if id == 27 { return "security.jail.param.allow.sysvipc" }
+    if id == 28 { return "security.jail.param.allow.chflags" }
+    if id == 29 { return "security.jail.param.allow.mount" }
+    ""
+}
+
+func writeJailParamFmt(paramId: Int32, oldp: UInt64, oldlenp: UInt64) throws(errno.Errno) {
+    // CTLFLAG_RD (0x80000000) | CTLFLAG_WR (0x40000000) | CTLFLAG_TUN (0x00080000)
+    var ctlType: UInt32 = 2 // CTLTYPE_INT
+    var ctlFlags: UInt32 = 0xc000_0000
+    var fmt: StrConst = "I"
+    if paramId == 1 || paramId == 4 || paramId == 7 || paramId == 13 || paramId == 15 || paramId == 23 || paramId == 24 {
+        ctlFlags = 0x8008_0000 // RDTUN
+    } else if paramId == 2 || paramId == 6 || paramId == 17 || paramId == 22 {
+        ctlFlags = 0x8000_0000 // RD
+    }
+    if paramId == 3 || paramId == 4 || paramId == 9 || paramId == 10 || paramId == 11 || paramId == 23 {
+        ctlType = 3 // CTLTYPE_STRING
+        fmt = "A"
+    } else if paramId == 5 || paramId == 6 || paramId >= 25 {
+        ctlType = 2
+        fmt = "B"
+    } else if paramId == 7 || paramId == 8 || paramId == 13 || paramId == 15 {
+        ctlType = 2
+        fmt = "E,jailsys"
+    } else if paramId == 12 {
+        ctlType = 9 // CTLTYPE_ULONG
+        fmt = "LU"
+    } else if paramId == 14 {
+        ctlType = 5 // CTLTYPE_STRUCT
+        fmt = "S,in_addr,a"
+    } else if paramId == 16 {
+        ctlType = 5 // CTLTYPE_STRUCT
+        fmt = "S,in6_addr,a"
+    }
+    let kind = ctlType | ctlFlags
+    var buf: [24]UInt8 = [0; 24]
+    buf[0] = (kind & 0xff).toWrapping[UInt8]()
+    buf[1] = ((kind >> 8) & 0xff).toWrapping[UInt8]()
+    buf[2] = ((kind >> 16) & 0xff).toWrapping[UInt8]()
+    buf[3] = ((kind >> 24) & 0xff).toWrapping[UInt8]()
+    var i: Int = 0
+    for b in fmt.bytes() {
+        if i < 19 {
+            buf[4 &+ i] = b
+            i = i &+ 1
+        }
+    }
+    buf[4 &+ i] = 0
+    try writeOutBytes(oldp: oldp, oldlenp: oldlenp, data: buf.span(), dataLen: 4 &+ i &+ 1)
+}
+
+func handleJailParamRead(paramId: Int32, oldp: UInt64, oldlenp: UInt64) throws(errno.Errno) {
+    // FreeBSD libjail reads security.jail.param.<str> as ASCII decimal max length (strtoul)!
+    if paramId == 3 || paramId == 9 || paramId == 10 {
+        try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "256")
+        return
+    }
+    if paramId == 4 {
+        try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "1024")
+        return
+    }
+    if paramId == 11 || paramId == 23 {
+        try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "64")
+        return
+    }
+    var sz: Int = 4
+    if paramId == 12 { sz = 8 }
+    else if paramId == 14 { sz = 4 }
+    else if paramId == 16 { sz = 16 }
+    if oldlenp == 0 { return }
+    let avail = (if let v = uaccess.archCopyInU64(oldlenp) { v } else { throw errno.EFAULT }).to[Int]()
+    let _ = uaccess.archCopyOutU64(oldlenp, sz.to[UInt64]())
+    if oldp == 0 { return }
+    if avail < sz { throw errno.ENOMEM }
+    var zeros: [16]UInt8 = [0; 16]
+    if !uaccess.archCopyOut(oldp, src: zeros.span(), len: sz) { throw errno.EFAULT }
+}
+
+func handleSecurityJailList(oldp: UInt64, oldlenp: UInt64) throws(errno.Errno) {
+    if oldlenp == 0 { return }
+    let avail = (if let v = uaccess.archCopyInU64(oldlenp) { v } else { throw errno.EFAULT }).to[Int]()
+    let viewerJid = table.procCurrentJailId()
+    var lastJid: UInt32 = 0
+    var curOff: Int = 0
+    var iter: Int = 0
+    while iter < jaillib.MAX_JAILS {
+        let recOpt = jail.jailNextAfter(viewerJid: viewerJid, lastJid: lastJid, includeDying: false)
+        let rec = if let r = sink recOpt { r } else { break }
+        lastJid = rec.jid
+        // struct xprison (1560B): ver(0), id(4), state(8), cpusetid(12), path(16..1040), host(1040..1296), name(1296..1552), ip4s(1552), ip6s(1556)
+        let recSz: Int = 1560 &+ rec.ip4Count &* 4 &+ rec.ip6Count &* 16
+        if oldp != 0 && curOff &+ recSz <= avail {
+            let base = oldp &+ curOff.to[UInt64]()
+            // Zero struct first in 64-byte chunks
+            var zeros: [64]UInt8 = [0; 64]
+            var z: Int = 0
+            while z < 1560 {
+                let st = if 1560 &- z < 64 { 1560 &- z } else { 64 }
+                let _ = uaccess.archCopyOut(base &+ z.to[UInt64](), src: zeros.span(), len: st)
+                z = z &+ st
+            }
+            let _ = uaccess.archCopyOutU32(base, 3) // XPRISON_VERSION = 3
+            let _ = uaccess.archCopyOutU32(base &+ 4, rec.jid)
+            let _ = uaccess.archCopyOutU32(base &+ 8, rec.state.toWrapping[UInt32]())
+            let _ = uaccess.archCopyOutU32(base &+ 12, 1)
+            if rec.pathLen > 0 { let _ = uaccess.archCopyOut(base &+ 16, src: rec.path.span(), len: rec.pathLen) }
+            if rec.hostnameLen > 0 { let _ = uaccess.archCopyOut(base &+ 1040, src: rec.hostname.span(), len: rec.hostnameLen) }
+            if rec.nameLen > 0 { let _ = uaccess.archCopyOut(base &+ 1296, src: rec.name.span(), len: rec.nameLen) }
+            let _ = uaccess.archCopyOutU32(base &+ 1552, rec.ip4Count.toWrapping[UInt32]())
+            let _ = uaccess.archCopyOutU32(base &+ 1556, rec.ip6Count.toWrapping[UInt32]())
+        }
+        curOff = curOff &+ recSz
+        iter = iter &+ 1
+    }
+    let _ = uaccess.archCopyOutU64(oldlenp, curOff.to[UInt64]())
 }

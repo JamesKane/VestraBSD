@@ -13,8 +13,10 @@ module contract_syscall.m5_net_ops
 forbid RawMemory, Mmio, Asm, Extern
 
 import arch.uaccess
+import contract_syscall.c_ops
 import foundation.errno
 import netparse
+import proc.table
 import std.endian
 import std.math
 import netparse.bpf
@@ -207,7 +209,8 @@ public func handleBpfIoctl(bpfId: UInt32, com: UInt64, dataPtr: UInt64) throws(e
     if com == BIOCSETIF {
         var name: [16]UInt8 = [0; 16]
         let nlen = try readIfName(dataPtr, dst: &name)
-        let nif = if let x = netstack.netIfGetByName(name.span(), len: nlen) { x } else { throw errno.ENXIO }
+        let bVnet = svc_net.bpf.bpfGetVnetId(bpfId)
+        let nif = if let x = netstack.netIfGetByNameV(vnetId: bVnet, name.span(), len: nlen) { x } else { throw errno.ENXIO }
         try svc_net.bpf.bpfSetInterface(bpfId, ifIndex: nif.ifIndex, name: nif.name.span(), nameLen: nif.nameLen, isLoopback: nif.isLoopback)
         return 0
     }
@@ -396,7 +399,11 @@ func prefixLenToMask6(_ plen: UInt8) -> [16]UInt8 {
     out
 }
 
-public func handleNetIoctl(com: UInt64, dataPtr: UInt64) throws(errno.Errno) -> UInt64 {
+public func handleNetIoctl(sockId: UInt32, com: UInt64, dataPtr: UInt64) throws(errno.Errno) -> UInt64 {
+    let vnetId = socket.sockGetVnetId(sockId)
+    if let res = try c_ops.handleVirtIfIoctl(vnetId: vnetId, com: com, dataPtr: dataPtr) {
+        return res
+    }
     if com == FIONREAD {
         let _ = uaccess.archCopyOutU32(dataPtr, 0)
         return 0
@@ -408,7 +415,7 @@ public func handleNetIoctl(com: UInt64, dataPtr: UInt64) throws(errno.Errno) -> 
         var off: Int = 0
         var idx: UInt32 = 1
         while idx <= netstack.MAX_NETIFS.to[UInt32]() {
-            if let nif = netstack.netIfGetByIndex(idx) {
+            if let nif = netstack.netIfGetByIndexV(vnetId: vnetId, idx) {
                 var a: Int = 0
                 while a < netstack.MAX_IF_ADDR4 {
                     if nif.addr4[a].inUse {
@@ -438,7 +445,7 @@ public func handleNetIoctl(com: UInt64, dataPtr: UInt64) throws(errno.Errno) -> 
 
     if com == SIOCGDEFIFACE_IN6 {
         // struct in6_ndifreq { char ifname[16]; u_long ifindex; }
-        let defIdx: UInt64 = if netstack.netIfGetByIndex(2) != nil { 2 } else { 1 }
+        let defIdx: UInt64 = if netstack.netIfGetByIndexV(vnetId: vnetId, 2) != nil { 2 } else { 1 }
         let _ = uaccess.archCopyOutU64(dataPtr &+ 16, defIdx)
         return 0
     }
@@ -446,7 +453,7 @@ public func handleNetIoctl(com: UInt64, dataPtr: UInt64) throws(errno.Errno) -> 
     // All remaining SIOC* start with ifr_name[16] at offset 0
     var name: [16]UInt8 = [0; 16]
     let nlen = try readIfName(dataPtr, dst: &name)
-    let nif = if let x = netstack.netIfGetByName(name.span(), len: nlen) { x } else { throw errno.ENXIO }
+    let nif = if let x = netstack.netIfGetByNameV(vnetId: vnetId, name.span(), len: nlen) { x } else { throw errno.ENXIO }
 
     if com == SIOCGIFFLAGS {
         let _ = uaccess.archCopyOutU32(dataPtr &+ 16, nif.flags)
@@ -454,7 +461,7 @@ public func handleNetIoctl(com: UInt64, dataPtr: UInt64) throws(errno.Errno) -> 
     }
     if com == SIOCSIFFLAGS {
         let fl = uaccess.archCopyInU32(dataPtr &+ 16) ?? nif.flags
-        try netstack.netIfSetFlags(nif.ifIndex, flags: fl)
+        try netstack.netIfSetFlagsV(vnetId: vnetId, nif.ifIndex, flags: fl)
         return 0
     }
     if com == SIOCGIFMTU {
@@ -463,7 +470,7 @@ public func handleNetIoctl(com: UInt64, dataPtr: UInt64) throws(errno.Errno) -> 
     }
     if com == SIOCSIFMTU {
         let m = uaccess.archCopyInU32(dataPtr &+ 16) ?? nif.mtu
-        try netstack.netIfSetMtu(nif.ifIndex, mtu: m)
+        try netstack.netIfSetMtuV(vnetId: vnetId, nif.ifIndex, mtu: m)
         return 0
     }
     if com == SIOCGIFINDEX {
@@ -507,13 +514,13 @@ public func handleNetIoctl(com: UInt64, dataPtr: UInt64) throws(errno.Errno) -> 
     }
     if com == SIOCSIFADDR {
         let (ok, ip) = readSa4(dataPtr &+ 16)
-        if ok { try netstack.netIfAddAddr4(nif.ifIndex, addr: ip, mask: 0xffff_ff00, bcast: 0) }
+        if ok { try netstack.netIfAddAddr4V(vnetId: vnetId, nif.ifIndex, addr: ip, mask: 0xffff_ff00, bcast: 0) }
         return 0
     }
     if com == SIOCSIFNETMASK {
         let (ok, mask) = readSa4(dataPtr &+ 16)
         if ok && nif.addr4[0].inUse {
-            try netstack.netIfAddAddr4(nif.ifIndex, addr: nif.addr4[0].addr, mask: mask, bcast: 0)
+            try netstack.netIfAddAddr4V(vnetId: vnetId, nif.ifIndex, addr: nif.addr4[0].addr, mask: mask, bcast: 0)
         }
         return 0
     }
@@ -523,13 +530,13 @@ public func handleNetIoctl(com: UInt64, dataPtr: UInt64) throws(errno.Errno) -> 
         let (okB, bc) = readSa4(dataPtr &+ 32)
         let (okM, mask) = readSa4(dataPtr &+ 48)
         if okA {
-            try netstack.netIfAddAddr4(nif.ifIndex, addr: ip, mask: if okM { mask } else { 0 }, bcast: if okB { bc } else { 0 })
+            try netstack.netIfAddAddr4V(vnetId: vnetId, nif.ifIndex, addr: ip, mask: if okM { mask } else { 0 }, bcast: if okB { bc } else { 0 })
         }
         return 0
     }
     if com == SIOCDIFADDR {
         let (ok, ip) = readSa4(dataPtr &+ 16)
-        if ok { let _ = do { try netstack.netIfDelAddr4(nif.ifIndex, addr: ip); true } catch _ { false } }
+        if ok { let _ = do { try netstack.netIfDelAddr4V(vnetId: vnetId, nif.ifIndex, addr: ip); true } catch _ { false } }
         return 0
     }
     if com == SIOCAIFADDR_IN6 {
@@ -539,13 +546,13 @@ public func handleNetIoctl(com: UInt64, dataPtr: UInt64) throws(errno.Errno) -> 
         let fl = uaccess.archCopyInU32(dataPtr &+ 100) ?? 0
         if okA {
             let plen: UInt8 = if okM { mask6ToPrefixLen(mask6) } else { 64 }
-            try netstack.netIfAddAddr6(nif.ifIndex, addr: ip6, prefixLen: if plen == 0 { 64 } else { plen }, flags: fl)
+            try netstack.netIfAddAddr6V(vnetId: vnetId, nif.ifIndex, addr: ip6, prefixLen: if plen == 0 { 64 } else { plen }, flags: fl)
         }
         return 0
     }
     if com == SIOCDIFADDR_IN6 {
         let (ok, ip6) = readSa6(dataPtr &+ 16)
-        if ok { let _ = do { try netstack.netIfDelAddr6(nif.ifIndex, addr: ip6); true } catch _ { false } }
+        if ok { let _ = do { try netstack.netIfDelAddr6V(vnetId: vnetId, nif.ifIndex, addr: ip6); true } catch _ { false } }
         return 0
     }
     if com == SIOCGIFNETMASK_IN6 || com == SIOCGIFAFLAG_IN6 || com == SIOCGIFALIFETIME_IN6 || com == SIOCGIFADDR_IN6 {
@@ -595,7 +602,7 @@ public func handleNetIoctl(com: UInt64, dataPtr: UInt64) throws(errno.Errno) -> 
         let _ = uaccess.archCopyOutU32(dataPtr &+ 44, 2) // ND6_LLINFO_REACHABLE
         return 0
     }
-    if com == SIOCGIFSTATUS || com == SIOCGIFSTATUS_OLD || com == SIOCGIFDESCR || com == SIOCGIFGROUP {
+    if com == SIOCGIFSTATUS || com == SIOCGIFSTATUS_OLD || com == SIOCGIFDESCR || com == SIOCGIFGROUP || com == 0xc028_698a {
         return 0
     }
     throw errno.ENOTTY
@@ -671,6 +678,7 @@ public func handleNetRoutetable(
     let reqAf: Int32 = if namelen >= 4 { mib[3] } else { 0 }
     let op: Int32 = if namelen >= 5 { mib[4] } else { NET_RT_IFLIST }
     let reqFlags: UInt32 = if namelen >= 6 { mib[5].toWrapping[UInt32]() } else { 0 }
+    let vnetId = table.procCurrentVnetId()
 
     var curOff: Int = 0
 
@@ -681,7 +689,7 @@ public func handleNetRoutetable(
         let ifamHdrLen: Int = if isExt { 176 } else { 20 }
         var idx: UInt32 = 1
         while idx <= netstack.MAX_NETIFS.to[UInt32]() {
-            if let nif = netstack.netIfGetByIndex(idx) {
+            if let nif = netstack.netIfGetByIndexV(vnetId: vnetId, idx) {
                 var sdl: [64]UInt8 = [0; 64]
                 let sdlLen = makeSockaddrDl(nif: nif, out: &sdl)
                 // struct if_msghdr (168B) or if_msghdrl (176B) + sockaddr_dl
@@ -778,14 +786,14 @@ public func handleNetRoutetable(
         if reqAf == 0 || reqAf == socket.AF_INET.to[Int32]() {
             var n4: Int = 0
             while n4 < netstack.MAX_NEIGH4 {
-                if let nb = netstack.netNeigh4At(n4) {
+                if let nb = netstack.netNeigh4AtV(vnetId: vnetId, n4) {
                     var saDst: [32]UInt8 = [0; 32]
                     let lD = makeSockaddr4(ip4: nb.ip, out: &saDst)
                     var sdl: [64]UInt8 = [0; 64]
                     var fakeIf = netstack.NetIf.empty()
                     fakeIf.ifIndex = nb.ifIndex
                     fakeIf.mac = nb.mac
-                    if let realIf = netstack.netIfGetByIndex(nb.ifIndex) {
+                    if let realIf = netstack.netIfGetByIndexV(vnetId: vnetId, nb.ifIndex) {
                         fakeIf.name = realIf.name
                         fakeIf.nameLen = realIf.nameLen
                     }
@@ -808,14 +816,14 @@ public func handleNetRoutetable(
         if reqAf == 0 || reqAf == socket.AF_INET6.to[Int32]() {
             var n6: Int = 0
             while n6 < netstack.MAX_NEIGH6 {
-                if let nb = netstack.netNeigh6At(n6) {
+                if let nb = netstack.netNeigh6AtV(vnetId: vnetId, n6) {
                     var saDst: [32]UInt8 = [0; 32]
                     let lD = makeSockaddr6(ip6: nb.ip, ifIndex: nb.ifIndex, out: &saDst)
                     var sdl: [64]UInt8 = [0; 64]
                     var fakeIf = netstack.NetIf.empty()
                     fakeIf.ifIndex = nb.ifIndex
                     fakeIf.mac = nb.mac
-                    if let realIf = netstack.netIfGetByIndex(nb.ifIndex) {
+                    if let realIf = netstack.netIfGetByIndexV(vnetId: vnetId, nb.ifIndex) {
                         fakeIf.name = realIf.name
                         fakeIf.nameLen = realIf.nameLen
                     }
@@ -840,7 +848,7 @@ public func handleNetRoutetable(
         if reqAf == 0 || reqAf == socket.AF_INET.to[Int32]() {
             var r: Int = 0
             while r < netstack.MAX_ROUTES4 {
-                if let rt = netstack.netRoute4At(r) {
+                if let rt = netstack.netRoute4AtV(vnetId: vnetId, r) {
                     var saDst: [32]UInt8 = [0; 32]
                     var saGw: [32]UInt8 = [0; 32]
                     var saMask: [32]UInt8 = [0; 32]
@@ -852,7 +860,7 @@ public func handleNetRoutetable(
                     if rt.gateway != 0 {
                         lG = makeSockaddr4(ip4: rt.gateway, out: &saGw)
                     } else {
-                        let nif = netstack.netIfGetByIndex(rt.ifIndex) ?? netstack.NetIf.empty()
+                        let nif = netstack.netIfGetByIndexV(vnetId: vnetId, rt.ifIndex) ?? netstack.NetIf.empty()
                         lG = makeSockaddrDl(nif: nif, out: &sdl)
                         gwIsDl = true
                     }
@@ -879,7 +887,7 @@ public func handleNetRoutetable(
         if reqAf == 0 || reqAf == socket.AF_INET6.to[Int32]() {
             var r6: Int = 0
             while r6 < netstack.MAX_ROUTES6 {
-                if let rt = netstack.netRoute6At(r6) {
+                if let rt = netstack.netRoute6AtV(vnetId: vnetId, r6) {
                     var saDst: [32]UInt8 = [0; 32]
                     var saGw: [32]UInt8 = [0; 32]
                     var saMask: [32]UInt8 = [0; 32]
@@ -891,7 +899,7 @@ public func handleNetRoutetable(
                     if !netparse.ip6IsZero(rt.gateway) {
                         lG = makeSockaddr6(ip6: rt.gateway, ifIndex: rt.ifIndex, out: &saGw)
                     } else {
-                        let nif = netstack.netIfGetByIndex(rt.ifIndex) ?? netstack.NetIf.empty()
+                        let nif = netstack.netIfGetByIndexV(vnetId: vnetId, rt.ifIndex) ?? netstack.NetIf.empty()
                         lG = makeSockaddrDl(nif: nif, out: &sdl)
                         gwIsDl = true
                     }

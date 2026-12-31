@@ -20,6 +20,7 @@ import core.mem_vmobj
 import foundation.errno
 import auth
 import std.endian
+import proc.jail
 import proc.table
 import signals
 import svc_accel.accel_svc
@@ -30,6 +31,7 @@ import svc_net.ipc
 import svc_net.socket
 import svc_sound.sound_svc
 import svc_net.transport
+import svc_net.tun
 import tcplib
 import vfs.fd
 import vfs.pty
@@ -73,8 +75,12 @@ func parseTimespecTicks(_ tsPtr: UInt64) throws(errno.Errno) -> (Bool, UInt64) {
     let now = exec_sched.ticksNow()
     let freq = exec_sched.ticksFreq()
     if sec == 0 && nsec == 0 { return (true, now) }
-    let totalNs = sec.to[UInt64]() * 1_000_000_000 &+ nsec.to[UInt64]()
-    var dt = (totalNs * freq) / 1_000_000_000
+    let secU = sec.to[UInt64]()
+    let nsecU = nsec.to[UInt64]()
+    let clampedSec: UInt64 = if secU > 86400 { 86400 } else { secU }
+    let secTicks = clampedSec &* freq
+    let nsecTicks = (nsecU &* (freq / 1_000_000)) / 1000 &+ (nsecU &* (freq % 1_000_000)) / 1_000_000_000
+    var dt = secTicks &+ nsecTicks
     if dt == 0 { dt = 1 }
     (true, now &+ dt)
 }
@@ -109,6 +115,10 @@ public func m4OnFileClose(kind: UInt8, fileId: UInt32, auxId: UInt32) {
         accel_buf.bufRelease(auxId)
     } else if kind == fd.FILE_SYNC_FILE {
         accel_fence.fenceRelease(auxId)
+    } else if kind == fd.FILE_JAILDESC {
+        jail.jailDescClose(auxId)
+    } else if kind == fd.FILE_TUN {
+        tun.tunClose(auxId)
     }
 }
 
@@ -479,6 +489,7 @@ public func sysSocket(domain: UInt32, stypeRaw: UInt32, proto: UInt32) throws(er
         throw e
     }
     socket.sockSetFileId(sid, fid)
+    socket.sockSetVnetId(sid, cred.vnetId)
     let fdNum = do {
         try table.procFdAlloc(minFd: 0, fileId: fid, cloexec: cloexec)
     } catch let e {
@@ -514,7 +525,15 @@ public func sysBind(fdNum: Int, addrPtr: UInt64, addrLen: Int) using exec_sched.
     let (sid, _) = try lookupSockFd(fdNum)
     let iid = socket.sockGetInetId(sid)
     if iid != 0 {
-        let (_, iaddr) = try m5_net_ops.parseInetSockAddr(addrPtr: addrPtr, addrLen: addrLen)
+        var (_, iaddr) = try m5_net_ops.parseInetSockAddr(addrPtr: addrPtr, addrLen: addrLen)
+        let cred = table.procGetCred()
+        if cred.jailId != 0 {
+            if !iaddr.isV6 {
+                iaddr.v4 = try jail.jailCheckBindIp4(jid: cred.jailId, ip: iaddr.v4)
+            } else {
+                iaddr.v6 = try jail.jailCheckBindIp6(jid: cred.jailId, ip: iaddr.v6)
+            }
+        }
         try transport.inetBind(iid, addr: iaddr)
         return
     }
@@ -648,8 +667,8 @@ public func sysSendto(fdNum: Int, bufPtr: UInt64, len: Int, flags: UInt32, toPtr
     if toPtr != 0 && toLen >= 2 {
         let _ = try parseSockAddr(addrPtr: toPtr, addrLen: toLen, outPath: &path, outPathLen: &plen, outAddr4: &addr4, outPort: &port)
     }
-    let sendLen = if len > 512 { 512 } else if len < 0 { 0 } else { len }
-    var kbuf: [512]UInt8 = [0; 512]
+    let sendLen = if len > 1536 { 1536 } else if len < 0 { 0 } else { len }
+    var kbuf: [1536]UInt8 = [0; 1536]
     if sendLen > 0 {
         var kSpan = kbuf.mutSpan()
         if !uaccess.archCopyIn(bufPtr, dst: &kSpan, len: sendLen) { throw errno.EFAULT }

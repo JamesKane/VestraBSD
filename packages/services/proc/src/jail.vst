@@ -1,0 +1,306 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Layer 5 Zero-Unsafe Hierarchical Jail Service (`proc.jail`): wraps
+// `jaillib.PrisonTable` under RANK_JAIL, coordinates VNET create/teardown
+// callbacks with `svc_net`, and manages jail descriptors (docs/lld/jails.md).
+
+module proc.jail
+forbid RawMemory, Mmio, Asm, Extern
+
+import foundation.errno
+import foundation.sync
+import jaillib
+import vfs.vnode
+
+public const MAX_JAIL_DESCS: Int = 32
+
+struct VnetHooks {
+    var onCreate: (fn() -> UInt32)?
+    var onDestroy: (fn(UInt32, UInt32) -> Unit)?
+
+    comptime static func empty() -> VnetHooks {
+        VnetHooks(onCreate: nil, onDestroy: nil)
+    }
+}
+
+public struct JailDesc {
+    public var inUse: Bool
+    public var jid: UInt32
+    public var owning: Bool
+
+    public comptime static func empty() -> JailDesc {
+        JailDesc(inUse: false, jid: 0, owning: false)
+    }
+}
+
+struct JailDescTable {
+    var slots: [32]JailDesc
+
+    comptime static func empty() -> JailDescTable {
+        JailDescTable(slots: [JailDesc.empty(); 32])
+    }
+}
+
+static gJails: sync.SpinLock[jaillib.PrisonTable] = sync.SpinLock[jaillib.PrisonTable].make(jaillib.PrisonTable.empty())
+static gJailDescs: sync.SpinLock[JailDescTable] = sync.SpinLock[JailDescTable].make(JailDescTable.empty())
+static gVnetHooks: sync.SpinLock[VnetHooks] = sync.SpinLock[VnetHooks].make(VnetHooks.empty())
+
+public func jailInit() {
+    let rootVn = vnode.vfsRootId()
+    gJails.withLock({ tbl =>
+        jaillib.prisonTableInit(&tbl, rootVnode: rootVn)
+    })
+}
+
+public func jailRegisterVnetHooks(
+    onCreate: fn() -> UInt32,
+    onDestroy: fn(UInt32, UInt32) -> Unit
+) {
+    gVnetHooks.withLock({ h =>
+        h.onCreate = onCreate
+        h.onDestroy = onDestroy
+    })
+}
+
+func runVnetTeardown(_ td: jaillib.TeardownVnetInfo) {
+    if td.count <= 0 { return }
+    let hookOpt = gVnetHooks.withLock({ h => h.onDestroy })
+    if let destroyFn = hookOpt {
+        var i: Int = 0
+        while i < td.count && i < jaillib.MAX_JAILS {
+            if td.vnetIds[i] != 0 {
+                destroyFn(td.vnetIds[i], td.parentVnetIds[i])
+            }
+            i = i &+ 1
+        }
+    }
+}
+
+public func jailIsDescendant(ancestorJid: UInt32, targetJid: UInt32) -> Bool {
+    if ancestorJid == 0 || ancestorJid == targetJid { return true }
+    gJails.withLock({ tbl =>
+        jaillib.prisonIsDescendant(tbl, ancestorJid: ancestorJid, targetJid: targetJid)
+    })
+}
+
+public func jailGetRecord(jid: UInt32, includeDying: Bool) -> jaillib.PrisonRecord? {
+    gJails.withLock({ tbl =>
+        let rootVn = if !tbl.initialized { vnode.vfsRootId() } else { 0 }
+        if !tbl.initialized { jaillib.prisonTableInit(&tbl, rootVnode: rootVn) }
+        let idx = jaillib.prisonFindIdx(tbl, jid: jid, includeDying: includeDying)
+        if idx >= 0 { copy tbl.slots[idx] } else { nil }
+    })
+}
+
+public func jailFindByName(parentJid: UInt32, name: Span[UInt8], nameLen: Int, includeDying: Bool) -> jaillib.PrisonRecord? {
+    gJails.withLock({ tbl =>
+        let rootVn = if !tbl.initialized { vnode.vfsRootId() } else { 0 }
+        if !tbl.initialized { jaillib.prisonTableInit(&tbl, rootVnode: rootVn) }
+        let idx = jaillib.prisonFindByName(tbl, parentJid: parentJid, name: name, nameLen: nameLen, includeDying: includeDying)
+        if idx >= 0 { copy tbl.slots[idx] } else { nil }
+    })
+}
+
+public func jailNextAfter(viewerJid: UInt32, lastJid: UInt32, includeDying: Bool) -> jaillib.PrisonRecord? {
+    gJails.withLock({ tbl =>
+        let rootVn = if !tbl.initialized { vnode.vfsRootId() } else { 0 }
+        if !tbl.initialized { jaillib.prisonTableInit(&tbl, rootVnode: rootVn) }
+        let idx = jaillib.prisonNextAfter(tbl, viewerJid: viewerJid, lastJid: lastJid, includeDying: includeDying)
+        if idx >= 0 { copy tbl.slots[idx] } else { nil }
+    })
+}
+
+public func jailCreate(
+    parentJid: UInt32,
+    requestedJid: UInt32,
+    spec: jaillib.PrisonSpec
+) throws(errno.Errno) -> UInt32 {
+    var s = copy spec
+    var allocatedVnet: UInt32 = 0
+    if s.hasVnet && s.vnetMode == jaillib.JAIL_SYS_NEW {
+        let createOpt = gVnetHooks.withLock({ h => h.onCreate })
+        if let createFn = createOpt {
+            allocatedVnet = createFn()
+        }
+        if allocatedVnet == 0 {
+            throw errno.ENOMEM
+        }
+        s.allocatedVnetId = allocatedVnet
+    }
+
+    let rootVn = vnode.vfsRootId()
+    var resJid: UInt32 = 0
+    var errCode: Int32 = 0
+    gJails.withLock({ tbl =>
+        if !tbl.initialized { jaillib.prisonTableInit(&tbl, rootVnode: rootVn) }
+        do {
+            resJid = try jaillib.prisonCreate(&tbl, parentJid: parentJid, requestedJid: requestedJid, spec: s)
+        } catch e {
+            errCode = e.code
+        }
+    })
+    if errCode != 0 {
+        if allocatedVnet != 0 {
+            var td = jaillib.TeardownVnetInfo.empty()
+            td.count = 1
+            td.vnetIds[0] = allocatedVnet
+            td.parentVnetIds[0] = 0
+            runVnetTeardown(td)
+        }
+        throw errno.Errno(code: errCode)
+    }
+    resJid
+}
+
+public func jailUpdate(jid: UInt32, spec: jaillib.PrisonSpec) throws(errno.Errno) {
+    var errCode: Int32 = 0
+    var td = jaillib.TeardownVnetInfo.empty()
+    gJails.withLock({ tbl =>
+        do {
+            try jaillib.prisonUpdate(&tbl, jid: jid, spec: spec)
+            td = jaillib.prisonReapZeroRefs(&tbl)
+        } catch e {
+            errCode = e.code
+        }
+    })
+    runVnetTeardown(td)
+    if errCode != 0 { throw errno.Errno(code: errCode) }
+}
+
+public func jailAddProcRef(_ jid: UInt32) -> Bool {
+    if jid == 0 { return true }
+    gJails.withLock({ tbl =>
+        jaillib.prisonAddProcRef(&tbl, jid: jid)
+    })
+}
+
+public func jailReleaseProcRef(_ jid: UInt32) {
+    if jid == 0 { return }
+    let td = gJails.withLock({ tbl =>
+        jaillib.prisonReleaseProcRef(&tbl, jid: jid)
+    })
+    runVnetTeardown(td)
+}
+
+public func jailMarkDying(_ jid: UInt32) throws(errno.Errno) {
+    var errCode: Int32 = 0
+    var td = jaillib.TeardownVnetInfo.empty()
+    gJails.withLock({ tbl =>
+        do {
+            td = try jaillib.prisonMarkDyingSubtree(&tbl, rootJid: jid)
+        } catch e {
+            errCode = e.code
+        }
+    })
+    runVnetTeardown(td)
+    if errCode != 0 { throw errno.Errno(code: errCode) }
+}
+
+public func jailSetHostname(jid: UInt32, name: Span[UInt8], len: Int) {
+    let n = if len > 63 { 63 } else if len < 0 { 0 } else { len }
+    gJails.withLock({ tbl =>
+        let idx = jaillib.prisonFindIdx(tbl, jid: jid, includeDying: true)
+        if idx >= 0 {
+            var i: Int = 0
+            while i < 64 {
+                tbl.slots[idx].hostname[i] = if i < n { name.get(i) ?? 0 } else { 0 }
+                i = i &+ 1
+            }
+            tbl.slots[idx].hostnameLen = n
+        }
+    })
+}
+
+public func jailSetDomainname(jid: UInt32, name: Span[UInt8], len: Int) {
+    let n = if len > 63 { 63 } else if len < 0 { 0 } else { len }
+    gJails.withLock({ tbl =>
+        let idx = jaillib.prisonFindIdx(tbl, jid: jid, includeDying: true)
+        if idx >= 0 {
+            var i: Int = 0
+            while i < 64 {
+                tbl.slots[idx].domainname[i] = if i < n { name.get(i) ?? 0 } else { 0 }
+                i = i &+ 1
+            }
+            tbl.slots[idx].domainnameLen = n
+        }
+    })
+}
+
+public func jailCheckBindIp4(jid: UInt32, ip: UInt32) throws(errno.Errno) -> UInt32 {
+    if jid == 0 { return ip }
+    var outIp = ip
+    var errCode: Int32 = 0
+    gJails.withLock({ tbl =>
+        do {
+            outIp = try jaillib.prisonCheckBindIp4(tbl, jid: jid, ip: ip)
+        } catch e {
+            errCode = e.code
+        }
+    })
+    if errCode != 0 { throw errno.Errno(code: errCode) }
+    outIp
+}
+
+public func jailCheckBindIp6(jid: UInt32, ip: [16]UInt8) throws(errno.Errno) -> [16]UInt8 {
+    if jid == 0 { return ip }
+    var outIp = ip
+    var errCode: Int32 = 0
+    gJails.withLock({ tbl =>
+        do {
+            outIp = try jaillib.prisonCheckBindIp6(tbl, jid: jid, ip: ip)
+        } catch e {
+            errCode = e.code
+        }
+    })
+    if errCode != 0 { throw errno.Errno(code: errCode) }
+    outIp
+}
+
+// MARK: - Jail Descriptors (JAIL_GET_DESC / JAIL_OWN_DESC / jail_attach_jd / jail_remove_jd)
+
+public func jailDescAlloc(jid: UInt32, owning: Bool) throws(errno.Errno) -> UInt32 {
+    if !jailAddProcRef(jid) { throw errno.ENOENT }
+    let id: UInt32 = gJailDescs.withLock({ dt =>
+        var i: Int = 0
+        while i < MAX_JAIL_DESCS {
+            if !dt.slots[i].inUse {
+                dt.slots[i] = JailDesc(inUse: true, jid: jid, owning: owning)
+                return (i &+ 1).toWrapping[UInt32]()
+            }
+            i = i &+ 1
+        }
+        0
+    })
+    if id == 0 {
+        jailReleaseProcRef(jid)
+        throw errno.ENOMEM
+    }
+    id
+}
+
+public func jailDescGetJid(_ descId: UInt32) -> UInt32 {
+    if descId == 0 || descId.to[Int]() > MAX_JAIL_DESCS { return 0 }
+    gJailDescs.withLock({ dt =>
+        let idx = descId.to[Int]() &- 1
+        if dt.slots[idx].inUse { dt.slots[idx].jid } else { 0 }
+    })
+}
+
+public func jailDescClose(_ descId: UInt32) {
+    if descId == 0 || descId.to[Int]() > MAX_JAIL_DESCS { return }
+    let (jid, owning): (UInt32, Bool) = gJailDescs.withLock({ dt =>
+        let idx = descId.to[Int]() &- 1
+        if !dt.slots[idx].inUse { return (0, false) }
+        let j = dt.slots[idx].jid
+        let o = dt.slots[idx].owning
+        dt.slots[idx] = JailDesc.empty()
+        (j, o)
+    })
+    if jid != 0 {
+        if owning {
+            let _ = try? jailMarkDying(jid)
+        }
+        jailReleaseProcRef(jid)
+    }
+}

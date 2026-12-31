@@ -36,6 +36,7 @@ public struct BpfStats {
 struct BpfDev {
     var inUse: Bool
     var fileId: UInt32
+    var vnetId: UInt32
     var boundIfIndex: UInt32
     var boundIfName: [16]UInt8
     var boundIfNameLen: Int
@@ -60,6 +61,7 @@ struct BpfDev {
         BpfDev(
             inUse: false,
             fileId: 0,
+            vnetId: 0,
             boundIfIndex: 0,
             boundIfName: [0; 16],
             boundIfNameLen: 0,
@@ -144,6 +146,24 @@ public func bpfSetFileId(_ id: UInt32, fileId: UInt32) {
         if tbl.devs[idx].inUse {
             tbl.devs[idx].fileId = fileId
         }
+    })
+}
+
+public func bpfSetVnetId(_ id: UInt32, vnetId: UInt32) {
+    if !validBpf(id) { return }
+    let idx = (id &- 1).to[Int]()
+    gBpf.withLock({ tbl =>
+        if tbl.devs[idx].inUse {
+            tbl.devs[idx].vnetId = vnetId
+        }
+    })
+}
+
+public func bpfGetVnetId(_ id: UInt32) -> UInt32 {
+    if !validBpf(id) { return 0 }
+    let idx = (id &- 1).to[Int]()
+    gBpf.withLock({ tbl =>
+        if tbl.devs[idx].inUse { tbl.devs[idx].vnetId } else { 0 }
     })
 }
 
@@ -330,6 +350,10 @@ public func bpfAvailableBytes(_ id: UInt32) -> Int {
 // MARK: - Packet Tap (called on every RX & TX frame)
 
 public func bpfTap(ifIndex: UInt32, isTx: Bool, frame: Span[UInt8], len: Int) {
+    bpfTapV(vnetId: 0, ifIndex: ifIndex, isTx: isTx, frame: frame, len: len)
+}
+
+public func bpfTapV(vnetId: UInt32, ifIndex: UInt32, isTx: Bool, frame: Span[UInt8], len: Int) {
     if ifIndex == 0 || len <= 0 || len > frame.count { return }
     let nowTicks = exec_sched.ticksNow()
     let freq = exec_sched.ticksFreq()
@@ -343,7 +367,7 @@ public func bpfTap(ifIndex: UInt32, isTx: Bool, frame: Span[UInt8], len: Int) {
     gBpf.withLock({ tbl =>
         var i: Int = 0
         while i < BPF_MAX_DEVS {
-            if tbl.devs[i].inUse && tbl.devs[i].boundIfIndex == ifIndex {
+            if tbl.devs[i].inUse && tbl.devs[i].vnetId == vnetId && tbl.devs[i].boundIfIndex == ifIndex {
                 let dir = tbl.devs[i].direction
                 let allowDir = if isTx {
                     dir == BPF_D_INOUT || dir == BPF_D_OUT

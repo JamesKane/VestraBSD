@@ -18,6 +18,8 @@ abi        = { path = "../abi" }
 maps       = { path = "../../lib/maps" }
 signals    = { path = "../../lib/signals" }
 auth       = { path = "../../lib/auth" }
+jaillib    = { path = "../../lib/jail" }
+pflib      = { path = "../../lib/pf" }
 lease_core = { path = "../../lib/lease" }
 input_lib  = { path = "../../lib/input" }
 sound_lib  = { path = "../../lib/sound" }
@@ -43,6 +45,7 @@ svc_net    = { path = "../../services/net" }
 [modules]
 "contract_syscall.av_ops"      = ["src/av_ops.vst"]
 "contract_syscall.drm_ops"     = ["src/drm_ops.vst"]
+"contract_syscall.c_ops"       = ["src/c_ops.vst"]
 "contract_syscall.m5_net_ops"  = ["src/m5_net_ops.vst"]
 "contract_syscall.sysctl"      = ["src/sysctl.vst"]
 "contract_syscall.io_ops"      = ["src/io_ops.vst"]

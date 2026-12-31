@@ -1,0 +1,1363 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Layer 2 zero-unsafe FreeBSD pf(4) packet filter engine: stateful inspection,
+// NAT/RDR/BINAT translation with RFC 1624 incremental checksum adjustment,
+// CIDR tables, scrub normalization, and atomic ticketed ruleset transactions
+// (docs/lld/pf.md).
+
+module pflib
+forbid RawMemory, Mmio, Asm, Extern
+
+import foundation.errno
+
+public const MAX_PF_RULES: Int = 64
+public const MAX_PF_STATES: Int = 128
+public const MAX_PF_TABLES: Int = 12
+public const MAX_PF_TABLE_ADDRS: Int = 32
+public const MAX_PF_POOL_ADDRS: Int = 16
+
+// FreeBSD pf.h directions
+public const PF_INOUT: UInt8 = 0
+public const PF_IN: UInt8 = 1
+public const PF_OUT: UInt8 = 2
+
+// FreeBSD pf.h actions
+public const PF_PASS: UInt8 = 0
+public const PF_DROP: UInt8 = 1
+public const PF_SCRUB: UInt8 = 2
+public const PF_NOSCRUB: UInt8 = 3
+public const PF_NAT: UInt8 = 4
+public const PF_NONAT: UInt8 = 5
+public const PF_BINAT: UInt8 = 6
+public const PF_NOBINAT: UInt8 = 7
+public const PF_RDR: UInt8 = 8
+public const PF_NORDR: UInt8 = 9
+public const PF_SYNPROXY_DROP: UInt8 = 10
+public const PF_DEFER: UInt8 = 11
+public const PF_MATCH: UInt8 = 12
+
+// FreeBSD pf.h port comparison operators
+public const PF_OP_NONE: UInt8 = 0
+public const PF_OP_IRG: UInt8 = 1
+public const PF_OP_EQ: UInt8 = 2
+public const PF_OP_NE: UInt8 = 3
+public const PF_OP_LT: UInt8 = 4
+public const PF_OP_LE: UInt8 = 5
+public const PF_OP_GT: UInt8 = 6
+public const PF_OP_GE: UInt8 = 7
+public const PF_OP_XRG: UInt8 = 8
+public const PF_OP_RRG: UInt8 = 9
+
+// FreeBSD pf.h address types
+public const PF_ADDR_ADDRMASK: UInt8 = 0
+public const PF_ADDR_NOROUTE: UInt8 = 1
+public const PF_ADDR_DYNIFTL: UInt8 = 2
+public const PF_ADDR_TABLE: UInt8 = 3
+public const PF_ADDR_URPFFAILED: UInt8 = 4
+public const PF_ADDR_RANGE: UInt8 = 5
+public const PF_ADDR_NONE: UInt8 = 6
+
+// FreeBSD pf.h ruleset indices (PF_RULESET_*)
+public const PF_RULESET_SCRUB: UInt32 = 0
+public const PF_RULESET_FILTER: UInt32 = 1
+public const PF_RULESET_NAT: UInt32 = 2
+public const PF_RULESET_BINAT: UInt32 = 3
+public const PF_RULESET_RDR: UInt32 = 4
+
+// FreeBSD pf.h transaction types (PF_TRANS_*)
+public const PF_TRANS_RULESET: UInt32 = 0
+public const PF_TRANS_ALTQ: UInt32 = 1
+public const PF_TRANS_TABLE: UInt32 = 2
+
+// Address families (FreeBSD)
+public const AF_UNSPEC: UInt8 = 0
+public const AF_INET: UInt8 = 2
+public const AF_INET6: UInt8 = 28
+
+// IP protocols
+public const IPPROTO_ICMP: UInt8 = 1
+public const IPPROTO_TCP: UInt8 = 6
+public const IPPROTO_UDP: UInt8 = 17
+public const IPPROTO_ICMPV6: UInt8 = 58
+
+// TCP flag bits
+public const TH_FIN: UInt8 = 0x01
+public const TH_SYN: UInt8 = 0x02
+public const TH_RST: UInt8 = 0x04
+public const TH_ACK: UInt8 = 0x10
+
+// TCP state machine values (matching FreeBSD TCPS_*)
+public const PF_TCPS_CLOSED: UInt8 = 0
+public const PF_TCPS_SYN_SENT: UInt8 = 2
+public const PF_TCPS_SYN_RCVD: UInt8 = 3
+public const PF_TCPS_ESTABLISHED: UInt8 = 4
+public const PF_TCPS_FIN_WAIT_1: UInt8 = 6
+public const PF_TCPS_CLOSING: UInt8 = 7
+public const PF_TCPS_TIME_WAIT: UInt8 = 10
+
+// State NAT kind
+public const PF_NAT_NONE: UInt8 = 0
+public const PF_NAT_SNAT: UInt8 = 1
+public const PF_NAT_DNAT: UInt8 = 2
+public const PF_NAT_BINAT: UInt8 = 3
+
+// Default timeouts (seconds)
+public const PF_TMO_TCP_FIRST: UInt32 = 120
+public const PF_TMO_TCP_ESTABLISHED: UInt32 = 86400
+public const PF_TMO_TCP_CLOSING: UInt32 = 900
+public const PF_TMO_UDP_FIRST: UInt32 = 60
+public const PF_TMO_UDP_MULTIPLE: UInt32 = 60
+public const PF_TMO_ICMP_FIRST: UInt32 = 20
+public const PF_TMO_OTHER: UInt32 = 60
+
+public struct PfAddrSpec {
+    public var addrType: UInt8
+    public var neg: Bool
+    public var addr: [16]UInt8   // IPv4 in bytes [0..4] big-endian; IPv6 in [0..16]
+    public var mask: [16]UInt8
+    public var tableName: [32]UInt8
+    public var tableNameLen: Int
+    public var ifName: [16]UInt8
+    public var ifNameLen: Int
+    public var portOp: UInt8
+    public var portLo: UInt16    // host byte order
+    public var portHi: UInt16    // host byte order
+
+    public comptime static func any() -> PfAddrSpec {
+        PfAddrSpec(
+            addrType: PF_ADDR_ADDRMASK,
+            neg: false,
+            addr: [0; 16],
+            mask: [0; 16],
+            tableName: [0; 32],
+            tableNameLen: 0,
+            ifName: [0; 16],
+            ifNameLen: 0,
+            portOp: PF_OP_NONE,
+            portLo: 0,
+            portHi: 0
+        )
+    }
+}
+
+derive(Clone) for PfAddrSpec
+
+public struct PfRule {
+    public var inUse: Bool
+    public var ruleNr: UInt32
+    public var action: UInt8
+    public var direction: UInt8
+    public var quick: Bool
+    public var keepState: UInt8     // 0 = no state, 1 = keep state, 2 = modulate, 3 = synproxy
+    public var af: UInt8            // 0 = any, AF_INET, AF_INET6
+    public var proto: UInt8         // 0 = any, IPPROTO_*
+    public var ifName: [16]UInt8
+    public var ifNameLen: Int
+    public var ifNot: Bool
+    public var src: PfAddrSpec
+    public var dst: PfAddrSpec
+    public var flags: UInt8         // TCP flags to match
+    public var flagset: UInt8       // TCP flag mask
+    public var icmpType: UInt8      // 0 = any, else type + 1 (FreeBSD convention)
+    public var icmpCode: UInt8      // 0 = any, else code + 1
+    public var minTtl: UInt8
+    public var maxMss: UInt16
+    public var scrubFlags: UInt16
+    public var natAddr: [16]UInt8
+    public var natMask: [16]UInt8
+    public var natPortLo: UInt16
+    public var natPortHi: UInt16
+    public var hasNatAddr: Bool
+    public var log: UInt8
+    public var label: [32]UInt8
+    public var labelLen: Int
+    public var evaluations: UInt64
+    public var packetsIn: UInt64
+    public var packetsOut: UInt64
+    public var bytesIn: UInt64
+    public var bytesOut: UInt64
+    public var statesCur: UInt64
+    public var statesTotal: UInt64
+
+    public comptime static func empty() -> PfRule {
+        PfRule(
+            inUse: false,
+            ruleNr: 0,
+            action: PF_PASS,
+            direction: PF_INOUT,
+            quick: false,
+            keepState: 1,
+            af: AF_UNSPEC,
+            proto: 0,
+            ifName: [0; 16],
+            ifNameLen: 0,
+            ifNot: false,
+            src: PfAddrSpec.any(),
+            dst: PfAddrSpec.any(),
+            flags: 0,
+            flagset: 0,
+            icmpType: 0,
+            icmpCode: 0,
+            minTtl: 0,
+            maxMss: 0,
+            scrubFlags: 0,
+            natAddr: [0; 16],
+            natMask: [0; 16],
+            natPortLo: 0,
+            natPortHi: 0,
+            hasNatAddr: false,
+            log: 0,
+            label: [0; 32],
+            labelLen: 0,
+            evaluations: 0,
+            packetsIn: 0,
+            packetsOut: 0,
+            bytesIn: 0,
+            bytesOut: 0,
+            statesCur: 0,
+            statesTotal: 0
+        )
+    }
+}
+
+derive(Clone) for PfRule
+
+public struct PfTableEntry {
+    public var inUse: Bool
+    public var af: UInt8
+    public var prefixLen: UInt8
+    public var neg: Bool
+    public var addr: [16]UInt8
+    public var packets: UInt64
+    public var bytes: UInt64
+
+    public comptime static func empty() -> PfTableEntry {
+        PfTableEntry(inUse: false, af: 0, prefixLen: 0, neg: false, addr: [0; 16], packets: 0, bytes: 0)
+    }
+}
+
+derive(Clone) for PfTableEntry
+
+public struct PfTable {
+    public var inUse: Bool
+    public var name: [32]UInt8
+    public var nameLen: Int
+    public var flags: UInt32
+    public var count: Int
+    public var entries: [32]PfTableEntry
+    public var matchCount: UInt64
+    public var nomatchCount: UInt64
+
+    public comptime static func empty() -> PfTable {
+        PfTable(
+            inUse: false,
+            name: [0; 32],
+            nameLen: 0,
+            flags: 0,
+            count: 0,
+            entries: [PfTableEntry.empty(); 32],
+            matchCount: 0,
+            nomatchCount: 0
+        )
+    }
+}
+
+derive(Clone) for PfTable
+
+public struct PfStateKey {
+    public var af: UInt8
+    public var proto: UInt8
+    public var addr0: [16]UInt8   // initiator / src
+    public var addr1: [16]UInt8   // responder / dst
+    public var port0: UInt16      // host byte order
+    public var port1: UInt16      // host byte order
+
+    public comptime static func empty() -> PfStateKey {
+        PfStateKey(af: 0, proto: 0, addr0: [0; 16], addr1: [0; 16], port0: 0, port1: 0)
+    }
+}
+
+derive(Clone) for PfStateKey
+
+public struct PfState {
+    public var inUse: Bool
+    public var stateId: UInt64
+    public var creatorId: UInt32
+    public var ruleNr: UInt32
+    public var direction: UInt8
+    public var ifName: [16]UInt8
+    public var ifNameLen: Int
+    public var wireKey: PfStateKey    // external/wire tuple
+    public var stackKey: PfStateKey   // internal/stack tuple
+    public var natKind: UInt8
+    public var srcState: UInt8
+    public var dstState: UInt8
+    public var createdMs: UInt64
+    public var expireMs: UInt64
+    public var packets0: UInt64
+    public var packets1: UInt64
+    public var bytes0: UInt64
+    public var bytes1: UInt64
+
+    public comptime static func empty() -> PfState {
+        PfState(
+            inUse: false,
+            stateId: 0,
+            creatorId: 0,
+            ruleNr: 0,
+            direction: PF_IN,
+            ifName: [0; 16],
+            ifNameLen: 0,
+            wireKey: PfStateKey.empty(),
+            stackKey: PfStateKey.empty(),
+            natKind: PF_NAT_NONE,
+            srcState: 0,
+            dstState: 0,
+            createdMs: 0,
+            expireMs: 0,
+            packets0: 0,
+            packets1: 0,
+            bytes0: 0,
+            bytes1: 0
+        )
+    }
+}
+
+derive(Clone) for PfState
+
+public struct PfPktMeta {
+    public var af: UInt8
+    public var proto: UInt8
+    public var direction: UInt8
+    public var ifName: [16]UInt8
+    public var ifNameLen: Int
+    public var srcAddr: [16]UInt8
+    public var dstAddr: [16]UInt8
+    public var srcPort: UInt16
+    public var dstPort: UInt16
+    public var tcpFlags: UInt8
+    public var icmpType: UInt8
+    public var icmpCode: UInt8
+    public var ttl: UInt8
+    public var pktLen: UInt32
+    public var nowMs: UInt64
+
+    public comptime static func empty() -> PfPktMeta {
+        PfPktMeta(
+            af: AF_INET,
+            proto: 0,
+            direction: PF_IN,
+            ifName: [0; 16],
+            ifNameLen: 0,
+            srcAddr: [0; 16],
+            dstAddr: [0; 16],
+            srcPort: 0,
+            dstPort: 0,
+            tcpFlags: 0,
+            icmpType: 0,
+            icmpCode: 0,
+            ttl: 64,
+            pktLen: 0,
+            nowMs: 0
+        )
+    }
+}
+
+derive(Clone) for PfPktMeta
+
+public struct PfVerdict {
+    public var pass: Bool
+    public var matchedState: Bool
+    public var rewriteSrc: Bool
+    public var rewriteDst: Bool
+    public var newSrcAddr: [16]UInt8
+    public var newDstAddr: [16]UInt8
+    public var newSrcPort: UInt16
+    public var newDstPort: UInt16
+    public var setMinTtl: UInt8
+    public var clampMss: UInt16
+    public var matchedRuleNr: UInt32
+
+    public comptime static func allow() -> PfVerdict {
+        PfVerdict(
+            pass: true,
+            matchedState: false,
+            rewriteSrc: false,
+            rewriteDst: false,
+            newSrcAddr: [0; 16],
+            newDstAddr: [0; 16],
+            newSrcPort: 0,
+            newDstPort: 0,
+            setMinTtl: 0,
+            clampMss: 0,
+            matchedRuleNr: 0
+        )
+    }
+
+    public comptime static func drop() -> PfVerdict {
+        PfVerdict(
+            pass: false,
+            matchedState: false,
+            rewriteSrc: false,
+            rewriteDst: false,
+            newSrcAddr: [0; 16],
+            newDstAddr: [0; 16],
+            newSrcPort: 0,
+            newDstPort: 0,
+            setMinTtl: 0,
+            clampMss: 0,
+            matchedRuleNr: 0
+        )
+    }
+}
+
+public struct PfPoolAddr {
+    public var inUse: Bool
+    public var af: UInt8
+    public var addr: [16]UInt8
+    public var mask: [16]UInt8
+    public var ifName: [16]UInt8
+    public var ifNameLen: Int
+
+    public comptime static func empty() -> PfPoolAddr {
+        PfPoolAddr(inUse: false, af: 0, addr: [0; 16], mask: [0; 16], ifName: [0; 16], ifNameLen: 0)
+    }
+}
+
+derive(Clone) for PfPoolAddr
+
+public struct PfEngine {
+    public var enabled: Bool
+    public var sinceMs: UInt64
+    public var debugLevel: UInt32
+    public var hostId: UInt32
+    public var ticket: UInt32
+    public var poolTicket: UInt32
+    public var inTrans: Bool
+    public var transTicket: UInt32
+    public var nextStateId: UInt64
+    public var nextNatPort: UInt16
+    public var statusIf: [16]UInt8
+    public var statusIfLen: Int
+
+    public var activeCount: Int
+    public var activeRules: [64]PfRule
+    public var stagedCount: Int
+    public var stagedRules: [64]PfRule
+
+    public var stagedPoolCount: Int
+    public var stagedPool: [16]PfPoolAddr
+
+    public var states: [128]PfState
+    public var activeStateCount: UInt32
+    public var tables: [12]PfTable
+
+    // Counters
+    public var cntMatch: UInt64
+    public var cntDrop: UInt64
+    public var cntStateSearch: UInt64
+    public var cntStateInsert: UInt64
+    public var cntStateRemoval: UInt64
+    public var cntBytesIn: UInt64
+    public var cntBytesOut: UInt64
+    public var cntPktsInPass: UInt64
+    public var cntPktsInBlock: UInt64
+    public var cntPktsOutPass: UInt64
+    public var cntPktsOutBlock: UInt64
+
+    // Timeouts & limits
+    public var timeouts: [24]UInt32
+    public var limits: [8]UInt32
+
+    public comptime static func empty() -> PfEngine {
+        PfEngine(
+            enabled: false,
+            sinceMs: 0,
+            debugLevel: 1,
+            hostId: 0x5642_5344,
+            ticket: 1,
+            poolTicket: 1,
+            inTrans: false,
+            transTicket: 0,
+            nextStateId: 1,
+            nextNatPort: 50001,
+            statusIf: [0; 16],
+            statusIfLen: 0,
+            activeCount: 0,
+            activeRules: [PfRule.empty(); 64],
+            stagedCount: 0,
+            stagedRules: [PfRule.empty(); 64],
+            stagedPoolCount: 0,
+            stagedPool: [PfPoolAddr.empty(); 16],
+            states: [PfState.empty(); 128],
+            activeStateCount: 0,
+            tables: [PfTable.empty(); 12],
+            cntMatch: 0,
+            cntDrop: 0,
+            cntStateSearch: 0,
+            cntStateInsert: 0,
+            cntStateRemoval: 0,
+            cntBytesIn: 0,
+            cntBytesOut: 0,
+            cntPktsInPass: 0,
+            cntPktsInBlock: 0,
+            cntPktsOutPass: 0,
+            cntPktsOutBlock: 0,
+            timeouts: [
+                120, 30, 86400, 900, 45, 90,
+                60, 30, 60,
+                20, 10,
+                60, 30, 60,
+                30, 10, 10, 60, 60, 60, 60, 60, 60, 60,
+            ],
+            limits: [128, 128, 128, 128, 128, 128, 128, 128]
+        )
+    }
+}
+
+// MARK: - Helpers
+
+public func pfIp4Bytes(_ ipHostOrder: UInt32) -> [16]UInt8 {
+    var out: [16]UInt8 = [0; 16]
+    out[0] = ((ipHostOrder >> 24) & 0xff).toWrapping[UInt8]()
+    out[1] = ((ipHostOrder >> 16) & 0xff).toWrapping[UInt8]()
+    out[2] = ((ipHostOrder >> 8) & 0xff).toWrapping[UInt8]()
+    out[3] = (ipHostOrder & 0xff).toWrapping[UInt8]()
+    out
+}
+
+public func pfBytesToIp4(_ b: [16]UInt8) -> UInt32 {
+    (b[0].to[UInt32]() << 24)
+        | (b[1].to[UInt32]() << 16)
+        | (b[2].to[UInt32]() << 8)
+        | b[3].to[UInt32]()
+}
+
+public func pfMaskFromPrefix4(_ pfx: UInt8) -> [16]UInt8 {
+    var mask: UInt32 = 0
+    if pfx >= 32 {
+        mask = 0xffff_ffff
+    } else if pfx > 0 {
+        let shift = (32 - pfx.to[Int]()).toWrapping[UInt32]()
+        mask = 0xffff_ffff << shift
+    }
+    pfIp4Bytes(mask)
+}
+
+func nameEq16(_ a: [16]UInt8, _ alen: Int, _ b: [16]UInt8, _ blen: Int) -> Bool {
+    if alen != blen { return false }
+    var i: Int = 0
+    while i < alen && i < 16 {
+        if a[i] != b[i] { return false }
+        i = i &+ 1
+    }
+    true
+}
+
+func nameEq32(_ a: [32]UInt8, _ alen: Int, _ b: [32]UInt8, _ blen: Int) -> Bool {
+    if alen != blen { return false }
+    var i: Int = 0
+    while i < alen && i < 32 {
+        if a[i] != b[i] { return false }
+        i = i &+ 1
+    }
+    true
+}
+
+func addrEq(_ af: UInt8, _ a: [16]UInt8, _ b: [16]UInt8) -> Bool {
+    let n: Int = if af == AF_INET6 { 16 } else { 4 }
+    var i: Int = 0
+    while i < n {
+        if a[i] != b[i] { return false }
+        i = i &+ 1
+    }
+    true
+}
+
+func addrMaskMatch(_ af: UInt8, _ pkt: [16]UInt8, _ addr: [16]UInt8, _ mask: [16]UInt8) -> Bool {
+    let n: Int = if af == AF_INET6 { 16 } else { 4 }
+    var i: Int = 0
+    while i < n {
+        if (pkt[i] & mask[i]) != (addr[i] & mask[i]) { return false }
+        i = i &+ 1
+    }
+    true
+}
+
+func addrPrefixMatch(_ af: UInt8, _ pkt: [16]UInt8, _ net: [16]UInt8, _ prefixLen: UInt8) -> Bool {
+    let maxBits: Int = if af == AF_INET6 { 128 } else { 32 }
+    var bits = prefixLen.to[Int]()
+    if bits > maxBits { bits = maxBits }
+    let fullBytes = bits / 8
+    let remBits = bits % 8
+    var i: Int = 0
+    while i < fullBytes {
+        if pkt[i] != net[i] { return false }
+        i = i &+ 1
+    }
+    if remBits > 0 && fullBytes < 16 {
+        let m = (0xff << (8 - remBits)).toWrapping[UInt8]()
+        if (pkt[fullBytes] & m) != (net[fullBytes] & m) { return false }
+    }
+    true
+}
+
+func addrCmp(_ af: UInt8, _ a: [16]UInt8, _ b: [16]UInt8) -> Int {
+    let n: Int = if af == AF_INET6 { 16 } else { 4 }
+    var i: Int = 0
+    while i < n {
+        if a[i] < b[i] { return -1 }
+        if a[i] > b[i] { return 1 }
+        i = i &+ 1
+    }
+    0
+}
+
+public func pfMatchPort(_ op: UInt8, _ lo: UInt16, _ hi: UInt16, _ port: UInt16) -> Bool {
+    if op == PF_OP_NONE { return true }
+    if op == PF_OP_EQ { return port == lo }
+    if op == PF_OP_NE { return port != lo }
+    if op == PF_OP_LT { return port < lo }
+    if op == PF_OP_LE { return port <= lo }
+    if op == PF_OP_GT { return port > lo }
+    if op == PF_OP_GE { return port >= lo }
+    if op == PF_OP_IRG { return port > lo && port < hi }
+    if op == PF_OP_XRG { return port < lo || port > hi }
+    if op == PF_OP_RRG { return port >= lo && port <= hi }
+    false
+}
+
+// MARK: - RFC 1624 Incremental Checksum Helpers
+
+public func pfCksumAdjust16(_ oldCksum: UInt16, _ oldVal: UInt16, _ newVal: UInt16) -> UInt16 {
+    var sum: UInt32 = ((~oldCksum) & 0xffff).to[UInt32]()
+    sum = sum &+ ((~oldVal) & 0xffff).to[UInt32]() &+ newVal.to[UInt32]()
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xffff) &+ (sum >> 16)
+    }
+    let res = (~sum).toWrapping[UInt16]()
+    res
+}
+
+public func pfCksumAdjust32(_ oldCksum: UInt16, _ oldVal: UInt32, _ newVal: UInt32) -> UInt16 {
+    let c1 = pfCksumAdjust16(oldCksum, ((oldVal >> 16) & 0xffff).toWrapping[UInt16](), ((newVal >> 16) & 0xffff).toWrapping[UInt16]())
+    pfCksumAdjust16(c1, (oldVal & 0xffff).toWrapping[UInt16](), (newVal & 0xffff).toWrapping[UInt16]())
+}
+
+// MARK: - Table Operations
+
+public func pfFindTable(_ eng: PfEngine, _ name: [32]UInt8, _ nameLen: Int) -> Int {
+    if nameLen <= 0 { return -1 }
+    var i: Int = 0
+    while i < MAX_PF_TABLES {
+        if eng.tables[i].inUse && nameEq32(eng.tables[i].name, eng.tables[i].nameLen, name, nameLen) {
+            return i
+        }
+        i = i &+ 1
+    }
+    -1
+}
+
+public func pfEnsureTable(_ eng: inout PfEngine, _ name: [32]UInt8, _ nameLen: Int, flags: UInt32) -> Int {
+    let existing = pfFindTable(eng, name, nameLen)
+    if existing >= 0 {
+        eng.tables[existing].flags = eng.tables[existing].flags | flags
+        return existing
+    }
+    var i: Int = 0
+    while i < MAX_PF_TABLES {
+        if !eng.tables[i].inUse {
+            var t = PfTable.empty()
+            t.inUse = true
+            t.name = name
+            t.nameLen = nameLen
+            t.flags = flags
+            eng.tables[i] = t
+            return i
+        }
+        i = i &+ 1
+    }
+    -1
+}
+
+public func pfDeleteTable(_ eng: inout PfEngine, _ name: [32]UInt8, _ nameLen: Int) -> Bool {
+    let idx = pfFindTable(eng, name, nameLen)
+    if idx < 0 { return false }
+    eng.tables[idx] = PfTable.empty()
+    true
+}
+
+public func pfTableAddAddr(
+    _ eng: inout PfEngine,
+    tblIdx: Int,
+    af: UInt8,
+    addr: [16]UInt8,
+    prefixLen: UInt8,
+    neg: Bool
+) -> Bool {
+    if tblIdx < 0 || tblIdx >= MAX_PF_TABLES || !eng.tables[tblIdx].inUse { return false }
+    var freeIdx: Int = -1
+    var i: Int = 0
+    while i < MAX_PF_TABLE_ADDRS {
+        if eng.tables[tblIdx].entries[i].inUse {
+            if eng.tables[tblIdx].entries[i].af == af
+                && eng.tables[tblIdx].entries[i].prefixLen == prefixLen
+                && addrEq(af, eng.tables[tblIdx].entries[i].addr, addr) {
+                eng.tables[tblIdx].entries[i].neg = neg
+                return false
+            }
+        } else if freeIdx < 0 {
+            freeIdx = i
+        }
+        i = i &+ 1
+    }
+    if freeIdx < 0 { return false }
+    eng.tables[tblIdx].entries[freeIdx] = PfTableEntry(
+        inUse: true, af: af, prefixLen: prefixLen, neg: neg, addr: addr, packets: 0, bytes: 0
+    )
+    eng.tables[tblIdx].count = eng.tables[tblIdx].count &+ 1
+    true
+}
+
+public func pfTableDelAddr(
+    _ eng: inout PfEngine,
+    tblIdx: Int,
+    af: UInt8,
+    addr: [16]UInt8,
+    prefixLen: UInt8
+) -> Bool {
+    if tblIdx < 0 || tblIdx >= MAX_PF_TABLES || !eng.tables[tblIdx].inUse { return false }
+    var i: Int = 0
+    while i < MAX_PF_TABLE_ADDRS {
+        if eng.tables[tblIdx].entries[i].inUse
+            && eng.tables[tblIdx].entries[i].af == af
+            && eng.tables[tblIdx].entries[i].prefixLen == prefixLen
+            && addrEq(af, eng.tables[tblIdx].entries[i].addr, addr) {
+            eng.tables[tblIdx].entries[i] = PfTableEntry.empty()
+            if eng.tables[tblIdx].count > 0 { eng.tables[tblIdx].count = eng.tables[tblIdx].count &- 1 }
+            return true
+        }
+        i = i &+ 1
+    }
+    false
+}
+
+public func pfTableClearAddrs(_ eng: inout PfEngine, tblIdx: Int) -> Int {
+    if tblIdx < 0 || tblIdx >= MAX_PF_TABLES || !eng.tables[tblIdx].inUse { return 0 }
+    var removed: Int = 0
+    var i: Int = 0
+    while i < MAX_PF_TABLE_ADDRS {
+        if eng.tables[tblIdx].entries[i].inUse {
+            eng.tables[tblIdx].entries[i] = PfTableEntry.empty()
+            removed = removed &+ 1
+        }
+        i = i &+ 1
+    }
+    eng.tables[tblIdx].count = 0
+    removed
+}
+
+// Longest-prefix match in CIDR table with negation precedence (FreeBSD pf_table.c).
+public func pfTableTestAddr(_ eng: inout PfEngine, tblIdx: Int, af: UInt8, addr: [16]UInt8, pktBytes: UInt64) -> Bool {
+    if tblIdx < 0 || tblIdx >= MAX_PF_TABLES || !eng.tables[tblIdx].inUse { return false }
+    var bestIdx: Int = -1
+    var bestPfx: Int = -1
+    var i: Int = 0
+    while i < MAX_PF_TABLE_ADDRS {
+        if eng.tables[tblIdx].entries[i].inUse && eng.tables[tblIdx].entries[i].af == af {
+            let pfx = eng.tables[tblIdx].entries[i].prefixLen
+            if addrPrefixMatch(af, addr, eng.tables[tblIdx].entries[i].addr, pfx) {
+                if pfx.to[Int]() > bestPfx {
+                    bestPfx = pfx.to[Int]()
+                    bestIdx = i
+                }
+            }
+        }
+        i = i &+ 1
+    }
+    if bestIdx < 0 {
+        eng.tables[tblIdx].nomatchCount = eng.tables[tblIdx].nomatchCount &+ 1
+        return false
+    }
+    let matched = !eng.tables[tblIdx].entries[bestIdx].neg
+    if matched {
+        eng.tables[tblIdx].matchCount = eng.tables[tblIdx].matchCount &+ 1
+        eng.tables[tblIdx].entries[bestIdx].packets = eng.tables[tblIdx].entries[bestIdx].packets &+ 1
+        eng.tables[tblIdx].entries[bestIdx].bytes = eng.tables[tblIdx].entries[bestIdx].bytes &+ pktBytes
+    } else {
+        eng.tables[tblIdx].nomatchCount = eng.tables[tblIdx].nomatchCount &+ 1
+    }
+    matched
+}
+
+// MARK: - Atomic Ruleset Transactions
+
+public func pfStart(_ eng: inout PfEngine, nowMs: UInt64) throws(errno.Errno) {
+    if eng.enabled { throw errno.EEXIST }
+    eng.enabled = true
+    eng.sinceMs = nowMs
+}
+
+public func pfStop(_ eng: inout PfEngine) throws(errno.Errno) {
+    if !eng.enabled { throw errno.ENOENT }
+    eng.enabled = false
+}
+
+public func pfBeginTrans(_ eng: inout PfEngine) -> UInt32 {
+    eng.ticket = eng.ticket &+ 1
+    if eng.ticket == 0 { eng.ticket = 1 }
+    eng.inTrans = true
+    eng.transTicket = eng.ticket
+    eng.stagedCount = 0
+    var i: Int = 0
+    while i < MAX_PF_RULES {
+        eng.stagedRules[i] = PfRule.empty()
+        i = i &+ 1
+    }
+    eng.transTicket
+}
+
+public func pfBeginAddrs(_ eng: inout PfEngine) -> UInt32 {
+    eng.poolTicket = eng.poolTicket &+ 1
+    if eng.poolTicket == 0 { eng.poolTicket = 1 }
+    eng.stagedPoolCount = 0
+    var i: Int = 0
+    while i < MAX_PF_POOL_ADDRS {
+        eng.stagedPool[i] = PfPoolAddr.empty()
+        i = i &+ 1
+    }
+    eng.poolTicket
+}
+
+public func pfAddPoolAddr(_ eng: inout PfEngine, addr: PfPoolAddr) -> Bool {
+    if eng.stagedPoolCount >= MAX_PF_POOL_ADDRS { return false }
+    eng.stagedPool[eng.stagedPoolCount] = addr
+    eng.stagedPoolCount = eng.stagedPoolCount &+ 1
+    true
+}
+
+public func pfAddStagedRule(_ eng: inout PfEngine, ticket: UInt32, rule: PfRule) throws(errno.Errno) {
+    if !eng.inTrans || (ticket != 0 && ticket != eng.transTicket) {
+        throw errno.EINVAL
+    }
+    if eng.stagedCount >= MAX_PF_RULES {
+        throw errno.ENOMEM
+    }
+    var r = copy rule
+    r.inUse = true
+    r.ruleNr = eng.stagedCount.toWrapping[UInt32]()
+    // If rule is NAT/RDR/BINAT and has no explicit natAddr yet, pull from stagedPool[0]
+    if !r.hasNatAddr && (r.action == PF_NAT || r.action == PF_RDR || r.action == PF_BINAT) && eng.stagedPoolCount > 0 {
+        r.natAddr = eng.stagedPool[0].addr
+        r.natMask = eng.stagedPool[0].mask
+        r.hasNatAddr = true
+    }
+    eng.stagedRules[eng.stagedCount] = r
+    eng.stagedCount = eng.stagedCount &+ 1
+}
+
+public func pfCommitTrans(_ eng: inout PfEngine, ticket: UInt32) throws(errno.Errno) {
+    if !eng.inTrans || (ticket != 0 && ticket != eng.transTicket) {
+        throw errno.EINVAL
+    }
+    // Atomic swap under caller's lock: active ruleset transitions in one step.
+    eng.activeCount = eng.stagedCount
+    var i: Int = 0
+    while i < MAX_PF_RULES {
+        eng.activeRules[i] = if i < eng.stagedCount { copy eng.stagedRules[i] } else { PfRule.empty() }
+        eng.stagedRules[i] = PfRule.empty()
+        i = i &+ 1
+    }
+    eng.stagedCount = 0
+    eng.inTrans = false
+}
+
+public func pfRollbackTrans(_ eng: inout PfEngine) {
+    eng.stagedCount = 0
+    var i: Int = 0
+    while i < MAX_PF_RULES {
+        eng.stagedRules[i] = PfRule.empty()
+        i = i &+ 1
+    }
+    eng.inTrans = false
+}
+
+public func pfClearStates(_ eng: inout PfEngine) -> UInt32 {
+    var killed: UInt32 = 0
+    var i: Int = 0
+    while i < MAX_PF_STATES {
+        if eng.states[i].inUse {
+            eng.states[i] = PfState.empty()
+            killed = killed &+ 1
+            eng.cntStateRemoval = eng.cntStateRemoval &+ 1
+        }
+        i = i &+ 1
+    }
+    eng.activeStateCount = 0
+    killed
+}
+
+public func pfPurgeExpiredStates(_ eng: inout PfEngine, nowMs: UInt64) {
+    var i: Int = 0
+    while i < MAX_PF_STATES {
+        if eng.states[i].inUse && eng.states[i].expireMs != 0 && nowMs >= eng.states[i].expireMs {
+            eng.states[i] = PfState.empty()
+            if eng.activeStateCount > 0 { eng.activeStateCount = eng.activeStateCount &- 1 }
+            eng.cntStateRemoval = eng.cntStateRemoval &+ 1
+        }
+        i = i &+ 1
+    }
+}
+
+public func pfFlushAll(_ eng: inout PfEngine) {
+    eng.activeCount = 0
+    eng.stagedCount = 0
+    eng.inTrans = false
+    var i: Int = 0
+    while i < MAX_PF_RULES {
+        eng.activeRules[i] = PfRule.empty()
+        eng.stagedRules[i] = PfRule.empty()
+        i = i &+ 1
+    }
+    let _ = pfClearStates(&eng)
+    var t: Int = 0
+    while t < MAX_PF_TABLES {
+        eng.tables[t] = PfTable.empty()
+        t = t &+ 1
+    }
+}
+
+// MARK: - Rule Matching & Stateful Evaluation
+
+func matchAddrSpec(_ eng: inout PfEngine, spec: PfAddrSpec, af: UInt8, addr: [16]UInt8, port: UInt16, pktBytes: UInt64) -> Bool {
+    if !pfMatchPort(spec.portOp, spec.portLo, spec.portHi, port) {
+        return false
+    }
+    var m = false
+    if spec.addrType == PF_ADDR_NONE {
+        m = true
+    } else if spec.addrType == PF_ADDR_ADDRMASK {
+        m = addrMaskMatch(af, addr, spec.addr, spec.mask)
+    } else if spec.addrType == PF_ADDR_RANGE {
+        m = addrCmp(af, addr, spec.addr) >= 0 && addrCmp(af, addr, spec.mask) <= 0
+    } else if spec.addrType == PF_ADDR_TABLE {
+        let tIdx = pfFindTable(eng, spec.tableName, spec.tableNameLen)
+        m = pfTableTestAddr(&eng, tblIdx: tIdx, af: af, addr: addr, pktBytes: pktBytes)
+    } else {
+        m = true
+    }
+    if spec.neg { !m } else { m }
+}
+
+func ruleMatchesPkt(_ eng: inout PfEngine, rIdx: Int, meta: PfPktMeta) -> Bool {
+    let r = copy eng.activeRules[rIdx]
+    if !r.inUse { return false }
+    if r.direction != PF_INOUT && r.direction != meta.direction { return false }
+    if r.af != AF_UNSPEC && r.af != meta.af { return false }
+    if r.proto != 0 && r.proto != meta.proto { return false }
+    if r.ifNameLen > 0 {
+        let eq = nameEq16(r.ifName, r.ifNameLen, meta.ifName, meta.ifNameLen)
+        if r.ifNot {
+            if eq { return false }
+        } else {
+            if !eq { return false }
+        }
+    }
+    if r.proto == IPPROTO_TCP && r.flagset != 0 {
+        if (meta.tcpFlags & r.flagset) != r.flags { return false }
+    }
+    if (r.proto == IPPROTO_ICMP || r.proto == IPPROTO_ICMPV6) {
+        if r.icmpType != 0 && (meta.icmpType &+ 1) != r.icmpType { return false }
+        if r.icmpCode != 0 && (meta.icmpCode &+ 1) != r.icmpCode { return false }
+    }
+    if !matchAddrSpec(&eng, spec: r.src, af: meta.af, addr: meta.srcAddr, port: meta.srcPort, pktBytes: meta.pktLen.to[UInt64]()) {
+        return false
+    }
+    if !matchAddrSpec(&eng, spec: r.dst, af: meta.af, addr: meta.dstAddr, port: meta.dstPort, pktBytes: meta.pktLen.to[UInt64]()) {
+        return false
+    }
+    true
+}
+
+func stateTimeoutMs(_ eng: PfEngine, proto: UInt8, tcpState: UInt8) -> UInt64 {
+    var secs: UInt32 = PF_TMO_OTHER
+    if proto == IPPROTO_TCP {
+        if tcpState == PF_TCPS_ESTABLISHED {
+            secs = eng.timeouts[2]
+        } else if tcpState >= PF_TCPS_FIN_WAIT_1 {
+            secs = eng.timeouts[3]
+        } else {
+            secs = eng.timeouts[0]
+        }
+    } else if proto == IPPROTO_UDP {
+        secs = eng.timeouts[6]
+    } else if proto == IPPROTO_ICMP || proto == IPPROTO_ICMPV6 {
+        secs = eng.timeouts[9]
+    }
+    if secs == 0 { secs = 60 }
+    secs.to[UInt64]() &* 1000
+}
+
+func updateTcpState(_ cur: UInt8, _ flags: UInt8) -> UInt8 {
+    if (flags & TH_RST) != 0 { return PF_TCPS_CLOSED }
+    if (flags & TH_FIN) != 0 { return PF_TCPS_FIN_WAIT_1 }
+    if (flags & TH_SYN) != 0 {
+        if (flags & TH_ACK) != 0 { return PF_TCPS_SYN_RCVD }
+        return PF_TCPS_SYN_SENT
+    }
+    if (flags & TH_ACK) != 0 && (cur == PF_TCPS_SYN_SENT || cur == PF_TCPS_SYN_RCVD) {
+        return PF_TCPS_ESTABLISHED
+    }
+    cur
+}
+
+// Match an existing state entry and apply forward or reverse NAT/RDR rewrite.
+func pfLookupState(_ eng: inout PfEngine, meta: PfPktMeta) -> PfVerdict? {
+    eng.cntStateSearch = eng.cntStateSearch &+ 1
+    var i: Int = 0
+    while i < MAX_PF_STATES {
+        if eng.states[i].inUse {
+            let st = copy eng.states[i]
+            if st.wireKey.af == meta.af && st.wireKey.proto == meta.proto {
+                // Case 1: Outbound forward match against stackKey (addr0->addr1)
+                let fwdStack = addrEq(meta.af, st.stackKey.addr0, meta.srcAddr)
+                    && addrEq(meta.af, st.stackKey.addr1, meta.dstAddr)
+                    && st.stackKey.port0 == meta.srcPort
+                    && st.stackKey.port1 == meta.dstPort
+                // Case 2: Return match against wireKey reversed (addr1->addr0)
+                let revWire = addrEq(meta.af, st.wireKey.addr1, meta.srcAddr)
+                    && addrEq(meta.af, st.wireKey.addr0, meta.dstAddr)
+                    && st.wireKey.port1 == meta.srcPort
+                    && st.wireKey.port0 == meta.dstPort
+                // Case 3: Inbound forward match against wireKey (addr0->addr1)
+                let fwdWire = addrEq(meta.af, st.wireKey.addr0, meta.srcAddr)
+                    && addrEq(meta.af, st.wireKey.addr1, meta.dstAddr)
+                    && st.wireKey.port0 == meta.srcPort
+                    && st.wireKey.port1 == meta.dstPort
+                // Case 4: Outbound reply match against stackKey reversed (addr1->addr0)
+                let revStack = addrEq(meta.af, st.stackKey.addr1, meta.srcAddr)
+                    && addrEq(meta.af, st.stackKey.addr0, meta.dstAddr)
+                    && st.stackKey.port1 == meta.srcPort
+                    && st.stackKey.port0 == meta.dstPort
+
+                if fwdStack || revWire || fwdWire || revStack {
+                    var v = PfVerdict.allow()
+                    v.matchedState = true
+                    v.matchedRuleNr = st.ruleNr
+                    if meta.proto == IPPROTO_TCP {
+                        eng.states[i].srcState = updateTcpState(eng.states[i].srcState, meta.tcpFlags)
+                    }
+                    eng.states[i].expireMs = meta.nowMs &+ stateTimeoutMs(eng, proto: meta.proto, tcpState: eng.states[i].srcState)
+                    if fwdStack || fwdWire {
+                        eng.states[i].packets0 = eng.states[i].packets0 &+ 1
+                        eng.states[i].bytes0 = eng.states[i].bytes0 &+ meta.pktLen.to[UInt64]()
+                    } else {
+                        eng.states[i].packets1 = eng.states[i].packets1 &+ 1
+                        eng.states[i].bytes1 = eng.states[i].bytes1 &+ meta.pktLen.to[UInt64]()
+                    }
+                    // Apply NAT/RDR translation when wireKey != stackKey
+                    if st.natKind == PF_NAT_SNAT || st.natKind == PF_NAT_BINAT {
+                        if meta.direction == PF_OUT && fwdStack {
+                            v.rewriteSrc = true
+                            v.newSrcAddr = st.wireKey.addr0
+                            v.newSrcPort = st.wireKey.port0
+                        } else if meta.direction == PF_IN && revWire {
+                            v.rewriteDst = true
+                            v.newDstAddr = st.stackKey.addr0
+                            v.newDstPort = st.stackKey.port0
+                        }
+                    } else if st.natKind == PF_NAT_DNAT {
+                        if meta.direction == PF_IN && fwdWire {
+                            v.rewriteDst = true
+                            v.newDstAddr = st.stackKey.addr1
+                            v.newDstPort = st.stackKey.port1
+                        } else if meta.direction == PF_OUT && revStack {
+                            v.rewriteSrc = true
+                            v.newSrcAddr = st.wireKey.addr1
+                            v.newSrcPort = st.wireKey.port1
+                        }
+                    }
+                    return v
+                }
+            }
+        }
+        i = i &+ 1
+    }
+    nil
+}
+
+func allocNatPort(_ eng: inout PfEngine, lo: UInt16, hi: UInt16) -> UInt16 {
+    if lo != 0 && hi == 0 { return lo }
+    let minP: UInt16 = if lo != 0 { lo } else { 50001 }
+    let maxP: UInt16 = if hi >= minP { hi } else { 65535 }
+    var p = eng.nextNatPort
+    if p < minP || p > maxP { p = minP }
+    eng.nextNatPort = if p >= maxP { minP } else { p &+ 1 }
+    p
+}
+
+func pfInsertState(
+    _ eng: inout PfEngine,
+    meta: PfPktMeta,
+    ruleNr: UInt32,
+    natKind: UInt8,
+    wireKey: PfStateKey,
+    stackKey: PfStateKey
+) {
+    var slot: Int = -1
+    var i: Int = 0
+    while i < MAX_PF_STATES {
+        if !eng.states[i].inUse {
+            slot = i
+            break
+        }
+        i = i &+ 1
+    }
+    if slot < 0 {
+        // Evict oldest expiring state
+        var oldestIdx: Int = 0
+        var oldestExp: UInt64 = eng.states[0].expireMs
+        var k: Int = 1
+        while k < MAX_PF_STATES {
+            if eng.states[k].expireMs < oldestExp {
+                oldestExp = eng.states[k].expireMs
+                oldestIdx = k
+            }
+            k = k &+ 1
+        }
+        slot = oldestIdx
+        if eng.activeStateCount > 0 { eng.activeStateCount = eng.activeStateCount &- 1 }
+        eng.cntStateRemoval = eng.cntStateRemoval &+ 1
+    }
+    var st = PfState.empty()
+    st.inUse = true
+    st.stateId = eng.nextStateId
+    eng.nextStateId = eng.nextStateId &+ 1
+    st.creatorId = eng.hostId
+    st.ruleNr = ruleNr
+    st.direction = meta.direction
+    st.ifName = meta.ifName
+    st.ifNameLen = meta.ifNameLen
+    st.wireKey = wireKey
+    st.stackKey = stackKey
+    st.natKind = natKind
+    st.srcState = if meta.proto == IPPROTO_TCP { updateTcpState(PF_TCPS_CLOSED, meta.tcpFlags) } else { 1 }
+    st.dstState = 0
+    st.createdMs = meta.nowMs
+    st.expireMs = meta.nowMs &+ stateTimeoutMs(eng, proto: meta.proto, tcpState: st.srcState)
+    st.packets0 = 1
+    st.bytes0 = meta.pktLen.to[UInt64]()
+    eng.states[slot] = st
+    eng.activeStateCount = eng.activeStateCount &+ 1
+    eng.cntStateInsert = eng.cntStateInsert &+ 1
+}
+
+public func pfEval(_ eng: inout PfEngine, meta: PfPktMeta) -> PfVerdict {
+    if !eng.enabled {
+        return PfVerdict.allow()
+    }
+    pfPurgeExpiredStates(&eng, nowMs: meta.nowMs)
+
+    if meta.direction == PF_IN {
+        eng.cntBytesIn = eng.cntBytesIn &+ meta.pktLen.to[UInt64]()
+    } else {
+        eng.cntBytesOut = eng.cntBytesOut &+ meta.pktLen.to[UInt64]()
+    }
+
+    // 1. Stateful lookup first (handles established connections & reverse NAT/RDR)
+    if let hit = pfLookupState(&eng, meta: meta) {
+        if meta.direction == PF_IN {
+            eng.cntPktsInPass = eng.cntPktsInPass &+ 1
+        } else {
+            eng.cntPktsOutPass = eng.cntPktsOutPass &+ 1
+        }
+        return hit
+    }
+
+    // 2. Scrub pass
+    var verdict = PfVerdict.allow()
+    var i: Int = 0
+    while i < eng.activeCount {
+        if eng.activeRules[i].inUse && eng.activeRules[i].action == PF_SCRUB {
+            eng.activeRules[i].evaluations = eng.activeRules[i].evaluations &+ 1
+            if ruleMatchesPkt(&eng, rIdx: i, meta: meta) {
+                if eng.activeRules[i].minTtl > 0 && meta.ttl < eng.activeRules[i].minTtl {
+                    verdict.setMinTtl = eng.activeRules[i].minTtl
+                }
+                if eng.activeRules[i].maxMss > 0 {
+                    verdict.clampMss = eng.activeRules[i].maxMss
+                }
+            }
+        }
+        i = i &+ 1
+    }
+
+    // 3. Translation pass (first-match NAT on PF_OUT, RDR on PF_IN, BINAT on both)
+    var natKind: UInt8 = PF_NAT_NONE
+    var evalMeta = copy meta
+    var wireKey = PfStateKey(
+        af: meta.af, proto: meta.proto,
+        addr0: meta.srcAddr, addr1: meta.dstAddr,
+        port0: meta.srcPort, port1: meta.dstPort
+    )
+    var stackKey = copy wireKey
+
+    i = 0
+    while i < eng.activeCount {
+        let act = eng.activeRules[i].action
+        if eng.activeRules[i].inUse && (act == PF_NAT || act == PF_NONAT || act == PF_RDR || act == PF_NORDR || act == PF_BINAT || act == PF_NOBINAT) {
+            let dirOk = (act == PF_NAT || act == PF_NONAT) && meta.direction == PF_OUT
+                || (act == PF_RDR || act == PF_NORDR) && meta.direction == PF_IN
+                || (act == PF_BINAT || act == PF_NOBINAT)
+            if dirOk && ruleMatchesPkt(&eng, rIdx: i, meta: evalMeta) {
+                eng.activeRules[i].evaluations = eng.activeRules[i].evaluations &+ 1
+                if act == PF_NONAT || act == PF_NORDR || act == PF_NOBINAT {
+                    break
+                }
+                let r = copy eng.activeRules[i]
+                if act == PF_NAT && r.hasNatAddr {
+                    natKind = PF_NAT_SNAT
+                    let newPort = if evalMeta.proto == IPPROTO_TCP || evalMeta.proto == IPPROTO_UDP {
+                        allocNatPort(&eng, lo: r.natPortLo, hi: r.natPortHi)
+                    } else {
+                        evalMeta.srcPort
+                    }
+                    wireKey.addr0 = r.natAddr
+                    wireKey.port0 = newPort
+                    verdict.rewriteSrc = true
+                    verdict.newSrcAddr = r.natAddr
+                    verdict.newSrcPort = newPort
+                    evalMeta.srcAddr = r.natAddr
+                    evalMeta.srcPort = newPort
+                    break
+                } else if act == PF_RDR && r.hasNatAddr {
+                    natKind = PF_NAT_DNAT
+                    let newPort = if r.natPortLo != 0 { r.natPortLo } else { evalMeta.dstPort }
+                    stackKey.addr1 = r.natAddr
+                    stackKey.port1 = newPort
+                    verdict.rewriteDst = true
+                    verdict.newDstAddr = r.natAddr
+                    verdict.newDstPort = newPort
+                    evalMeta.dstAddr = r.natAddr
+                    evalMeta.dstPort = newPort
+                    break
+                } else if act == PF_BINAT && r.hasNatAddr {
+                    natKind = PF_NAT_BINAT
+                    if meta.direction == PF_OUT {
+                        wireKey.addr0 = r.natAddr
+                        verdict.rewriteSrc = true
+                        verdict.newSrcAddr = r.natAddr
+                        verdict.newSrcPort = evalMeta.srcPort
+                        evalMeta.srcAddr = r.natAddr
+                    } else {
+                        stackKey.addr1 = r.natAddr
+                        verdict.rewriteDst = true
+                        verdict.newDstAddr = r.natAddr
+                        verdict.newDstPort = evalMeta.dstPort
+                        evalMeta.dstAddr = r.natAddr
+                    }
+                    break
+                }
+            }
+        }
+        i = i &+ 1
+    }
+
+    // 4. Filter pass (FreeBSD default: pass if no rule matches; last-match wins unless `quick`)
+    var matchedIdx: Int = -1
+    var finalPass = true
+    var keepState: UInt8 = 0
+
+    i = 0
+    while i < eng.activeCount {
+        let act = eng.activeRules[i].action
+        if eng.activeRules[i].inUse && (act == PF_PASS || act == PF_DROP || act == PF_MATCH) {
+            eng.activeRules[i].evaluations = eng.activeRules[i].evaluations &+ 1
+            if ruleMatchesPkt(&eng, rIdx: i, meta: evalMeta) {
+                if act != PF_MATCH {
+                    matchedIdx = i
+                    finalPass = (act == PF_PASS)
+                    keepState = eng.activeRules[i].keepState
+                    if eng.activeRules[i].quick {
+                        break
+                    }
+                }
+            }
+        }
+        i = i &+ 1
+    }
+
+    if matchedIdx >= 0 {
+        eng.cntMatch = eng.cntMatch &+ 1
+        verdict.matchedRuleNr = eng.activeRules[matchedIdx].ruleNr
+        if meta.direction == PF_IN {
+            eng.activeRules[matchedIdx].packetsIn = eng.activeRules[matchedIdx].packetsIn &+ 1
+            eng.activeRules[matchedIdx].bytesIn = eng.activeRules[matchedIdx].bytesIn &+ meta.pktLen.to[UInt64]()
+        } else {
+            eng.activeRules[matchedIdx].packetsOut = eng.activeRules[matchedIdx].packetsOut &+ 1
+            eng.activeRules[matchedIdx].bytesOut = eng.activeRules[matchedIdx].bytesOut &+ meta.pktLen.to[UInt64]()
+        }
+    }
+
+    verdict.pass = finalPass
+    if finalPass {
+        if meta.direction == PF_IN {
+            eng.cntPktsInPass = eng.cntPktsInPass &+ 1
+        } else {
+            eng.cntPktsOutPass = eng.cntPktsOutPass &+ 1
+        }
+        if keepState != 0 || natKind != PF_NAT_NONE {
+            pfInsertState(&eng, meta: evalMeta, ruleNr: verdict.matchedRuleNr, natKind: natKind, wireKey: wireKey, stackKey: stackKey)
+            if matchedIdx >= 0 {
+                eng.activeRules[matchedIdx].statesCur = eng.activeRules[matchedIdx].statesCur &+ 1
+                eng.activeRules[matchedIdx].statesTotal = eng.activeRules[matchedIdx].statesTotal &+ 1
+            }
+        }
+    } else {
+        eng.cntDrop = eng.cntDrop &+ 1
+        if meta.direction == PF_IN {
+            eng.cntPktsInBlock = eng.cntPktsInBlock &+ 1
+        } else {
+            eng.cntPktsOutBlock = eng.cntPktsOutBlock &+ 1
+        }
+        verdict.rewriteSrc = false
+        verdict.rewriteDst = false
+    }
+    verdict
+}
+
+// Look up translated address/port for PFNL_CMD_NATLOOK
+public func pfNatLook(
+    _ eng: PfEngine,
+    af: UInt8,
+    proto: UInt8,
+    direction: UInt8,
+    srcAddr: [16]UInt8,
+    dstAddr: [16]UInt8,
+    srcPort: UInt16,
+    dstPort: UInt16
+) -> PfStateKey? {
+    var i: Int = 0
+    while i < MAX_PF_STATES {
+        if eng.states[i].inUse && eng.states[i].wireKey.af == af && eng.states[i].wireKey.proto == proto {
+            if direction == PF_IN {
+                if addrEq(af, eng.states[i].wireKey.addr0, srcAddr)
+                    && addrEq(af, eng.states[i].wireKey.addr1, dstAddr)
+                    && eng.states[i].wireKey.port0 == srcPort
+                    && eng.states[i].wireKey.port1 == dstPort {
+                    return copy eng.states[i].stackKey
+                }
+            } else {
+                if addrEq(af, eng.states[i].stackKey.addr0, srcAddr)
+                    && addrEq(af, eng.states[i].stackKey.addr1, dstAddr)
+                    && eng.states[i].stackKey.port0 == srcPort
+                    && eng.states[i].stackKey.port1 == dstPort {
+                    return copy eng.states[i].wireKey
+                }
+            }
+        }
+        i = i &+ 1
+    }
+    nil
+}

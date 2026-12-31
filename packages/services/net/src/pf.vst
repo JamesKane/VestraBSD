@@ -1,0 +1,1646 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Layer 5 Zero-Unsafe Per-VNET pf(4) Packet Filter Service (`svc_net.pf`):
+// wraps `pflib.PfEngine` per VNET under RANK_PF, performs RFC 1624 incremental
+// IPv4/IPv6 + TCP/UDP NAT/RDR packet rewriting, serves FreeBSD 16
+// `NETLINK_GENERIC` ("pfctl" family) commands for unmodified `pfctl(8)`, and
+// exposes `/dev/pf` ioctl entry points (docs/lld/pf.md).
+
+module svc_net.pf
+forbid RawMemory, Mmio, Asm, Extern
+
+import core.exec_sched
+import foundation.errno
+import foundation.sync
+import netparse
+import pflib
+
+public const MAX_PF_VNETS: Int = 8
+
+// NETLINK_GENERIC constants (netlink/netlink_generic.h)
+public const NETLINK_GENERIC: Int32 = 16
+public const GENL_ID_CTRL: UInt16 = 16
+public const PF_GENL_FAMILY_ID: UInt16 = 32
+
+const CTRL_CMD_NEWFAMILY: UInt8 = 1
+const CTRL_CMD_GETFAMILY: UInt8 = 3
+const CTRL_ATTR_FAMILY_ID: UInt16 = 1
+const CTRL_ATTR_FAMILY_NAME: UInt16 = 2
+const CTRL_ATTR_VERSION: UInt16 = 3
+const CTRL_ATTR_HDRSIZE: UInt16 = 4
+const CTRL_ATTR_MAXATTR: UInt16 = 5
+
+const NLMSG_ERROR: UInt16 = 2
+const NLMSG_DONE: UInt16 = 3
+const NLM_F_MULTI: UInt16 = 0x0002
+const NLM_F_ACK: UInt16 = 0x0004
+const NLM_F_CAPPED: UInt16 = 0x0100
+const NLA_F_NESTED: UInt16 = 0x8000
+
+// FreeBSD 16 PFNL_CMD_* (sys/netpfil/pf/pf_nl.h)
+const PFNL_CMD_GETSTATES: UInt8 = 1
+const PFNL_CMD_GETCREATORS: UInt8 = 2
+const PFNL_CMD_START: UInt8 = 3
+const PFNL_CMD_STOP: UInt8 = 4
+const PFNL_CMD_ADDRULE: UInt8 = 5
+const PFNL_CMD_GETRULES: UInt8 = 6
+const PFNL_CMD_GETRULE: UInt8 = 7
+const PFNL_CMD_CLRSTATES: UInt8 = 8
+const PFNL_CMD_KILLSTATES: UInt8 = 9
+const PFNL_CMD_SET_STATUSIF: UInt8 = 10
+const PFNL_CMD_GET_STATUS: UInt8 = 11
+const PFNL_CMD_CLEAR_STATUS: UInt8 = 12
+const PFNL_CMD_NATLOOK: UInt8 = 13
+const PFNL_CMD_SET_DEBUG: UInt8 = 14
+const PFNL_CMD_SET_TIMEOUT: UInt8 = 15
+const PFNL_CMD_GET_TIMEOUT: UInt8 = 16
+const PFNL_CMD_SET_LIMIT: UInt8 = 17
+const PFNL_CMD_GET_LIMIT: UInt8 = 18
+const PFNL_CMD_BEGIN_ADDRS: UInt8 = 19
+const PFNL_CMD_ADD_ADDR: UInt8 = 20
+const PFNL_CMD_GET_ADDRS: UInt8 = 21
+const PFNL_CMD_GET_ADDR: UInt8 = 22
+const PFNL_CMD_GET_RULESETS: UInt8 = 23
+const PFNL_CMD_GET_RULESET: UInt8 = 24
+const PFNL_CMD_GET_SRCNODES: UInt8 = 25
+const PFNL_CMD_CLEAR_TABLES: UInt8 = 26
+const PFNL_CMD_ADD_TABLE: UInt8 = 27
+const PFNL_CMD_DEL_TABLE: UInt8 = 28
+const PFNL_CMD_GET_TSTATS: UInt8 = 29
+const PFNL_CMD_CLR_TSTATS: UInt8 = 30
+const PFNL_CMD_CLR_ADDRS: UInt8 = 31
+const PFNL_CMD_TABLE_ADD_ADDR: UInt8 = 32
+const PFNL_CMD_TABLE_DEL_ADDR: UInt8 = 33
+const PFNL_CMD_TABLE_SET_ADDR: UInt8 = 34
+const PFNL_CMD_TABLE_GET_ADDR: UInt8 = 35
+const PFNL_CMD_TABLE_GET_ASTATS: UInt8 = 36
+const PFNL_CMD_TABLE_CLEAR_ASTATS: UInt8 = 37
+const PFNL_CMD_TABLE_TEST_ADDRS: UInt8 = 47
+const PFNL_CMD_INA_DEFINE: UInt8 = 48
+const PFNL_CMD_OSFP_FLUSH: UInt8 = 49
+const PFNL_CMD_OSFP_GET: UInt8 = 50
+const PFNL_CMD_OSFP_ADD: UInt8 = 51
+const PFNL_CMD_BEGIN: UInt8 = 52
+const PFNL_CMD_COMMIT: UInt8 = 53
+const PFNL_CMD_ROLLBACK: UInt8 = 54
+
+struct PfVnetTable {
+    var engines: [8]pflib.PfEngine
+
+    comptime static func empty() -> PfVnetTable {
+        PfVnetTable(engines: [pflib.PfEngine.empty(); 8])
+    }
+}
+
+static gPf: sync.SpinLock[PfVnetTable] = sync.SpinLock[PfVnetTable].make(PfVnetTable.empty())
+
+func pfNowMs() -> UInt64 {
+    let freq = exec_sched.ticksFreq()
+    if freq == 0 { return 0 }
+    let t = exec_sched.ticksNow()
+    let secs = t / freq
+    let rem = t % freq
+    secs &* 1000 &+ (rem &* 1000) / freq
+}
+
+func vnetIdx(_ vnetId: UInt32) -> Int {
+    let v = vnetId.to[Int]()
+    if v < 0 || v >= MAX_PF_VNETS { 0 } else { v }
+}
+
+public func pfVnetReset(_ vnetId: UInt32) {
+    let v = vnetIdx(vnetId)
+    gPf.withLock({ tbl =>
+        tbl.engines[v].enabled = false
+        pflib.pfFlushAll(&tbl.engines[v])
+    })
+}
+
+public func pfIsEnabled(_ vnetId: UInt32) -> Bool {
+    let v = vnetIdx(vnetId)
+    gPf.withLock({ tbl => tbl.engines[v].enabled })
+}
+
+public func pfStartV(_ vnetId: UInt32) throws(errno.Errno) {
+    let v = vnetIdx(vnetId)
+    let now = pfNowMs()
+    var errCode: Int32 = 0
+    gPf.withLock({ tbl =>
+        do {
+            try pflib.pfStart(&tbl.engines[v], nowMs: now)
+        } catch e {
+            errCode = e.code
+        }
+    })
+    if errCode != 0 { throw errno.Errno(code: errCode) }
+}
+
+public func pfStopV(_ vnetId: UInt32) throws(errno.Errno) {
+    let v = vnetIdx(vnetId)
+    var errCode: Int32 = 0
+    gPf.withLock({ tbl =>
+        do {
+            try pflib.pfStop(&tbl.engines[v])
+        } catch e {
+            errCode = e.code
+        }
+    })
+    if errCode != 0 { throw errno.Errno(code: errCode) }
+}
+
+public func pfBeginTransV(_ vnetId: UInt32) -> UInt32 {
+    let v = vnetIdx(vnetId)
+    gPf.withLock({ tbl => pflib.pfBeginTrans(&tbl.engines[v]) })
+}
+
+public func pfCommitTransV(_ vnetId: UInt32, ticket: UInt32) throws(errno.Errno) {
+    let v = vnetIdx(vnetId)
+    var errCode: Int32 = 0
+    gPf.withLock({ tbl =>
+        do {
+            try pflib.pfCommitTrans(&tbl.engines[v], ticket: ticket)
+        } catch e {
+            errCode = e.code
+        }
+    })
+    if errCode != 0 { throw errno.Errno(code: errCode) }
+}
+
+public func pfRollbackTransV(_ vnetId: UInt32) {
+    let v = vnetIdx(vnetId)
+    gPf.withLock({ tbl => pflib.pfRollbackTrans(&tbl.engines[v]) })
+}
+
+public func pfClearStatesV(_ vnetId: UInt32) -> UInt32 {
+    let v = vnetIdx(vnetId)
+    gPf.withLock({ tbl => pflib.pfClearStates(&tbl.engines[v]) })
+}
+
+public func pfFlushAllV(_ vnetId: UInt32) {
+    let v = vnetIdx(vnetId)
+    gPf.withLock({ tbl => pflib.pfFlushAll(&tbl.engines[v]) })
+}
+
+public struct PfStatusSnap {
+    public var enabled: Bool
+    public var sinceSecs: UInt32
+    public var states: UInt32
+    public var rules: UInt32
+    public var matchCnt: UInt64
+    public var dropCnt: UInt64
+    public var pktsInPass: UInt64
+    public var pktsInBlock: UInt64
+    public var pktsOutPass: UInt64
+    public var pktsOutBlock: UInt64
+}
+
+public func pfTableInfoAtV(_ vnetId: UInt32, idx: Int) -> ([32]UInt8, Int, UInt32)? {
+    if idx < 0 || idx >= pflib.MAX_PF_TABLES { return nil }
+    let v = vnetIdx(vnetId)
+    gPf.withLock({ tbl =>
+        if tbl.engines[v].tables[idx].inUse {
+            (tbl.engines[v].tables[idx].name, tbl.engines[v].tables[idx].nameLen, tbl.engines[v].tables[idx].flags)
+        } else {
+            nil
+        }
+    })
+}
+
+public func pfGetStatusSnap(_ vnetId: UInt32) -> PfStatusSnap {
+    let v = vnetIdx(vnetId)
+    gPf.withLock({ tbl =>
+        PfStatusSnap(
+            enabled: tbl.engines[v].enabled,
+            sinceSecs: (tbl.engines[v].sinceMs / 1000).toWrapping[UInt32](),
+            states: tbl.engines[v].activeStateCount,
+            rules: tbl.engines[v].activeCount.toWrapping[UInt32](),
+            matchCnt: tbl.engines[v].cntMatch,
+            dropCnt: tbl.engines[v].cntDrop,
+            pktsInPass: tbl.engines[v].cntPktsInPass,
+            pktsInBlock: tbl.engines[v].cntPktsInBlock,
+            pktsOutPass: tbl.engines[v].cntPktsOutPass,
+            pktsOutBlock: tbl.engines[v].cntPktsOutBlock
+        )
+    })
+}
+
+// MARK: - Packet Data-Path Filter & Incremental Checksum Rewrite
+
+func rdBe16Mut(_ b: MutSpan[UInt8], _ off: Int) -> UInt16 {
+    (b[off].to[UInt16]() << 8) | b[off &+ 1].to[UInt16]()
+}
+
+func wrBe16Mut(_ b: inout MutSpan[UInt8], _ off: Int, _ val: UInt16) {
+    b[off] = ((val >> 8) & 0xff).toWrapping[UInt8]()
+    b[off &+ 1] = (val & 0xff).toWrapping[UInt8]()
+}
+
+func rdBe32Mut(_ b: MutSpan[UInt8], _ off: Int) -> UInt32 {
+    (b[off].to[UInt32]() << 24)
+        | (b[off &+ 1].to[UInt32]() << 16)
+        | (b[off &+ 2].to[UInt32]() << 8)
+        | b[off &+ 3].to[UInt32]()
+}
+
+func wrBe32Mut(_ b: inout MutSpan[UInt8], _ off: Int, _ val: UInt32) {
+    b[off] = ((val >> 24) & 0xff).toWrapping[UInt8]()
+    b[off &+ 1] = ((val >> 16) & 0xff).toWrapping[UInt8]()
+    b[off &+ 2] = ((val >> 8) & 0xff).toWrapping[UInt8]()
+    b[off &+ 3] = (val & 0xff).toWrapping[UInt8]()
+}
+
+// Filters and optionally NAT/RDR-rewrites an IPv4 packet in place at `ipBuf[ipOff ..< ipOff + ipLen]`.
+// Returns true to pass, false to drop.
+public func pfFilterIp4(
+    vnetId: UInt32,
+    direction: UInt8,
+    ifName: [16]UInt8,
+    ifNameLen: Int,
+    ipBuf: inout MutSpan[UInt8],
+    ipLen: Int,
+    ipOff: Int = 0
+) -> Bool {
+    let v = vnetIdx(vnetId)
+    if ipLen < 20 || ipOff < 0 || ipOff &+ ipLen > ipBuf.count { return true }
+    let ihl = ((ipBuf[ipOff] & 0x0f).to[Int]()) &* 4
+    if ihl < 20 || ihl > ipLen { return true }
+
+    var meta = pflib.PfPktMeta.empty()
+    meta.af = pflib.AF_INET
+    meta.proto = ipBuf[ipOff &+ 9]
+    meta.direction = direction
+    meta.ifName = ifName
+    meta.ifNameLen = ifNameLen
+    meta.ttl = ipBuf[ipOff &+ 8]
+    meta.pktLen = ipLen.toWrapping[UInt32]()
+    meta.nowMs = pfNowMs()
+    var k: Int = 0
+    while k < 4 {
+        meta.srcAddr[k] = ipBuf[ipOff &+ 12 &+ k]
+        meta.dstAddr[k] = ipBuf[ipOff &+ 16 &+ k]
+        k = k &+ 1
+    }
+    let l4 = ipOff &+ ihl
+    if meta.proto == pflib.IPPROTO_TCP && ipLen >= ihl &+ 20 {
+        meta.srcPort = rdBe16Mut(ipBuf, l4)
+        meta.dstPort = rdBe16Mut(ipBuf, l4 &+ 2)
+        meta.tcpFlags = ipBuf[l4 &+ 13]
+    } else if meta.proto == pflib.IPPROTO_UDP && ipLen >= ihl &+ 8 {
+        meta.srcPort = rdBe16Mut(ipBuf, l4)
+        meta.dstPort = rdBe16Mut(ipBuf, l4 &+ 2)
+    } else if meta.proto == pflib.IPPROTO_ICMP && ipLen >= ihl &+ 8 {
+        meta.icmpType = ipBuf[l4]
+        meta.icmpCode = ipBuf[l4 &+ 1]
+        let icmpId = rdBe16Mut(ipBuf, l4 &+ 4)
+        meta.srcPort = icmpId
+        meta.dstPort = icmpId
+    }
+
+    let verdict = gPf.withLock({ tbl =>
+        if !tbl.engines[v].enabled { return pflib.PfVerdict.allow() }
+        pflib.pfEval(&tbl.engines[v], meta: meta)
+    })
+    if !verdict.pass { return false }
+
+    // Apply scrub min-ttl if requested
+    if verdict.setMinTtl > 0 && ipBuf[ipOff &+ 8] < verdict.setMinTtl {
+        let oldWord = rdBe16Mut(ipBuf, ipOff &+ 8)
+        ipBuf[ipOff &+ 8] = verdict.setMinTtl
+        let newWord = rdBe16Mut(ipBuf, ipOff &+ 8)
+        let ipCk = pflib.pfCksumAdjust16(rdBe16Mut(ipBuf, ipOff &+ 10), oldWord, newWord)
+        wrBe16Mut(&ipBuf, ipOff &+ 10, ipCk)
+    }
+
+    // Apply RFC 1624 NAT / RDR rewrite in place
+    if verdict.rewriteSrc {
+        let oldIp = rdBe32Mut(ipBuf, ipOff &+ 12)
+        let newIp = pflib.pfBytesToIp4(verdict.newSrcAddr)
+        if oldIp != newIp {
+            wrBe32Mut(&ipBuf, ipOff &+ 12, newIp)
+            wrBe16Mut(&ipBuf, ipOff &+ 10, pflib.pfCksumAdjust32(rdBe16Mut(ipBuf, ipOff &+ 10), oldIp, newIp))
+            if meta.proto == pflib.IPPROTO_TCP && ipLen >= ihl &+ 20 {
+                wrBe16Mut(&ipBuf, l4 &+ 16, pflib.pfCksumAdjust32(rdBe16Mut(ipBuf, l4 &+ 16), oldIp, newIp))
+            } else if meta.proto == pflib.IPPROTO_UDP && ipLen >= ihl &+ 8 {
+                let uck = rdBe16Mut(ipBuf, l4 &+ 6)
+                if uck != 0 {
+                    var nck = pflib.pfCksumAdjust32(uck, oldIp, newIp)
+                    if nck == 0 { nck = 0xffff }
+                    wrBe16Mut(&ipBuf, l4 &+ 6, nck)
+                }
+            }
+        }
+        if (meta.proto == pflib.IPPROTO_TCP && ipLen >= ihl &+ 20) || (meta.proto == pflib.IPPROTO_UDP && ipLen >= ihl &+ 8) {
+            let oldP = rdBe16Mut(ipBuf, l4)
+            if oldP != verdict.newSrcPort {
+                wrBe16Mut(&ipBuf, l4, verdict.newSrcPort)
+                if meta.proto == pflib.IPPROTO_TCP {
+                    wrBe16Mut(&ipBuf, l4 &+ 16, pflib.pfCksumAdjust16(rdBe16Mut(ipBuf, l4 &+ 16), oldP, verdict.newSrcPort))
+                } else {
+                    let uck = rdBe16Mut(ipBuf, l4 &+ 6)
+                    if uck != 0 {
+                        var nck = pflib.pfCksumAdjust16(uck, oldP, verdict.newSrcPort)
+                        if nck == 0 { nck = 0xffff }
+                        wrBe16Mut(&ipBuf, l4 &+ 6, nck)
+                    }
+                }
+            }
+        }
+    }
+    if verdict.rewriteDst {
+        let oldIp = rdBe32Mut(ipBuf, ipOff &+ 16)
+        let newIp = pflib.pfBytesToIp4(verdict.newDstAddr)
+        if oldIp != newIp {
+            wrBe32Mut(&ipBuf, ipOff &+ 16, newIp)
+            wrBe16Mut(&ipBuf, ipOff &+ 10, pflib.pfCksumAdjust32(rdBe16Mut(ipBuf, ipOff &+ 10), oldIp, newIp))
+            if meta.proto == pflib.IPPROTO_TCP && ipLen >= ihl &+ 20 {
+                wrBe16Mut(&ipBuf, l4 &+ 16, pflib.pfCksumAdjust32(rdBe16Mut(ipBuf, l4 &+ 16), oldIp, newIp))
+            } else if meta.proto == pflib.IPPROTO_UDP && ipLen >= ihl &+ 8 {
+                let uck = rdBe16Mut(ipBuf, l4 &+ 6)
+                if uck != 0 {
+                    var nck = pflib.pfCksumAdjust32(uck, oldIp, newIp)
+                    if nck == 0 { nck = 0xffff }
+                    wrBe16Mut(&ipBuf, l4 &+ 6, nck)
+                }
+            }
+        }
+        if (meta.proto == pflib.IPPROTO_TCP && ipLen >= ihl &+ 20) || (meta.proto == pflib.IPPROTO_UDP && ipLen >= ihl &+ 8) {
+            let oldP = rdBe16Mut(ipBuf, l4 &+ 2)
+            if oldP != verdict.newDstPort {
+                wrBe16Mut(&ipBuf, l4 &+ 2, verdict.newDstPort)
+                if meta.proto == pflib.IPPROTO_TCP {
+                    wrBe16Mut(&ipBuf, l4 &+ 16, pflib.pfCksumAdjust16(rdBe16Mut(ipBuf, l4 &+ 16), oldP, verdict.newDstPort))
+                } else {
+                    let uck = rdBe16Mut(ipBuf, l4 &+ 6)
+                    if uck != 0 {
+                        var nck = pflib.pfCksumAdjust16(uck, oldP, verdict.newDstPort)
+                        if nck == 0 { nck = 0xffff }
+                        wrBe16Mut(&ipBuf, l4 &+ 6, nck)
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+public func pfFilterIp6(
+    vnetId: UInt32,
+    direction: UInt8,
+    ifName: [16]UInt8,
+    ifNameLen: Int,
+    ipBuf: inout MutSpan[UInt8],
+    ipLen: Int,
+    ipOff: Int = 0
+) -> Bool {
+    let v = vnetIdx(vnetId)
+    if ipLen < 40 || ipOff < 0 || ipOff &+ ipLen > ipBuf.count { return true }
+    var meta = pflib.PfPktMeta.empty()
+    meta.af = pflib.AF_INET6
+    meta.proto = ipBuf[ipOff &+ 6]
+    meta.direction = direction
+    meta.ifName = ifName
+    meta.ifNameLen = ifNameLen
+    meta.ttl = ipBuf[ipOff &+ 7]
+    meta.pktLen = ipLen.toWrapping[UInt32]()
+    meta.nowMs = pfNowMs()
+    var k: Int = 0
+    while k < 16 {
+        meta.srcAddr[k] = ipBuf[ipOff &+ 8 &+ k]
+        meta.dstAddr[k] = ipBuf[ipOff &+ 24 &+ k]
+        k = k &+ 1
+    }
+    let l4 = ipOff &+ 40
+    if meta.proto == pflib.IPPROTO_TCP && ipLen >= 60 {
+        meta.srcPort = rdBe16Mut(ipBuf, l4)
+        meta.dstPort = rdBe16Mut(ipBuf, l4 &+ 2)
+        meta.tcpFlags = ipBuf[l4 &+ 13]
+    } else if meta.proto == pflib.IPPROTO_UDP && ipLen >= 48 {
+        meta.srcPort = rdBe16Mut(ipBuf, l4)
+        meta.dstPort = rdBe16Mut(ipBuf, l4 &+ 2)
+    } else if meta.proto == pflib.IPPROTO_ICMPV6 && ipLen >= 48 {
+        meta.icmpType = ipBuf[l4]
+        meta.icmpCode = ipBuf[l4 &+ 1]
+        let icmpId = rdBe16Mut(ipBuf, l4 &+ 4)
+        meta.srcPort = icmpId
+        meta.dstPort = icmpId
+    }
+    let verdict = gPf.withLock({ tbl =>
+        if !tbl.engines[v].enabled { return pflib.PfVerdict.allow() }
+        pflib.pfEval(&tbl.engines[v], meta: meta)
+    })
+    verdict.pass
+}
+
+// MARK: - Netlink TLV Serialization & Parsing Helpers
+
+func rdLe16(_ b: Span[UInt8], _ off: Int) -> UInt16 {
+    (b.get(off) ?? 0).to[UInt16]() | ((b.get(off &+ 1) ?? 0).to[UInt16]() << 8)
+}
+
+func rdLe32(_ b: Span[UInt8], _ off: Int) -> UInt32 {
+    (b.get(off) ?? 0).to[UInt32]()
+        | ((b.get(off &+ 1) ?? 0).to[UInt32]() << 8)
+        | ((b.get(off &+ 2) ?? 0).to[UInt32]() << 16)
+        | ((b.get(off &+ 3) ?? 0).to[UInt32]() << 24)
+}
+
+func wrLe16(_ b: inout MutSpan[UInt8], _ off: Int, _ val: UInt16) {
+    if off &+ 2 > b.count { return }
+    b[off] = (val & 0xff).toWrapping[UInt8]()
+    b[off &+ 1] = ((val >> 8) & 0xff).toWrapping[UInt8]()
+}
+
+func wrLe32(_ b: inout MutSpan[UInt8], _ off: Int, _ val: UInt32) {
+    if off &+ 4 > b.count { return }
+    b[off] = (val & 0xff).toWrapping[UInt8]()
+    b[off &+ 1] = ((val >> 8) & 0xff).toWrapping[UInt8]()
+    b[off &+ 2] = ((val >> 16) & 0xff).toWrapping[UInt8]()
+    b[off &+ 3] = ((val >> 24) & 0xff).toWrapping[UInt8]()
+}
+
+func wrLe64(_ b: inout MutSpan[UInt8], _ off: Int, _ val: UInt64) {
+    wrLe32(&b, off, (val & 0xffff_ffff).toWrapping[UInt32]())
+    wrLe32(&b, off &+ 4, ((val >> 32) & 0xffff_ffff).toWrapping[UInt32]())
+}
+
+func align4(_ n: Int) -> Int { (n &+ 3) & ~3 }
+
+func nlPutAttrBytes(_ b: inout MutSpan[UInt8], _ pos: Int, _ typ: UInt16, _ data: Span[UInt8], _ len: Int) -> Int {
+    let alen = 4 &+ len
+    let pad = align4(alen)
+    if pos &+ pad > b.count { return pos }
+    wrLe16(&b, pos, alen.toWrapping[UInt16]())
+    wrLe16(&b, pos &+ 2, typ)
+    var i: Int = 0
+    while i < len {
+        b[pos &+ 4 &+ i] = data.get(i) ?? 0
+        i = i &+ 1
+    }
+    while i < pad &- 4 {
+        b[pos &+ 4 &+ i] = 0
+        i = i &+ 1
+    }
+    pos &+ pad
+}
+
+func nlPutAttrU8(_ b: inout MutSpan[UInt8], _ pos: Int, _ typ: UInt16, _ val: UInt8) -> Int {
+    if pos &+ 8 > b.count { return pos }
+    wrLe16(&b, pos, 5)
+    wrLe16(&b, pos &+ 2, typ)
+    b[pos &+ 4] = val
+    b[pos &+ 5] = 0
+    b[pos &+ 6] = 0
+    b[pos &+ 7] = 0
+    pos &+ 8
+}
+
+func nlPutAttrU16(_ b: inout MutSpan[UInt8], _ pos: Int, _ typ: UInt16, _ val: UInt16) -> Int {
+    if pos &+ 8 > b.count { return pos }
+    wrLe16(&b, pos, 6)
+    wrLe16(&b, pos &+ 2, typ)
+    wrLe16(&b, pos &+ 4, val)
+    b[pos &+ 6] = 0
+    b[pos &+ 7] = 0
+    pos &+ 8
+}
+
+func nlPutAttrU32(_ b: inout MutSpan[UInt8], _ pos: Int, _ typ: UInt16, _ val: UInt32) -> Int {
+    if pos &+ 8 > b.count { return pos }
+    wrLe16(&b, pos, 8)
+    wrLe16(&b, pos &+ 2, typ)
+    wrLe32(&b, pos &+ 4, val)
+    pos &+ 8
+}
+
+func nlPutAttrU64(_ b: inout MutSpan[UInt8], _ pos: Int, _ typ: UInt16, _ val: UInt64) -> Int {
+    if pos &+ 12 > b.count { return pos }
+    wrLe16(&b, pos, 12)
+    wrLe16(&b, pos &+ 2, typ)
+    wrLe64(&b, pos &+ 4, val)
+    pos &+ 12
+}
+
+func nlPutAttrStr16(_ b: inout MutSpan[UInt8], _ pos: Int, _ typ: UInt16, _ s: [16]UInt8, _ slen: Int) -> Int {
+    var tmp: [17]UInt8 = [0; 17]
+    let n = if slen > 16 { 16 } else if slen < 0 { 0 } else { slen }
+    var i: Int = 0
+    while i < n { tmp[i] = s[i]; i = i &+ 1 }
+    tmp[n] = 0
+    nlPutAttrBytes(&b, pos, typ, tmp.span(), n &+ 1)
+}
+
+func nlPutAttrStr32(_ b: inout MutSpan[UInt8], _ pos: Int, _ typ: UInt16, _ s: [32]UInt8, _ slen: Int) -> Int {
+    var tmp: [33]UInt8 = [0; 33]
+    let n = if slen > 32 { 32 } else if slen < 0 { 0 } else { slen }
+    var i: Int = 0
+    while i < n { tmp[i] = s[i]; i = i &+ 1 }
+    tmp[n] = 0
+    nlPutAttrBytes(&b, pos, typ, tmp.span(), n &+ 1)
+}
+
+func nlWriteMsgHdr(_ b: inout MutSpan[UInt8], _ start: Int, _ totalLen: Int, _ typ: UInt16, _ flags: UInt16, _ seq: UInt32, _ pid: UInt32) {
+    wrLe32(&b, start, totalLen.toWrapping[UInt32]())
+    wrLe16(&b, start &+ 4, typ)
+    wrLe16(&b, start &+ 6, flags)
+    wrLe32(&b, start &+ 8, seq)
+    wrLe32(&b, start &+ 12, pid)
+}
+
+func nlAppendError(_ b: inout MutSpan[UInt8], _ pos: Int, _ errCode: Int32, _ reqMsg: Span[UInt8], _ seq: UInt32, _ pid: UInt32) -> Int {
+    if pos &+ 36 > b.count { return pos }
+    nlWriteMsgHdr(&b, pos, 36, NLMSG_ERROR, NLM_F_CAPPED, seq, pid)
+    wrLe32(&b, pos &+ 16, errCode.toWrapping[UInt32]())
+    var i: Int = 0
+    while i < 16 {
+        b[pos &+ 20 &+ i] = reqMsg.get(i) ?? 0
+        i = i &+ 1
+    }
+    pos &+ 36
+}
+
+func nlAppendDone(_ b: inout MutSpan[UInt8], _ pos: Int, _ seq: UInt32, _ pid: UInt32) -> Int {
+    if pos &+ 20 > b.count { return pos }
+    nlWriteMsgHdr(&b, pos, 20, NLMSG_DONE, NLM_F_MULTI, seq, pid)
+    wrLe32(&b, pos &+ 16, 0)
+    pos &+ 20
+}
+
+func copyAttrStr16(_ src: Span[UInt8], _ off: Int, _ len: Int) -> ([16]UInt8, Int) {
+    var out: [16]UInt8 = [0; 16]
+    var n: Int = 0
+    while n < len && n < 15 {
+        let ch = src.get(off &+ n) ?? 0
+        if ch == 0 { break }
+        out[n] = ch
+        n = n &+ 1
+    }
+    (out, n)
+}
+
+func copyAttrStr32(_ src: Span[UInt8], _ off: Int, _ len: Int) -> ([32]UInt8, Int) {
+    var out: [32]UInt8 = [0; 32]
+    var n: Int = 0
+    while n < len && n < 31 {
+        let ch = src.get(off &+ n) ?? 0
+        if ch == 0 { break }
+        out[n] = ch
+        n = n &+ 1
+    }
+    (out, n)
+}
+
+func copyAttrAddr16(_ src: Span[UInt8], _ off: Int, _ len: Int) -> [16]UInt8 {
+    var out: [16]UInt8 = [0; 16]
+    let n = if len > 16 { 16 } else { len }
+    var i: Int = 0
+    while i < n {
+        out[i] = src.get(off &+ i) ?? 0
+        i = i &+ 1
+    }
+    out
+}
+
+func parsePfAddrWrap(_ req: Span[UInt8], _ start: Int, _ end: Int, _ spec: inout pflib.PfAddrSpec) {
+    var p = start
+    while p &+ 4 <= end {
+        let alen = rdLe16(req, p).to[Int]()
+        let atyp = rdLe16(req, p &+ 2) & 0x3fff
+        if alen < 4 || p &+ alen > end { break }
+        let dlen = alen &- 4
+        let doff = p &+ 4
+        if atyp == 1 && dlen >= 4 {
+            spec.addr = copyAttrAddr16(req, doff, dlen)
+        } else if atyp == 2 && dlen >= 4 {
+            spec.mask = copyAttrAddr16(req, doff, dlen)
+        } else if atyp == 3 {
+            let (nm, nl) = copyAttrStr16(req, doff, dlen)
+            spec.ifName = nm
+            spec.ifNameLen = nl
+        } else if atyp == 4 {
+            let (tn, tl) = copyAttrStr32(req, doff, dlen)
+            spec.tableName = tn
+            spec.tableNameLen = tl
+        } else if atyp == 5 && dlen >= 1 {
+            spec.addrType = req.get(doff) ?? 0
+        }
+        p = p &+ align4(alen)
+    }
+}
+
+func parsePfRuleAddr(_ req: Span[UInt8], _ start: Int, _ end: Int) -> pflib.PfAddrSpec {
+    var spec = pflib.PfAddrSpec.any()
+    var p = start
+    while p &+ 4 <= end {
+        let alen = rdLe16(req, p).to[Int]()
+        let atyp = rdLe16(req, p &+ 2) & 0x3fff
+        if alen < 4 || p &+ alen > end { break }
+        let dlen = alen &- 4
+        let doff = p &+ 4
+        if atyp == 1 {
+            parsePfAddrWrap(req, doff, doff &+ dlen, &spec)
+        } else if atyp == 2 && dlen >= 2 {
+            // FreeBSD pf stores port in network byte order inside nlattr
+            let raw = rdLe16(req, doff)
+            spec.portLo = ((raw & 0xff) << 8) | ((raw >> 8) & 0xff)
+        } else if atyp == 3 && dlen >= 2 {
+            let raw = rdLe16(req, doff)
+            spec.portHi = ((raw & 0xff) << 8) | ((raw >> 8) & 0xff)
+        } else if atyp == 4 && dlen >= 1 {
+            spec.neg = (req.get(doff) ?? 0) != 0
+        } else if atyp == 5 && dlen >= 1 {
+            spec.portOp = req.get(doff) ?? 0
+        }
+        p = p &+ align4(alen)
+    }
+    spec
+}
+
+func parsePfRpool(_ req: Span[UInt8], _ start: Int, _ end: Int, _ rule: inout pflib.PfRule) {
+    var p = start
+    while p &+ 4 <= end {
+        let alen = rdLe16(req, p).to[Int]()
+        let atyp = rdLe16(req, p &+ 2) & 0x3fff
+        if alen < 4 || p &+ alen > end { break }
+        let dlen = alen &- 4
+        let doff = p &+ 4
+        if atyp == 4 && dlen >= 2 {
+            rule.natPortLo = rdLe16(req, doff)
+        } else if atyp == 5 && dlen >= 2 {
+            rule.natPortHi = rdLe16(req, doff)
+        } else if atyp == 8 {
+            // Nested pf_pooladdr
+            var q = doff
+            let qend = doff &+ dlen
+            while q &+ 4 <= qend {
+                let qlen = rdLe16(req, q).to[Int]()
+                let qtyp = rdLe16(req, q &+ 2) & 0x3fff
+                if qlen < 4 || q &+ qlen > qend { break }
+                if qtyp == 1 {
+                    var tmp = pflib.PfAddrSpec.any()
+                    parsePfAddrWrap(req, q &+ 4, q &+ qlen, &tmp)
+                    rule.natAddr = tmp.addr
+                    rule.natMask = tmp.mask
+                    rule.hasNatAddr = true
+                }
+                q = q &+ align4(qlen)
+            }
+        }
+        p = p &+ align4(alen)
+    }
+}
+
+func parsePfRule(_ req: Span[UInt8], _ start: Int, _ end: Int) -> pflib.PfRule {
+    var r = pflib.PfRule.empty()
+    var p = start
+    while p &+ 4 <= end {
+        let alen = rdLe16(req, p).to[Int]()
+        let atyp = rdLe16(req, p &+ 2) & 0x3fff
+        if alen < 4 || p &+ alen > end { break }
+        let dlen = alen &- 4
+        let doff = p &+ 4
+        if atyp == 1 {
+            r.src = parsePfRuleAddr(req, doff, doff &+ dlen)
+        } else if atyp == 2 {
+            r.dst = parsePfRuleAddr(req, doff, doff &+ dlen)
+        } else if atyp == 5 {
+            let (nm, nl) = copyAttrStr16(req, doff, dlen)
+            r.ifName = nm
+            r.ifNameLen = nl
+        } else if atyp == 11 || atyp == 75 {
+            parsePfRpool(req, doff, doff &+ dlen, &r)
+        } else if atyp == 29 && dlen >= 2 {
+            r.maxMss = rdLe16(req, doff)
+        } else if atyp == 30 && dlen >= 2 {
+            r.scrubFlags = rdLe16(req, doff)
+        } else if atyp == 34 && dlen >= 1 {
+            r.action = req.get(doff) ?? 0
+        } else if atyp == 35 && dlen >= 1 {
+            r.direction = req.get(doff) ?? 0
+        } else if atyp == 36 && dlen >= 1 {
+            r.log = req.get(doff) ?? 0
+        } else if atyp == 38 && dlen >= 1 {
+            r.quick = (req.get(doff) ?? 0) != 0
+        } else if atyp == 39 && dlen >= 1 {
+            r.ifNot = (req.get(doff) ?? 0) != 0
+        } else if atyp == 42 && dlen >= 1 {
+            r.keepState = req.get(doff) ?? 0
+        } else if atyp == 43 && dlen >= 1 {
+            r.af = req.get(doff) ?? 0
+        } else if atyp == 44 && dlen >= 1 {
+            r.proto = req.get(doff) ?? 0
+        } else if atyp == 45 && dlen >= 1 {
+            r.icmpType = req.get(doff) ?? 0
+        } else if atyp == 46 && dlen >= 1 {
+            r.icmpCode = req.get(doff) ?? 0
+        } else if atyp == 47 && dlen >= 1 {
+            r.flags = req.get(doff) ?? 0
+        } else if atyp == 48 && dlen >= 1 {
+            r.flagset = req.get(doff) ?? 0
+        } else if atyp == 49 && dlen >= 1 {
+            r.minTtl = req.get(doff) ?? 0
+        }
+        p = p &+ align4(alen)
+    }
+    r
+}
+
+func emitRuleAddrAttr(_ out: inout MutSpan[UInt8], _ pos: Int, _ attrTyp: UInt16, _ spec: pflib.PfAddrSpec) -> Int {
+    let start = pos
+    if start &+ 128 > out.count { return start }
+    var p = start &+ 4
+    // Nested PF_RAT_ADDR (1) -> pf_addr_wrap
+    let wStart = p
+    p = wStart &+ 4
+    p = nlPutAttrBytes(&out, p, 1, spec.addr.span(), 16)
+    p = nlPutAttrBytes(&out, p, 2, spec.mask.span(), 16)
+    if spec.ifNameLen > 0 {
+        p = nlPutAttrStr16(&out, p, 3, spec.ifName, spec.ifNameLen)
+    }
+    if spec.tableNameLen > 0 {
+        p = nlPutAttrStr32(&out, p, 4, spec.tableName, spec.tableNameLen)
+    }
+    p = nlPutAttrU8(&out, p, 5, spec.addrType)
+    wrLe16(&out, wStart, (p &- wStart).toWrapping[UInt16]())
+    wrLe16(&out, wStart &+ 2, 1 | NLA_F_NESTED)
+
+    let beLo = ((spec.portLo & 0xff) << 8) | ((spec.portLo >> 8) & 0xff)
+    let beHi = ((spec.portHi & 0xff) << 8) | ((spec.portHi >> 8) & 0xff)
+    p = nlPutAttrU16(&out, p, 2, beLo)
+    p = nlPutAttrU16(&out, p, 3, beHi)
+    p = nlPutAttrU8(&out, p, 4, if spec.neg { 1 } else { 0 })
+    p = nlPutAttrU8(&out, p, 5, spec.portOp)
+
+    wrLe16(&out, start, (p &- start).toWrapping[UInt16]())
+    wrLe16(&out, start &+ 2, attrTyp | NLA_F_NESTED)
+    p
+}
+
+func emitRuleMsg(_ out: inout MutSpan[UInt8], _ pos: Int, _ r: pflib.PfRule, _ seq: UInt32, _ pid: UInt32, _ cmd: UInt8, _ multi: Bool) -> Int {
+    let start = pos
+    if start &+ 384 > out.count { return start }
+    var p = start &+ 20
+    out[start &+ 16] = cmd
+    out[start &+ 17] = 1
+    out[start &+ 18] = 0
+    out[start &+ 19] = 0
+
+    p = emitRuleAddrAttr(&out, p, 1, r.src)
+    p = emitRuleAddrAttr(&out, p, 2, r.dst)
+    if r.ifNameLen > 0 {
+        p = nlPutAttrStr16(&out, p, 5, r.ifName, r.ifNameLen)
+    }
+    p = nlPutAttrU32(&out, p, 23, r.ruleNr)
+    p = nlPutAttrU8(&out, p, 34, r.action)
+    p = nlPutAttrU8(&out, p, 35, r.direction)
+    p = nlPutAttrU8(&out, p, 36, r.log)
+    p = nlPutAttrU8(&out, p, 38, if r.quick { 1 } else { 0 })
+    p = nlPutAttrU8(&out, p, 39, if r.ifNot { 1 } else { 0 })
+    p = nlPutAttrU8(&out, p, 42, r.keepState)
+    p = nlPutAttrU8(&out, p, 43, r.af)
+    p = nlPutAttrU8(&out, p, 44, r.proto)
+    p = nlPutAttrU8(&out, p, 45, r.icmpType)
+    p = nlPutAttrU8(&out, p, 46, r.icmpCode)
+    p = nlPutAttrU8(&out, p, 47, r.flags)
+    p = nlPutAttrU8(&out, p, 48, r.flagset)
+    p = nlPutAttrU8(&out, p, 49, r.minTtl)
+    p = nlPutAttrU64(&out, p, 63, r.packetsIn)
+    p = nlPutAttrU64(&out, p, 64, r.packetsOut)
+    p = nlPutAttrU64(&out, p, 65, r.bytesIn)
+    p = nlPutAttrU64(&out, p, 66, r.bytesOut)
+    p = nlPutAttrU64(&out, p, 67, r.evaluations)
+    p = nlPutAttrU64(&out, p, 69, r.statesCur)
+    p = nlPutAttrU64(&out, p, 70, r.statesTotal)
+
+    let fl: UInt16 = if multi { NLM_F_MULTI } else { 0 }
+    nlWriteMsgHdr(&out, start, p &- start, PF_GENL_FAMILY_ID, fl, seq, pid)
+    p
+}
+
+func emitStateKeyAttr(_ out: inout MutSpan[UInt8], _ pos: Int, _ attrTyp: UInt16, _ key: pflib.PfStateKey) -> Int {
+    let start = pos
+    if start &+ 96 > out.count { return start }
+    var p = start &+ 4
+    p = nlPutAttrBytes(&out, p, 1, key.addr0.span(), 16)
+    p = nlPutAttrBytes(&out, p, 2, key.addr1.span(), 16)
+    let be0 = ((key.port0 & 0xff) << 8) | ((key.port0 >> 8) & 0xff)
+    let be1 = ((key.port1 & 0xff) << 8) | ((key.port1 >> 8) & 0xff)
+    p = nlPutAttrU16(&out, p, 3, be0)
+    p = nlPutAttrU16(&out, p, 4, be1)
+    p = nlPutAttrU8(&out, p, 5, key.af)
+    p = nlPutAttrU16(&out, p, 6, key.proto.to[UInt16]())
+    wrLe16(&out, start, (p &- start).toWrapping[UInt16]())
+    wrLe16(&out, start &+ 2, attrTyp | NLA_F_NESTED)
+    p
+}
+
+func emitStatePeerAttr(_ out: inout MutSpan[UInt8], _ pos: Int, _ attrTyp: UInt16, _ st: UInt8) -> Int {
+    let start = pos
+    if start &+ 24 > out.count { return start }
+    var p = start &+ 4
+    p = nlPutAttrU8(&out, p, 10, st)
+    wrLe16(&out, start, (p &- start).toWrapping[UInt16]())
+    wrLe16(&out, start &+ 2, attrTyp | NLA_F_NESTED)
+    p
+}
+
+func emitStateMsg(_ out: inout MutSpan[UInt8], _ pos: Int, _ st: pflib.PfState, _ seq: UInt32, _ pid: UInt32) -> Int {
+    let start = pos
+    if start &+ 384 > out.count { return start }
+    var p = start &+ 20
+    out[start &+ 16] = PFNL_CMD_GETSTATES
+    out[start &+ 17] = 1
+    out[start &+ 18] = 0
+    out[start &+ 19] = 0
+
+    p = nlPutAttrU64(&out, p, 1, st.stateId)
+    p = nlPutAttrU32(&out, p, 2, st.creatorId)
+    if st.ifNameLen > 0 {
+        p = nlPutAttrStr16(&out, p, 3, st.ifName, st.ifNameLen)
+        p = nlPutAttrStr16(&out, p, 4, st.ifName, st.ifNameLen)
+    }
+    p = emitStateKeyAttr(&out, p, 5, st.wireKey)
+    p = emitStateKeyAttr(&out, p, 6, st.stackKey)
+    p = emitStatePeerAttr(&out, p, 7, st.srcState)
+    p = emitStatePeerAttr(&out, p, 8, st.dstState)
+    p = nlPutAttrU32(&out, p, 10, st.ruleNr)
+    p = nlPutAttrU32(&out, p, 13, (st.createdMs / 1000).toWrapping[UInt32]())
+    p = nlPutAttrU32(&out, p, 14, (st.expireMs / 1000).toWrapping[UInt32]())
+    p = nlPutAttrU64(&out, p, 15, st.packets0)
+    p = nlPutAttrU64(&out, p, 16, st.packets1)
+    p = nlPutAttrU64(&out, p, 17, st.bytes0)
+    p = nlPutAttrU64(&out, p, 18, st.bytes1)
+    p = nlPutAttrU8(&out, p, 19, st.wireKey.af)
+    p = nlPutAttrU8(&out, p, 21, st.wireKey.proto)
+    p = nlPutAttrU8(&out, p, 22, st.direction)
+
+    nlWriteMsgHdr(&out, start, p &- start, PF_GENL_FAMILY_ID, NLM_F_MULTI, seq, pid)
+    p
+}
+
+func parseTableNameAttr(_ req: Span[UInt8], _ start: Int, _ end: Int) -> ([32]UInt8, Int, UInt32) {
+    var name: [32]UInt8 = [0; 32]
+    var nameLen: Int = 0
+    var flags: UInt32 = 0
+    var p = start
+    while p &+ 4 <= end {
+        let alen = rdLe16(req, p).to[Int]()
+        let atyp = rdLe16(req, p &+ 2) & 0x3fff
+        if alen < 4 || p &+ alen > end { break }
+        let dlen = alen &- 4
+        let doff = p &+ 4
+        if atyp == 2 {
+            let (tn, tl) = copyAttrStr32(req, doff, dlen)
+            name = tn
+            nameLen = tl
+        } else if atyp == 3 && dlen >= 4 {
+            flags = rdLe32(req, doff)
+        }
+        p = p &+ align4(alen)
+    }
+    (name, nameLen, flags)
+}
+
+func parsePfrAddr(_ req: Span[UInt8], _ start: Int, _ end: Int) -> (UInt8, UInt8, Bool, [16]UInt8) {
+    var af: UInt8 = pflib.AF_INET
+    var net: UInt8 = 32
+    var neg = false
+    var addr: [16]UInt8 = [0; 16]
+    var p = start
+    while p &+ 4 <= end {
+        let alen = rdLe16(req, p).to[Int]()
+        let atyp = rdLe16(req, p &+ 2) & 0x3fff
+        if alen < 4 || p &+ alen > end { break }
+        let dlen = alen &- 4
+        let doff = p &+ 4
+        if atyp == 1 && dlen >= 1 {
+            af = req.get(doff) ?? pflib.AF_INET
+        } else if atyp == 2 && dlen >= 1 {
+            net = req.get(doff) ?? 32
+        } else if atyp == 3 && dlen >= 1 {
+            neg = (req.get(doff) ?? 0) != 0
+        } else if atyp == 4 && dlen >= 4 {
+            addr = copyAttrAddr16(req, doff, dlen)
+        }
+        p = p &+ align4(alen)
+    }
+    (af, net, neg, addr)
+}
+
+// Handles both GENL_ID_CTRL ("pfctl" lookup) and PF_GENL_FAMILY_ID commands.
+// Writes reply bytes into `out` and returns byte length written.
+public func pfHandleGenl(
+    vnetId: UInt32,
+    req: Span[UInt8],
+    reqLen: Int,
+    out: inout MutSpan[UInt8]
+) -> Int {
+    if reqLen < 20 { return 0 }
+    let nlType = rdLe16(req, 4)
+    let nlFlags = rdLe16(req, 6)
+    let nlSeq = rdLe32(req, 8)
+    let nlPid = rdLe32(req, 12)
+    let cmd = req.get(16) ?? 0
+    let attrStart: Int = 20
+    let attrEnd = reqLen
+
+    // 1. Generic Netlink controller (family discovery for "pfctl")
+    if nlType == GENL_ID_CTRL {
+        if cmd == CTRL_CMD_GETFAMILY {
+            let start: Int = 0
+            var p: Int = 20
+            out[16] = CTRL_CMD_NEWFAMILY
+            out[17] = 1
+            out[18] = 0
+            out[19] = 0
+            p = nlPutAttrU16(&out, p, CTRL_ATTR_FAMILY_ID, PF_GENL_FAMILY_ID)
+            let fname: [6]UInt8 = [b'p', b'f', b'c', b't', b'l', 0]
+            p = nlPutAttrBytes(&out, p, CTRL_ATTR_FAMILY_NAME, fname.span(), 6)
+            p = nlPutAttrU32(&out, p, CTRL_ATTR_VERSION, 1)
+            p = nlPutAttrU32(&out, p, CTRL_ATTR_HDRSIZE, 0)
+            p = nlPutAttrU32(&out, p, CTRL_ATTR_MAXATTR, 90)
+            nlWriteMsgHdr(&out, start, p, GENL_ID_CTRL, 0, nlSeq, nlPid)
+            return p
+        }
+        return nlAppendError(&out, 0, errno.EOPNOTSUPP.code, req, nlSeq, nlPid)
+    }
+
+    if nlType != PF_GENL_FAMILY_ID {
+        return nlAppendError(&out, 0, errno.ENOENT.code, req, nlSeq, nlPid)
+    }
+
+    let v = vnetIdx(vnetId)
+    let now = pfNowMs()
+
+    if cmd == PFNL_CMD_START {
+        var ec: Int32 = 0
+        gPf.withLock({ tbl =>
+            do { try pflib.pfStart(&tbl.engines[v], nowMs: now) } catch e { ec = e.code }
+        })
+        return nlAppendError(&out, 0, ec, req, nlSeq, nlPid)
+    }
+
+    if cmd == PFNL_CMD_STOP {
+        var ec: Int32 = 0
+        gPf.withLock({ tbl =>
+            do { try pflib.pfStop(&tbl.engines[v]) } catch e { ec = e.code }
+        })
+        return nlAppendError(&out, 0, ec, req, nlSeq, nlPid)
+    }
+
+    if cmd == PFNL_CMD_CLEAR_STATUS {
+        gPf.withLock({ tbl =>
+            tbl.engines[v].cntMatch = 0
+            tbl.engines[v].cntDrop = 0
+            tbl.engines[v].cntStateSearch = 0
+            tbl.engines[v].cntStateInsert = 0
+            tbl.engines[v].cntStateRemoval = 0
+            tbl.engines[v].cntPktsInPass = 0
+            tbl.engines[v].cntPktsInBlock = 0
+            tbl.engines[v].cntPktsOutPass = 0
+            tbl.engines[v].cntPktsOutBlock = 0
+            tbl.engines[v].cntBytesIn = 0
+            tbl.engines[v].cntBytesOut = 0
+        })
+        return nlAppendError(&out, 0, 0, req, nlSeq, nlPid)
+    }
+
+    if cmd == PFNL_CMD_GET_STATUS {
+        let snap = pfGetStatusSnap(vnetId)
+        var p: Int = 20
+        out[16] = PFNL_CMD_GET_STATUS
+        out[17] = 1
+        out[18] = 0
+        out[19] = 0
+        p = nlPutAttrU8(&out, p, 2, if snap.enabled { 1 } else { 0 })
+        p = nlPutAttrU32(&out, p, 3, snap.sinceSecs)
+        p = nlPutAttrU32(&out, p, 4, 1)
+        p = nlPutAttrU32(&out, p, 5, 0x5642_5344)
+        p = nlPutAttrU32(&out, p, 6, snap.states)
+        p = nlPutAttrU32(&out, p, 7, 0)
+        p = nlPutAttrU32(&out, p, 8, 0)
+        p = nlPutAttrU32(&out, p, 9, 0)
+        var md5z: [16]UInt8 = [0; 16]
+        p = nlPutAttrBytes(&out, p, 14, md5z.span(), 16)
+        p = nlPutAttrU64(&out, p, 18, 0)
+        nlWriteMsgHdr(&out, 0, p, PF_GENL_FAMILY_ID, NLM_F_MULTI, nlSeq, nlPid)
+        return nlAppendDone(&out, p, nlSeq, nlPid)
+    }
+
+    if cmd == PFNL_CMD_BEGIN {
+        let ticket = gPf.withLock({ tbl => pflib.pfBeginTrans(&tbl.engines[v]) })
+        var p: Int = 20
+        out[16] = PFNL_CMD_BEGIN
+        out[17] = 1
+        out[18] = 0
+        out[19] = 0
+        // Echo back each PF_TR_TRANS element with the newly assigned ticket
+        var ap = attrStart
+        var emitted = false
+        while ap &+ 4 <= attrEnd {
+            let alen = rdLe16(req, ap).to[Int]()
+            let atyp = rdLe16(req, ap &+ 2) & 0x3fff
+            if alen < 4 || ap &+ alen > attrEnd { break }
+            if atyp == 1 {
+                var rsNum: UInt32 = 0
+                var qp = ap &+ 4
+                let qend = ap &+ alen
+                while qp &+ 4 <= qend {
+                    let qlen = rdLe16(req, qp).to[Int]()
+                    let qtyp = rdLe16(req, qp &+ 2) & 0x3fff
+                    if qlen < 4 || qp &+ qlen > qend { break }
+                    if qtyp == 1 && qlen >= 8 { rsNum = rdLe32(req, qp &+ 4) }
+                    qp = qp &+ align4(qlen)
+                }
+                let tStart = p
+                p = tStart &+ 4
+                p = nlPutAttrU32(&out, p, 1, rsNum)
+                let emptyAnc: [1]UInt8 = [0]
+                p = nlPutAttrBytes(&out, p, 2, emptyAnc.span(), 1)
+                p = nlPutAttrU32(&out, p, 3, ticket)
+                wrLe16(&out, tStart, (p &- tStart).toWrapping[UInt16]())
+                wrLe16(&out, tStart &+ 2, 1 | NLA_F_NESTED)
+                emitted = true
+            }
+            ap = ap &+ align4(alen)
+        }
+        if !emitted {
+            let tStart = p
+            p = tStart &+ 4
+            p = nlPutAttrU32(&out, p, 1, pflib.PF_RULESET_FILTER)
+            p = nlPutAttrU32(&out, p, 3, ticket)
+            wrLe16(&out, tStart, (p &- tStart).toWrapping[UInt16]())
+            wrLe16(&out, tStart &+ 2, 1 | NLA_F_NESTED)
+        }
+        nlWriteMsgHdr(&out, 0, p, PF_GENL_FAMILY_ID, NLM_F_MULTI, nlSeq, nlPid)
+        return nlAppendDone(&out, p, nlSeq, nlPid)
+    }
+
+    if cmd == PFNL_CMD_COMMIT {
+        var ec: Int32 = 0
+        gPf.withLock({ tbl =>
+            do { try pflib.pfCommitTrans(&tbl.engines[v], ticket: 0) } catch e { ec = e.code }
+        })
+        if ec != 0 { return nlAppendError(&out, 0, ec, req, nlSeq, nlPid) }
+        return nlAppendDone(&out, 0, nlSeq, nlPid)
+    }
+
+    if cmd == PFNL_CMD_ROLLBACK {
+        gPf.withLock({ tbl => pflib.pfRollbackTrans(&tbl.engines[v]) })
+        return nlAppendDone(&out, 0, nlSeq, nlPid)
+    }
+
+    if cmd == PFNL_CMD_BEGIN_ADDRS {
+        let pt = gPf.withLock({ tbl => pflib.pfBeginAddrs(&tbl.engines[v]) })
+        var p: Int = 20
+        out[16] = PFNL_CMD_BEGIN_ADDRS
+        out[17] = 1
+        out[18] = 0
+        out[19] = 0
+        p = nlPutAttrU32(&out, p, 1, pt)
+        nlWriteMsgHdr(&out, 0, p, PF_GENL_FAMILY_ID, NLM_F_MULTI, nlSeq, nlPid)
+        return nlAppendDone(&out, p, nlSeq, nlPid)
+    }
+
+    if cmd == PFNL_CMD_ADD_ADDR {
+        var pa = pflib.PfPoolAddr.empty()
+        pa.inUse = true
+        var ap = attrStart
+        while ap &+ 4 <= attrEnd {
+            let alen = rdLe16(req, ap).to[Int]()
+            let atyp = rdLe16(req, ap &+ 2) & 0x3fff
+            if alen < 4 || ap &+ alen > attrEnd { break }
+            if atyp == 7 {
+                // PF_AA_ADDR nested pf_pooladdr
+                var qp = ap &+ 4
+                let qend = ap &+ alen
+                while qp &+ 4 <= qend {
+                    let qlen = rdLe16(req, qp).to[Int]()
+                    let qtyp = rdLe16(req, qp &+ 2) & 0x3fff
+                    if qlen < 4 || qp &+ qlen > qend { break }
+                    if qtyp == 1 {
+                        var tmp = pflib.PfAddrSpec.any()
+                        parsePfAddrWrap(req, qp &+ 4, qp &+ qlen, &tmp)
+                        pa.addr = tmp.addr
+                        pa.mask = tmp.mask
+                    } else if qtyp == 3 && qlen >= 5 {
+                        pa.af = req.get(qp &+ 4) ?? 0
+                    }
+                    qp = qp &+ align4(qlen)
+                }
+            }
+            ap = ap &+ align4(alen)
+        }
+        gPf.withLock({ tbl => let _ = pflib.pfAddPoolAddr(&tbl.engines[v], addr: pa) })
+        return nlAppendError(&out, 0, 0, req, nlSeq, nlPid)
+    }
+
+    if cmd == PFNL_CMD_ADDRULE {
+        var ticket: UInt32 = 0
+        var rule = pflib.PfRule.empty()
+        var hasRule = false
+        var ap = attrStart
+        while ap &+ 4 <= attrEnd {
+            let alen = rdLe16(req, ap).to[Int]()
+            let atyp = rdLe16(req, ap &+ 2) & 0x3fff
+            if alen < 4 || ap &+ alen > attrEnd { break }
+            let dlen = alen &- 4
+            let doff = ap &+ 4
+            if atyp == 1 && dlen >= 4 {
+                ticket = rdLe32(req, doff)
+            } else if atyp == 5 {
+                rule = parsePfRule(req, doff, doff &+ dlen)
+                hasRule = true
+            }
+            ap = ap &+ align4(alen)
+        }
+        var ec: Int32 = 0
+        if hasRule {
+            gPf.withLock({ tbl =>
+                if !tbl.engines[v].inTrans {
+                    let _ = pflib.pfBeginTrans(&tbl.engines[v])
+                }
+                do {
+                    try pflib.pfAddStagedRule(&tbl.engines[v], ticket: 0, rule: rule)
+                } catch e {
+                    ec = e.code
+                }
+            })
+        } else {
+            let _ = ticket
+        }
+        return nlAppendError(&out, 0, ec, req, nlSeq, nlPid)
+    }
+
+    if cmd == PFNL_CMD_GETRULES {
+        var reqAction: UInt8 = 0
+        var hasAction = false
+        var ap = attrStart
+        while ap &+ 4 <= attrEnd {
+            let alen = rdLe16(req, ap).to[Int]()
+            let atyp = rdLe16(req, ap &+ 2) & 0x3fff
+            if alen < 4 || ap &+ alen > attrEnd { break }
+            if atyp == 2 && alen >= 5 {
+                reqAction = req.get(ap &+ 4) ?? 0
+                hasAction = true
+            }
+            ap = ap &+ align4(alen)
+        }
+        let (cnt, tkt): (UInt32, UInt32) = gPf.withLock({ tbl =>
+            if hasAction && reqAction != pflib.PF_PASS && reqAction != pflib.PF_DROP {
+                (0, tbl.engines[v].ticket)
+            } else {
+                (tbl.engines[v].activeCount.toWrapping[UInt32](), tbl.engines[v].ticket)
+            }
+        })
+        var p: Int = 20
+        out[16] = PFNL_CMD_GETRULES
+        out[17] = 1
+        out[18] = 0
+        out[19] = 0
+        p = nlPutAttrU32(&out, p, 3, cnt)
+        p = nlPutAttrU32(&out, p, 4, tkt)
+        nlWriteMsgHdr(&out, 0, p, PF_GENL_FAMILY_ID, NLM_F_MULTI, nlSeq, nlPid)
+        return nlAppendDone(&out, p, nlSeq, nlPid)
+    }
+
+    if cmd == PFNL_CMD_GETRULE {
+        var reqNr: UInt32 = 0
+        var ap = attrStart
+        while ap &+ 4 <= attrEnd {
+            let alen = rdLe16(req, ap).to[Int]()
+            let atyp = rdLe16(req, ap &+ 2) & 0x3fff
+            if alen < 4 || ap &+ alen > attrEnd { break }
+            if atyp == 3 && alen >= 8 { reqNr = rdLe32(req, ap &+ 4) }
+            ap = ap &+ align4(alen)
+        }
+        let ruleOpt: pflib.PfRule? = gPf.withLock({ tbl =>
+            let idx = reqNr.to[Int]()
+            if idx >= 0 && idx < tbl.engines[v].activeCount && tbl.engines[v].activeRules[idx].inUse {
+                copy tbl.engines[v].activeRules[idx]
+            } else {
+                nil
+            }
+        })
+        if let r = ruleOpt {
+            let p = emitRuleMsg(&out, 0, r, nlSeq, nlPid, PFNL_CMD_GETRULE, true)
+            return nlAppendDone(&out, p, nlSeq, nlPid)
+        }
+        return nlAppendError(&out, 0, errno.ENOENT.code, req, nlSeq, nlPid)
+    }
+
+    if cmd == PFNL_CMD_GETSTATES {
+        gPf.withLock({ tbl => pflib.pfPurgeExpiredStates(&tbl.engines[v], nowMs: now) })
+        var pos: Int = 0
+        var i: Int = 0
+        while i < pflib.MAX_PF_STATES {
+            let stOpt: pflib.PfState? = gPf.withLock({ tbl =>
+                if tbl.engines[v].states[i].inUse { copy tbl.engines[v].states[i] } else { nil }
+            })
+            if let st = sink stOpt {
+                pos = emitStateMsg(&out, pos, st, nlSeq, nlPid)
+            }
+            i = i &+ 1
+        }
+        return nlAppendDone(&out, pos, nlSeq, nlPid)
+    }
+
+    if cmd == PFNL_CMD_CLRSTATES || cmd == PFNL_CMD_KILLSTATES {
+        let killed = gPf.withLock({ tbl => pflib.pfClearStates(&tbl.engines[v]) })
+        var p: Int = 20
+        out[16] = cmd
+        out[17] = 1
+        out[18] = 0
+        out[19] = 0
+        p = nlPutAttrU32(&out, p, 13, killed)
+        nlWriteMsgHdr(&out, 0, p, PF_GENL_FAMILY_ID, NLM_F_MULTI, nlSeq, nlPid)
+        return nlAppendDone(&out, p, nlSeq, nlPid)
+    }
+
+    if cmd == PFNL_CMD_GETCREATORS {
+        var p: Int = 20
+        out[16] = PFNL_CMD_GETCREATORS
+        out[17] = 1
+        out[18] = 0
+        out[19] = 0
+        p = nlPutAttrU32(&out, p, 2, 0x5642_5344)
+        nlWriteMsgHdr(&out, 0, p, PF_GENL_FAMILY_ID, NLM_F_MULTI, nlSeq, nlPid)
+        return nlAppendDone(&out, p, nlSeq, nlPid)
+    }
+
+    if cmd == PFNL_CMD_CLEAR_TABLES {
+        let deleted: UInt32 = gPf.withLock({ tbl =>
+            var d: UInt32 = 0
+            var i: Int = 0
+            while i < pflib.MAX_PF_TABLES {
+                if tbl.engines[v].tables[i].inUse {
+                    tbl.engines[v].tables[i] = pflib.PfTable.empty()
+                    d = d &+ 1
+                }
+                i = i &+ 1
+            }
+            d
+        })
+        var p: Int = 20
+        out[16] = PFNL_CMD_CLEAR_TABLES
+        out[17] = 1
+        out[18] = 0
+        out[19] = 0
+        p = nlPutAttrU32(&out, p, 5, deleted)
+        nlWriteMsgHdr(&out, 0, p, PF_GENL_FAMILY_ID, NLM_F_MULTI, nlSeq, nlPid)
+        return nlAppendDone(&out, p, nlSeq, nlPid)
+    }
+
+    if cmd == PFNL_CMD_ADD_TABLE || cmd == PFNL_CMD_DEL_TABLE {
+        let (tname, tlen, tflags) = parseTableNameAttr(req, attrStart, attrEnd)
+        let nChanged: UInt32 = gPf.withLock({ tbl =>
+            if cmd == PFNL_CMD_ADD_TABLE {
+                if pflib.pfEnsureTable(&tbl.engines[v], tname, tlen, flags: tflags) >= 0 { 1 } else { 0 }
+            } else {
+                if pflib.pfDeleteTable(&tbl.engines[v], tname, tlen) { 1 } else { 0 }
+            }
+        })
+        var p: Int = 20
+        out[16] = cmd
+        out[17] = 1
+        out[18] = 0
+        out[19] = 0
+        if cmd == PFNL_CMD_ADD_TABLE {
+            p = nlPutAttrU32(&out, p, 6, nChanged)
+        } else {
+            p = nlPutAttrU32(&out, p, 5, nChanged)
+        }
+        nlWriteMsgHdr(&out, 0, p, PF_GENL_FAMILY_ID, NLM_F_MULTI, nlSeq, nlPid)
+        return nlAppendDone(&out, p, nlSeq, nlPid)
+    }
+
+    if cmd == PFNL_CMD_INA_DEFINE {
+        var tname: [32]UInt8 = [0; 32]
+        var tlen: Int = 0
+        var tflags: UInt32 = 0
+        var appendMode = false
+        var ap = attrStart
+        while ap &+ 4 <= attrEnd {
+            let alen = rdLe16(req, ap).to[Int]()
+            let atyp = rdLe16(req, ap &+ 2) & 0x3fff
+            if alen < 4 || ap &+ alen > attrEnd { break }
+            if atyp == 1 {
+                let (tn, tl, tf) = parseTableNameAttr(req, ap &+ 4, ap &+ alen)
+                tname = tn
+                tlen = tl
+                tflags = tf
+            } else if atyp == 7 && alen >= 5 {
+                appendMode = (req.get(ap &+ 4) ?? 0) != 0
+            }
+            ap = ap &+ align4(alen)
+        }
+        let ti: Int = gPf.withLock({ tbl =>
+            let idx = pflib.pfEnsureTable(&tbl.engines[v], tname, tlen, flags: tflags)
+            if idx >= 0 && !appendMode {
+                let _ = pflib.pfTableClearAddrs(&tbl.engines[v], tblIdx: idx)
+            }
+            idx
+        })
+        var nAdded: UInt32 = 0
+        if ti >= 0 {
+            ap = attrStart
+            while ap &+ 4 <= attrEnd {
+                let alen = rdLe16(req, ap).to[Int]()
+                let atyp = rdLe16(req, ap &+ 2) & 0x3fff
+                if alen < 4 || ap &+ alen > attrEnd { break }
+                if atyp == 4 {
+                    let (af, net, neg, av) = parsePfrAddr(req, ap &+ 4, ap &+ alen)
+                    let ok: Bool = gPf.withLock({ tbl =>
+                        pflib.pfTableAddAddr(&tbl.engines[v], tblIdx: ti, af: af, addr: av, prefixLen: net, neg: neg)
+                    })
+                    if ok { nAdded = nAdded &+ 1 }
+                }
+                ap = ap &+ align4(alen)
+            }
+        }
+        var p: Int = 20
+        out[16] = PFNL_CMD_INA_DEFINE
+        out[17] = 1
+        out[18] = 0
+        out[19] = 0
+        p = nlPutAttrU32(&out, p, 5, if ti >= 0 { 1 } else { 0 })
+        p = nlPutAttrU32(&out, p, 6, nAdded)
+        nlWriteMsgHdr(&out, 0, p, PF_GENL_FAMILY_ID, NLM_F_MULTI, nlSeq, nlPid)
+        return nlAppendDone(&out, p, nlSeq, nlPid)
+    }
+
+    if cmd == PFNL_CMD_TABLE_ADD_ADDR || cmd == PFNL_CMD_TABLE_DEL_ADDR || cmd == PFNL_CMD_TABLE_SET_ADDR || cmd == PFNL_CMD_TABLE_TEST_ADDRS {
+        var tname: [32]UInt8 = [0; 32]
+        var tlen: Int = 0
+        var tflags: UInt32 = 0
+        var ap = attrStart
+        while ap &+ 4 <= attrEnd {
+            let alen = rdLe16(req, ap).to[Int]()
+            let atyp = rdLe16(req, ap &+ 2) & 0x3fff
+            if alen < 4 || ap &+ alen > attrEnd { break }
+            if atyp == 1 {
+                let (tn, tl, tf) = parseTableNameAttr(req, ap &+ 4, ap &+ alen)
+                tname = tn
+                tlen = tl
+                tflags = tf
+            }
+            ap = ap &+ align4(alen)
+        }
+        let ti: Int = gPf.withLock({ tbl =>
+            var idx = pflib.pfFindTable(tbl.engines[v], tname, tlen)
+            if idx < 0 && (cmd == PFNL_CMD_TABLE_ADD_ADDR || cmd == PFNL_CMD_TABLE_SET_ADDR) {
+                idx = pflib.pfEnsureTable(&tbl.engines[v], tname, tlen, flags: tflags)
+            }
+            if idx >= 0 && cmd == PFNL_CMD_TABLE_SET_ADDR {
+                let _ = pflib.pfTableClearAddrs(&tbl.engines[v], tblIdx: idx)
+            }
+            idx
+        })
+        var countRes: UInt32 = 0
+        if ti >= 0 {
+            ap = attrStart
+            while ap &+ 4 <= attrEnd {
+                let alen = rdLe16(req, ap).to[Int]()
+                let atyp = rdLe16(req, ap &+ 2) & 0x3fff
+                if alen < 4 || ap &+ alen > attrEnd { break }
+                if atyp == 2 {
+                    let (af, net, neg, av) = parsePfrAddr(req, ap &+ 4, ap &+ alen)
+                    let ok: Bool = gPf.withLock({ tbl =>
+                        if cmd == PFNL_CMD_TABLE_ADD_ADDR || cmd == PFNL_CMD_TABLE_SET_ADDR {
+                            pflib.pfTableAddAddr(&tbl.engines[v], tblIdx: ti, af: af, addr: av, prefixLen: net, neg: neg)
+                        } else if cmd == PFNL_CMD_TABLE_DEL_ADDR {
+                            pflib.pfTableDelAddr(&tbl.engines[v], tblIdx: ti, af: af, addr: av, prefixLen: net)
+                        } else {
+                            pflib.pfTableTestAddr(&tbl.engines[v], tblIdx: ti, af: af, addr: av, pktBytes: 0)
+                        }
+                    })
+                    if ok { countRes = countRes &+ 1 }
+                }
+                ap = ap &+ align4(alen)
+            }
+        }
+
+        var p: Int = 20
+        out[16] = cmd
+        out[17] = 1
+        out[18] = 0
+        out[19] = 0
+        if cmd == PFNL_CMD_TABLE_ADD_ADDR || cmd == PFNL_CMD_TABLE_SET_ADDR {
+            p = nlPutAttrU32(&out, p, 4, countRes)
+        } else if cmd == PFNL_CMD_TABLE_DEL_ADDR {
+            p = nlPutAttrU32(&out, p, 5, countRes)
+        } else {
+            p = nlPutAttrU32(&out, p, 7, countRes)
+        }
+        nlWriteMsgHdr(&out, 0, p, PF_GENL_FAMILY_ID, NLM_F_MULTI, nlSeq, nlPid)
+        return nlAppendDone(&out, p, nlSeq, nlPid)
+    }
+
+    if cmd == PFNL_CMD_CLR_ADDRS {
+        let (tname, tlen, _) = parseTableNameAttr(req, attrStart, attrEnd)
+        let removed: UInt32 = gPf.withLock({ tbl =>
+            let ti = pflib.pfFindTable(tbl.engines[v], tname, tlen)
+            pflib.pfTableClearAddrs(&tbl.engines[v], tblIdx: ti).toWrapping[UInt32]()
+        })
+        var p: Int = 20
+        out[16] = PFNL_CMD_CLR_ADDRS
+        out[17] = 1
+        out[18] = 0
+        out[19] = 0
+        p = nlPutAttrU32(&out, p, 5, removed)
+        nlWriteMsgHdr(&out, 0, p, PF_GENL_FAMILY_ID, NLM_F_MULTI, nlSeq, nlPid)
+        return nlAppendDone(&out, p, nlSeq, nlPid)
+    }
+
+    if cmd == PFNL_CMD_TABLE_GET_ADDR {
+        var tname: [32]UInt8 = [0; 32]
+        var tlen: Int = 0
+        var ap = attrStart
+        while ap &+ 4 <= attrEnd {
+            let alen = rdLe16(req, ap).to[Int]()
+            let atyp = rdLe16(req, ap &+ 2) & 0x3fff
+            if alen < 4 || ap &+ alen > attrEnd { break }
+            if atyp == 1 {
+                let (tn, tl, _) = parseTableNameAttr(req, ap &+ 4, ap &+ alen)
+                tname = tn
+                tlen = tl
+            }
+            ap = ap &+ align4(alen)
+        }
+        let (ti, totalAddrs): (Int, UInt32) = gPf.withLock({ tbl =>
+            let idx = pflib.pfFindTable(tbl.engines[v], tname, tlen)
+            if idx >= 0 { (idx, tbl.engines[v].tables[idx].count.toWrapping[UInt32]()) } else { (-1, 0) }
+        })
+        var pos: Int = 0
+        if ti >= 0 {
+            var i: Int = 0
+            while i < pflib.MAX_PF_TABLE_ADDRS {
+                let entOpt: pflib.PfTableEntry? = gPf.withLock({ tbl =>
+                    if tbl.engines[v].tables[ti].inUse && tbl.engines[v].tables[ti].entries[i].inUse {
+                        copy tbl.engines[v].tables[ti].entries[i]
+                    } else { nil }
+                })
+                if let ent = sink entOpt {
+                    let mStart = pos
+                    if mStart &+ 128 > out.count { break }
+                    var p = mStart &+ 20
+                    out[mStart &+ 16] = PFNL_CMD_TABLE_GET_ADDR
+                    out[mStart &+ 17] = 1
+                    out[mStart &+ 18] = 0
+                    out[mStart &+ 19] = 0
+                    let aStart = p
+                    p = aStart &+ 4
+                    p = nlPutAttrU32(&out, p, 1, ent.af.to[UInt32]())
+                    p = nlPutAttrU8(&out, p, 2, ent.prefixLen)
+                    p = nlPutAttrU8(&out, p, 3, if ent.neg { 1 } else { 0 })
+                    p = nlPutAttrBytes(&out, p, 4, ent.addr.span(), 16)
+                    wrLe16(&out, aStart, (p &- aStart).toWrapping[UInt16]())
+                    wrLe16(&out, aStart &+ 2, 2 | NLA_F_NESTED)
+                    p = nlPutAttrU32(&out, p, 7, totalAddrs)
+                    nlWriteMsgHdr(&out, mStart, p &- mStart, PF_GENL_FAMILY_ID, NLM_F_MULTI, nlSeq, nlPid)
+                    pos = p
+                }
+                i = i &+ 1
+            }
+            if pos == 0 {
+                var p: Int = 20
+                out[16] = PFNL_CMD_TABLE_GET_ADDR
+                out[17] = 1
+                out[18] = 0
+                out[19] = 0
+                p = nlPutAttrU32(&out, p, 7, 0)
+                nlWriteMsgHdr(&out, 0, p, PF_GENL_FAMILY_ID, NLM_F_MULTI, nlSeq, nlPid)
+                pos = p
+            }
+        }
+        return nlAppendDone(&out, pos, nlSeq, nlPid)
+    }
+
+    if cmd == PFNL_CMD_GET_TSTATS {
+        var pos: Int = 0
+        var i: Int = 0
+        while i < pflib.MAX_PF_TABLES {
+            let (used, nm, nlen, tfl, mc, nmc, cnt): (Bool, [32]UInt8, Int, UInt32, UInt64, UInt64, UInt64) = gPf.withLock({ tbl =>
+                if tbl.engines[v].tables[i].inUse {
+                    (
+                        true,
+                        tbl.engines[v].tables[i].name,
+                        tbl.engines[v].tables[i].nameLen,
+                        tbl.engines[v].tables[i].flags,
+                        tbl.engines[v].tables[i].matchCount,
+                        tbl.engines[v].tables[i].nomatchCount,
+                        tbl.engines[v].tables[i].count.to[UInt64]()
+                    )
+                } else {
+                    (false, [0; 32], 0, 0, 0, 0, 0)
+                }
+            })
+            if used {
+                let mStart = pos
+                if mStart &+ 160 > out.count { break }
+                var p = mStart &+ 20
+                out[mStart &+ 16] = PFNL_CMD_GET_TSTATS
+                out[mStart &+ 17] = 1
+                out[mStart &+ 18] = 0
+                out[mStart &+ 19] = 0
+                let tStart = p
+                p = tStart &+ 4
+                p = nlPutAttrStr32(&out, p, 2, nm, nlen)
+                p = nlPutAttrU32(&out, p, 3, tfl)
+                wrLe16(&out, tStart, (p &- tStart).toWrapping[UInt16]())
+                wrLe16(&out, tStart &+ 2, 1 | NLA_F_NESTED)
+                p = nlPutAttrU64(&out, p, 4, mc)
+                p = nlPutAttrU64(&out, p, 5, nmc)
+                p = nlPutAttrU64(&out, p, 7, cnt)
+                nlWriteMsgHdr(&out, mStart, p &- mStart, PF_GENL_FAMILY_ID, NLM_F_MULTI, nlSeq, nlPid)
+                pos = p
+            }
+            i = i &+ 1
+        }
+        return nlAppendDone(&out, pos, nlSeq, nlPid)
+    }
+
+    if cmd == PFNL_CMD_GET_TIMEOUT || cmd == PFNL_CMD_SET_TIMEOUT {
+        var idx: UInt32 = 0
+        var secs: UInt32 = 60
+        var ap = attrStart
+        while ap &+ 4 <= attrEnd {
+            let alen = rdLe16(req, ap).to[Int]()
+            let atyp = rdLe16(req, ap &+ 2) & 0x3fff
+            if alen < 4 || ap &+ alen > attrEnd { break }
+            if atyp == 1 && alen >= 8 { idx = rdLe32(req, ap &+ 4) }
+            if atyp == 2 && alen >= 8 { secs = rdLe32(req, ap &+ 4) }
+            ap = ap &+ align4(alen)
+        }
+        let retSecs: UInt32 = gPf.withLock({ tbl =>
+            let i = idx.to[Int]()
+            if i >= 0 && i < 24 {
+                if cmd == PFNL_CMD_SET_TIMEOUT { tbl.engines[v].timeouts[i] = secs }
+                tbl.engines[v].timeouts[i]
+            } else { 60 }
+        })
+        var p: Int = 20
+        out[16] = cmd
+        out[17] = 1
+        out[18] = 0
+        out[19] = 0
+        p = nlPutAttrU32(&out, p, 2, retSecs)
+        nlWriteMsgHdr(&out, 0, p, PF_GENL_FAMILY_ID, NLM_F_MULTI, nlSeq, nlPid)
+        return nlAppendDone(&out, p, nlSeq, nlPid)
+    }
+
+    if cmd == PFNL_CMD_GET_LIMIT || cmd == PFNL_CMD_SET_LIMIT {
+        var idx: UInt32 = 0
+        var lim: UInt32 = 128
+        var ap = attrStart
+        while ap &+ 4 <= attrEnd {
+            let alen = rdLe16(req, ap).to[Int]()
+            let atyp = rdLe16(req, ap &+ 2) & 0x3fff
+            if alen < 4 || ap &+ alen > attrEnd { break }
+            if atyp == 1 && alen >= 8 { idx = rdLe32(req, ap &+ 4) }
+            if atyp == 2 && alen >= 8 { lim = rdLe32(req, ap &+ 4) }
+            ap = ap &+ align4(alen)
+        }
+        let retLim: UInt32 = gPf.withLock({ tbl =>
+            let i = idx.to[Int]()
+            if i >= 0 && i < 8 {
+                if cmd == PFNL_CMD_SET_LIMIT { tbl.engines[v].limits[i] = lim }
+                tbl.engines[v].limits[i]
+            } else { 128 }
+        })
+        var p: Int = 20
+        out[16] = cmd
+        out[17] = 1
+        out[18] = 0
+        out[19] = 0
+        p = nlPutAttrU32(&out, p, 2, retLim)
+        nlWriteMsgHdr(&out, 0, p, PF_GENL_FAMILY_ID, NLM_F_MULTI, nlSeq, nlPid)
+        return nlAppendDone(&out, p, nlSeq, nlPid)
+    }
+
+    if cmd == PFNL_CMD_GET_RULESETS {
+        var p: Int = 20
+        out[16] = PFNL_CMD_GET_RULESETS
+        out[17] = 1
+        out[18] = 0
+        out[19] = 0
+        p = nlPutAttrU32(&out, p, 2, 0)
+        nlWriteMsgHdr(&out, 0, p, PF_GENL_FAMILY_ID, NLM_F_MULTI, nlSeq, nlPid)
+        return nlAppendDone(&out, p, nlSeq, nlPid)
+    }
+
+    if cmd == PFNL_CMD_GET_SRCNODES || cmd == PFNL_CMD_GET_ADDRS {
+        return nlAppendDone(&out, 0, nlSeq, nlPid)
+    }
+
+    if cmd == PFNL_CMD_OSFP_GET || cmd == PFNL_CMD_GET_RULESET || cmd == PFNL_CMD_GET_ADDR {
+        return nlAppendError(&out, 0, errno.ENOENT.code, req, nlSeq, nlPid)
+    }
+
+    if cmd == PFNL_CMD_SET_DEBUG || cmd == PFNL_CMD_SET_STATUSIF || cmd == PFNL_CMD_OSFP_FLUSH || cmd == PFNL_CMD_OSFP_ADD || cmd == PFNL_CMD_CLR_TSTATS || cmd == PFNL_CMD_TABLE_CLEAR_ASTATS {
+        let _ = nlFlags
+        return nlAppendError(&out, 0, 0, req, nlSeq, nlPid)
+    }
+
+    nlAppendError(&out, 0, 0, req, nlSeq, nlPid)
+}

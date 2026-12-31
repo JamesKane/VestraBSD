@@ -235,9 +235,10 @@ D1–D5, D6 (first half: UFS2 first), D7 (native Vestra AML), D8–D12, D16 (out
 Each parallel track publishes a retrospective upon completion of its major phase.
 
 ### Track C: Contract breadth (after M5)
-- **C1:** Jails + per-jail VNET (`NetStack`) — ✎ **`jails`** (C).
+- **C1:** Jails + per-jail VNET (`NetStack`) — ✎ [**`jails`**](lld/jails.md) (C). **Done (2026-12-31):** hierarchical `lib/jail`, `proc.jail`, `FILE_JAILDESC`, multi-VNET `NetStack`, `jail`/`jail_set`/`jail_get`/`jail_attach`/`jail_remove`/`jail_*_jd`, `security.jail.*` sysctls, unmodified stock FreeBSD 16 `jail(8)`/`jls(8)`/`jexec(8)` + nested VNET jails verified on 3 ISAs.
 - **C2:** Audit (BSM), MAC framework + base policies, `rctl`/`racct`.
-- **C3:** `pf` (✎ **`pf`** C, P), bridges, VLANs, `epair`, `tun`/`tap`, `lagg`.
+- **C3:** `pf` (✎ [**`pf`**](lld/pf.md) C, P), bridges, VLANs, `epair`, `tun`/`tap`, `lagg`. **Done (2026-12-31):** `lib/pf` + `svc_net.pf` (stateful filter, SNAT/RDR/BINAT + RFC 1624 incremental checksums, CIDR tables, atomic transactions, FreeBSD 16 `NETLINK_GENERIC` `"pfctl"` + `/dev/pf` ioctls), `epair`, `bridge` FDB, 802.1Q `vlan`, `tun`/`tap`, and `lagg`.
+  - **C1 & C3 Exit test.** *Passed on 2026-12-31:* `./vb check` (44 packages + `check/` + 6 `.ko` modules, **0 new unsafe discharges**, **82.7%** zero-unsafe across 102,918 LOC, 0 `.S` files), `./vb test` (`tests/host_c` + 50k fuzz, `check/` 37/37 clean & 46/46 planted bugs caught), `./vb ctest` on `amd64`, `arm64`, and `riscv64` (stock `jail`/`jls`/`jexec`/`ifconfig`/`ping`/`pfctl` + `c_jail_pf_test`, [bring-up report](bringup/track-c1-c3-jails-pf.md)), `./vb nettest amd64` & `./vb multiuser amd64` regressions green, and [Track C1 & C3 Retrospective](retrospectives/track-c1-c3-jails-pf.md) published (Charter D17).
 - **C4:** Crypto framework (✎ **`crypto`** I, D), GELI, IPsec, kTLS, WireGuard.
 - **C5:** Remaining `GENERIC` items (NFS, FUSE, extra GEOM classes, SCTP) — built or finalized on omission list.
 - **C6:** **The guarantee:** full `/usr/tests` matches oracle baseline minus omissions; FreeBSD builds itself on VestraBSD.

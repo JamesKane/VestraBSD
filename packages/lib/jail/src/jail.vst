@@ -1,0 +1,927 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Layer 2 zero-unsafe FreeBSD hierarchical jail state machine, permission
+// narrowing, IP confinement, and lifecycle refcounting (docs/lld/jails.md).
+
+module jaillib
+forbid RawMemory, Mmio, Asm, Extern
+
+import foundation.errno
+
+public const MAX_JAILS: Int = 32
+public const MAX_VNETS: Int = 16
+public const MAX_JAIL_IPS4: Int = 8
+public const MAX_JAIL_IPS6: Int = 8
+
+// FreeBSD jail_set / jail_get flags (sys/jail.h)
+public const JAIL_CREATE: UInt32 = 0x01
+public const JAIL_UPDATE: UInt32 = 0x02
+public const JAIL_ATTACH: UInt32 = 0x04
+public const JAIL_DYING: UInt32 = 0x08
+public const JAIL_USE_DESC: UInt32 = 0x10
+public const JAIL_AT_DESC: UInt32 = 0x20
+public const JAIL_GET_DESC: UInt32 = 0x40
+public const JAIL_OWN_DESC: UInt32 = 0x80
+
+// FreeBSD JAIL_SYS_* modes (sys/jail.h)
+public const JAIL_SYS_DISABLE: Int32 = 0
+public const JAIL_SYS_NEW: Int32 = 1
+public const JAIL_SYS_INHERIT: Int32 = 2
+
+// FreeBSD PR_ALLOW_* flags (sys/jail.h)
+public const PR_ALLOW_SET_HOSTNAME: UInt64 = 0x0000_0001
+public const PR_ALLOW_SYSVIPC: UInt64 = 0x0000_0002
+public const PR_ALLOW_RAW_SOCKETS: UInt64 = 0x0000_0004
+public const PR_ALLOW_CHFLAGS: UInt64 = 0x0000_0008
+public const PR_ALLOW_MOUNT: UInt64 = 0x0000_0010
+public const PR_ALLOW_QUOTAS: UInt64 = 0x0000_0020
+public const PR_ALLOW_SOCKET_AF: UInt64 = 0x0000_0040
+public const PR_ALLOW_MLOCK: UInt64 = 0x0000_0080
+public const PR_ALLOW_RESERVED_PORTS: UInt64 = 0x0000_8000
+public const PR_ALLOW_ROUTING: UInt64 = 0x0020_0000
+public const PR_ALLOW_PRISON0: UInt64 = 0x01ff_ffff
+public const PR_ALLOW_DEFAULT_CHILD: UInt64 = PR_ALLOW_SET_HOSTNAME | PR_ALLOW_RESERVED_PORTS
+
+// FreeBSD prison_state (sys/jail.h)
+public const PRISON_STATE_INVALID: Int32 = 0
+public const PRISON_STATE_ALIVE: Int32 = 1
+public const PRISON_STATE_DYING: Int32 = 2
+
+public struct PrisonRecord {
+    public var state: Int32
+    public var jid: UInt32
+    public var parentJid: UInt32
+    public var vnetId: UInt32
+    public var ownsVnet: Bool
+    public var rootVnode: UInt32
+    public var persist: Bool
+    public var enforceStatfs: UInt8
+    public var securelevel: Int32
+    public var childrenCur: UInt32
+    public var childrenMax: UInt32
+    public var refCount: UInt32
+    public var urefCount: UInt32
+    public var allowFlags: UInt64
+    public var ip4Mode: Int32
+    public var ip6Mode: Int32
+    public var ip4Count: Int
+    public var ip4Addrs: [8]UInt32
+    public var ip6Count: Int
+    public var ip6Addrs: [8][16]UInt8
+    public var name: [64]UInt8
+    public var nameLen: Int
+    public var path: [128]UInt8
+    public var pathLen: Int
+    public var hostname: [64]UInt8
+    public var hostnameLen: Int
+    public var domainname: [64]UInt8
+    public var domainnameLen: Int
+    public var hostuuid: [64]UInt8
+    public var hostuuidLen: Int
+    public var hostid: UInt64
+    public var osrelease: [64]UInt8
+    public var osreleaseLen: Int
+    public var osreldate: UInt32
+    public var devfsRuleset: UInt32
+
+    public comptime static func empty() -> PrisonRecord {
+        PrisonRecord(
+            state: PRISON_STATE_INVALID,
+            jid: 0,
+            parentJid: 0,
+            vnetId: 0,
+            ownsVnet: false,
+            rootVnode: 0,
+            persist: false,
+            enforceStatfs: 2,
+            securelevel: -1,
+            childrenCur: 0,
+            childrenMax: 0,
+            refCount: 0,
+            urefCount: 0,
+            allowFlags: PR_ALLOW_DEFAULT_CHILD,
+            ip4Mode: JAIL_SYS_DISABLE,
+            ip6Mode: JAIL_SYS_DISABLE,
+            ip4Count: 0,
+            ip4Addrs: [0; 8],
+            ip6Count: 0,
+            ip6Addrs: [[0; 16]; 8],
+            name: [0; 64],
+            nameLen: 0,
+            path: [0; 128],
+            pathLen: 0,
+            hostname: [0; 64],
+            hostnameLen: 0,
+            domainname: [0; 64],
+            domainnameLen: 0,
+            hostuuid: [0; 64],
+            hostuuidLen: 0,
+            hostid: 0,
+            osrelease: [0; 64],
+            osreleaseLen: 0,
+            osreldate: 1600000,
+            devfsRuleset: 0
+        )
+    }
+}
+
+derive(Clone) for PrisonRecord
+
+public struct PrisonSpec {
+    public var hasName: Bool
+    public var name: [64]UInt8
+    public var nameLen: Int
+    public var hasPath: Bool
+    public var path: [128]UInt8
+    public var pathLen: Int
+    public var rootVnode: UInt32
+    public var hasHostname: Bool
+    public var hostname: [64]UInt8
+    public var hostnameLen: Int
+    public var hasDomainname: Bool
+    public var domainname: [64]UInt8
+    public var domainnameLen: Int
+    public var hasHostuuid: Bool
+    public var hostuuid: [64]UInt8
+    public var hostuuidLen: Int
+    public var hasHostid: Bool
+    public var hostid: UInt64
+    public var hasPersist: Bool
+    public var persist: Bool
+    public var hasVnet: Bool
+    public var vnetMode: Int32         // JAIL_SYS_NEW or JAIL_SYS_INHERIT
+    public var allocatedVnetId: UInt32 // filled by L5 if vnetMode == JAIL_SYS_NEW
+    public var hasChildrenMax: Bool
+    public var childrenMax: UInt32
+    public var hasEnforceStatfs: Bool
+    public var enforceStatfs: UInt8
+    public var hasSecurelevel: Bool
+    public var securelevel: Int32
+    public var hasDevfsRuleset: Bool
+    public var devfsRuleset: UInt32
+    public var hasOsrelease: Bool
+    public var osrelease: [64]UInt8
+    public var osreleaseLen: Int
+    public var hasOsreldate: Bool
+    public var osreldate: UInt32
+    public var allowSetMask: UInt64
+    public var allowClearMask: UInt64
+    public var hasIp4Mode: Bool
+    public var ip4Mode: Int32
+    public var hasIp4Addrs: Bool
+    public var ip4Count: Int
+    public var ip4Addrs: [8]UInt32
+    public var hasIp6Mode: Bool
+    public var ip6Mode: Int32
+    public var hasIp6Addrs: Bool
+    public var ip6Count: Int
+    public var ip6Addrs: [8][16]UInt8
+
+    public comptime static func empty() -> PrisonSpec {
+        PrisonSpec(
+            hasName: false,
+            name: [0; 64],
+            nameLen: 0,
+            hasPath: false,
+            path: [0; 128],
+            pathLen: 0,
+            rootVnode: 0,
+            hasHostname: false,
+            hostname: [0; 64],
+            hostnameLen: 0,
+            hasDomainname: false,
+            domainname: [0; 64],
+            domainnameLen: 0,
+            hasHostuuid: false,
+            hostuuid: [0; 64],
+            hostuuidLen: 0,
+            hasHostid: false,
+            hostid: 0,
+            hasPersist: false,
+            persist: false,
+            hasVnet: false,
+            vnetMode: JAIL_SYS_INHERIT,
+            allocatedVnetId: 0,
+            hasChildrenMax: false,
+            childrenMax: 0,
+            hasEnforceStatfs: false,
+            enforceStatfs: 2,
+            hasSecurelevel: false,
+            securelevel: -1,
+            hasDevfsRuleset: false,
+            devfsRuleset: 0,
+            hasOsrelease: false,
+            osrelease: [0; 64],
+            osreleaseLen: 0,
+            hasOsreldate: false,
+            osreldate: 1600000,
+            allowSetMask: 0,
+            allowClearMask: 0,
+            hasIp4Mode: false,
+            ip4Mode: JAIL_SYS_DISABLE,
+            hasIp4Addrs: false,
+            ip4Count: 0,
+            ip4Addrs: [0; 8],
+            hasIp6Mode: false,
+            ip6Mode: JAIL_SYS_DISABLE,
+            hasIp6Addrs: false,
+            ip6Count: 0,
+            ip6Addrs: [[0; 16]; 8]
+        )
+    }
+}
+
+derive(Clone) for PrisonSpec
+
+public struct PrisonTable {
+    public var initialized: Bool
+    public var nextJid: UInt32
+    public var slots: [32]PrisonRecord
+
+    public comptime static func empty() -> PrisonTable {
+        PrisonTable(
+            initialized: false,
+            nextJid: 1,
+            slots: [PrisonRecord.empty(); 32]
+        )
+    }
+}
+
+public struct TeardownVnetInfo {
+    public var count: Int
+    public var vnetIds: [32]UInt32
+    public var parentVnetIds: [32]UInt32
+    public var jids: [32]UInt32
+
+    public comptime static func empty() -> TeardownVnetInfo {
+        TeardownVnetInfo(count: 0, vnetIds: [0; 32], parentVnetIds: [0; 32], jids: [0; 32])
+    }
+}
+
+func bytesEq(_ a: Span[UInt8], _ alen: Int, _ b: Span[UInt8], _ blen: Int) -> Bool {
+    if alen != blen { return false }
+    var i: Int = 0
+    while i < alen {
+        if (a.get(i) ?? 0) != (b.get(i) ?? 0) { return false }
+        i = i &+ 1
+    }
+    true
+}
+
+func ip6Eq(_ a: [16]UInt8, _ b: [16]UInt8) -> Bool {
+    var i: Int = 0
+    while i < 16 {
+        if a[i] != b[i] { return false }
+        i = i &+ 1
+    }
+    true
+}
+
+func ip6IsZero(_ a: [16]UInt8) -> Bool {
+    var i: Int = 0
+    while i < 16 {
+        if a[i] != 0 { return false }
+        i = i &+ 1
+    }
+    true
+}
+
+func copyBytes64(_ dst: inout [64]UInt8, _ src: [64]UInt8, _ len: Int) -> Int {
+    let n = if len > 63 { 63 } else if len < 0 { 0 } else { len }
+    var i: Int = 0
+    while i < 64 {
+        dst[i] = if i < n { src[i] } else { 0 }
+        i = i &+ 1
+    }
+    n
+}
+
+func copyBytes128(_ dst: inout [128]UInt8, _ src: [128]UInt8, _ len: Int) -> Int {
+    let n = if len > 127 { 127 } else if len < 0 { 0 } else { len }
+    var i: Int = 0
+    while i < 128 {
+        dst[i] = if i < n { src[i] } else { 0 }
+        i = i &+ 1
+    }
+    n
+}
+
+func writeAscii64(_ dst: inout [64]UInt8, _ src: Span[UInt8], _ len: Int) -> Int {
+    let n = if len > 63 { 63 } else if len < 0 { 0 } else { len }
+    var i: Int = 0
+    while i < 64 {
+        dst[i] = if i < n { src.get(i) ?? 0 } else { 0 }
+        i = i &+ 1
+    }
+    n
+}
+
+func formatUintDec64(_ dst: inout [64]UInt8, _ val: UInt32) -> Int {
+    var tmp: [16]UInt8 = [0; 16]
+    var v = val
+    var n: Int = 0
+    if v == 0 {
+        tmp[0] = b'0'
+        n = 1
+    } else {
+        while v > 0 && n < 16 {
+            let d = (v % 10).toWrapping[UInt8]()
+            tmp[n] = b'0' &+ d
+            v = v / 10
+            n = n &+ 1
+        }
+    }
+    var i: Int = 0
+    while i < 64 {
+        dst[i] = if i < n { tmp[n &- 1 &- i] } else { 0 }
+        i = i &+ 1
+    }
+    n
+}
+
+public func prisonTableInit(_ tbl: inout PrisonTable, rootVnode: UInt32) {
+    if tbl.initialized { return }
+    tbl.initialized = true
+    tbl.nextJid = 1
+    var p0 = PrisonRecord.empty()
+    p0.state = PRISON_STATE_ALIVE
+    p0.jid = 0
+    p0.parentJid = 0
+    p0.vnetId = 0
+    p0.ownsVnet = true
+    p0.rootVnode = rootVnode
+    p0.persist = true
+    p0.enforceStatfs = 0
+    p0.securelevel = -1
+    p0.childrenCur = 0
+    p0.childrenMax = (MAX_JAILS - 1).toWrapping[UInt32]()
+    p0.refCount = 1
+    p0.urefCount = 1
+    p0.allowFlags = PR_ALLOW_PRISON0
+    p0.ip4Mode = JAIL_SYS_INHERIT
+    p0.ip6Mode = JAIL_SYS_INHERIT
+    p0.name[0] = b'0'
+    p0.nameLen = 1
+    p0.path[0] = b'/'
+    p0.pathLen = 1
+    let hn: [9]UInt8 = [b'v', b'e', b's', b't', b'r', b'a', b'b', b's', b'd']
+    p0.hostnameLen = writeAscii64(&p0.hostname, hn.span(), 9)
+    let osr: [12]UInt8 = [b'1', b'6', b'.', b'0', b'-', b'C', b'U', b'R', b'R', b'E', b'N', b'T']
+    p0.osreleaseLen = writeAscii64(&p0.osrelease, osr.span(), 12)
+    p0.osreldate = 1600000
+    let uuid: [36]UInt8 = [
+        b'0', b'0', b'0', b'0', b'0', b'0', b'0', b'0', b'-',
+        b'0', b'0', b'0', b'0', b'-', b'0', b'0', b'0', b'0', b'-',
+        b'0', b'0', b'0', b'0', b'-',
+        b'0', b'0', b'0', b'0', b'0', b'0', b'0', b'0', b'0', b'0', b'0', b'0',
+    ]
+    p0.hostuuidLen = writeAscii64(&p0.hostuuid, uuid.span(), 36)
+    tbl.slots[0] = p0
+}
+
+public func prisonFindIdx(_ tbl: PrisonTable, jid: UInt32, includeDying: Bool) -> Int {
+    var i: Int = 0
+    while i < MAX_JAILS {
+        let st = tbl.slots[i].state
+        if tbl.slots[i].jid == jid && (st == PRISON_STATE_ALIVE || (includeDying && st == PRISON_STATE_DYING)) {
+            return i
+        }
+        i = i &+ 1
+    }
+    -1
+}
+
+// Returns true iff `targetJid` equals `ancestorJid` or is a descendant of `ancestorJid`.
+public func prisonIsDescendant(_ tbl: PrisonTable, ancestorJid: UInt32, targetJid: UInt32) -> Bool {
+    if ancestorJid == 0 || ancestorJid == targetJid {
+        return true
+    }
+    var cur = targetJid
+    var hops: Int = 0
+    while cur != 0 && hops < MAX_JAILS {
+        let idx = prisonFindIdx(tbl, jid: cur, includeDying: true)
+        if idx < 0 { return false }
+        let p = tbl.slots[idx].parentJid
+        if p == ancestorJid { return true }
+        if p == cur { return false }
+        cur = p
+        hops = hops &+ 1
+    }
+    false
+}
+
+public func prisonFindByName(
+    _ tbl: PrisonTable,
+    parentJid: UInt32,
+    name: Span[UInt8],
+    nameLen: Int,
+    includeDying: Bool
+) -> Int {
+    if nameLen <= 0 { return -1 }
+    var i: Int = 1
+    while i < MAX_JAILS {
+        let st = tbl.slots[i].state
+        if st == PRISON_STATE_ALIVE || (includeDying && st == PRISON_STATE_DYING) {
+            if tbl.slots[i].parentJid == parentJid {
+                if bytesEq(tbl.slots[i].name.span(), tbl.slots[i].nameLen, name, nameLen) {
+                    return i
+                }
+            }
+            // Also support dotted full name "parent.child" when searching from ancestor
+            if parentJid == 0 && bytesEq(tbl.slots[i].name.span(), tbl.slots[i].nameLen, name, nameLen) {
+                return i
+            }
+        }
+        i = i &+ 1
+    }
+    -1
+}
+
+// Find the next visible jail strictly greater than `lastJid` (for jls(8) iteration).
+public func prisonNextAfter(
+    _ tbl: PrisonTable,
+    viewerJid: UInt32,
+    lastJid: UInt32,
+    includeDying: Bool
+) -> Int {
+    var bestIdx: Int = -1
+    var bestJid: UInt32 = 0xffff_ffff
+    var i: Int = 1
+    while i < MAX_JAILS {
+        let st = tbl.slots[i].state
+        if st == PRISON_STATE_ALIVE || (includeDying && st == PRISON_STATE_DYING) {
+            let j = tbl.slots[i].jid
+            if j > lastJid && j < bestJid && prisonIsDescendant(tbl, ancestorJid: viewerJid, targetJid: j) && j != viewerJid {
+                bestJid = j
+                bestIdx = i
+            }
+        }
+        i = i &+ 1
+    }
+    bestIdx
+}
+
+func parentContainsIp4(_ parent: PrisonRecord, _ ip: UInt32) -> Bool {
+    if parent.ip4Mode != JAIL_SYS_NEW { return true }
+    var i: Int = 0
+    while i < parent.ip4Count && i < MAX_JAIL_IPS4 {
+        if parent.ip4Addrs[i] == ip { return true }
+        i = i &+ 1
+    }
+    false
+}
+
+func parentContainsIp6(_ parent: PrisonRecord, _ ip: [16]UInt8) -> Bool {
+    if parent.ip6Mode != JAIL_SYS_NEW { return true }
+    var i: Int = 0
+    while i < parent.ip6Count && i < MAX_JAIL_IPS6 {
+        if ip6Eq(parent.ip6Addrs[i], ip) { return true }
+        i = i &+ 1
+    }
+    false
+}
+
+// Increment ancestor childrenCur counts all the way up to prison0.
+func adjustAncestorChildren(_ tbl: inout PrisonTable, parentJid: UInt32, delta: Int32) {
+    var cur = parentJid
+    var hops: Int = 0
+    while hops < MAX_JAILS {
+        let idx = prisonFindIdx(tbl, jid: cur, includeDying: true)
+        if idx < 0 { break }
+        if delta > 0 {
+            tbl.slots[idx].childrenCur = tbl.slots[idx].childrenCur &+ 1
+        } else if tbl.slots[idx].childrenCur > 0 {
+            tbl.slots[idx].childrenCur = tbl.slots[idx].childrenCur &- 1
+        }
+        if cur == 0 { break }
+        cur = tbl.slots[idx].parentJid
+        hops = hops &+ 1
+    }
+}
+
+public func prisonCreate(
+    _ tbl: inout PrisonTable,
+    parentJid: UInt32,
+    requestedJid: UInt32,
+    spec: PrisonSpec
+) throws(errno.Errno) -> UInt32 {
+    let pIdx = prisonFindIdx(tbl, jid: parentJid, includeDying: false)
+    if pIdx < 0 { throw errno.ENOENT }
+    let parent = copy tbl.slots[pIdx]
+
+    // Check children.max along ancestor chain
+    var anc = parentJid
+    var hops: Int = 0
+    while hops < MAX_JAILS {
+        let aIdx = prisonFindIdx(tbl, jid: anc, includeDying: false)
+        if aIdx < 0 { throw errno.ENOENT }
+        if tbl.slots[aIdx].childrenCur >= tbl.slots[aIdx].childrenMax {
+            throw errno.EPERM
+        }
+        if anc == 0 { break }
+        anc = tbl.slots[aIdx].parentJid
+        hops = hops &+ 1
+    }
+
+    // Check name uniqueness under parent
+    if spec.hasName && spec.nameLen > 0 {
+        if prisonFindByName(tbl, parentJid: parentJid, name: spec.name.span(), nameLen: spec.nameLen, includeDying: false) >= 0 {
+            throw errno.EEXIST
+        }
+    }
+
+    // Choose JID
+    var newJid = requestedJid
+    if newJid != 0 {
+        if prisonFindIdx(tbl, jid: newJid, includeDying: true) >= 0 {
+            throw errno.EEXIST
+        }
+        if newJid >= tbl.nextJid {
+            tbl.nextJid = newJid &+ 1
+        }
+    } else {
+        var tries: Int = 0
+        while tries < 1024 {
+            let cand = tbl.nextJid
+            tbl.nextJid = tbl.nextJid &+ 1
+            if cand != 0 && prisonFindIdx(tbl, jid: cand, includeDying: true) < 0 {
+                newJid = cand
+                break
+            }
+            tries = tries &+ 1
+        }
+        if newJid == 0 { throw errno.EAGAIN }
+    }
+
+    // Find free slot
+    var freeIdx: Int = -1
+    var i: Int = 1
+    while i < MAX_JAILS {
+        if tbl.slots[i].state == PRISON_STATE_INVALID {
+            freeIdx = i
+            break
+        }
+        i = i &+ 1
+    }
+    if freeIdx < 0 { throw errno.ENOMEM }
+
+    var rec = PrisonRecord.empty()
+    rec.state = PRISON_STATE_ALIVE
+    rec.jid = newJid
+    rec.parentJid = parentJid
+    rec.rootVnode = if spec.rootVnode != 0 { spec.rootVnode } else { parent.rootVnode }
+    rec.persist = if spec.hasPersist { spec.persist } else { false }
+    rec.enforceStatfs = if spec.hasEnforceStatfs {
+        if spec.enforceStatfs < parent.enforceStatfs { parent.enforceStatfs } else { spec.enforceStatfs }
+    } else {
+        if parent.enforceStatfs > 2 { parent.enforceStatfs } else { 2 }
+    }
+    rec.securelevel = if spec.hasSecurelevel && spec.securelevel > parent.securelevel {
+        spec.securelevel
+    } else {
+        parent.securelevel
+    }
+    let availChildren = if parent.childrenMax > parent.childrenCur {
+        parent.childrenMax &- parent.childrenCur &- 1
+    } else {
+        0
+    }
+    rec.childrenMax = if spec.hasChildrenMax {
+        if spec.childrenMax > availChildren { availChildren } else { spec.childrenMax }
+    } else {
+        0
+    }
+    rec.childrenCur = 0
+    rec.devfsRuleset = if spec.hasDevfsRuleset { spec.devfsRuleset } else { parent.devfsRuleset }
+
+    // Monotonic permission narrowing: child cannot exceed parent's allowFlags.
+    var allow = (PR_ALLOW_DEFAULT_CHILD & parent.allowFlags)
+    allow = (allow | spec.allowSetMask) & parent.allowFlags
+    allow = allow & (~spec.allowClearMask)
+    rec.allowFlags = allow
+
+    // VNET assignment
+    if spec.hasVnet && spec.vnetMode == JAIL_SYS_NEW {
+        if spec.allocatedVnetId == 0 { throw errno.ENOMEM }
+        rec.vnetId = spec.allocatedVnetId
+        rec.ownsVnet = true
+    } else {
+        rec.vnetId = parent.vnetId
+        rec.ownsVnet = false
+    }
+
+    // IP4 / IP6 confinement
+    if rec.ownsVnet {
+        rec.ip4Mode = JAIL_SYS_INHERIT
+        rec.ip6Mode = JAIL_SYS_INHERIT
+    } else {
+        if spec.hasIp4Addrs {
+            if spec.ip4Count > MAX_JAIL_IPS4 { throw errno.EINVAL }
+            var k: Int = 0
+            while k < spec.ip4Count {
+                if !parentContainsIp4(parent, spec.ip4Addrs[k]) { throw errno.EPERM }
+                rec.ip4Addrs[k] = spec.ip4Addrs[k]
+                k = k &+ 1
+            }
+            rec.ip4Count = spec.ip4Count
+            rec.ip4Mode = if spec.ip4Count > 0 { JAIL_SYS_NEW } else { JAIL_SYS_DISABLE }
+        } else if spec.hasIp4Mode {
+            if spec.ip4Mode == JAIL_SYS_INHERIT && parent.ip4Mode == JAIL_SYS_NEW {
+                rec.ip4Mode = JAIL_SYS_NEW
+                rec.ip4Count = parent.ip4Count
+                rec.ip4Addrs = parent.ip4Addrs
+            } else {
+                rec.ip4Mode = spec.ip4Mode
+            }
+        } else if parent.ip4Mode == JAIL_SYS_NEW {
+            rec.ip4Mode = JAIL_SYS_NEW
+            rec.ip4Count = parent.ip4Count
+            rec.ip4Addrs = parent.ip4Addrs
+        } else {
+            rec.ip4Mode = JAIL_SYS_DISABLE
+        }
+
+        if spec.hasIp6Addrs {
+            if spec.ip6Count > MAX_JAIL_IPS6 { throw errno.EINVAL }
+            var k: Int = 0
+            while k < spec.ip6Count {
+                if !parentContainsIp6(parent, spec.ip6Addrs[k]) { throw errno.EPERM }
+                rec.ip6Addrs[k] = spec.ip6Addrs[k]
+                k = k &+ 1
+            }
+            rec.ip6Count = spec.ip6Count
+            rec.ip6Mode = if spec.ip6Count > 0 { JAIL_SYS_NEW } else { JAIL_SYS_DISABLE }
+        } else if spec.hasIp6Mode {
+            if spec.ip6Mode == JAIL_SYS_INHERIT && parent.ip6Mode == JAIL_SYS_NEW {
+                rec.ip6Mode = JAIL_SYS_NEW
+                rec.ip6Count = parent.ip6Count
+                rec.ip6Addrs = parent.ip6Addrs
+            } else {
+                rec.ip6Mode = spec.ip6Mode
+            }
+        } else if parent.ip6Mode == JAIL_SYS_NEW {
+            rec.ip6Mode = JAIL_SYS_NEW
+            rec.ip6Count = parent.ip6Count
+            rec.ip6Addrs = parent.ip6Addrs
+        } else {
+            rec.ip6Mode = JAIL_SYS_DISABLE
+        }
+    }
+
+    // Strings
+    if spec.hasName && spec.nameLen > 0 {
+        rec.nameLen = copyBytes64(&rec.name, spec.name, spec.nameLen)
+    } else {
+        rec.nameLen = formatUintDec64(&rec.name, newJid)
+    }
+    if spec.hasPath && spec.pathLen > 0 {
+        rec.pathLen = copyBytes128(&rec.path, spec.path, spec.pathLen)
+    } else {
+        rec.pathLen = copyBytes128(&rec.path, parent.path, parent.pathLen)
+    }
+    if spec.hasHostname {
+        rec.hostnameLen = copyBytes64(&rec.hostname, spec.hostname, spec.hostnameLen)
+    } else {
+        rec.hostnameLen = copyBytes64(&rec.hostname, parent.hostname, parent.hostnameLen)
+    }
+    if spec.hasDomainname {
+        rec.domainnameLen = copyBytes64(&rec.domainname, spec.domainname, spec.domainnameLen)
+    } else {
+        rec.domainnameLen = copyBytes64(&rec.domainname, parent.domainname, parent.domainnameLen)
+    }
+    if spec.hasHostuuid {
+        rec.hostuuidLen = copyBytes64(&rec.hostuuid, spec.hostuuid, spec.hostuuidLen)
+    } else {
+        rec.hostuuidLen = copyBytes64(&rec.hostuuid, parent.hostuuid, parent.hostuuidLen)
+    }
+    rec.hostid = if spec.hasHostid { spec.hostid } else { parent.hostid }
+    if spec.hasOsrelease && spec.osreleaseLen > 0 {
+        rec.osreleaseLen = copyBytes64(&rec.osrelease, spec.osrelease, spec.osreleaseLen)
+    } else {
+        rec.osreleaseLen = copyBytes64(&rec.osrelease, parent.osrelease, parent.osreleaseLen)
+    }
+    rec.osreldate = if spec.hasOsreldate { spec.osreldate } else { parent.osreldate }
+
+    // Reference counts: persist adds 1 uref + 1 ref; parent gets 1 child ref.
+    if rec.persist {
+        rec.refCount = 1
+        rec.urefCount = 1
+    }
+    tbl.slots[freeIdx] = rec
+    tbl.slots[pIdx].refCount = tbl.slots[pIdx].refCount &+ 1
+    adjustAncestorChildren(&tbl, parentJid: parentJid, delta: 1)
+    newJid
+}
+
+public func prisonUpdate(
+    _ tbl: inout PrisonTable,
+    jid: UInt32,
+    spec: PrisonSpec
+) throws(errno.Errno) {
+    if jid == 0 { throw errno.EPERM }
+    let idx = prisonFindIdx(tbl, jid: jid, includeDying: true)
+    if idx < 0 { throw errno.ENOENT }
+    let pIdx = prisonFindIdx(tbl, jid: tbl.slots[idx].parentJid, includeDying: true)
+    if pIdx < 0 { throw errno.ENOENT }
+    let parent = copy tbl.slots[pIdx]
+
+    if spec.hasName && spec.nameLen > 0 {
+        let existing = prisonFindByName(tbl, parentJid: parent.jid, name: spec.name.span(), nameLen: spec.nameLen, includeDying: false)
+        if existing >= 0 && existing != idx { throw errno.EEXIST }
+        tbl.slots[idx].nameLen = copyBytes64(&tbl.slots[idx].name, spec.name, spec.nameLen)
+    }
+    if spec.hasHostname {
+        tbl.slots[idx].hostnameLen = copyBytes64(&tbl.slots[idx].hostname, spec.hostname, spec.hostnameLen)
+    }
+    if spec.hasDomainname {
+        tbl.slots[idx].domainnameLen = copyBytes64(&tbl.slots[idx].domainname, spec.domainname, spec.domainnameLen)
+    }
+    if spec.hasHostuuid {
+        tbl.slots[idx].hostuuidLen = copyBytes64(&tbl.slots[idx].hostuuid, spec.hostuuid, spec.hostuuidLen)
+    }
+    if spec.hasHostid {
+        tbl.slots[idx].hostid = spec.hostid
+    }
+    if spec.hasEnforceStatfs && spec.enforceStatfs >= parent.enforceStatfs {
+        tbl.slots[idx].enforceStatfs = spec.enforceStatfs
+    }
+    if spec.hasSecurelevel && spec.securelevel >= tbl.slots[idx].securelevel {
+        tbl.slots[idx].securelevel = spec.securelevel
+    }
+    if spec.hasChildrenMax {
+        tbl.slots[idx].childrenMax = spec.childrenMax
+    }
+    if spec.allowSetMask != 0 || spec.allowClearMask != 0 {
+        var allow = tbl.slots[idx].allowFlags
+        allow = (allow | spec.allowSetMask) & parent.allowFlags
+        allow = allow & (~spec.allowClearMask)
+        tbl.slots[idx].allowFlags = allow
+    }
+    if spec.hasPersist {
+        let wasPersist = tbl.slots[idx].persist
+        if spec.persist && !wasPersist {
+            tbl.slots[idx].persist = true
+            tbl.slots[idx].refCount = tbl.slots[idx].refCount &+ 1
+            tbl.slots[idx].urefCount = tbl.slots[idx].urefCount &+ 1
+            if tbl.slots[idx].state == PRISON_STATE_DYING {
+                tbl.slots[idx].state = PRISON_STATE_ALIVE
+            }
+        } else if !spec.persist && wasPersist {
+            tbl.slots[idx].persist = false
+            if tbl.slots[idx].urefCount > 0 { tbl.slots[idx].urefCount = tbl.slots[idx].urefCount &- 1 }
+            if tbl.slots[idx].refCount > 0 { tbl.slots[idx].refCount = tbl.slots[idx].refCount &- 1 }
+        }
+    }
+    if !tbl.slots[idx].ownsVnet {
+        if spec.hasIp4Addrs {
+            if spec.ip4Count > MAX_JAIL_IPS4 { throw errno.EINVAL }
+            var k: Int = 0
+            while k < spec.ip4Count {
+                if !parentContainsIp4(parent, spec.ip4Addrs[k]) { throw errno.EPERM }
+                tbl.slots[idx].ip4Addrs[k] = spec.ip4Addrs[k]
+                k = k &+ 1
+            }
+            tbl.slots[idx].ip4Count = spec.ip4Count
+            tbl.slots[idx].ip4Mode = if spec.ip4Count > 0 { JAIL_SYS_NEW } else { JAIL_SYS_DISABLE }
+        }
+        if spec.hasIp6Addrs {
+            if spec.ip6Count > MAX_JAIL_IPS6 { throw errno.EINVAL }
+            var k: Int = 0
+            while k < spec.ip6Count {
+                if !parentContainsIp6(parent, spec.ip6Addrs[k]) { throw errno.EPERM }
+                tbl.slots[idx].ip6Addrs[k] = spec.ip6Addrs[k]
+                k = k &+ 1
+            }
+            tbl.slots[idx].ip6Count = spec.ip6Count
+            tbl.slots[idx].ip6Mode = if spec.ip6Count > 0 { JAIL_SYS_NEW } else { JAIL_SYS_DISABLE }
+        }
+    }
+}
+
+public func prisonAddProcRef(_ tbl: inout PrisonTable, jid: UInt32) -> Bool {
+    if jid == 0 { return true }
+    let idx = prisonFindIdx(tbl, jid: jid, includeDying: false)
+    if idx < 0 { return false }
+    tbl.slots[idx].refCount = tbl.slots[idx].refCount &+ 1
+    tbl.slots[idx].urefCount = tbl.slots[idx].urefCount &+ 1
+    true
+}
+
+// Reap any prisons whose refCount dropped to 0 (bottom-up), returning owned VNETs to tear down.
+public func prisonReapZeroRefs(_ tbl: inout PrisonTable) -> TeardownVnetInfo {
+    var out = TeardownVnetInfo.empty()
+    var progress = true
+    while progress {
+        progress = false
+        var i: Int = 1
+        while i < MAX_JAILS {
+            let st = tbl.slots[i].state
+            if (st == PRISON_STATE_ALIVE || st == PRISON_STATE_DYING) && tbl.slots[i].urefCount == 0 {
+                tbl.slots[i].state = PRISON_STATE_DYING
+            }
+            if tbl.slots[i].state == PRISON_STATE_DYING && tbl.slots[i].refCount == 0 {
+                let deadJid = tbl.slots[i].jid
+                let pJid = tbl.slots[i].parentJid
+                let ownedVnet = if tbl.slots[i].ownsVnet { tbl.slots[i].vnetId } else { 0 }
+                var pVnet: UInt32 = 0
+                let pIdx = prisonFindIdx(tbl, jid: pJid, includeDying: true)
+                if pIdx >= 0 {
+                    pVnet = tbl.slots[pIdx].vnetId
+                    if tbl.slots[pIdx].refCount > 0 {
+                        tbl.slots[pIdx].refCount = tbl.slots[pIdx].refCount &- 1
+                    }
+                }
+                adjustAncestorChildren(&tbl, parentJid: pJid, delta: -1)
+                if ownedVnet != 0 && out.count < MAX_JAILS {
+                    let c = out.count
+                    out.vnetIds[c] = ownedVnet
+                    out.parentVnetIds[c] = pVnet
+                    out.jids[c] = deadJid
+                    out.count = c &+ 1
+                }
+                tbl.slots[i] = PrisonRecord.empty()
+                progress = true
+            }
+            i = i &+ 1
+        }
+    }
+    out
+}
+
+public func prisonReleaseProcRef(_ tbl: inout PrisonTable, jid: UInt32) -> TeardownVnetInfo {
+    if jid == 0 { return TeardownVnetInfo.empty() }
+    let idx = prisonFindIdx(tbl, jid: jid, includeDying: true)
+    if idx >= 0 {
+        if tbl.slots[idx].urefCount > 0 { tbl.slots[idx].urefCount = tbl.slots[idx].urefCount &- 1 }
+        if tbl.slots[idx].refCount > 0 { tbl.slots[idx].refCount = tbl.slots[idx].refCount &- 1 }
+        if tbl.slots[idx].urefCount == 0 {
+            tbl.slots[idx].state = PRISON_STATE_DYING
+        }
+    }
+    prisonReapZeroRefs(&tbl)
+}
+
+// Mark `jid` and all its descendants dying, clearing persist.
+// Returns list of VNETs that immediately hit 0 refs and must be torn down.
+public func prisonMarkDyingSubtree(
+    _ tbl: inout PrisonTable,
+    rootJid: UInt32
+) throws(errno.Errno) -> TeardownVnetInfo {
+    if rootJid == 0 { throw errno.EPERM }
+    let idx = prisonFindIdx(tbl, jid: rootJid, includeDying: true)
+    if idx < 0 { throw errno.ENOENT }
+    var i: Int = 1
+    while i < MAX_JAILS {
+        let st = tbl.slots[i].state
+        if (st == PRISON_STATE_ALIVE || st == PRISON_STATE_DYING)
+            && prisonIsDescendant(tbl, ancestorJid: rootJid, targetJid: tbl.slots[i].jid) {
+            tbl.slots[i].state = PRISON_STATE_DYING
+            if tbl.slots[i].persist {
+                tbl.slots[i].persist = false
+                if tbl.slots[i].urefCount > 0 { tbl.slots[i].urefCount = tbl.slots[i].urefCount &- 1 }
+                if tbl.slots[i].refCount > 0 { tbl.slots[i].refCount = tbl.slots[i].refCount &- 1 }
+            }
+        }
+        i = i &+ 1
+    }
+    prisonReapZeroRefs(&tbl)
+}
+
+// IPv4 confinement: maps 0.0.0.0 to primary jail IP when ip4=new on shared VNET,
+// or rejects disallowed IPs with EADDRNOTAVAIL.
+public func prisonCheckBindIp4(_ tbl: PrisonTable, jid: UInt32, ip: UInt32) throws(errno.Errno) -> UInt32 {
+    if jid == 0 { return ip }
+    let idx = prisonFindIdx(tbl, jid: jid, includeDying: true)
+    if idx < 0 { throw errno.EADDRNOTAVAIL }
+    let rec = copy tbl.slots[idx]
+    if rec.ownsVnet || rec.ip4Mode == JAIL_SYS_INHERIT { return ip }
+    if rec.ip4Mode == JAIL_SYS_DISABLE || rec.ip4Count == 0 { throw errno.EAFNOSUPPORT }
+    if ip == 0 || ip == 0x7f00_0001 {
+        return rec.ip4Addrs[0]
+    }
+    var i: Int = 0
+    while i < rec.ip4Count && i < MAX_JAIL_IPS4 {
+        if rec.ip4Addrs[i] == ip { return ip }
+        i = i &+ 1
+    }
+    throw errno.EADDRNOTAVAIL
+}
+
+public func prisonCheckBindIp6(_ tbl: PrisonTable, jid: UInt32, ip: [16]UInt8) throws(errno.Errno) -> [16]UInt8 {
+    if jid == 0 { return ip }
+    let idx = prisonFindIdx(tbl, jid: jid, includeDying: true)
+    if idx < 0 { throw errno.EADDRNOTAVAIL }
+    let rec = copy tbl.slots[idx]
+    if rec.ownsVnet || rec.ip6Mode == JAIL_SYS_INHERIT { return ip }
+    if rec.ip6Mode == JAIL_SYS_DISABLE || rec.ip6Count == 0 { throw errno.EAFNOSUPPORT }
+    if ip6IsZero(ip) {
+        return rec.ip6Addrs[0]
+    }
+    var i: Int = 0
+    while i < rec.ip6Count && i < MAX_JAIL_IPS6 {
+        if ip6Eq(rec.ip6Addrs[i], ip) { return ip }
+        i = i &+ 1
+    }
+    throw errno.EADDRNOTAVAIL
+}

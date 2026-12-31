@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: BSD-2-Clause
+# Copyright (c) 2026, James R Kane
+#
+# Layer 2 zero-unsafe FreeBSD hierarchical jail state machine and IP/permission
+# confinement engine (docs/lld/jails.md). Compiled for both kernel and host tests.
+
+[package]
+name = "jaillib"
+targets = ["vestrabsd-amd64", "vestrabsd-arm64", "vestrabsd-riscv64", "x86_64-linux", "aarch64-macos"]
+forbid = ["RawMemory", "Mmio", "Asm", "Extern"]
+
+[dependencies]
+std        = { toolchain = true }
+platform   = { path = "../../platform" }
+foundation = { path = "../../foundation" }
+
+[modules]
+"jaillib" = ["src/jail.vst"]
+
+[build]
+nofp = true

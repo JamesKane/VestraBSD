@@ -44,6 +44,9 @@ public const FILE_SYNC_FILE: UInt8 = 23
 public const FILE_ACPI: UInt8 = 24
 public const FILE_MEDIA: UInt8 = 25
 public const FILE_NPU: UInt8 = 26
+public const FILE_JAILDESC: UInt8 = 27
+public const FILE_PF: UInt8 = 28
+public const FILE_TUN: UInt8 = 29
 
 // Open flags (FreeBSD sys/fcntl.h)
 public const O_RDONLY: UInt32 = 0x0000

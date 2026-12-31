@@ -2843,3 +2843,189 @@ extension PanthorHangRecoveryModel: engine.Model {
     }
 }
 
+// =========================================================================
+// Model 35 (Track C1): Jail + VNET Teardown vs Concurrent Socket / epair Access
+// =========================================================================
+// Actor 0 (socket/epair sender) uses a VNET while holding a prison reference.
+// Actor 1 (jail_remove) marks prison dying, waits for refs==0, returns physical NIC to parent VNET,
+// and ONLY THEN frees the VNET slot for reuse.
+// Planted bug frees VNET slot before refCount reaches 0 -> Actor 0 dereferences freed/reused VNET!
+
+public struct JailVnetTeardownModel {
+    public let bugReuseBeforeRefZero: Bool
+}
+
+extension JailVnetTeardownModel: engine.Model {
+    public func initWorld(_ w: inout engine.WorldState) {
+        w.actorCount = 2
+        w.actors[0].cpu = 0
+        w.actors[1].cpu = 1
+        let _ = engine.wordAlloc(&w, initial: 1) // 0: vnetActive
+        let _ = engine.wordAlloc(&w, initial: 1) // 1: prisonRefs (1 for Actor 0)
+        let _ = engine.wordAlloc(&w, initial: 0) // 2: prisonDying
+        let _ = engine.wordAlloc(&w, initial: 0) // 3: physNicReturnedToParent
+        let _ = engine.wordAlloc(&w, initial: 0) // 4: uafViolation
+    }
+
+    public func stepActor(_ w: inout engine.WorldState, actorId: Int) -> UInt8 {
+        let pc = w.actors[actorId].pc
+        let cpu = w.actors[actorId].cpu
+        if actorId == 0 {
+            if pc == 0 {
+                // Send packet in VNET while holding prison ref
+                if engine.wordLoad(&w, cpu: cpu, 0, mo: engine.MO_SEQ_CST) == 0 {
+                    engine.wordStore(&w, cpu: cpu, 4, value: 1, mo: engine.MO_SEQ_CST)
+                }
+                w.actors[0].pc = 1
+                return engine.STEP_CONT
+            } else {
+                // Release prison ref on exit and wake jail_remove waiter
+                let _ = engine.wordFetchAdd(&w, cpu: cpu, 1, delta: UInt64.max)
+                engine.unblockActor(&w, 1)
+                return engine.STEP_DONE
+            }
+        } else {
+            if pc == 0 {
+                engine.wordStore(&w, cpu: cpu, 2, value: 1, mo: engine.MO_SEQ_CST)
+                w.actors[1].pc = 1
+                return engine.STEP_CONT
+            } else if pc == 1 {
+                if !self.bugReuseBeforeRefZero {
+                    if engine.wordLoad(&w, cpu: cpu, 1, mo: engine.MO_SEQ_CST) != 0 {
+                        return engine.STEP_BLOCKED
+                    }
+                }
+                engine.wordStore(&w, cpu: cpu, 3, value: 1, mo: engine.MO_SEQ_CST)
+                engine.wordStore(&w, cpu: cpu, 0, value: 0, mo: engine.MO_SEQ_CST)
+                return engine.STEP_DONE
+            }
+            return engine.STEP_DONE
+        }
+    }
+
+    public func checkInvariant(_ w: engine.WorldState, atEnd: Bool) -> Bool {
+        if engine.wordPeek(w, 4) != 0 { return false }
+        if atEnd && (engine.wordPeek(w, 0) != 0 || engine.wordPeek(w, 3) != 1 || engine.wordPeek(w, 1) != 0) {
+            return false
+        }
+        true
+    }
+}
+
+// =========================================================================
+// Model 36 (Track C3): pf Atomic Ticketed Ruleset Swap vs Concurrent Packet Eval
+// =========================================================================
+// Actor 0 (packet evaluator) reads active ruleset generation & rule count under lock.
+// Actor 1 (pfctl transaction) stages new rules into inactive buffer, then atomically swaps active.
+// Planted bug clears active ruleset before loading new rules -> Actor 0 sees count==0 (open gap)!
+
+public struct PfRulesetSwapModel {
+    public let bugNonAtomicClear: Bool
+}
+
+extension PfRulesetSwapModel: engine.Model {
+    public func initWorld(_ w: inout engine.WorldState) {
+        w.actorCount = 2
+        w.actors[0].cpu = 0
+        w.actors[1].cpu = 1
+        let _ = engine.wordAlloc(&w, initial: 2) // 0: activeRuleCount (old ruleset has 2 rules)
+        let _ = engine.wordAlloc(&w, initial: 0) // 1: stagedRuleCount
+        let _ = engine.wordAlloc(&w, initial: 0) // 2: partialWindowViolation
+    }
+
+    public func stepActor(_ w: inout engine.WorldState, actorId: Int) -> UInt8 {
+        let pc = w.actors[actorId].pc
+        let cpu = w.actors[actorId].cpu
+        if actorId == 0 {
+            let cnt = engine.wordLoad(&w, cpu: cpu, 0, mo: engine.MO_SEQ_CST)
+            // Must observe either old ruleset (2) or new complete ruleset (3), NEVER 0 or 1!
+            if cnt != 2 && cnt != 3 {
+                engine.wordStore(&w, cpu: cpu, 2, value: 1, mo: engine.MO_SEQ_CST)
+            }
+            return engine.STEP_DONE
+        } else {
+            if self.bugNonAtomicClear {
+                if pc == 0 {
+                    engine.wordStore(&w, cpu: cpu, 0, value: 0, mo: engine.MO_SEQ_CST)
+                    w.actors[1].pc = 1
+                    return engine.STEP_CONT
+                } else {
+                    engine.wordStore(&w, cpu: cpu, 0, value: 3, mo: engine.MO_SEQ_CST)
+                    return engine.STEP_DONE
+                }
+            } else {
+                if pc == 0 {
+                    // Stage new rules in inactive buffer first
+                    engine.wordStore(&w, cpu: cpu, 1, value: 3, mo: engine.MO_SEQ_CST)
+                    w.actors[1].pc = 1
+                    return engine.STEP_CONT
+                } else {
+                    // Atomic swap: active transitions 2 -> 3 in one step
+                    let staged = engine.wordLoad(&w, cpu: cpu, 1, mo: engine.MO_SEQ_CST)
+                    engine.wordStore(&w, cpu: cpu, 0, value: staged, mo: engine.MO_SEQ_CST)
+                    engine.wordStore(&w, cpu: cpu, 1, value: 0, mo: engine.MO_SEQ_CST)
+                    return engine.STEP_DONE
+                }
+            }
+        }
+    }
+
+    public func checkInvariant(_ w: engine.WorldState, atEnd: Bool) -> Bool {
+        if engine.wordPeek(w, 2) != 0 { return false }
+        if atEnd && engine.wordPeek(w, 0) != 3 { return false }
+        true
+    }
+}
+
+// =========================================================================
+// Model 37 (Track C3): Bridge FDB Forwarding + epair Cross-VNET Loop Freedom
+// =========================================================================
+// Actor 0 injects a broadcast frame on bridge member 1; bridge forwards only to member 2 (never ingress 1).
+// Actor 1 concurrently removes member 2 and frees pending packet slots.
+// Planted bug bounces flood back to ingress member 1 -> loop violation!
+
+public struct BridgeEpairLoopModel {
+    public let bugFloodBackToIngress: Bool
+}
+
+extension BridgeEpairLoopModel: engine.Model {
+    public func initWorld(_ w: inout engine.WorldState) {
+        w.actorCount = 2
+        w.actors[0].cpu = 0
+        w.actors[1].cpu = 1
+        let _ = engine.wordAlloc(&w, initial: 1) // 0: member2Attached
+        let _ = engine.wordAlloc(&w, initial: 0) // 1: ingressBounceViolation
+        let _ = engine.wordAlloc(&w, initial: 0) // 2: pktInflight (must be 0 at end)
+    }
+
+    public func stepActor(_ w: inout engine.WorldState, actorId: Int) -> UInt8 {
+        let pc = w.actors[actorId].pc
+        let cpu = w.actors[actorId].cpu
+        if actorId == 0 {
+            if pc == 0 {
+                let _ = engine.wordFetchAdd(&w, cpu: cpu, 2, delta: 1)
+                if self.bugFloodBackToIngress {
+                    engine.wordStore(&w, cpu: cpu, 1, value: 1, mo: engine.MO_SEQ_CST)
+                }
+                let _ = engine.wordLoad(&w, cpu: cpu, 0, mo: engine.MO_SEQ_CST)
+                w.actors[0].pc = 1
+                return engine.STEP_CONT
+            } else {
+                // Packet delivered or dropped cleanly -> release slot
+                let _ = engine.wordFetchAdd(&w, cpu: cpu, 2, delta: 0xffff_ffff_ffff_ffff)
+                return engine.STEP_DONE
+            }
+        } else {
+            engine.wordStore(&w, cpu: cpu, 0, value: 0, mo: engine.MO_SEQ_CST)
+            return engine.STEP_DONE
+        }
+    }
+
+    public func checkInvariant(_ w: engine.WorldState, atEnd: Bool) -> Bool {
+        if engine.wordPeek(w, 1) != 0 { return false }
+        if atEnd && engine.wordPeek(w, 2) != 0 { return false }
+        true
+    }
+}
+
+

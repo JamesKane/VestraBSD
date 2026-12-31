@@ -1,0 +1,1090 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Layer 6 Zero-Unsafe Track C1 & C3 Syscalls and Ioctls:
+//   - Jails: jail(338), jail_attach(436), jail_get(506), jail_set(507),
+//     jail_remove(508), jail_attach_jd(597), jail_remove_jd(598)
+//   - Virtual L2/L3 Interfaces & VNET SIOC* ioctls: SIOCIFCREATE/CREATE2/DESTROY/GCLONERS,
+//     SIOCSIFVNET/SIOCSIFRVNET, bridge (SIOCSDRVSPEC/GDRVSPEC BRDG*),
+//     vlan (SIOCSETVLAN/GETVLAN), lagg (SIOCSLAGG*/GLAGG*), tun/tap (TUNSIF*/TAPSIF*)
+//   - /dev/pf ioctls (DIOCSTART/STOP/XBEGIN/XCOMMIT/XROLLBACK)
+// (docs/lld/jails.md, docs/lld/pf.md).
+
+module contract_syscall.c_ops
+forbid RawMemory, Mmio, Asm, Extern
+
+import arch.uaccess
+import auth
+import core.exec_sched
+import foundation.errno
+import jaillib
+import netparse
+import pflib
+import proc.jail
+import proc.table
+import svc_net.netstack
+import svc_net.pf
+import svc_net.tun
+import vfs.fd
+import vfs.vnode
+
+// Verified FreeBSD 16 ioctl constants (Clang against FreeBSD sys/sockio.h, net/if_*.h, net/pfvar.h)
+public const SIOCIFCREATE: UInt64 = 0xc020_697a
+public const SIOCIFCREATE2: UInt64 = 0xc020_697c
+public const SIOCIFDESTROY: UInt64 = 0x8020_6979
+public const SIOCIFGCLONERS: UInt64 = 0xc010_6978
+public const SIOCSIFVNET: UInt64 = 0xc020_695a
+public const SIOCSIFRVNET: UInt64 = 0xc020_695b
+public const SIOCSDRVSPEC: UInt64 = 0x8028_697b
+public const SIOCGDRVSPEC: UInt64 = 0xc028_697b
+public const SIOCSETVLAN: UInt64 = 0x8020_6939
+public const SIOCGETVLAN: UInt64 = 0xc020_693a
+public const SIOCGLAGGPORT: UInt64 = 0xc048_698c
+public const SIOCSLAGGPORT: UInt64 = 0x8048_698d
+public const SIOCSLAGGDELPORT: UInt64 = 0x8048_698e
+public const SIOCGLAGG: UInt64 = 0xc050_698f
+public const SIOCSLAGG: UInt64 = 0x8050_6990
+public const SIOCGLAGGFLAGS: UInt64 = 0xc014_6991
+public const SIOCSLAGGHASH: UInt64 = 0x8014_6992
+public const SIOCGLAGGOPTS: UInt64 = 0xc028_6998
+public const SIOCSLAGGOPTS: UInt64 = 0x8028_6999
+
+public const TUNSIFINFO: UInt64 = 0x8008_745b
+public const TUNGIFINFO: UInt64 = 0x4008_745c
+public const TUNSIFMODE: UInt64 = 0x8004_745e
+public const TUNSIFPID: UInt64 = 0x2000_745f
+public const TUNSIFHEAD: UInt64 = 0x8004_7460
+public const TUNGIFHEAD: UInt64 = 0x4004_7461
+public const TAPGIFNAME: UInt64 = 0x4020_745d
+const FIONREAD: UInt64 = 0x4004_667f
+const FIONBIO: UInt64 = 0x8004_667e
+
+public const DIOCSTART: UInt64 = 0x2000_4401
+public const DIOCSTOP: UInt64 = 0x2000_4402
+public const DIOCSTARTALTQ: UInt64 = 0x2000_442a
+public const DIOCSTOPALTQ: UInt64 = 0x2000_442b
+public const DIOCGETALTQS: UInt64 = 0xc100_442f
+public const DIOCXBEGIN: UInt64 = 0xc010_4451
+public const DIOCXCOMMIT: UInt64 = 0xc010_4452
+public const DIOCXROLLBACK: UInt64 = 0xc010_4453
+public const DIOCCLRSRCNODES: UInt64 = 0x2000_4455
+public const DIOCSETHOSTID: UInt64 = 0xc004_4456
+public const DIOCIGETIFACES: UInt64 = 0xc028_4457
+public const DIOCSETIFFLAG: UInt64 = 0xc028_4459
+public const DIOCCLRIFFLAG: UInt64 = 0xc028_445a
+public const DIOCSETREASS: UInt64 = 0xc004_4466
+
+// Bridge SIOCSDRVSPEC commands (net/if_bridgevar.h)
+const BRDGADD: UInt64 = 0
+const BRDGDEL: UInt64 = 1
+const BRDGGIFFLGS: UInt64 = 2
+const BRDGSIFFLGS: UInt64 = 3
+const BRDGSCACHE: UInt64 = 4
+const BRDGGCACHE: UInt64 = 5
+const BRDGGIFS: UInt64 = 6
+const BRDGRTS: UInt64 = 7
+const BRDGSTO: UInt64 = 9
+const BRDGGTO: UInt64 = 10
+const BRDGFLUSH: UInt64 = 12
+const BRDGGPARAM: UInt64 = 22
+const BRDGGFLAGS: UInt64 = 26
+const BRDGSFLAGS: UInt64 = 27
+
+// MARK: - String & User-Memory Helpers
+
+func strEq(_ a: Span[UInt8], _ alen: Int, _ lit: Str) -> Bool {
+    let lb = lit.bytes()
+    if alen != lb.count { return false }
+    var i: Int = 0
+    while i < alen {
+        if (a.get(i) ?? 0) != (lb.get(i) ?? 0) { return false }
+        i = i &+ 1
+    }
+    true
+}
+
+func copyInCStr64(_ ptr: UInt64, maxLen: Int, dst: inout [64]UInt8) -> Int {
+    if ptr == 0 || maxLen <= 0 { return 0 }
+    let lim = if maxLen > 63 { 63 } else { maxLen }
+    var tmp: [64]UInt8 = [0; 64]
+    var sp = tmp.mutSpan()
+    if !uaccess.archCopyIn(ptr, dst: &sp, len: lim) {
+        // Fallback byte-by-byte until NUL
+        var i: Int = 0
+        while i < lim {
+            var b: [1]UInt8 = [0; 1]
+            var bsp = b.mutSpan()
+            if !uaccess.archCopyIn(ptr &+ i.to[UInt64](), dst: &bsp, len: 1) { break }
+            if b[0] == 0 { break }
+            dst[i] = b[0]
+            i = i &+ 1
+        }
+        dst[i] = 0
+        return i
+    }
+    var n: Int = 0
+    while n < lim && tmp[n] != 0 {
+        dst[n] = tmp[n]
+        n = n &+ 1
+    }
+    dst[n] = 0
+    n
+}
+
+func copyInCStr128(_ ptr: UInt64, maxLen: Int, dst: inout [128]UInt8) -> Int {
+    if ptr == 0 || maxLen <= 0 { return 0 }
+    let lim = if maxLen > 127 { 127 } else { maxLen }
+    var i: Int = 0
+    while i < lim {
+        var b: [1]UInt8 = [0; 1]
+        var bsp = b.mutSpan()
+        if !uaccess.archCopyIn(ptr &+ i.to[UInt64](), dst: &bsp, len: 1) { break }
+        if b[0] == 0 { break }
+        dst[i] = b[0]
+        i = i &+ 1
+    }
+    dst[i] = 0
+    i
+}
+
+func copyOutCStr(_ userPtr: UInt64, _ userLen: Int, _ src: Span[UInt8], _ srcLen: Int) throws(errno.Errno) {
+    if userPtr == 0 || userLen <= 0 { return }
+    let copyLen = if srcLen < userLen &- 1 { srcLen } else { userLen &- 1 }
+    var out: [128]UInt8 = [0; 128]
+    let lim = if copyLen > 127 { 127 } else { copyLen }
+    var i: Int = 0
+    while i < lim { out[i] = src.get(i) ?? 0; i = i &+ 1 }
+    out[lim] = 0
+    if !uaccess.archCopyOut(userPtr, src: out.span(), len: lim &+ 1) { throw errno.EFAULT }
+}
+
+func copyInIfName(_ ptr: UInt64, dst: inout [16]UInt8) throws(errno.Errno) -> Int {
+    var sp = dst.mutSpan()
+    if !uaccess.archCopyIn(ptr, dst: &sp, len: 16) { throw errno.EFAULT }
+    var n: Int = 0
+    while n < 16 && dst[n] != 0 { n = n &+ 1 }
+    n
+}
+
+func parseBoolIov(_ valPtr: UInt64, _ valLen: Int) -> Bool {
+    if valPtr == 0 || valLen == 0 { return true }
+    if valLen >= 4 {
+        return (uaccess.archCopyInU32(valPtr) ?? 1) != 0
+    }
+    var b: [1]UInt8 = [0; 1]
+    var bsp = b.mutSpan()
+    if uaccess.archCopyIn(valPtr, dst: &bsp, len: 1) {
+        return b[0] != 0
+    }
+    true
+}
+
+// MARK: - Jail Syscalls (338, 436, 506, 507, 508, 597, 598)
+
+public func sysJail(jailPtr: UInt64) using exec_sched.Sleepable throws(errno.Errno) -> UInt64 {
+    let cred = table.procGetCred()
+    let _ = try auth.authorize(action: .jailAdmin, cred: cred, targetUid: 0)
+    // struct jail (56B): version(0), path(8), hostname(16), jailname(24), ip4s(32), ip6s(36), ip4(40), ip6(48)
+    let ver = uaccess.archCopyInU32(jailPtr) ?? 0
+    if ver != 2 { throw errno.EINVAL }
+    let pathPtr = uaccess.archCopyInU64(jailPtr &+ 8) ?? 0
+    let hostPtr = uaccess.archCopyInU64(jailPtr &+ 16) ?? 0
+    let namePtr = uaccess.archCopyInU64(jailPtr &+ 24) ?? 0
+    let ip4s = (uaccess.archCopyInU32(jailPtr &+ 32) ?? 0).to[Int]()
+    let ip4Ptr = uaccess.archCopyInU64(jailPtr &+ 40) ?? 0
+
+    var spec = jaillib.PrisonSpec.empty()
+    if pathPtr != 0 {
+        spec.pathLen = copyInCStr128(pathPtr, maxLen: 127, dst: &spec.path)
+        spec.hasPath = true
+        let startVn = if spec.pathLen > 0 && spec.path[0] == b'/' { table.procGetRoot() } else { table.procGetCwd() }
+        let rootVn = try vnode.vfsLookup(
+            startDir: startVn,
+            path: spec.path.span(),
+            pathLen: spec.pathLen,
+            followLast: true
+        )
+        spec.rootVnode = rootVn
+    }
+    if hostPtr != 0 {
+        spec.hostnameLen = copyInCStr64(hostPtr, maxLen: 63, dst: &spec.hostname)
+        spec.hasHostname = true
+    }
+    if namePtr != 0 {
+        spec.nameLen = copyInCStr64(namePtr, maxLen: 63, dst: &spec.name)
+        spec.hasName = true
+    }
+    if ip4s > 0 && ip4Ptr != 0 {
+        let cnt = if ip4s > jaillib.MAX_JAIL_IPS4 { jaillib.MAX_JAIL_IPS4 } else { ip4s }
+        var k: Int = 0
+        while k < cnt {
+            var b: [4]UInt8 = [0; 4]
+            var bsp = b.mutSpan()
+            if uaccess.archCopyIn(ip4Ptr &+ (k &* 4).to[UInt64](), dst: &bsp, len: 4) {
+                spec.ip4Addrs[k] = netparse.be32Read(b.span(), 0)
+            }
+            k = k &+ 1
+        }
+        spec.ip4Count = cnt
+        spec.hasIp4Addrs = true
+    }
+    let jid = try jail.jailCreate(parentJid: cred.jailId, requestedJid: 0, spec: spec)
+    let rec = if let r = jail.jailGetRecord(jid: jid, includeDying: false) { r } else { throw errno.ENOENT }
+    try table.procAttachJail(jid: rec.jid, vnetId: rec.vnetId, allowFlags: rec.allowFlags, newRootVnode: rec.rootVnode)
+    jid.to[UInt64]()
+}
+
+public func sysJailAttach(jidRaw: Int32) throws(errno.Errno) -> UInt64 {
+    if jidRaw <= 0 { throw errno.EINVAL }
+    let cred = table.procGetCred()
+    let _ = try auth.authorize(action: .jailAdmin, cred: cred, targetUid: 0)
+    let targetJid = jidRaw.toWrapping[UInt32]()
+    if !jail.jailIsDescendant(ancestorJid: cred.jailId, targetJid: targetJid) {
+        throw errno.ENOENT
+    }
+    let rec = if let r = jail.jailGetRecord(jid: targetJid, includeDying: false) { r } else { throw errno.ENOENT }
+    try table.procAttachJail(jid: rec.jid, vnetId: rec.vnetId, allowFlags: rec.allowFlags, newRootVnode: rec.rootVnode)
+    0
+}
+
+public func sysJailRemove(jidRaw: Int32) throws(errno.Errno) -> UInt64 {
+    if jidRaw <= 0 { throw errno.EINVAL }
+    let cred = table.procGetCred()
+    let _ = try auth.authorize(action: .jailAdmin, cred: cred, targetUid: 0)
+    let targetJid = jidRaw.toWrapping[UInt32]()
+    if targetJid == cred.jailId || !jail.jailIsDescendant(ancestorJid: cred.jailId, targetJid: targetJid) {
+        throw errno.ENOENT
+    }
+    table.procKillJailSubtree(rootJid: targetJid)
+    try jail.jailMarkDying(targetJid)
+    0
+}
+
+public func sysJailAttachJd(jdFd: Int32) throws(errno.Errno) -> UInt64 {
+    let fid = try table.procFdLookup(jdFd.to[Int](), requiring: 0)
+    let f = if let desc = fd.fileGet(fid) { desc } else { throw errno.EBADF }
+    if f.kind != fd.FILE_JAILDESC { throw errno.EINVAL }
+    let jid = jail.jailDescGetJid(f.auxId)
+    if jid == 0 { throw errno.ENOENT }
+    try sysJailAttach(jidRaw: jid.toWrapping[Int32]())
+}
+
+public func sysJailRemoveJd(jdFd: Int32) throws(errno.Errno) -> UInt64 {
+    let fid = try table.procFdLookup(jdFd.to[Int](), requiring: 0)
+    let f = if let desc = fd.fileGet(fid) { desc } else { throw errno.EBADF }
+    if f.kind != fd.FILE_JAILDESC { throw errno.EINVAL }
+    let jid = jail.jailDescGetJid(f.auxId)
+    if jid == 0 { throw errno.ENOENT }
+    try sysJailRemove(jidRaw: jid.toWrapping[Int32]())
+}
+
+public func sysJailSet(iovPtr: UInt64, niov: UInt32, flags: UInt32) using exec_sched.Sleepable throws(errno.Errno) -> UInt64 {
+    let cred = table.procGetCred()
+    let _ = try auth.authorize(action: .jailAdmin, cred: cred, targetUid: 0)
+    if (niov & 1) != 0 || niov > 128 { throw errno.EINVAL }
+    let pairs = (niov / 2).to[Int]()
+
+    var spec = jaillib.PrisonSpec.empty()
+    var reqJid: UInt32 = 0
+    var hasJid = false
+    var descOutPtr: UInt64 = 0
+    var descOutLen: Int = 0
+    var useDescFd: Int32 = -1
+
+    var p: Int = 0
+    while p < pairs {
+        let baseK = iovPtr &+ (p &* 32).to[UInt64]()
+        let kPtr = uaccess.archCopyInU64(baseK) ?? 0
+        let kLen = (uaccess.archCopyInU64(baseK &+ 8) ?? 0).to[Int]()
+        let vPtr = uaccess.archCopyInU64(baseK &+ 16) ?? 0
+        let vLen = (uaccess.archCopyInU64(baseK &+ 24) ?? 0).to[Int]()
+
+        var key: [64]UInt8 = [0; 64]
+        let kl = copyInCStr64(kPtr, maxLen: if kLen > 0 && kLen < 64 { kLen } else { 63 }, dst: &key)
+        let ks = key.span()
+
+        if strEq(ks, kl, "jid") && vPtr != 0 && vLen >= 4 {
+            reqJid = uaccess.archCopyInU32(vPtr) ?? 0
+            hasJid = (reqJid != 0)
+        } else if strEq(ks, kl, "desc") && vPtr != 0 && vLen >= 4 {
+            descOutPtr = vPtr
+            descOutLen = vLen
+            useDescFd = (uaccess.archCopyInU32(vPtr) ?? 0).toWrapping[Int32]()
+        } else if strEq(ks, kl, "name") && vPtr != 0 {
+            spec.nameLen = copyInCStr64(vPtr, maxLen: vLen, dst: &spec.name)
+            spec.hasName = true
+        } else if strEq(ks, kl, "path") && vPtr != 0 {
+            spec.pathLen = copyInCStr128(vPtr, maxLen: vLen, dst: &spec.path)
+            spec.hasPath = true
+        } else if strEq(ks, kl, "host.hostname") && vPtr != 0 {
+            spec.hostnameLen = copyInCStr64(vPtr, maxLen: vLen, dst: &spec.hostname)
+            spec.hasHostname = true
+        } else if strEq(ks, kl, "host.domainname") && vPtr != 0 {
+            spec.domainnameLen = copyInCStr64(vPtr, maxLen: vLen, dst: &spec.domainname)
+            spec.hasDomainname = true
+        } else if strEq(ks, kl, "host.hostuuid") && vPtr != 0 {
+            spec.hostuuidLen = copyInCStr64(vPtr, maxLen: vLen, dst: &spec.hostuuid)
+            spec.hasHostuuid = true
+        } else if strEq(ks, kl, "host.hostid") && vPtr != 0 && vLen >= 4 {
+            spec.hostid = if vLen >= 8 { uaccess.archCopyInU64(vPtr) ?? 0 } else { (uaccess.archCopyInU32(vPtr) ?? 0).to[UInt64]() }
+            spec.hasHostid = true
+        } else if strEq(ks, kl, "persist") {
+            spec.persist = parseBoolIov(vPtr, vLen)
+            spec.hasPersist = true
+        } else if strEq(ks, kl, "nopersist") {
+            spec.persist = false
+            spec.hasPersist = true
+        } else if strEq(ks, kl, "vnet") {
+            if vPtr != 0 && vLen >= 4 {
+                spec.vnetMode = (uaccess.archCopyInU32(vPtr) ?? 1).toWrapping[Int32]()
+            } else {
+                spec.vnetMode = jaillib.JAIL_SYS_NEW
+            }
+            spec.hasVnet = true
+        } else if strEq(ks, kl, "children.max") && vPtr != 0 && vLen >= 4 {
+            spec.childrenMax = uaccess.archCopyInU32(vPtr) ?? 0
+            spec.hasChildrenMax = true
+        } else if strEq(ks, kl, "enforce_statfs") && vPtr != 0 && vLen >= 4 {
+            spec.enforceStatfs = ((uaccess.archCopyInU32(vPtr) ?? 2) & 0xff).toWrapping[UInt8]()
+            spec.hasEnforceStatfs = true
+        } else if strEq(ks, kl, "securelevel") && vPtr != 0 && vLen >= 4 {
+            spec.securelevel = (uaccess.archCopyInU32(vPtr) ?? 0).toWrapping[Int32]()
+            spec.hasSecurelevel = true
+        } else if strEq(ks, kl, "devfs_ruleset") && vPtr != 0 && vLen >= 4 {
+            spec.devfsRuleset = uaccess.archCopyInU32(vPtr) ?? 0
+            spec.hasDevfsRuleset = true
+        } else if strEq(ks, kl, "osrelease") && vPtr != 0 {
+            spec.osreleaseLen = copyInCStr64(vPtr, maxLen: vLen, dst: &spec.osrelease)
+            spec.hasOsrelease = true
+        } else if strEq(ks, kl, "osreldate") && vPtr != 0 && vLen >= 4 {
+            spec.osreldate = uaccess.archCopyInU32(vPtr) ?? 1600000
+            spec.hasOsreldate = true
+        } else if strEq(ks, kl, "ip4") && vPtr != 0 && vLen >= 4 {
+            spec.ip4Mode = (uaccess.archCopyInU32(vPtr) ?? 0).toWrapping[Int32]()
+            spec.hasIp4Mode = true
+        } else if strEq(ks, kl, "ip4.addr") {
+            let cnt = vLen / 4
+            let clamped = if cnt > jaillib.MAX_JAIL_IPS4 { jaillib.MAX_JAIL_IPS4 } else { cnt }
+            var k: Int = 0
+            while k < clamped && vPtr != 0 {
+                var b: [4]UInt8 = [0; 4]
+                var bsp = b.mutSpan()
+                if uaccess.archCopyIn(vPtr &+ (k &* 4).to[UInt64](), dst: &bsp, len: 4) {
+                    spec.ip4Addrs[k] = netparse.be32Read(b.span(), 0)
+                }
+                k = k &+ 1
+            }
+            spec.ip4Count = clamped
+            spec.hasIp4Addrs = true
+        } else if strEq(ks, kl, "ip6") && vPtr != 0 && vLen >= 4 {
+            spec.ip6Mode = (uaccess.archCopyInU32(vPtr) ?? 0).toWrapping[Int32]()
+            spec.hasIp6Mode = true
+        } else if strEq(ks, kl, "ip6.addr") {
+            let cnt = vLen / 16
+            let clamped = if cnt > jaillib.MAX_JAIL_IPS6 { jaillib.MAX_JAIL_IPS6 } else { cnt }
+            var k: Int = 0
+            while k < clamped && vPtr != 0 {
+                var b: [16]UInt8 = [0; 16]
+                var bsp = b.mutSpan()
+                if uaccess.archCopyIn(vPtr &+ (k &* 16).to[UInt64](), dst: &bsp, len: 16) {
+                    spec.ip6Addrs[k] = b
+                }
+                k = k &+ 1
+            }
+            spec.ip6Count = clamped
+            spec.hasIp6Addrs = true
+        } else if strEq(ks, kl, "allow.set_hostname") {
+            if parseBoolIov(vPtr, vLen) { spec.allowSetMask = spec.allowSetMask | jaillib.PR_ALLOW_SET_HOSTNAME }
+            else { spec.allowClearMask = spec.allowClearMask | jaillib.PR_ALLOW_SET_HOSTNAME }
+        } else if strEq(ks, kl, "allow.noset_hostname") {
+            spec.allowClearMask = spec.allowClearMask | jaillib.PR_ALLOW_SET_HOSTNAME
+        } else if strEq(ks, kl, "allow.raw_sockets") {
+            if parseBoolIov(vPtr, vLen) { spec.allowSetMask = spec.allowSetMask | jaillib.PR_ALLOW_RAW_SOCKETS }
+            else { spec.allowClearMask = spec.allowClearMask | jaillib.PR_ALLOW_RAW_SOCKETS }
+        } else if strEq(ks, kl, "allow.noraw_sockets") {
+            spec.allowClearMask = spec.allowClearMask | jaillib.PR_ALLOW_RAW_SOCKETS
+        } else if strEq(ks, kl, "allow.sysvipc") {
+            if parseBoolIov(vPtr, vLen) { spec.allowSetMask = spec.allowSetMask | jaillib.PR_ALLOW_SYSVIPC }
+            else { spec.allowClearMask = spec.allowClearMask | jaillib.PR_ALLOW_SYSVIPC }
+        } else if strEq(ks, kl, "allow.chflags") {
+            if parseBoolIov(vPtr, vLen) { spec.allowSetMask = spec.allowSetMask | jaillib.PR_ALLOW_CHFLAGS }
+            else { spec.allowClearMask = spec.allowClearMask | jaillib.PR_ALLOW_CHFLAGS }
+        } else if strEq(ks, kl, "allow.mount") {
+            if parseBoolIov(vPtr, vLen) { spec.allowSetMask = spec.allowSetMask | jaillib.PR_ALLOW_MOUNT }
+            else { spec.allowClearMask = spec.allowClearMask | jaillib.PR_ALLOW_MOUNT }
+        } else if strEq(ks, kl, "allow.routing") {
+            if parseBoolIov(vPtr, vLen) { spec.allowSetMask = spec.allowSetMask | jaillib.PR_ALLOW_ROUTING }
+            else { spec.allowClearMask = spec.allowClearMask | jaillib.PR_ALLOW_ROUTING }
+        }
+        p = p &+ 1
+    }
+
+    if (flags & jaillib.JAIL_USE_DESC) != 0 && useDescFd >= 0 {
+        let fid = try table.procFdLookup(useDescFd.to[Int](), requiring: 0)
+        let f = if let desc = fd.fileGet(fid) { desc } else { throw errno.EBADF }
+        if f.kind != fd.FILE_JAILDESC { throw errno.EINVAL }
+        reqJid = jail.jailDescGetJid(f.auxId)
+        hasJid = (reqJid != 0)
+    }
+
+    // Locate existing jail if UPDATE
+    var existingJid: UInt32 = 0
+    if hasJid {
+        if let r = jail.jailGetRecord(jid: reqJid, includeDying: (flags & jaillib.JAIL_DYING) != 0) {
+            if jail.jailIsDescendant(ancestorJid: cred.jailId, targetJid: r.jid) {
+                existingJid = r.jid
+            }
+        }
+    } else if spec.hasName && spec.nameLen > 0 {
+        if let r = jail.jailFindByName(parentJid: cred.jailId, name: spec.name.span(), nameLen: spec.nameLen, includeDying: (flags & jaillib.JAIL_DYING) != 0) {
+            existingJid = r.jid
+        }
+    }
+
+    var finalJid: UInt32 = 0
+    if existingJid != 0 {
+        if (flags & jaillib.JAIL_UPDATE) == 0 {
+            throw errno.EEXIST
+        }
+        try jail.jailUpdate(jid: existingJid, spec: spec)
+        finalJid = existingJid
+    } else {
+        if (flags & jaillib.JAIL_CREATE) == 0 {
+            throw errno.ENOENT
+        }
+        if spec.hasPath && spec.pathLen > 0 {
+            let startVn = if spec.path[0] == b'/' { table.procGetRoot() } else { table.procGetCwd() }
+            spec.rootVnode = try vnode.vfsLookup(
+                startDir: startVn,
+                path: spec.path.span(),
+                pathLen: spec.pathLen,
+                followLast: true
+            )
+        }
+        finalJid = try jail.jailCreate(parentJid: cred.jailId, requestedJid: reqJid, spec: spec)
+    }
+
+    if (flags & jaillib.JAIL_ATTACH) != 0 {
+        let rec = if let r = jail.jailGetRecord(jid: finalJid, includeDying: false) { r } else { throw errno.ENOENT }
+        try table.procAttachJail(jid: rec.jid, vnetId: rec.vnetId, allowFlags: rec.allowFlags, newRootVnode: rec.rootVnode)
+    }
+
+    if ((flags & jaillib.JAIL_GET_DESC) != 0 || (flags & jaillib.JAIL_OWN_DESC) != 0) && descOutPtr != 0 && descOutLen >= 4 {
+        let owning = (flags & jaillib.JAIL_OWN_DESC) != 0
+        let descId = try jail.jailDescAlloc(jid: finalJid, owning: owning)
+        let fid = do {
+            try fd.fileAllocAux(kind: fd.FILE_JAILDESC, vnodeId: vnode.VNODE_NONE, pipeId: 0, auxId: descId, flags: fd.O_RDWR)
+        } catch let e {
+            jail.jailDescClose(descId)
+            throw e
+        }
+        let fdNum: Int = do {
+            try table.procFdAlloc(minFd: 0, fileId: fid, cloexec: true)
+        } catch let e {
+            fd.fileRelease(fid)
+            throw e
+        }
+        let _ = uaccess.archCopyOutU32(descOutPtr, fdNum.toWrapping[UInt32]())
+    }
+
+    finalJid.to[UInt64]()
+}
+
+public func sysJailGet(iovPtr: UInt64, niov: UInt32, flags: UInt32) throws(errno.Errno) -> UInt64 {
+    let cred = table.procGetCred()
+    if (niov & 1) != 0 || niov > 128 { throw errno.EINVAL }
+    let pairs = (niov / 2).to[Int]()
+    let incDying = (flags & jaillib.JAIL_DYING) != 0
+
+    // Pass 1: find selector key (jid, lastjid, name, desc)
+    var hasJid = false
+    var selJid: UInt32 = 0
+    var hasLastJid = false
+    var selLastJid: UInt32 = 0
+    var hasName = false
+    var selName: [64]UInt8 = [0; 64]
+    var selNameLen: Int = 0
+    var selDescFd: Int32 = -1
+
+    var p: Int = 0
+    while p < pairs {
+        let baseK = iovPtr &+ (p &* 32).to[UInt64]()
+        let kPtr = uaccess.archCopyInU64(baseK) ?? 0
+        let kLen = (uaccess.archCopyInU64(baseK &+ 8) ?? 0).to[Int]()
+        let vPtr = uaccess.archCopyInU64(baseK &+ 16) ?? 0
+        let vLen = (uaccess.archCopyInU64(baseK &+ 24) ?? 0).to[Int]()
+        var key: [64]UInt8 = [0; 64]
+        let kl = copyInCStr64(kPtr, maxLen: if kLen > 0 && kLen < 64 { kLen } else { 63 }, dst: &key)
+        let ks = key.span()
+
+        if strEq(ks, kl, "jid") && vPtr != 0 && vLen >= 4 {
+            let j = uaccess.archCopyInU32(vPtr) ?? 0
+            if j != 0 { selJid = j; hasJid = true }
+        } else if strEq(ks, kl, "lastjid") && vPtr != 0 && vLen >= 4 {
+            selLastJid = uaccess.archCopyInU32(vPtr) ?? 0
+            hasLastJid = true
+        } else if strEq(ks, kl, "name") && vPtr != 0 && vLen > 0 {
+            let nl = copyInCStr64(vPtr, maxLen: vLen, dst: &selName)
+            if nl > 0 { selNameLen = nl; hasName = true }
+        } else if strEq(ks, kl, "desc") && vPtr != 0 && vLen >= 4 {
+            selDescFd = (uaccess.archCopyInU32(vPtr) ?? 0).toWrapping[Int32]()
+        }
+        p = p &+ 1
+    }
+
+    var recOpt: jaillib.PrisonRecord? = nil
+    if (flags & jaillib.JAIL_USE_DESC) != 0 && selDescFd >= 0 {
+        let fid = try table.procFdLookup(selDescFd.to[Int](), requiring: 0)
+        let f = if let desc = fd.fileGet(fid) { desc } else { throw errno.EBADF }
+        if f.kind != fd.FILE_JAILDESC { throw errno.EINVAL }
+        let djid = jail.jailDescGetJid(f.auxId)
+        if djid != 0 { recOpt = jail.jailGetRecord(jid: djid, includeDying: incDying) }
+    } else if hasLastJid {
+        recOpt = jail.jailNextAfter(viewerJid: cred.jailId, lastJid: selLastJid, includeDying: incDying)
+    } else if hasJid {
+        if jail.jailIsDescendant(ancestorJid: cred.jailId, targetJid: selJid) {
+            recOpt = jail.jailGetRecord(jid: selJid, includeDying: incDying)
+        }
+    } else if hasName {
+        recOpt = jail.jailFindByName(parentJid: cred.jailId, name: selName.span(), nameLen: selNameLen, includeDying: incDying)
+    } else {
+        recOpt = jail.jailGetRecord(jid: cred.jailId, includeDying: incDying)
+    }
+
+    let rec = if let r = sink recOpt { r } else { throw errno.ENOENT }
+
+    // Pass 2: populate requested output parameters
+    p = 0
+    while p < pairs {
+        let baseK = iovPtr &+ (p &* 32).to[UInt64]()
+        let kPtr = uaccess.archCopyInU64(baseK) ?? 0
+        let kLen = (uaccess.archCopyInU64(baseK &+ 8) ?? 0).to[Int]()
+        let vPtr = uaccess.archCopyInU64(baseK &+ 16) ?? 0
+        let vLen = (uaccess.archCopyInU64(baseK &+ 24) ?? 0).to[Int]()
+        var key: [64]UInt8 = [0; 64]
+        let kl = copyInCStr64(kPtr, maxLen: if kLen > 0 && kLen < 64 { kLen } else { 63 }, dst: &key)
+        let ks = key.span()
+
+        if vPtr != 0 && vLen > 0 {
+            if strEq(ks, kl, "jid") && vLen >= 4 {
+                let _ = uaccess.archCopyOutU32(vPtr, rec.jid)
+            } else if strEq(ks, kl, "parent") && vLen >= 4 {
+                let _ = uaccess.archCopyOutU32(vPtr, rec.parentJid)
+            } else if strEq(ks, kl, "name") {
+                try copyOutCStr(vPtr, vLen, rec.name.span(), rec.nameLen)
+            } else if strEq(ks, kl, "path") {
+                try copyOutCStr(vPtr, vLen, rec.path.span(), rec.pathLen)
+            } else if strEq(ks, kl, "host.hostname") {
+                try copyOutCStr(vPtr, vLen, rec.hostname.span(), rec.hostnameLen)
+            } else if strEq(ks, kl, "host.domainname") {
+                try copyOutCStr(vPtr, vLen, rec.domainname.span(), rec.domainnameLen)
+            } else if strEq(ks, kl, "host.hostuuid") {
+                try copyOutCStr(vPtr, vLen, rec.hostuuid.span(), rec.hostuuidLen)
+            } else if strEq(ks, kl, "host.hostid") && vLen >= 4 {
+                if vLen >= 8 { let _ = uaccess.archCopyOutU64(vPtr, rec.hostid) }
+                else { let _ = uaccess.archCopyOutU32(vPtr, (rec.hostid & 0xffff_ffff).toWrapping[UInt32]()) }
+            } else if strEq(ks, kl, "persist") && vLen >= 4 {
+                let _ = uaccess.archCopyOutU32(vPtr, if rec.persist { 1 } else { 0 })
+            } else if strEq(ks, kl, "dying") && vLen >= 4 {
+                let _ = uaccess.archCopyOutU32(vPtr, if rec.state == jaillib.PRISON_STATE_DYING { 1 } else { 0 })
+            } else if strEq(ks, kl, "vnet") && vLen >= 4 {
+                let vm: UInt32 = if rec.ownsVnet { jaillib.JAIL_SYS_NEW.toWrapping[UInt32]() } else { jaillib.JAIL_SYS_INHERIT.toWrapping[UInt32]() }
+                let _ = uaccess.archCopyOutU32(vPtr, vm)
+            } else if strEq(ks, kl, "children.cur") && vLen >= 4 {
+                let _ = uaccess.archCopyOutU32(vPtr, rec.childrenCur)
+            } else if strEq(ks, kl, "children.max") && vLen >= 4 {
+                let _ = uaccess.archCopyOutU32(vPtr, rec.childrenMax)
+            } else if strEq(ks, kl, "enforce_statfs") && vLen >= 4 {
+                let _ = uaccess.archCopyOutU32(vPtr, rec.enforceStatfs.to[UInt32]())
+            } else if strEq(ks, kl, "securelevel") && vLen >= 4 {
+                let _ = uaccess.archCopyOutU32(vPtr, rec.securelevel.toWrapping[UInt32]())
+            } else if strEq(ks, kl, "devfs_ruleset") && vLen >= 4 {
+                let _ = uaccess.archCopyOutU32(vPtr, rec.devfsRuleset)
+            } else if strEq(ks, kl, "cpuset.id") && vLen >= 4 {
+                let _ = uaccess.archCopyOutU32(vPtr, 1)
+            } else if strEq(ks, kl, "osrelease") {
+                try copyOutCStr(vPtr, vLen, rec.osrelease.span(), rec.osreleaseLen)
+            } else if strEq(ks, kl, "osreldate") && vLen >= 4 {
+                let _ = uaccess.archCopyOutU32(vPtr, rec.osreldate)
+            } else if strEq(ks, kl, "ip4") && vLen >= 4 {
+                let _ = uaccess.archCopyOutU32(vPtr, rec.ip4Mode.toWrapping[UInt32]())
+            } else if strEq(ks, kl, "ip4.addr") {
+                var k: Int = 0
+                let maxOut = vLen / 4
+                while k < maxOut {
+                    var b: [4]UInt8 = [0; 4]
+                    if k < rec.ip4Count {
+                        let ip = rec.ip4Addrs[k]
+                        b[0] = ((ip >> 24) & 0xff).toWrapping[UInt8]()
+                        b[1] = ((ip >> 16) & 0xff).toWrapping[UInt8]()
+                        b[2] = ((ip >> 8) & 0xff).toWrapping[UInt8]()
+                        b[3] = (ip & 0xff).toWrapping[UInt8]()
+                    }
+                    let _ = uaccess.archCopyOut(vPtr &+ (k &* 4).to[UInt64](), src: b.span(), len: 4)
+                    k = k &+ 1
+                }
+            } else if strEq(ks, kl, "ip6") && vLen >= 4 {
+                let _ = uaccess.archCopyOutU32(vPtr, rec.ip6Mode.toWrapping[UInt32]())
+            } else if strEq(ks, kl, "ip6.addr") {
+                var k: Int = 0
+                let maxOut = vLen / 16
+                while k < maxOut {
+                    var b: [16]UInt8 = if k < rec.ip6Count { rec.ip6Addrs[k] } else { [0; 16] }
+                    let _ = uaccess.archCopyOut(vPtr &+ (k &* 16).to[UInt64](), src: b.span(), len: 16)
+                    k = k &+ 1
+                }
+            } else if strEq(ks, kl, "allow.set_hostname") && vLen >= 4 {
+                let _ = uaccess.archCopyOutU32(vPtr, if (rec.allowFlags & jaillib.PR_ALLOW_SET_HOSTNAME) != 0 { 1 } else { 0 })
+            } else if strEq(ks, kl, "allow.raw_sockets") && vLen >= 4 {
+                let _ = uaccess.archCopyOutU32(vPtr, if (rec.allowFlags & jaillib.PR_ALLOW_RAW_SOCKETS) != 0 { 1 } else { 0 })
+            } else if strEq(ks, kl, "allow.sysvipc") && vLen >= 4 {
+                let _ = uaccess.archCopyOutU32(vPtr, if (rec.allowFlags & jaillib.PR_ALLOW_SYSVIPC) != 0 { 1 } else { 0 })
+            } else if strEq(ks, kl, "allow.chflags") && vLen >= 4 {
+                let _ = uaccess.archCopyOutU32(vPtr, if (rec.allowFlags & jaillib.PR_ALLOW_CHFLAGS) != 0 { 1 } else { 0 })
+            } else if strEq(ks, kl, "allow.mount") && vLen >= 4 {
+                let _ = uaccess.archCopyOutU32(vPtr, if (rec.allowFlags & jaillib.PR_ALLOW_MOUNT) != 0 { 1 } else { 0 })
+            } else if strEq(ks, kl, "allow.routing") && vLen >= 4 {
+                let _ = uaccess.archCopyOutU32(vPtr, if (rec.allowFlags & jaillib.PR_ALLOW_ROUTING) != 0 { 1 } else { 0 })
+            }
+        }
+        p = p &+ 1
+    }
+
+    rec.jid.to[UInt64]()
+}
+
+// MARK: - /dev/pf Legacy Ioctls
+
+func nvPutLe16(_ b: inout [256]UInt8, _ off: Int, _ val: UInt16) {
+    b[off] = (val & 0xff).toWrapping[UInt8]()
+    b[off &+ 1] = ((val >> 8) & 0xff).toWrapping[UInt8]()
+}
+
+func nvPutLe64(_ b: inout [256]UInt8, _ off: Int, _ val: UInt64) {
+    var i: Int = 0
+    while i < 8 {
+        b[off &+ i] = ((val >> (i * 8).to[UInt64]()) & 0xff).toWrapping[UInt8]()
+        i = i &+ 1
+    }
+}
+
+func nvAppendBool(_ b: inout [256]UInt8, _ pos: Int, _ name: StrConst, _ val: Bool) -> Int {
+    let nb = name.bytes()
+    let nsz = nb.count &+ 1
+    b[pos] = 2 // NV_TYPE_BOOL
+    nvPutLe16(&b, pos &+ 1, nsz.toWrapping[UInt16]())
+    nvPutLe64(&b, pos &+ 3, 1)
+    nvPutLe64(&b, pos &+ 11, 0)
+    var p = pos &+ 19
+    var i: Int = 0
+    while i < nb.count { b[p &+ i] = nb.get(i) ?? 0; i = i &+ 1 }
+    b[p &+ nb.count] = 0
+    p = p &+ nsz
+    b[p] = if val { 1 } else { 0 }
+    p &+ 1
+}
+
+func nvAppendNumber(_ b: inout [256]UInt8, _ pos: Int, _ name: StrConst, _ val: UInt64) -> Int {
+    let nb = name.bytes()
+    let nsz = nb.count &+ 1
+    b[pos] = 3 // NV_TYPE_NUMBER
+    nvPutLe16(&b, pos &+ 1, nsz.toWrapping[UInt16]())
+    nvPutLe64(&b, pos &+ 3, 8)
+    nvPutLe64(&b, pos &+ 11, 0)
+    var p = pos &+ 19
+    var i: Int = 0
+    while i < nb.count { b[p &+ i] = nb.get(i) ?? 0; i = i &+ 1 }
+    b[p &+ nb.count] = 0
+    p = p &+ nsz
+    nvPutLe64(&b, p, val)
+    p &+ 8
+}
+
+public func handlePfIoctl(vnetId: UInt32, com: UInt64, dataPtr: UInt64) throws(errno.Errno) -> UInt64 {
+    let cred = table.procGetCred()
+    let _ = try auth.authorize(action: .pfAdmin, cred: cred, targetUid: 0)
+    let grp = (com >> 8) & 0xff
+    let nr = com & 0xff
+    if grp != 0x44 { throw errno.ENOTTY } // 'D'
+
+    if nr == 1 { // DIOCSTART
+        try pf.pfStartV(vnetId)
+        return 0
+    }
+    if nr == 2 { // DIOCSTOP
+        try pf.pfStopV(vnetId)
+        return 0
+    }
+    if nr == 63 { // DIOCRGETTABLES
+        // struct pfioc_table: pfr_table(1064), void *pfrio_buffer(+1064), int esize(+1072), int size(+1076)
+        let bufPtr = uaccess.archCopyInU64(dataPtr &+ 1064) ?? 0
+        let cap = (uaccess.archCopyInU32(dataPtr &+ 1076) ?? 0).to[Int]()
+        var total: Int = 0
+        var written: Int = 0
+        var i: Int = 0
+        while i < 12 {
+            if let (tname, tlen, tfl) = pf.pfTableInfoAtV(vnetId, idx: i) {
+                if bufPtr != 0 && written < cap {
+                    let base = bufPtr &+ (written &* 1064).to[UInt64]()
+                    // Zero anchor[1024] in 64-byte chunks, then write name[32] at +1024 and flags at +1056
+                    let z64: [64]UInt8 = [0; 64]
+                    var zoff: Int = 0
+                    while zoff < 1024 {
+                        let _ = uaccess.archCopyOut(base &+ zoff.to[UInt64](), src: z64.span(), len: 64)
+                        zoff = zoff &+ 64
+                    }
+                    var nm: [32]UInt8 = [0; 32]
+                    var k: Int = 0
+                    while k < tlen && k < 31 { nm[k] = tname[k]; k = k &+ 1 }
+                    let _ = uaccess.archCopyOut(base &+ 1024, src: nm.span(), len: 32)
+                    let _ = uaccess.archCopyOutU32(base &+ 1056, tfl | 0x20) // PFR_TFLAG_ACTIVE
+                    let _ = uaccess.archCopyOutU32(base &+ 1060, 0)
+                    written = written &+ 1
+                }
+                total = total &+ 1
+            }
+            i = i &+ 1
+        }
+        let _ = uaccess.archCopyOutU32(dataPtr &+ 1076, total.toWrapping[UInt32]())
+        return 0
+    }
+    if nr == 81 { // DIOCXBEGIN
+        let tkt = pf.pfBeginTransV(vnetId)
+        // struct pfioc_trans { int size; int esize; struct pfioc_trans_e *array; }
+        let sz = (uaccess.archCopyInU32(dataPtr) ?? 0).to[Int]()
+        let esz = (uaccess.archCopyInU32(dataPtr &+ 4) ?? 0).to[Int]()
+        let stride = if esz >= 1032 { esz } else { 1032 }
+        let arrPtr = uaccess.archCopyInU64(dataPtr &+ 8) ?? 0
+        if arrPtr != 0 && sz > 0 {
+            // pfioc_trans_e: int rs_num(0), char anchor[1024](4), u_int32_t ticket(1028)
+            var i: Int = 0
+            while i < sz && i < 16 {
+                let _ = uaccess.archCopyOutU32(arrPtr &+ (i &* stride &+ 1028).to[UInt64](), tkt)
+                i = i &+ 1
+            }
+        }
+        return 0
+    }
+    if nr == 82 { // DIOCXCOMMIT
+        try pf.pfCommitTransV(vnetId, ticket: 0)
+        return 0
+    }
+    if nr == 83 { // DIOCXROLLBACK
+        pf.pfRollbackTransV(vnetId)
+        return 0
+    }
+    if nr == 42 || nr == 43 || nr == 45 || nr == 47 || nr == 48 || nr == 49 || nr == 50 {
+        // ALTQ ioctls (v0 & v1): ALTQ not compiled in -> ENODEV
+        throw errno.ENODEV
+    }
+    if nr == 39 { // DIOCGETLIMIT
+        if dataPtr != 0 { let _ = uaccess.archCopyOutU32(dataPtr &+ 4, 10000) }
+        return 0
+    }
+    if nr == 87 { // DIOCIGETIFACES: pfiio_size at +28
+        if dataPtr != 0 { let _ = uaccess.archCopyOutU32(dataPtr &+ 28, 0) }
+        return 0
+    }
+    if nr == 94 { // DIOCGETSYNCOOKIES: struct pfioc_nv { void *data(0); size_t len(8); size_t size(16); }
+        let outPtr = uaccess.archCopyInU64(dataPtr) ?? 0
+        let outCap = (uaccess.archCopyInU64(dataPtr &+ 16) ?? 0).to[Int]()
+        var nv: [256]UInt8 = [0; 256]
+        var p: Int = 19
+        p = nvAppendBool(&nv, p, "enabled", false)
+        p = nvAppendBool(&nv, p, "adaptive", false)
+        p = nvAppendNumber(&nv, p, "highwater", 0)
+        p = nvAppendNumber(&nv, p, "lowwater", 0)
+        p = nvAppendNumber(&nv, p, "halfopen_states", 0)
+        // struct nvlist_header (19B): magic=0x6c, ver=0, flags=0, desc=0, size=(p-19)
+        nv[0] = 0x6c
+        nv[1] = 0
+        nv[2] = 0
+        nvPutLe64(&nv, 3, 0)
+        nvPutLe64(&nv, 11, (p &- 19).to[UInt64]())
+        if outPtr == 0 || outCap < p {
+            let _ = uaccess.archCopyOutU64(dataPtr &+ 8, p.to[UInt64]())
+            throw errno.ENOSPC
+        }
+        if !uaccess.archCopyOut(outPtr, src: nv.span(), len: p) { throw errno.EFAULT }
+        let _ = uaccess.archCopyOutU64(dataPtr &+ 8, p.to[UInt64]())
+        return 0
+    }
+    if nr == 22 || nr == 24 || nr == 29 || nr == 30 || nr == 38 || nr == 40
+        || nr == 78 || nr == 85 || nr == 86 || nr == 89 || nr == 90 || nr == 91
+        || nr == 95 || nr == 96 || nr == 102 {
+        return 0
+    }
+    throw errno.ENOTTY
+}
+
+// MARK: - /dev/tun* & /dev/tap* Ioctls
+
+public func handleTunIoctl(tunId: UInt32, com: UInt64, dataPtr: UInt64) throws(errno.Errno) -> UInt64 {
+    if com == TUNSIFHEAD {
+        let v = uaccess.archCopyInU32(dataPtr) ?? 0
+        tun.tunSetPrependAf(tunId, on: v != 0)
+        return 0
+    }
+    if com == TUNGIFHEAD {
+        let on: UInt32 = if tun.tunGetPrependAf(tunId) { 1 } else { 0 }
+        let _ = uaccess.archCopyOutU32(dataPtr, on)
+        return 0
+    }
+    if com == TUNSIFMODE || com == TUNSIFPID || com == TUNSIFINFO || com == TUNGIFINFO {
+        return 0
+    }
+    if com == TAPGIFNAME {
+        let (isTap, unit, vnetId, ifIdx) = tun.tunGetIfInfo(tunId)
+        let _ = isTap
+        let _ = unit
+        if let nif = netstack.netIfGetByIndexV(vnetId: vnetId, ifIdx) {
+            var nm: [16]UInt8 = nif.name
+            if !uaccess.archCopyOut(dataPtr, src: nm.span(), len: 16) { throw errno.EFAULT }
+        }
+        return 0
+    }
+    if com == FIONREAD {
+        let avail = tun.tunAvailableBytes(tunId).toWrapping[UInt32]()
+        let _ = uaccess.archCopyOutU32(dataPtr, avail)
+        return 0
+    }
+    if com == FIONBIO { return 0 }
+    throw errno.ENOTTY
+}
+
+// MARK: - Virtual Interface & VNET SIOC* Ioctls (called from m5_net_ops.handleNetIoctl)
+
+public func handleVirtIfIoctl(vnetId: UInt32, com: UInt64, dataPtr: UInt64) throws(errno.Errno) -> UInt64? {
+    if com == SIOCIFGCLONERS {
+        // struct if_clonereq { int ifcr_total(0); int ifcr_count(4); char *ifcr_buffer(8); }
+        let reqCount = (uaccess.archCopyInU32(dataPtr &+ 4) ?? 0).to[Int]()
+        let bufPtr = uaccess.archCopyInU64(dataPtr &+ 8) ?? 0
+        let total: UInt32 = 7
+        let _ = uaccess.archCopyOutU32(dataPtr, total)
+        if bufPtr != 0 && reqCount > 0 {
+            let names: [7][16]UInt8 = [
+                [b'e', b'p', b'a', b'i', b'r', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                [b'b', b'r', b'i', b'd', b'g', b'e', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                [b'v', b'l', b'a', b'n', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                [b't', b'u', b'n', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                [b't', b'a', b'p', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                [b'l', b'a', b'g', b'g', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                [b'l', b'o', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            ]
+            let n = if reqCount < 7 { reqCount } else { 7 }
+            var i: Int = 0
+            while i < n {
+                let _ = uaccess.archCopyOut(bufPtr &+ (i &* 16).to[UInt64](), src: names[i].span(), len: 16)
+                i = i &+ 1
+            }
+        }
+        return 0
+    }
+
+    if com == SIOCIFCREATE || com == SIOCIFCREATE2 {
+        var reqName: [16]UInt8 = [0; 16]
+        let nlen = try copyInIfName(dataPtr, dst: &reqName)
+        let (createdName, _) = try netstack.netIfCreateCloneV(vnetId: vnetId, reqName: reqName.span(), reqLen: nlen)
+        if !uaccess.archCopyOut(dataPtr, src: createdName.span(), len: 16) { throw errno.EFAULT }
+        return 0
+    }
+
+    if com == SIOCIFDESTROY {
+        var reqName: [16]UInt8 = [0; 16]
+        let nlen = try copyInIfName(dataPtr, dst: &reqName)
+        try netstack.netIfDestroyCloneV(vnetId: vnetId, name: reqName.span(), nameLen: nlen)
+        return 0
+    }
+
+    if com == SIOCSIFVNET || com == SIOCSIFRVNET {
+        // ifr_name[16] at +0, ifr_jid (int) at +16
+        var ifName: [16]UInt8 = [0; 16]
+        let nlen = try copyInIfName(dataPtr, dst: &ifName)
+        let jidRaw = (uaccess.archCopyInU32(dataPtr &+ 16) ?? 0).toWrapping[Int32]()
+        if jidRaw <= 0 { throw errno.EINVAL }
+        let rec = if let r = jail.jailGetRecord(jid: jidRaw.toWrapping[UInt32](), includeDying: false) { r } else { throw errno.ENOENT }
+        if !rec.ownsVnet { throw errno.EINVAL }
+        if com == SIOCSIFVNET {
+            try netstack.netIfMoveVnet(srcVnet: vnetId, name: ifName.span(), nameLen: nlen, dstVnet: rec.vnetId)
+        } else {
+            try netstack.netIfMoveVnet(srcVnet: rec.vnetId, name: ifName.span(), nameLen: nlen, dstVnet: vnetId)
+        }
+        return 0
+    }
+
+    if com == SIOCSDRVSPEC || com == SIOCGDRVSPEC {
+        // struct ifdrv (40B): ifd_name[16](+0), ifd_cmd(+16), ifd_len(+24), ifd_data(+32)
+        var brName: [16]UInt8 = [0; 16]
+        let brLen = try copyInIfName(dataPtr, dst: &brName)
+        let bnif = if let x = netstack.netIfGetByNameV(vnetId: vnetId, brName.span(), len: brLen) { x } else { throw errno.ENXIO }
+        if bnif.kind != netstack.IF_KIND_BRIDGE { throw errno.EINVAL }
+        let cmd = uaccess.archCopyInU64(dataPtr &+ 16) ?? 0
+        let dlen = (uaccess.archCopyInU64(dataPtr &+ 24) ?? 0).to[Int]()
+        let dptr = uaccess.archCopyInU64(dataPtr &+ 32) ?? 0
+
+        if cmd == BRDGADD && dptr != 0 {
+            var memName: [16]UInt8 = [0; 16]
+            let mlen = try copyInIfName(dptr, dst: &memName)
+            try netstack.netBridgeAddMemberV(vnetId: vnetId, brName: brName.span(), brLen: brLen, memName: memName.span(), memLen: mlen)
+            return 0
+        }
+        if cmd == BRDGDEL && dptr != 0 {
+            var memName: [16]UInt8 = [0; 16]
+            let mlen = try copyInIfName(dptr, dst: &memName)
+            try netstack.netBridgeDelMemberV(vnetId: vnetId, brName: brName.span(), brLen: brLen, memName: memName.span(), memLen: mlen)
+            return 0
+        }
+        if cmd == BRDGFLUSH {
+            try netstack.netBridgeFlushV(vnetId: vnetId, brName: brName.span(), brLen: brLen)
+            return 0
+        }
+        if cmd == BRDGGIFS && dptr != 0 && dlen >= 16 {
+            // struct ifbifconf { uint32_t ifbic_len(0); struct ifbreq *ifbic_buf(8); }
+            let cap = (uaccess.archCopyInU32(dptr) ?? 0).to[Int]()
+            let outBuf = uaccess.archCopyInU64(dptr &+ 8) ?? 0
+            let (mc, members, mflags) = netstack.netBridgeGetMembersV(vnetId: vnetId, brName: brName.span(), brLen: brLen)
+            let needed = mc &* 80
+            if outBuf != 0 && cap > 0 {
+                var i: Int = 0
+                var off: Int = 0
+                while i < mc && off &+ 80 <= cap {
+                    var req: [80]UInt8 = [0; 80]
+                    if let mnif = netstack.netIfGetByIndexV(vnetId: vnetId, members[i]) {
+                        var k: Int = 0
+                        while k < mnif.nameLen && k < 15 { req[k] = mnif.name[k]; k = k &+ 1 }
+                    }
+                    let fl = mflags[i]
+                    req[16] = (fl & 0xff).toWrapping[UInt8]()
+                    req[17] = ((fl >> 8) & 0xff).toWrapping[UInt8]()
+                    req[18] = ((fl >> 16) & 0xff).toWrapping[UInt8]()
+                    req[19] = ((fl >> 24) & 0xff).toWrapping[UInt8]()
+                    let _ = uaccess.archCopyOut(outBuf &+ off.to[UInt64](), src: req.span(), len: 80)
+                    off = off &+ 80
+                    i = i &+ 1
+                }
+                let _ = uaccess.archCopyOutU32(dptr, off.toWrapping[UInt32]())
+            } else {
+                let _ = uaccess.archCopyOutU32(dptr, needed.toWrapping[UInt32]())
+            }
+            return 0
+        }
+        if cmd == BRDGRTS && dptr != 0 && dlen >= 16 {
+            // struct ifbaconf { uint32_t ifbac_len(0); struct ifbareq *ifbac_buf(8); }
+            let cap = (uaccess.archCopyInU32(dptr) ?? 0).to[Int]()
+            let outBuf = uaccess.archCopyInU64(dptr &+ 8) ?? 0
+            let (fc, fdb) = netstack.netBridgeGetFdbV(vnetId: vnetId, brName: brName.span(), brLen: brLen)
+            let needed = fc &* 40
+            if outBuf != 0 && cap > 0 {
+                var i: Int = 0
+                var off: Int = 0
+                while i < fc && off &+ 40 <= cap {
+                    var req: [40]UInt8 = [0; 40]
+                    if let mnif = netstack.netIfGetByIndexV(vnetId: vnetId, fdb[i].ifIndex) {
+                        var k: Int = 0
+                        while k < mnif.nameLen && k < 15 { req[k] = mnif.name[k]; k = k &+ 1 }
+                    }
+                    var m: Int = 0
+                    while m < 6 { req[25 &+ m] = fdb[i].mac[m]; m = m &+ 1 }
+                    let _ = uaccess.archCopyOut(outBuf &+ off.to[UInt64](), src: req.span(), len: 40)
+                    off = off &+ 40
+                    i = i &+ 1
+                }
+                let _ = uaccess.archCopyOutU32(dptr, off.toWrapping[UInt32]())
+            } else {
+                let _ = uaccess.archCopyOutU32(dptr, needed.toWrapping[UInt32]())
+            }
+            return 0
+        }
+        if cmd == BRDGGIFFLGS || cmd == BRDGSIFFLGS || cmd == BRDGGCACHE || cmd == BRDGSCACHE
+            || cmd == BRDGGTO || cmd == BRDGSTO || cmd == BRDGGPARAM || cmd == BRDGGFLAGS || cmd == BRDGSFLAGS {
+            if cmd == BRDGGCACHE && dptr != 0 { let _ = uaccess.archCopyOutU32(dptr, 2000) }
+            if cmd == BRDGGTO && dptr != 0 { let _ = uaccess.archCopyOutU32(dptr, 240) }
+            if cmd == BRDGGIFFLGS && dptr != 0 { let _ = uaccess.archCopyOutU32(dptr &+ 16, 0x03) }
+            if cmd == BRDGGFLAGS && dptr != 0 { let _ = uaccess.archCopyOutU32(dptr, 0) }
+            return 0
+        }
+        return 0
+    }
+
+    if com == SIOCSETVLAN || com == SIOCGETVLAN {
+        // struct ifreq: ifr_name[16](+0), ifr_data(ptr to struct vlanreq at +16)
+        // struct vlanreq (20B): vlr_parent[16](+0), vlr_tag(u16 at +16)
+        var vlName: [16]UInt8 = [0; 16]
+        let vlLen = try copyInIfName(dataPtr, dst: &vlName)
+        let vrPtr = uaccess.archCopyInU64(dataPtr &+ 16) ?? 0
+        if vrPtr == 0 { throw errno.EFAULT }
+        if com == SIOCSETVLAN {
+            var pName: [16]UInt8 = [0; 16]
+            let pLen = try copyInIfName(vrPtr, dst: &pName)
+            var tBytes: [2]UInt8 = [0; 2]
+            var tsp = tBytes.mutSpan()
+            if !uaccess.archCopyIn(vrPtr &+ 16, dst: &tsp, len: 2) { throw errno.EFAULT }
+            let tag = tBytes[0].to[UInt16]() | (tBytes[1].to[UInt16]() << 8)
+            try netstack.netVlanSetConfigV(vnetId: vnetId, vlanName: vlName.span(), vlanLen: vlLen, parentName: pName.span(), parentLen: pLen, tag: tag)
+            return 0
+        } else {
+            let (pName, _, tag) = try netstack.netVlanGetConfigV(vnetId: vnetId, vlanName: vlName.span(), vlanLen: vlLen)
+            if !uaccess.archCopyOut(vrPtr, src: pName.span(), len: 16) { throw errno.EFAULT }
+            let tb: [4]UInt8 = [(tag & 0xff).toWrapping[UInt8](), ((tag >> 8) & 0xff).toWrapping[UInt8](), 0x00, 0x81]
+            if !uaccess.archCopyOut(vrPtr &+ 16, src: tb.span(), len: 4) { throw errno.EFAULT }
+            return 0
+        }
+    }
+
+    if com == SIOCSLAGG || com == SIOCGLAGG {
+        // struct lagg_reqall (80B): ra_ifname[16](+0), ra_proto(u32 at +16), ra_size(u64 at +24), ra_port(ptr at +32)
+        var lName: [16]UInt8 = [0; 16]
+        let lLen = try copyInIfName(dataPtr, dst: &lName)
+        if com == SIOCSLAGG {
+            let proto = ((uaccess.archCopyInU32(dataPtr &+ 16) ?? 0) & 0xff).toWrapping[UInt8]()
+            try netstack.netLaggSetProtoV(vnetId: vnetId, laggName: lName.span(), laggLen: lLen, proto: proto)
+            return 0
+        } else {
+            let nif = if let x = netstack.netIfGetByNameV(vnetId: vnetId, lName.span(), len: lLen) { x } else { throw errno.ENXIO }
+            if nif.kind != netstack.IF_KIND_LAGG { throw errno.EINVAL }
+            let _ = uaccess.archCopyOutU32(dataPtr &+ 16, nif.laggProto.to[UInt32]())
+            let reqSz = (uaccess.archCopyInU64(dataPtr &+ 24) ?? 0).to[Int]()
+            let outPtr = uaccess.archCopyInU64(dataPtr &+ 32) ?? 0
+            let _ = uaccess.archCopyOutU32(dataPtr &+ 40, nif.laggPortCount.toWrapping[UInt32]())
+            if outPtr != 0 && reqSz >= 72 {
+                var i: Int = 0
+                var off: Int = 0
+                while i < nif.laggPortCount && off &+ 72 <= reqSz {
+                    var rp: [72]UInt8 = [0; 72]
+                    var k: Int = 0
+                    while k < nif.nameLen && k < 15 { rp[k] = nif.name[k]; k = k &+ 1 }
+                    if let pnif = netstack.netIfGetByIndexV(vnetId: vnetId, nif.laggPorts[i]) {
+                        k = 0
+                        while k < pnif.nameLen && k < 15 { rp[16 &+ k] = pnif.name[k]; k = k &+ 1 }
+                        let activeFl: UInt32 = if (pnif.flags & netstack.IFF_UP) != 0 { 0x05 } else { 0 } // ACTIVE | MASTER
+                        rp[36] = (activeFl & 0xff).toWrapping[UInt8]()
+                    }
+                    let _ = uaccess.archCopyOut(outPtr &+ off.to[UInt64](), src: rp.span(), len: 72)
+                    off = off &+ 72
+                    i = i &+ 1
+                }
+            }
+            return 0
+        }
+    }
+
+    if com == SIOCSLAGGPORT || com == SIOCSLAGGDELPORT || com == SIOCGLAGGPORT {
+        var lName: [16]UInt8 = [0; 16]
+        let lLen = try copyInIfName(dataPtr, dst: &lName)
+        var pName: [16]UInt8 = [0; 16]
+        let pLen = try copyInIfName(dataPtr &+ 16, dst: &pName)
+        if com == SIOCSLAGGPORT {
+            try netstack.netLaggAddPortV(vnetId: vnetId, laggName: lName.span(), laggLen: lLen, portName: pName.span(), portLen: pLen)
+        } else if com == SIOCSLAGGDELPORT {
+            try netstack.netLaggDelPortV(vnetId: vnetId, laggName: lName.span(), laggLen: lLen, portName: pName.span(), portLen: pLen)
+        }
+        return 0
+    }
+
+    if com == SIOCGLAGGFLAGS || com == SIOCSLAGGHASH || com == SIOCGLAGGOPTS || com == SIOCSLAGGOPTS {
+        if com == SIOCGLAGGFLAGS { let _ = uaccess.archCopyOutU32(dataPtr &+ 16, 0x7) }
+        return 0
+    }
+
+    nil
+}

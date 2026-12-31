@@ -16,12 +16,14 @@ maps       = { path = "../../lib/maps" }
 elf        = { path = "../../lib/elf" }
 signals    = { path = "../../lib/signals" }
 auth       = { path = "../../lib/auth" }
+jaillib    = { path = "../../lib/jail" }
 arch       = { path = "../../arch" }
 core       = { path = "../../core" }
 vfs        = { path = "../vfs" }
 
 [modules]
 "proc.umtx"  = ["src/umtx.vst"]
+"proc.jail"  = ["src/jail.vst"]
 "proc.table" = ["src/table.vst"]
 "proc.exec"  = ["src/exec.vst"]
 

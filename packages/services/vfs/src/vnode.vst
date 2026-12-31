@@ -74,6 +74,9 @@ public const DEV_DRM_RENDER: UInt8 = 20
 public const DEV_ACPI: UInt8 = 21
 public const DEV_MEDIA_VPU: UInt8 = 22
 public const DEV_ACCEL_NPU: UInt8 = 23
+public const DEV_PF: UInt8 = 24
+public const DEV_TUN: UInt8 = 25
+public const DEV_TAP: UInt8 = 26
 
 // POSIX S_IF* file type bits
 public const S_IFMT: UInt32 = 0o170000
@@ -621,6 +624,29 @@ public func vfsInit() {
 
         let acpiDev = allocVnodeLocked(&st, fsKind: FS_DEVFS, kind: VCHR, mode: 0o644, devKind: DEV_ACPI, parentId: dev)
         addDentStrLocked(&st, parentId: dev, childId: acpiDev, name: "acpi")
+
+        let pfDev = allocVnodeLocked(&st, fsKind: FS_DEVFS, kind: VCHR, mode: 0o600, devKind: DEV_PF, parentId: dev)
+        addDentStrLocked(&st, parentId: dev, childId: pfDev, name: "pf")
+
+        let tunClone = allocVnodeLocked(&st, fsKind: FS_DEVFS, kind: VCHR, mode: 0o600, devKind: DEV_TUN, parentId: dev)
+        st.vnodes[(tunClone &- 1).to[Int]()].geomProviderId = 0xffff_ffff
+        addDentStrLocked(&st, parentId: dev, childId: tunClone, name: "tun")
+        let tun0 = allocVnodeLocked(&st, fsKind: FS_DEVFS, kind: VCHR, mode: 0o600, devKind: DEV_TUN, parentId: dev)
+        st.vnodes[(tun0 &- 1).to[Int]()].geomProviderId = 0
+        addDentStrLocked(&st, parentId: dev, childId: tun0, name: "tun0")
+        let tun1 = allocVnodeLocked(&st, fsKind: FS_DEVFS, kind: VCHR, mode: 0o600, devKind: DEV_TUN, parentId: dev)
+        st.vnodes[(tun1 &- 1).to[Int]()].geomProviderId = 1
+        addDentStrLocked(&st, parentId: dev, childId: tun1, name: "tun1")
+
+        let tapClone = allocVnodeLocked(&st, fsKind: FS_DEVFS, kind: VCHR, mode: 0o600, devKind: DEV_TAP, parentId: dev)
+        st.vnodes[(tapClone &- 1).to[Int]()].geomProviderId = 0xffff_ffff
+        addDentStrLocked(&st, parentId: dev, childId: tapClone, name: "tap")
+        let tap0 = allocVnodeLocked(&st, fsKind: FS_DEVFS, kind: VCHR, mode: 0o600, devKind: DEV_TAP, parentId: dev)
+        st.vnodes[(tap0 &- 1).to[Int]()].geomProviderId = 0
+        addDentStrLocked(&st, parentId: dev, childId: tap0, name: "tap0")
+        let tap1 = allocVnodeLocked(&st, fsKind: FS_DEVFS, kind: VCHR, mode: 0o600, devKind: DEV_TAP, parentId: dev)
+        st.vnodes[(tap1 &- 1).to[Int]()].geomProviderId = 1
+        addDentStrLocked(&st, parentId: dev, childId: tap1, name: "tap1")
 
         let ukbdDev = allocVnodeLocked(&st, fsKind: FS_DEVFS, kind: VCHR, mode: 0o600, devKind: DEV_UKBD, parentId: dev)
         addDentStrLocked(&st, parentId: dev, childId: ukbdDev, name: "ukbd0")

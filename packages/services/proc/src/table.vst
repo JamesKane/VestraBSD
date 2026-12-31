@@ -18,6 +18,7 @@ import foundation.errno
 import foundation.log
 import foundation.sync
 import auth
+import proc.jail
 import proc.umtx
 import signals
 import vfs.fd
@@ -251,6 +252,7 @@ public struct ProcSnapshot {
     public var startTicks: UInt64
     public var cttyKind: UInt8
     public var cttyUnit: UInt32
+    public var jailId: UInt32
     public var comm: [32]UInt8
     public var loginName: [32]UInt8
     public var loginClass: [32]UInt8
@@ -1852,6 +1854,7 @@ public func procFork(_ parentTf: trap.TrapFrame, isVfork: Bool) using exec_sched
     var nRetain: Int = 0
     var cwdToRetain = vnode.VNODE_NONE
     var rootToRetain = vnode.VNODE_NONE
+    var childJid: UInt32 = 0
 
     let (childPid, childLwp): (UInt32, Int64) = gProcs.withLock({ tbl =>
         let pIdx = if let idx = findSlotByPidLocked(tbl, parentPid) { idx } else { return (PROC_NONE, 0) }
@@ -1910,6 +1913,7 @@ public func procFork(_ parentTf: trap.TrapFrame, isVfork: Bool) using exec_sched
 
         cwdToRetain = tbl.slots[pIdx].cwdVnode
         rootToRetain = tbl.slots[pIdx].rootVnode
+        childJid = tbl.slots[pIdx].cred.jailId
         var fi: Int = 0
         while fi < fd.MAX_FDS {
             let sl = tbl.slots[pIdx].fdt.slots[fi]
@@ -1926,6 +1930,9 @@ public func procFork(_ parentTf: trap.TrapFrame, isVfork: Bool) using exec_sched
     if childPid == PROC_NONE {
         mem_vmspace.vmSpaceRelease(childVm)
         throw errno.EAGAIN
+    }
+    if childJid != 0 {
+        let _ = jail.jailAddProcRef(childJid)
     }
 
     if cwdToRetain != vnode.VNODE_NONE { vnode.vnodeRetain(cwdToRetain) }
@@ -2115,6 +2122,7 @@ public func procExit(code: Int32, signaled: Bool) -> Never {
     var vmToDrop = mem_vmspace.VMSPACE_NONE
     var cwdToDrop = vnode.VNODE_NONE
     var rootToDrop = vnode.VNODE_NONE
+    var exitJid: UInt32 = 0
     var vforkPar: UInt32 = 0
 
     gProcs.withLock({ tbl =>
@@ -2135,6 +2143,7 @@ public func procExit(code: Int32, signaled: Bool) -> Never {
             tbl.slots[i].cwdVnode = vnode.VNODE_NONE
             rootToDrop = tbl.slots[i].rootVnode
             tbl.slots[i].rootVnode = vnode.VNODE_NONE
+            exitJid = tbl.slots[i].cred.jailId
             vforkPar = tbl.slots[i].vforkParentPid
             tbl.slots[i].vforkParentPid = 0
             var fi: Int = 0
@@ -2161,6 +2170,7 @@ public func procExit(code: Int32, signaled: Bool) -> Never {
     }
     if cwdToDrop != vnode.VNODE_NONE { vnode.vnodeRelease(cwdToDrop) }
     if rootToDrop != vnode.VNODE_NONE { vnode.vnodeRelease(rootToDrop) }
+    if exitJid != 0 { jail.jailReleaseProcRef(exitJid) }
 
     if vforkPar != 0 {
         exec_sched.wchanWakeAll(key: WCHAN_VFORK_BASE | myPid.to[UInt64]())
@@ -2287,7 +2297,7 @@ public func procForEachVisible(
         pid: 0, ppid: 0, pgrp: 0, sid: 0, stage: 0,
         uid: 0, euid: 0, svuid: 0, gid: 0, egid: 0, svgid: 0, ngroups: 0,
         nice: 0, umask: 0, vmSpaceId: 0, numThreads: 1, mainLwpid: 0,
-        startTicks: 0, cttyKind: 0, cttyUnit: 0,
+        startTicks: 0, cttyKind: 0, cttyUnit: 0, jailId: 0,
         comm: [0; 32], loginName: [0; 32], loginClass: [0; 32]
     ); 32]
     var n: Int = 0
@@ -2295,7 +2305,9 @@ public func procForEachVisible(
         var i: Int = 0
         while i < MAX_PROCS && n < 32 {
             let st = tbl.slots[i].stage
-            if st != STAGE_FREE && st != STAGE_GONE && auth.credCanSee(viewer, target: tbl.slots[i].cred) {
+            let targetJid = tbl.slots[i].cred.jailId
+            let vis = viewer.jailId == 0 || viewer.jailId == targetJid || jail.jailIsDescendant(ancestorJid: viewer.jailId, targetJid: targetJid)
+            if st != STAGE_FREE && st != STAGE_GONE && vis {
                 snaps[n] = ProcSnapshot(
                     pid: tbl.slots[i].pid,
                     ppid: tbl.slots[i].ppid,
@@ -2317,6 +2329,7 @@ public func procForEachVisible(
                     startTicks: tbl.slots[i].startTicks,
                     cttyKind: tbl.slots[i].cttyKind,
                     cttyUnit: tbl.slots[i].cttyUnit,
+                    jailId: targetJid,
                     comm: tbl.slots[i].comm,
                     loginName: tbl.slots[i].loginName,
                     loginClass: tbl.slots[i].cred.loginclass
@@ -2529,4 +2542,92 @@ public func procSwapAfterExec(
     fireProcEvent(pid, PROC_EV_EXEC, 0)
     procWakeVforkParent(pid)
     oldVm
+}
+
+// MARK: - Track C1 Hierarchical Jail Helpers
+
+public func procCurrentJailId() -> UInt32 {
+    let pid = curPid()
+    if pid == 0 { return 0 }
+    gProcs.withLock({ tbl =>
+        if let i = findSlotByPidLocked(tbl, pid) { tbl.slots[i].cred.jailId } else { 0 }
+    })
+}
+
+public func procCurrentVnetId() -> UInt32 {
+    let pid = curPid()
+    if pid == 0 { return 0 }
+    gProcs.withLock({ tbl =>
+        if let i = findSlotByPidLocked(tbl, pid) { tbl.slots[i].cred.vnetId } else { 0 }
+    })
+}
+
+public func procAttachJail(
+    jid: UInt32,
+    vnetId: UInt32,
+    allowFlags: UInt64,
+    newRootVnode: UInt32
+) throws(errno.Errno) {
+    let pid = curPid()
+    if pid == 0 { throw errno.ESRCH }
+    if !jail.jailAddProcRef(jid) { throw errno.ENOENT }
+
+    var oldJid: UInt32 = 0
+    var oldRoot = vnode.VNODE_NONE
+    var oldCwd = vnode.VNODE_NONE
+    if newRootVnode != vnode.VNODE_NONE {
+        vnode.vnodeRetain(newRootVnode)
+        vnode.vnodeRetain(newRootVnode)
+    }
+    let ok = gProcs.withLock({ tbl =>
+        if let i = findSlotByPidLocked(tbl, pid) {
+            oldJid = tbl.slots[i].cred.jailId
+            tbl.slots[i].cred.jailId = jid
+            tbl.slots[i].cred.vnetId = vnetId
+            tbl.slots[i].cred.jailAllow = allowFlags
+            if newRootVnode != vnode.VNODE_NONE {
+                oldRoot = tbl.slots[i].rootVnode
+                oldCwd = tbl.slots[i].cwdVnode
+                tbl.slots[i].rootVnode = newRootVnode
+                tbl.slots[i].cwdVnode = newRootVnode
+            }
+            return true
+        }
+        false
+    })
+    if !ok {
+        if newRootVnode != vnode.VNODE_NONE {
+            vnode.vnodeRelease(newRootVnode)
+            vnode.vnodeRelease(newRootVnode)
+        }
+        jail.jailReleaseProcRef(jid)
+        throw errno.ESRCH
+    }
+    if oldRoot != vnode.VNODE_NONE { vnode.vnodeRelease(oldRoot) }
+    if oldCwd != vnode.VNODE_NONE { vnode.vnodeRelease(oldCwd) }
+    if oldJid != 0 { jail.jailReleaseProcRef(oldJid) }
+}
+
+public func procKillJailSubtree(rootJid: UInt32) {
+    if rootJid == 0 { return }
+    var pids: [64]UInt32 = [0; 64]
+    var n: Int = 0
+    gProcs.withLock({ tbl =>
+        var i: Int = 0
+        while i < MAX_PROCS {
+            let st = tbl.slots[i].stage
+            let pj = tbl.slots[i].cred.jailId
+            if st != STAGE_FREE && st != STAGE_GONE && pj != 0
+                && jail.jailIsDescendant(ancestorJid: rootJid, targetJid: pj) {
+                pids[n] = tbl.slots[i].pid
+                n = n &+ 1
+            }
+            i = i &+ 1
+        }
+    })
+    var k: Int = 0
+    while k < n {
+        let _ = try? procKill(target: pids[k].toWrapping[Int32](), sig: signals.SIGKILL)
+        k = k &+ 1
+    }
 }

@@ -26,6 +26,9 @@ public enum PrivAction: UInt16 {
     case sysctlWrite = 11
     case reboot = 12
     case kldLoad = 13
+    case jailAdmin = 14
+    case vnetAdmin = 15
+    case pfAdmin = 16
 }
 
 derive(Eq) for PrivAction
@@ -51,6 +54,8 @@ public struct Cred {
     public var ngroups: UInt32
     public var groups: [64]UInt32
     public var jailId: UInt32
+    public var vnetId: UInt32
+    public var jailAllow: UInt64
     public var issetugid: Bool
     public var loginclass: [32]UInt8
     public var loginclassLen: Int
@@ -66,6 +71,8 @@ public struct Cred {
             ngroups: 1,
             groups: [0; 64],
             jailId: 0,
+            vnetId: 0,
+            jailAllow: 0x01ff_ffff,
             issetugid: false,
             loginclass: [
                 b'd', b'e', b'f', b'a', b'u', b'l', b't', 0,
@@ -102,7 +109,14 @@ public func authorize(
     }
     // 2. Host jail scope check for host-only operations.
     if cred.jailId != 0 {
-        if action == .reboot || action == .kldLoad || action == .vfsMount {
+        if action == .reboot || action == .kldLoad {
+            throw errno.EPERM
+        }
+        if action == .vfsMount && (cred.jailAllow & 0x10) == 0 {
+            throw errno.EPERM
+        }
+        if (action == .netAdmin || action == .vnetAdmin || action == .pfAdmin)
+            && cred.vnetId == 0 && (cred.jailAllow & 0x0020_0000) == 0 {
             throw errno.EPERM
         }
     }

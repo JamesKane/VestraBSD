@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: BSD-2-Clause
+# Copyright (c) 2026, James R Kane
+#
+# Native host unit tests & 50,000-iteration fuzzer for Track C1 (`jaillib`)
+# and Track C3 (`pflib`).
+
+[package]
+name = "host_c"
+targets = ["x86_64-linux", "aarch64-macos"]
+
+[dependencies]
+foundation = { path = "../../packages/foundation" }
+auth       = { path = "../../packages/lib/auth" }
+jaillib    = { path = "../../packages/lib/jail" }
+pflib      = { path = "../../packages/lib/pf" }
+std        = { toolchain = true }
+
+[modules]
+"host_c" = ["src/main.vst"]
+
+[[image]]
+name = "test_c"
+kind = "program"
+main = "host_c.main"
+panic = "abort"

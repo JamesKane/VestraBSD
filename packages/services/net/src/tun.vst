@@ -1,0 +1,349 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Layer 5 Zero-Unsafe Clonable /dev/tun* and /dev/tap* Virtual L3/L2 Tunnel
+// Service (`svc_net.tun`): packet queues, TUNSIFHEAD/TAPSIFINFO flags,
+// poll/kqueue readiness, and RX injection hook into NetStack (docs/lld/pf.md).
+
+module svc_net.tun
+forbid RawMemory, Mmio, Asm, Extern
+
+import core.exec_sched
+import foundation.errno
+import foundation.sync
+import svc_event.event
+
+public const MAX_TUN_DEVS: Int = 8
+const MAX_TUN_Q: Int = 16
+const MAX_TUN_PKT: Int = 1600
+const WCHAN_TUN_BASE: UInt64 = 0x5642_5455_4e00_0000
+
+public const POLLIN: UInt16 = 0x0001
+public const POLLOUT: UInt16 = 0x0004
+public const POLLRDNORM: UInt16 = 0x0040
+
+struct TunPkt {
+    var len: Int
+    var data: [1600]UInt8
+
+    comptime static func empty() -> TunPkt {
+        TunPkt(len: 0, data: [0; 1600])
+    }
+}
+
+public struct TunDev {
+    public var inUse: Bool
+    public var isTap: Bool          // false = tun (L3 IP), true = tap (L2 Eth)
+    public var unit: UInt32
+    public var vnetId: UInt32
+    public var ifIndex: UInt32
+    public var fileId: UInt32
+    public var ownerPid: UInt32
+    public var prependAf: Bool      // TUNSIFHEAD (4-byte big-endian AF header)
+    public var ifMode: UInt32
+    public var head: Int
+    public var tail: Int
+    public var count: Int
+    var queue: [16]TunPkt
+
+    public comptime static func empty() -> TunDev {
+        TunDev(
+            inUse: false,
+            isTap: false,
+            unit: 0,
+            vnetId: 0,
+            ifIndex: 0,
+            fileId: 0,
+            ownerPid: 0,
+            prependAf: false,
+            ifMode: 0,
+            head: 0,
+            tail: 0,
+            count: 0,
+            queue: [TunPkt.empty(); 16]
+        )
+    }
+}
+
+struct TunTable {
+    var devs: [8]TunDev
+
+    comptime static func empty() -> TunTable {
+        TunTable(devs: [TunDev.empty(); 8])
+    }
+}
+
+struct TunHooks {
+    // onOpen(vnetId, isTap, unit) -> ifIndex
+    var onAttachIf: (fn(UInt32, Bool, UInt32) -> UInt32)?
+    // onClose(vnetId, ifIndex)
+    var onDetachIf: (fn(UInt32, UInt32) -> Unit)?
+    // onInject(vnetId, ifIndex, isTap, data, len)
+    var onInject: (fn(UInt32, UInt32, Bool, Span[UInt8], Int) -> Unit)?
+
+    comptime static func empty() -> TunHooks {
+        TunHooks(onAttachIf: nil, onDetachIf: nil, onInject: nil)
+    }
+}
+
+static gTuns: sync.SpinLock[TunTable] = sync.SpinLock[TunTable].make(TunTable.empty())
+static gTunHooks: sync.SpinLock[TunHooks] = sync.SpinLock[TunHooks].make(TunHooks.empty())
+
+public func tunRegisterHooks(
+    onAttachIf: fn(UInt32, Bool, UInt32) -> UInt32,
+    onDetachIf: fn(UInt32, UInt32) -> Unit,
+    onInject: fn(UInt32, UInt32, Bool, Span[UInt8], Int) -> Unit
+) {
+    gTunHooks.withLock({ h =>
+        h.onAttachIf = onAttachIf
+        h.onDetachIf = onDetachIf
+        h.onInject = onInject
+    })
+}
+
+public func tunOpen(vnetId: UInt32, isTap: Bool, reqUnit: Int32, ownerPid: UInt32) throws(errno.Errno) -> UInt32 {
+    let (id, unit): (UInt32, UInt32) = gTuns.withLock({ tbl =>
+        var slot: Int = -1
+        var chosenUnit: UInt32 = 0
+        if reqUnit >= 0 {
+            // Check unit not already open for same type
+            var j: Int = 0
+            while j < MAX_TUN_DEVS {
+                if tbl.devs[j].inUse && tbl.devs[j].isTap == isTap && tbl.devs[j].unit == reqUnit.toWrapping[UInt32]() {
+                    return (0, 0)
+                }
+                j = j &+ 1
+            }
+            chosenUnit = reqUnit.toWrapping[UInt32]()
+        } else {
+            // Pick lowest unused unit for this kind
+            var u: UInt32 = 0
+            while u < 16 {
+                var used = false
+                var j: Int = 0
+                while j < MAX_TUN_DEVS {
+                    if tbl.devs[j].inUse && tbl.devs[j].isTap == isTap && tbl.devs[j].unit == u {
+                        used = true
+                        break
+                    }
+                    j = j &+ 1
+                }
+                if !used {
+                    chosenUnit = u
+                    break
+                }
+                u = u &+ 1
+            }
+        }
+        var i: Int = 0
+        while i < MAX_TUN_DEVS {
+            if !tbl.devs[i].inUse {
+                slot = i
+                break
+            }
+            i = i &+ 1
+        }
+        if slot < 0 { return (0, 0) }
+        tbl.devs[slot] = TunDev.empty()
+        tbl.devs[slot].inUse = true
+        tbl.devs[slot].isTap = isTap
+        tbl.devs[slot].unit = chosenUnit
+        tbl.devs[slot].vnetId = vnetId
+        tbl.devs[slot].ownerPid = ownerPid
+        ((slot &+ 1).toWrapping[UInt32](), chosenUnit)
+    })
+    if id == 0 { throw errno.EBUSY }
+
+    // Create/bind backing NetIf in NetStack outside gTuns lock!
+    let attachOpt = gTunHooks.withLock({ h => h.onAttachIf })
+    var ifIdx: UInt32 = 0
+    if let fnAttach = attachOpt {
+        ifIdx = fnAttach(vnetId, isTap, unit)
+    }
+    gTuns.withLock({ tbl =>
+        let idx = id.to[Int]() &- 1
+        if idx >= 0 && idx < MAX_TUN_DEVS && tbl.devs[idx].inUse {
+            tbl.devs[idx].ifIndex = ifIdx
+        }
+    })
+    id
+}
+
+public func tunSetFileId(_ id: UInt32, fileId: UInt32) {
+    if id == 0 || id.to[Int]() > MAX_TUN_DEVS { return }
+    gTuns.withLock({ tbl =>
+        let idx = id.to[Int]() &- 1
+        if tbl.devs[idx].inUse { tbl.devs[idx].fileId = fileId }
+    })
+}
+
+public func tunClose(_ id: UInt32) {
+    if id == 0 || id.to[Int]() > MAX_TUN_DEVS { return }
+    let (vnetId, ifIdx): (UInt32, UInt32) = gTuns.withLock({ tbl =>
+        let idx = id.to[Int]() &- 1
+        if !tbl.devs[idx].inUse { return (0, 0) }
+        let v = tbl.devs[idx].vnetId
+        let fi = tbl.devs[idx].ifIndex
+        tbl.devs[idx] = TunDev.empty()
+        (v, fi)
+    })
+    if ifIdx != 0 {
+        let detachOpt = gTunHooks.withLock({ h => h.onDetachIf })
+        if let fnDetach = detachOpt {
+            fnDetach(vnetId, ifIdx)
+        }
+    }
+}
+
+public func tunSetPrependAf(_ id: UInt32, on: Bool) {
+    if id == 0 || id.to[Int]() > MAX_TUN_DEVS { return }
+    gTuns.withLock({ tbl =>
+        let idx = id.to[Int]() &- 1
+        if tbl.devs[idx].inUse { tbl.devs[idx].prependAf = on }
+    })
+}
+
+public func tunGetPrependAf(_ id: UInt32) -> Bool {
+    if id == 0 || id.to[Int]() > MAX_TUN_DEVS { return false }
+    gTuns.withLock({ tbl =>
+        let idx = id.to[Int]() &- 1
+        if tbl.devs[idx].inUse { tbl.devs[idx].prependAf } else { false }
+    })
+}
+
+public func tunGetIfInfo(_ id: UInt32) -> (Bool, UInt32, UInt32, UInt32) {
+    if id == 0 || id.to[Int]() > MAX_TUN_DEVS { return (false, 0, 0, 0) }
+    gTuns.withLock({ tbl =>
+        let idx = id.to[Int]() &- 1
+        if tbl.devs[idx].inUse {
+            (tbl.devs[idx].isTap, tbl.devs[idx].unit, tbl.devs[idx].vnetId, tbl.devs[idx].ifIndex)
+        } else {
+            (false, 0, 0, 0)
+        }
+    })
+}
+
+// Called by NetStack when kernel transmits a packet out of tunN / tapN.
+public func tunEnqueueTx(vnetId: UInt32, ifIndex: UInt32, data: Span[UInt8], len: Int) {
+    if len <= 0 || len > MAX_TUN_PKT { return }
+    var wakeId: UInt32 = 0
+    var wakeFile: UInt32 = 0
+    gTuns.withLock({ tbl =>
+        var i: Int = 0
+        while i < MAX_TUN_DEVS {
+            if tbl.devs[i].inUse && tbl.devs[i].vnetId == vnetId && tbl.devs[i].ifIndex == ifIndex {
+                if tbl.devs[i].count < MAX_TUN_Q {
+                    let t = tbl.devs[i].tail
+                    var off: Int = 0
+                    if !tbl.devs[i].isTap && tbl.devs[i].prependAf && len &+ 4 <= MAX_TUN_PKT {
+                        let ver = ((data.get(0) ?? 0) >> 4) & 0xf
+                        let af: UInt32 = if ver == 6 { 28 } else { 2 }
+                        tbl.devs[i].queue[t].data[0] = ((af >> 24) & 0xff).toWrapping[UInt8]()
+                        tbl.devs[i].queue[t].data[1] = ((af >> 16) & 0xff).toWrapping[UInt8]()
+                        tbl.devs[i].queue[t].data[2] = ((af >> 8) & 0xff).toWrapping[UInt8]()
+                        tbl.devs[i].queue[t].data[3] = (af & 0xff).toWrapping[UInt8]()
+                        off = 4
+                    }
+                    var k: Int = 0
+                    while k < len {
+                        tbl.devs[i].queue[t].data[off &+ k] = data.get(k) ?? 0
+                        k = k &+ 1
+                    }
+                    tbl.devs[i].queue[t].len = off &+ len
+                    tbl.devs[i].tail = (t &+ 1) % MAX_TUN_Q
+                    tbl.devs[i].count = tbl.devs[i].count &+ 1
+                    wakeId = (i &+ 1).toWrapping[UInt32]()
+                    wakeFile = tbl.devs[i].fileId
+                }
+                break
+            }
+            i = i &+ 1
+        }
+    })
+    if wakeId != 0 {
+        exec_sched.wchanWakeAll(key: WCHAN_TUN_BASE | wakeId.to[UInt64]())
+        if wakeFile != 0 {
+            event.eventWakeAll()
+        }
+    }
+}
+
+public func tunRead(_ id: UInt32, dst: inout MutSpan[UInt8], maxLen: Int, nonblock: Bool) using exec_sched.Sleepable throws(errno.Errno) -> Int {
+    if id == 0 || id.to[Int]() > MAX_TUN_DEVS { throw errno.EBADF }
+    let idx = id.to[Int]() &- 1
+    let wkey = WCHAN_TUN_BASE | id.to[UInt64]()
+    while true {
+        let n: Int = gTuns.withLock({ tbl =>
+            if !tbl.devs[idx].inUse { return -2 }
+            if tbl.devs[idx].count == 0 { return -1 }
+            let h = tbl.devs[idx].head
+            let plen = tbl.devs[idx].queue[h].len
+            let take = if plen < maxLen { plen } else { maxLen }
+            var k: Int = 0
+            while k < take {
+                dst[k] = tbl.devs[idx].queue[h].data[k]
+                k = k &+ 1
+            }
+            tbl.devs[idx].head = (h &+ 1) % MAX_TUN_Q
+            tbl.devs[idx].count = tbl.devs[idx].count &- 1
+            take
+        })
+        if n == -2 { throw errno.ENXIO }
+        if n >= 0 { return n }
+        if nonblock { throw errno.EAGAIN }
+        exec_sched.wchanSleep(key: wkey, timeoutMs: 20)
+    }
+}
+
+public func tunWrite(_ id: UInt32, src: Span[UInt8], len: Int) throws(errno.Errno) -> Int {
+    if id == 0 || id.to[Int]() > MAX_TUN_DEVS { throw errno.EBADF }
+    if len <= 0 || len > MAX_TUN_PKT { throw errno.EMSGSIZE }
+    let (ok, isTap, prependAf, vnetId, ifIndex): (Bool, Bool, Bool, UInt32, UInt32) = gTuns.withLock({ tbl =>
+        let idx = id.to[Int]() &- 1
+        if !tbl.devs[idx].inUse { return (false, false, false, 0, 0) }
+        (true, tbl.devs[idx].isTap, tbl.devs[idx].prependAf, tbl.devs[idx].vnetId, tbl.devs[idx].ifIndex)
+    })
+    if !ok || ifIndex == 0 { throw errno.ENXIO }
+
+    var buf: [1600]UInt8 = [0; 1600]
+    var off: Int = 0
+    if !isTap && prependAf && len > 4 {
+        off = 4
+    }
+    let payLen = len &- off
+    var k: Int = 0
+    while k < payLen {
+        buf[k] = src.get(off &+ k) ?? 0
+        k = k &+ 1
+    }
+    let injOpt = gTunHooks.withLock({ h => h.onInject })
+    if let fnInj = injOpt {
+        fnInj(vnetId, ifIndex, isTap, buf.span(), payLen)
+    }
+    len
+}
+
+public func tunAvailableBytes(_ id: UInt32) -> Int {
+    if id == 0 || id.to[Int]() > MAX_TUN_DEVS { return 0 }
+    gTuns.withLock({ tbl =>
+        let idx = id.to[Int]() &- 1
+        if tbl.devs[idx].inUse && tbl.devs[idx].count > 0 {
+            tbl.devs[idx].queue[tbl.devs[idx].head].len
+        } else {
+            0
+        }
+    })
+}
+
+public func tunPollFlags(_ id: UInt32) -> UInt16 {
+    if id == 0 || id.to[Int]() > MAX_TUN_DEVS { return 0 }
+    gTuns.withLock({ tbl =>
+        let idx = id.to[Int]() &- 1
+        if !tbl.devs[idx].inUse { return 0 }
+        var mask: UInt16 = POLLOUT
+        if tbl.devs[idx].count > 0 {
+            mask = mask | POLLIN | POLLRDNORM
+        }
+        mask
+    })
+}

@@ -17,6 +17,7 @@ import std.endian
 import std.math
 import svc_event.event
 import svc_net.netstack
+import svc_net.pf
 import svc_net.transport
 import vfs.fd
 
@@ -134,6 +135,7 @@ struct SockSlot {
     var serial: UInt64
     var fileId: UInt32
     var inetId: UInt32
+    var vnetId: UInt32
     var domain: UInt8
     var sockType: UInt8
     var proto: UInt8
@@ -167,6 +169,7 @@ struct SockSlot {
             serial: 0,
             fileId: fd.FILE_NONE,
             inetId: 0,
+            vnetId: 0,
             domain: 0,
             sockType: 0,
             proto: 0,
@@ -342,6 +345,28 @@ public func sockGetInetId(_ sockId: UInt32) -> UInt32 {
     let idx = (sockId &- 1).to[Int]()
     gNet.withLock({ tbl =>
         if tbl.socks[idx].inUse { tbl.socks[idx].inetId } else { 0 }
+    })
+}
+
+public func sockSetVnetId(_ sockId: UInt32, _ vnetId: UInt32) {
+    if !validSock(sockId) { return }
+    let idx = (sockId &- 1).to[Int]()
+    let iid: UInt32 = gNet.withLock({ tbl =>
+        if tbl.socks[idx].inUse {
+            tbl.socks[idx].vnetId = vnetId
+            tbl.socks[idx].inetId
+        } else { 0 }
+    })
+    if iid != 0 {
+        transport.inetSetVnetId(iid, vnetId: vnetId)
+    }
+}
+
+public func sockGetVnetId(_ sockId: UInt32) -> UInt32 {
+    if !validSock(sockId) { return 0 }
+    let idx = (sockId &- 1).to[Int]()
+    gNet.withLock({ tbl =>
+        if tbl.socks[idx].inUse { tbl.socks[idx].vnetId } else { 0 }
     })
 }
 
@@ -691,8 +716,26 @@ func emitNetlinkAck(_ sockId: UInt32, req: Span[UInt8], seq: UInt32, pid: UInt32
     enqueueSimpleReply(sockId, rep.span(), 36)
 }
 
-func handleNetlinkSend(_ sockId: UInt32, req: Span[UInt8], len: Int, pid: UInt32) {
+func handleNetlinkSend(_ sockId: UInt32, vnetId: UInt32, proto: UInt8, req: Span[UInt8], len: Int, pid: UInt32) {
     if len < 16 { return }
+    if proto == 16 {
+        // NETLINK_GENERIC ("pfctl" family for stock FreeBSD 16 pfctl(8))
+        var repBuf: [2048]UInt8 = [0; 2048]
+        var rsp = repBuf.mutSpan()
+        let total = pf.pfHandleGenl(vnetId: vnetId, req: req, reqLen: len, out: &rsp)
+        var off: Int = 0
+        while off &+ 16 <= total {
+            let mlen = netparse.le32Read(repBuf.span(), off).to[Int]()
+            if mlen < 16 || off &+ mlen > total { break }
+            var chunk: [512]UInt8 = [0; 512]
+            let take = if mlen > 512 { 512 } else { mlen }
+            var k: Int = 0
+            while k < take { chunk[k] = repBuf[off &+ k]; k = k &+ 1 }
+            enqueueSimpleReply(sockId, chunk.span(), take)
+            off = off &+ ((mlen &+ 3) & ~3)
+        }
+        return
+    }
     let msgType = netparse.le16Read(req, 4)
     let flags = netparse.le16Read(req, 6)
     let seq = netparse.le32Read(req, 8)
@@ -720,7 +763,7 @@ func handleNetlinkSend(_ sockId: UInt32, req: Span[UInt8], len: Int, pid: UInt32
             nlaPos = nlaPos &+ ((nlen &+ 3) & ~3)
         }
         if !isDump && reqIfIdx == 0 && reqNameLen > 0 {
-            if let found = netstack.netIfGetByName(reqName.span(), len: reqNameLen) {
+            if let found = netstack.netIfGetByNameV(vnetId: vnetId, reqName.span(), len: reqNameLen) {
                 reqIfIdx = found.ifIndex
             } else {
                 emitNetlinkAck(sockId, req: req, seq: seq, pid: pid, errCode: errno.ENODEV.code)
@@ -730,7 +773,7 @@ func handleNetlinkSend(_ sockId: UInt32, req: Span[UInt8], len: Int, pid: UInt32
         var matched = false
         var idx: UInt32 = 1
         while idx <= netstack.MAX_NETIFS.to[UInt32]() {
-            if let nif = netstack.netIfGetByIndex(idx) {
+            if let nif = netstack.netIfGetByIndexV(vnetId: vnetId, idx) {
                 if isDump || reqIfIdx == 0 || nif.ifIndex == reqIfIdx {
                     matched = true
                     var rep: [512]UInt8 = [0; 512]
@@ -784,7 +827,7 @@ func handleNetlinkSend(_ sockId: UInt32, req: Span[UInt8], len: Int, pid: UInt32
         let reqIfIdx = if len >= 24 { netparse.le32Read(req, 20) } else { 0 }
         var idx: UInt32 = 1
         while idx <= netstack.MAX_NETIFS.to[UInt32]() {
-            if let nif = netstack.netIfGetByIndex(idx) {
+            if let nif = netstack.netIfGetByIndexV(vnetId: vnetId, idx) {
                 if reqIfIdx != 0 && nif.ifIndex != reqIfIdx {
                     idx = idx &+ 1
                     continue
@@ -877,7 +920,7 @@ func handleNetlinkSend(_ sockId: UInt32, req: Span[UInt8], len: Int, pid: UInt32
                 nlaPos = nlaPos &+ ((nlen &+ 3) & ~3)
             }
             if reqFam == AF_INET {
-                if let rt = netstack.netRouteLookup4Exact(dst: dst4, prefixLen: dstLen, exact: exact) {
+                if let rt = netstack.netRouteLookup4ExactV(vnetId: vnetId, dst: dst4, prefixLen: dstLen, exact: exact) {
                     var rep: [512]UInt8 = [0; 512]
                     var pos: Int = 16
                     putU16(&rep, 4, RTM_NEWROUTE)
@@ -912,7 +955,7 @@ func handleNetlinkSend(_ sockId: UInt32, req: Span[UInt8], len: Int, pid: UInt32
                 return
             }
             if reqFam == AF_INET6 {
-                if let rt = netstack.netRouteLookup6Exact(dst: dst6, prefixLen: dstLen, exact: exact) {
+                if let rt = netstack.netRouteLookup6ExactV(vnetId: vnetId, dst: dst6, prefixLen: dstLen, exact: exact) {
                     var rep: [512]UInt8 = [0; 512]
                     var pos: Int = 16
                     putU16(&rep, 4, RTM_NEWROUTE)
@@ -947,7 +990,7 @@ func handleNetlinkSend(_ sockId: UInt32, req: Span[UInt8], len: Int, pid: UInt32
         if reqFam == 0 || reqFam == AF_INET {
             var r: Int = 0
             while r < netstack.MAX_ROUTES4 {
-                if let rt = netstack.netRoute4At(r) {
+                if let rt = netstack.netRoute4AtV(vnetId: vnetId, r) {
                     var rep: [512]UInt8 = [0; 512]
                     var pos: Int = 16
                     putU16(&rep, 4, RTM_NEWROUTE)
@@ -986,7 +1029,7 @@ func handleNetlinkSend(_ sockId: UInt32, req: Span[UInt8], len: Int, pid: UInt32
         if reqFam == 0 || reqFam == AF_INET6 {
             var r6: Int = 0
             while r6 < netstack.MAX_ROUTES6 {
-                if let rt = netstack.netRoute6At(r6) {
+                if let rt = netstack.netRoute6AtV(vnetId: vnetId, r6) {
                     var rep: [512]UInt8 = [0; 512]
                     var pos: Int = 16
                     putU16(&rep, 4, RTM_NEWROUTE)
@@ -1023,7 +1066,7 @@ func handleNetlinkSend(_ sockId: UInt32, req: Span[UInt8], len: Int, pid: UInt32
         if reqFam == 0 || reqFam == AF_INET {
             var n4: Int = 0
             while n4 < netstack.MAX_NEIGH4 {
-                if let nb = netstack.netNeigh4At(n4) {
+                if let nb = netstack.netNeigh4AtV(vnetId: vnetId, n4) {
                     var rep: [512]UInt8 = [0; 512]
                     var pos: Int = 16
                     putU16(&rep, 4, RTM_NEWNEIGH)
@@ -1048,7 +1091,7 @@ func handleNetlinkSend(_ sockId: UInt32, req: Span[UInt8], len: Int, pid: UInt32
         if reqFam == 0 || reqFam == AF_INET6 {
             var n6: Int = 0
             while n6 < netstack.MAX_NEIGH6 {
-                if let nb = netstack.netNeigh6At(n6) {
+                if let nb = netstack.netNeigh6AtV(vnetId: vnetId, n6) {
                     var rep: [512]UInt8 = [0; 512]
                     var pos: Int = 16
                     putU16(&rep, 4, RTM_NEWNEIGH)
@@ -1078,9 +1121,9 @@ func handleNetlinkSend(_ sockId: UInt32, req: Span[UInt8], len: Int, pid: UInt32
         let ifFlags = netparse.le32Read(req, 24)
         let change = netparse.le32Read(req, 28)
         if ifIndex != 0 && change != 0 {
-            if let cur = netstack.netIfGetByIndex(ifIndex) {
+            if let cur = netstack.netIfGetByIndexV(vnetId: vnetId, ifIndex) {
                 let merged = (cur.flags & ~change) | (ifFlags & change)
-                let _ = do { try netstack.netIfSetFlags(ifIndex, flags: merged); true } catch _ { false }
+                let _ = do { try netstack.netIfSetFlagsV(vnetId: vnetId, ifIndex, flags: merged); true } catch _ { false }
             }
         }
     } else if (msgType == RTM_NEWADDR || msgType == RTM_DELADDR) && len >= 24 {
@@ -1112,15 +1155,15 @@ func handleNetlinkSend(_ sockId: UInt32, req: Span[UInt8], len: Int, pid: UInt32
             if fam == AF_INET {
                 let mask = netstack.prefixLenToMask4(plen)
                 if msgType == RTM_NEWADDR {
-                    let _ = do { try netstack.netIfAddAddr4(ifIndex, addr: addr4, mask: mask, bcast: bcast4); true } catch _ { false }
+                    let _ = do { try netstack.netIfAddAddr4V(vnetId: vnetId, ifIndex, addr: addr4, mask: mask, bcast: bcast4); true } catch _ { false }
                 } else {
-                    let _ = do { try netstack.netIfDelAddr4(ifIndex, addr: addr4); true } catch _ { false }
+                    let _ = do { try netstack.netIfDelAddr4V(vnetId: vnetId, ifIndex, addr: addr4); true } catch _ { false }
                 }
             } else if fam == AF_INET6 {
                 if msgType == RTM_NEWADDR {
-                    let _ = do { try netstack.netIfAddAddr6(ifIndex, addr: addr6, prefixLen: plen, flags: 0); true } catch _ { false }
+                    let _ = do { try netstack.netIfAddAddr6V(vnetId: vnetId, ifIndex, addr: addr6, prefixLen: plen, flags: 0); true } catch _ { false }
                 } else {
-                    let _ = do { try netstack.netIfDelAddr6(ifIndex, addr: addr6); true } catch _ { false }
+                    let _ = do { try netstack.netIfDelAddr6V(vnetId: vnetId, ifIndex, addr: addr6); true } catch _ { false }
                 }
             }
         }
@@ -1154,16 +1197,16 @@ func handleNetlinkSend(_ sockId: UInt32, req: Span[UInt8], len: Int, pid: UInt32
             let mask = netstack.prefixLenToMask4(dstLen)
             if msgType == RTM_NEWROUTE {
                 let rfl: UInt32 = if gw4 != 0 { netstack.RTF_GATEWAY } else { 0 }
-                netstack.netRouteAdd4(dst: dst4, mask: mask, gw: gw4, ifIndex: oif, flags: rfl)
+                netstack.netRouteAdd4V(vnetId: vnetId, dst: dst4, mask: mask, gw: gw4, ifIndex: oif, flags: rfl)
             } else {
-                let _ = netstack.netRouteDel4(dst: dst4, mask: mask)
+                let _ = netstack.netRouteDel4V(vnetId: vnetId, dst: dst4, mask: mask)
             }
         } else if fam == AF_INET6 {
             if msgType == RTM_NEWROUTE {
                 let rfl: UInt32 = if !netparse.ip6IsZero(gw6) { netstack.RTF_GATEWAY } else { 0 }
-                netstack.netRouteAdd6(dst: dst6, prefixLen: dstLen, gw: gw6, ifIndex: oif, flags: rfl)
+                netstack.netRouteAdd6V(vnetId: vnetId, dst: dst6, prefixLen: dstLen, gw: gw6, ifIndex: oif, flags: rfl)
             } else {
-                let _ = netstack.netRouteDel6(dst: dst6, prefixLen: dstLen)
+                let _ = netstack.netRouteDel6V(vnetId: vnetId, dst: dst6, prefixLen: dstLen)
             }
         }
     }
@@ -1177,7 +1220,7 @@ func saRoundup8(_ saLen: Int) -> Int {
     if saLen <= 0 { 8 } else { (saLen &+ 7) & ~7 }
 }
 
-func handleRouteSend(_ sockId: UInt32, req: Span[UInt8], len: Int, pid: UInt32) {
+func handleRouteSend(_ sockId: UInt32, vnetId: UInt32, req: Span[UInt8], len: Int, pid: UInt32) {
     // FreeBSD struct rt_msghdr is 152 bytes (RTM_VERSION = 5)
     if len < 152 { return }
     let rtmType = req.get(3) ?? 0
@@ -1264,18 +1307,18 @@ func handleRouteSend(_ sockId: UInt32, req: Span[UInt8], len: Int, pid: UInt32) 
             mask4 = if (rtmFlags & netstack.RTF_HOST) != 0 { 0xffff_ffff } else if dst4 == 0 { 0 } else { 0xffff_ffff }
         }
         if rtmType == 1 || rtmType == 3 { // RTM_ADD / RTM_CHANGE
-            netstack.netRouteAdd4(dst: dst4, mask: mask4, gw: gw4, ifIndex: outIf, flags: rtmFlags)
+            netstack.netRouteAdd4V(vnetId: vnetId, dst: dst4, mask: mask4, gw: gw4, ifIndex: outIf, flags: rtmFlags)
         } else if rtmType == 2 { // RTM_DELETE
-            let _ = netstack.netRouteDel4(dst: dst4, mask: mask4)
+            let _ = netstack.netRouteDel4V(vnetId: vnetId, dst: dst4, mask: mask4)
         }
     } else if fam == AF_INET6 {
         if !hasMask6 {
             plen6 = if (rtmFlags & netstack.RTF_HOST) != 0 { 128 } else if netparse.ip6IsZero(dst6) { 0 } else { 128 }
         }
         if rtmType == 1 || rtmType == 3 {
-            netstack.netRouteAdd6(dst: dst6, prefixLen: plen6, gw: gw6, ifIndex: outIf, flags: rtmFlags)
+            netstack.netRouteAdd6V(vnetId: vnetId, dst: dst6, prefixLen: plen6, gw: gw6, ifIndex: outIf, flags: rtmFlags)
         } else if rtmType == 2 {
-            let _ = netstack.netRouteDel6(dst: dst6, prefixLen: plen6)
+            let _ = netstack.netRouteDel6V(vnetId: vnetId, dst: dst6, prefixLen: plen6)
         }
     }
 
@@ -1321,17 +1364,20 @@ public func sockSend(
     }
 
     // Dispatch AF_NETLINK and AF_ROUTE outside gNet lock (strict lock order: never hold gNet over gStack!).
-    let domCheck: UInt8 = gNet.withLock({ tbl =>
-        if tbl.socks[idx].inUse { tbl.socks[idx].domain } else { 0 }
+    let (domCheck, protoCheck, vnetCheck): (UInt8, UInt8, UInt32) = gNet.withLock({ tbl =>
+        if tbl.socks[idx].inUse {
+            (tbl.socks[idx].domain, tbl.socks[idx].proto, tbl.socks[idx].vnetId)
+        } else { (0, 0, 0) }
     })
     if domCheck == AF_NETLINK {
-        handleNetlinkSend(sockId, req: payload, len: sendLen, pid: pid)
+        let nlLen = if len > 2048 { 2048 } else if len < 0 { 0 } else { len }
+        handleNetlinkSend(sockId, vnetId: vnetCheck, proto: protoCheck, req: payload, len: nlLen, pid: pid)
         exec_sched.wchanWakeAll(key: WCHAN_SOCK_BASE | sockId.to[UInt64]())
         event.eventWakeAll()
-        return sendLen
+        return nlLen
     }
     if domCheck == AF_ROUTE {
-        handleRouteSend(sockId, req: payload, len: sendLen, pid: pid)
+        handleRouteSend(sockId, vnetId: vnetCheck, req: payload, len: sendLen, pid: pid)
         exec_sched.wchanWakeAll(key: WCHAN_SOCK_BASE | sockId.to[UInt64]())
         event.eventWakeAll()
         return sendLen

@@ -17,6 +17,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 from abi import run_abi
 from av_harness import avtest_one_isa
 from build_kernel import MODULE_NAMES, build_kernel_isa, build_modules_isa, generate_kld_abi_hash
+from c_harness import ctest_one_isa
 from drm_harness import drmtest_one_isa
 from dump import run_dump
 from hetero_harness import heterotest_one_isa
@@ -981,6 +982,27 @@ def cmd_heterotest(ws: WorkspaceEnv, args: Sequence[str]) -> int:
     return 0
 
 
+def cmd_ctest(ws: WorkspaceEnv, args: Sequence[str]) -> int:
+    isas = list(args) if args else list(ALL_ISAS)
+    for isa in isas:
+        if isa not in ALL_ISAS:
+            print(f"error: unknown ISA '{isa}'", file=sys.stderr)
+            return 2
+    env = child_env(ws)
+    host_c = ws.root / "tests" / "host_c"
+    if host_c.is_dir() and ws.vestrac.found:
+        print("==> running Track C1/C3 native host unit + 50,000-iteration fuzz campaign (tests/host_c)")
+        rc = _run_stream([str(ws.vestrac.path), "run", "--package", str(host_c)], cwd=ws.root, env=env)
+        if rc != 0:
+            return rc
+    for isa in isas:
+        rc = ctest_one_isa(ws, isa)
+        if rc != 0:
+            return rc
+    print("==> ctest passed")
+    return 0
+
+
 def cmd_powertest(ws: WorkspaceEnv, args: Sequence[str]) -> int:
     isas = _parse_isas(args)
     if isas is None:
@@ -1081,6 +1103,7 @@ def cmd_test(ws: WorkspaceEnv, _args: Sequence[str]) -> int:
         ("native Vestra Track H input/sound + 50k fuzz (tests/host_h)", Path("tests/host_h")),
         ("native Vestra Track G1-G2 DRM/fences + 50k fuzz (tests/host_g)", Path("tests/host_g")),
         ("native Vestra Track G3/G4/M8 Panthor/Linlon/QoS + 50k fuzz (tests/host_g4)", Path("tests/host_g4")),
+        ("native Vestra Track C1/C3 Jails/VNET + pf + 50k fuzz (tests/host_c)", Path("tests/host_c")),
         ("native Vestra M7 power/thermal + 50k fuzz (tests/host_m7)", Path("tests/host_m7")),
         ("zero-unsafe stateless model checker (check/)", Path("check")),
     ):

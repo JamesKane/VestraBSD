@@ -99,6 +99,7 @@ struct InetSock {
     var closing: Bool
     var activeUsers: UInt32
     var fileId: UInt32
+    var vnetId: UInt32
     var ownerPid: UInt32
     var ownerUid: UInt32
     var domain: UInt8
@@ -152,6 +153,7 @@ struct InetSock {
             closing: false,
             activeUsers: 0,
             fileId: 0,
+            vnetId: 0,
             ownerPid: 0,
             ownerUid: 0,
             domain: 0,
@@ -216,6 +218,7 @@ struct InetTable {
 
 // Emitted wire segment ready for transmission OUTSIDE gInet lock (strict lock order!).
 struct WireSeg {
+    var vnetId: UInt32
     var isV6: Bool
     var src4: UInt32
     var dst4: UInt32
@@ -225,7 +228,7 @@ struct WireSeg {
     var pktSlot: UInt32
 
     comptime static func empty() -> WireSeg {
-        WireSeg(isV6: false, src4: 0, dst4: 0, src6: [0; 16], dst6: [0; 16], ttl: 64, pktSlot: 0)
+        WireSeg(vnetId: 0, isV6: false, src4: 0, dst4: 0, src6: [0; 16], dst6: [0; 16], ttl: 64, pktSlot: 0)
     }
 }
 
@@ -295,10 +298,11 @@ func nextIssLocked(_ tbl: inout InetTable) -> UInt32 {
     tbl.issSeed
 }
 
-func portInUseLocked(_ tbl: InetTable, domain: UInt8, sockType: UInt8, port: UInt16, reuseAddr: Bool, reusePort: Bool) -> Bool {
+func portInUseLocked(_ tbl: InetTable, vnetId: UInt32, domain: UInt8, sockType: UInt8, port: UInt16, reuseAddr: Bool, reusePort: Bool) -> Bool {
     var i: Int = 0
     while i < MAX_INET_SOCKS {
         if tbl.socks[i].inUse && !tbl.socks[i].closing && tbl.socks[i].bound
+            && tbl.socks[i].vnetId == vnetId
             && tbl.socks[i].sockType == sockType && tbl.socks[i].local.port == port
         {
             let sameFam = (tbl.socks[i].domain == domain)
@@ -321,12 +325,12 @@ func portInUseLocked(_ tbl: InetTable, domain: UInt8, sockType: UInt8, port: UIn
     false
 }
 
-func allocEphPortLocked(_ tbl: inout InetTable, domain: UInt8, sockType: UInt8) -> UInt16 {
+func allocEphPortLocked(_ tbl: inout InetTable, vnetId: UInt32, domain: UInt8, sockType: UInt8) -> UInt16 {
     var tries: Int = 0
     while tries < 1024 {
         let p = tbl.nextEphPort
         tbl.nextEphPort = if tbl.nextEphPort >= 65500 { 49152 } else { tbl.nextEphPort &+ 1 }
-        if !portInUseLocked(tbl, domain: domain, sockType: sockType, port: p, reuseAddr: false, reusePort: false) {
+        if !portInUseLocked(tbl, vnetId: vnetId, domain: domain, sockType: sockType, port: p, reuseAddr: false, reusePort: false) {
             return p
         }
         tries = tries &+ 1
@@ -347,6 +351,7 @@ func materializeTcpBatchLocked(
     if tcpIdx == 0 || tcpIdx.to[Int]() > MAX_TCP_CONNS { return }
     let t = (tcpIdx &- 1).to[Int]()
     let isV6 = tbl.tcpConns[t].isIpv6
+    let vnetId = tbl.socks[sockIdx].vnetId
     let src4 = tbl.socks[sockIdx].local.v4
     let dst4 = tbl.socks[sockIdx].remote.v4
     let src6 = tbl.socks[sockIdx].local.v6
@@ -377,6 +382,7 @@ func materializeTcpBatchLocked(
                     let slot = pkt.intoSlot()
                     if slot != 0 {
                         out.segs[out.count] = WireSeg(
+                            vnetId: vnetId,
                             isV6: isV6,
                             src4: src4,
                             dst4: dst4,
@@ -407,9 +413,9 @@ func flushWireBatch(_ wb: WireBatch) {
                 let got = packet.pktCopyOut(pkt, off: 0, dst: &sp, cap: plen)
                 let _ = do {
                     if ws.isV6 {
-                        try netstack.netSendIp6(srcOverride: ws.src6, dst6: ws.dst6, nextHdr: netparse.IPPROTO_TCP, hopLimit: ws.ttl, payload: segBuf.span(), payloadLen: got)
+                        try netstack.netSendIp6V(vnetId: ws.vnetId, srcOverride: ws.src6, dst6: ws.dst6, nextHdr: netparse.IPPROTO_TCP, hopLimit: ws.ttl, payload: segBuf.span(), payloadLen: got)
                     } else {
-                        try netstack.netSendIp4(srcOverride: ws.src4, dst: ws.dst4, proto: netparse.IPPROTO_TCP, ttl: ws.ttl, payload: segBuf.span(), payloadLen: got)
+                        try netstack.netSendIp4V(vnetId: ws.vnetId, srcOverride: ws.src4, dst: ws.dst4, proto: netparse.IPPROTO_TCP, ttl: ws.ttl, payload: segBuf.span(), payloadLen: got)
                     }
                     true
                 } catch _ { false }
@@ -420,7 +426,7 @@ func flushWireBatch(_ wb: WireBatch) {
     }
 }
 
-func sendStandaloneRst4(src4: UInt32, dst4: UInt32, seg: netparse.TcpHdr, payloadLen: Int) {
+func sendStandaloneRst4(vnetId: UInt32, src4: UInt32, dst4: UInt32, seg: netparse.TcpHdr, payloadLen: Int) {
     if (seg.flags & netparse.TCP_RST) != 0 { return }
     let hasAck = (seg.flags & netparse.TCP_ACK) != 0
     var h = netparse.TcpHdr.empty()
@@ -438,12 +444,12 @@ func sendStandaloneRst4(src4: UInt32, dst4: UInt32, seg: netparse.TcpHdr, payloa
     var sp = buf.mutSpan()
     let _ = do {
         let hl = try netparse.writeTcp4(&sp, 0, src4: src4, dst4: dst4, h, payloadLen: 0)
-        try netstack.netSendIp4(srcOverride: src4, dst: dst4, proto: netparse.IPPROTO_TCP, ttl: 64, payload: buf.span(), payloadLen: hl)
+        try netstack.netSendIp4V(vnetId: vnetId, srcOverride: src4, dst: dst4, proto: netparse.IPPROTO_TCP, ttl: 64, payload: buf.span(), payloadLen: hl)
         true
     } catch _ { false }
 }
 
-func sendStandaloneRst6(src6: [16]UInt8, dst6: [16]UInt8, seg: netparse.TcpHdr, payloadLen: Int) {
+func sendStandaloneRst6(vnetId: UInt32, src6: [16]UInt8, dst6: [16]UInt8, seg: netparse.TcpHdr, payloadLen: Int) {
     if (seg.flags & netparse.TCP_RST) != 0 { return }
     let hasAck = (seg.flags & netparse.TCP_ACK) != 0
     var h = netparse.TcpHdr.empty()
@@ -461,7 +467,7 @@ func sendStandaloneRst6(src6: [16]UInt8, dst6: [16]UInt8, seg: netparse.TcpHdr, 
     var sp = buf.mutSpan()
     let _ = do {
         let hl = try netparse.writeTcp6(&sp, 0, src6: src6, dst6: dst6, h, payloadLen: 0)
-        try netstack.netSendIp6(srcOverride: src6, dst6: dst6, nextHdr: netparse.IPPROTO_TCP, hopLimit: 64, payload: buf.span(), payloadLen: hl)
+        try netstack.netSendIp6V(vnetId: vnetId, srcOverride: src6, dst6: dst6, nextHdr: netparse.IPPROTO_TCP, hopLimit: 64, payload: buf.span(), payloadLen: hl)
         true
     } catch _ { false }
 }
@@ -583,7 +589,7 @@ func enqueueDgramLocked(_ tbl: inout InetTable, sockIdx: Int, meta: DgramMeta, d
     true
 }
 
-func onRxIpv4(ifIndex: UInt32, ip4: netparse.Ipv4Hdr, frame: Span[UInt8], l4Off: Int, l4Len: Int) {
+func onRxIpv4(vnetId: UInt32, ifIndex: UInt32, ip4: netparse.Ipv4Hdr, frame: Span[UInt8], l4Off: Int, l4Len: Int) {
     let now = netstack.netNowMs()
 
     // 1. Raw IPv4 sockets (including ping ICMPv4 SOCK_RAW and SOCK_DGRAM IPPROTO_ICMP!)
@@ -596,7 +602,7 @@ func onRxIpv4(ifIndex: UInt32, ip4: netparse.Ipv4Hdr, frame: Span[UInt8], l4Off:
         gInet.withLock({ tbl =>
             var i: Int = 0
             while i < MAX_INET_SOCKS {
-                if tbl.socks[i].inUse && !tbl.socks[i].closing && tbl.socks[i].domain == DOM_INET {
+                if tbl.socks[i].inUse && !tbl.socks[i].closing && tbl.socks[i].vnetId == vnetId && tbl.socks[i].domain == DOM_INET {
                     let isRawMatch = tbl.socks[i].sockType == SOCK_RAW && (tbl.socks[i].proto == ip4.proto || tbl.socks[i].proto == 0)
                     let isDgramIcmp = tbl.socks[i].sockType == SOCK_DGRAM && tbl.socks[i].proto == netparse.IPPROTO_ICMP && ip4.proto == netparse.IPPROTO_ICMP
                     if isRawMatch || isDgramIcmp {
@@ -663,7 +669,7 @@ func onRxIpv4(ifIndex: UInt32, ip4: netparse.Ipv4Hdr, frame: Span[UInt8], l4Off:
             var bestIdx: Int = -1
             var i: Int = 0
             while i < MAX_INET_SOCKS {
-                if tbl.socks[i].inUse && !tbl.socks[i].closing && tbl.socks[i].sockType == SOCK_DGRAM
+                if tbl.socks[i].inUse && !tbl.socks[i].closing && tbl.socks[i].vnetId == vnetId && tbl.socks[i].sockType == SOCK_DGRAM
                     && tbl.socks[i].bound && tbl.socks[i].local.port == udp.dstPort
                 {
                     if tbl.socks[i].domain == DOM_INET {
@@ -717,7 +723,7 @@ func onRxIpv4(ifIndex: UInt32, ip4: netparse.Ipv4Hdr, frame: Span[UInt8], l4Off:
             // First search connected / active TCP PCBs (exact 4-tuple, including closing/lingering PCBs!)
             var i: Int = 0
             while i < MAX_INET_SOCKS {
-                if tbl.socks[i].inUse && tbl.socks[i].sockType == SOCK_STREAM && tbl.socks[i].tcpIdx != 0 {
+                if tbl.socks[i].inUse && tbl.socks[i].vnetId == vnetId && tbl.socks[i].sockType == SOCK_STREAM && tbl.socks[i].tcpIdx != 0 {
                     let t = (tbl.socks[i].tcpIdx &- 1).to[Int]()
                     if !tbl.tcpConns[t].isIpv6 && tbl.socks[i].local.port == tcp.dstPort && tbl.socks[i].remote.port == tcp.srcPort
                         && tbl.socks[i].remote.v4 == ip4.src && (tbl.socks[i].local.v4 == 0 || tbl.socks[i].local.v4 == ip4.dst)
@@ -767,7 +773,7 @@ func onRxIpv4(ifIndex: UInt32, ip4: netparse.Ipv4Hdr, frame: Span[UInt8], l4Off:
             if (tcp.flags & netparse.TCP_SYN) != 0 && (tcp.flags & netparse.TCP_ACK) == 0 {
                 var li: Int = 0
                 while li < MAX_INET_SOCKS {
-                    if tbl.socks[li].inUse && !tbl.socks[li].closing && tbl.socks[li].listening
+                    if tbl.socks[li].inUse && !tbl.socks[li].closing && tbl.socks[li].vnetId == vnetId && tbl.socks[li].listening
                         && tbl.socks[li].sockType == SOCK_STREAM && tbl.socks[li].local.port == tcp.dstPort
                     {
                         let famOk = (tbl.socks[li].domain == DOM_INET && (tbl.socks[li].local.v4 == 0 || tbl.socks[li].local.v4 == ip4.dst))
@@ -785,6 +791,7 @@ func onRxIpv4(ifIndex: UInt32, ip4: netparse.Ipv4Hdr, frame: Span[UInt8], l4Off:
                                 if tidx != 0 {
                                     tbl.socks[cIdx] = InetSock.empty()
                                     tbl.socks[cIdx].inUse = true
+                                    tbl.socks[cIdx].vnetId = vnetId
                                     tbl.socks[cIdx].domain = DOM_INET
                                     tbl.socks[cIdx].sockType = SOCK_STREAM
                                     tbl.socks[cIdx].proto = netparse.IPPROTO_TCP
@@ -826,7 +833,7 @@ func onRxIpv4(ifIndex: UInt32, ip4: netparse.Ipv4Hdr, frame: Span[UInt8], l4Off:
             flushWireBatch(wb)
         }
         if !matched {
-            sendStandaloneRst4(src4: ip4.dst, dst4: ip4.src, seg: tcp, payloadLen: payLen)
+            sendStandaloneRst4(vnetId: vnetId, src4: ip4.dst, dst4: ip4.src, seg: tcp, payloadLen: payLen)
         }
         if wakeId != 0 && (rxN || txN) {
             exec_sched.wchanWakeAll(key: WCHAN_INET_BASE &+ wakeId.to[UInt64]())
@@ -843,7 +850,7 @@ func onRxIpv4(ifIndex: UInt32, ip4: netparse.Ipv4Hdr, frame: Span[UInt8], l4Off:
     }
 }
 
-func onRxIpv6(ifIndex: UInt32, ip6: netparse.Ipv6Hdr, frame: Span[UInt8], l4Off: Int, l4Len: Int) {
+func onRxIpv6(vnetId: UInt32, ifIndex: UInt32, ip6: netparse.Ipv6Hdr, frame: Span[UInt8], l4Off: Int, l4Len: Int) {
     let now = netstack.netNowMs()
 
     // 1. Raw IPv6 / ICMPv6 sockets (ping6!)
@@ -854,7 +861,7 @@ func onRxIpv6(ifIndex: UInt32, ip6: netparse.Ipv6Hdr, frame: Span[UInt8], l4Off:
         gInet.withLock({ tbl =>
             var i: Int = 0
             while i < MAX_INET_SOCKS {
-                if tbl.socks[i].inUse && !tbl.socks[i].closing && tbl.socks[i].domain == DOM_INET6
+                if tbl.socks[i].inUse && !tbl.socks[i].closing && tbl.socks[i].vnetId == vnetId && tbl.socks[i].domain == DOM_INET6
                     && tbl.socks[i].sockType == SOCK_RAW && tbl.socks[i].proto == netparse.IPPROTO_ICMPV6
                 {
                     let scope = if netparse.ip6IsLinkLocal(ip6.src) { ifIndex } else { 0 }
@@ -926,7 +933,7 @@ func onRxIpv6(ifIndex: UInt32, ip6: netparse.Ipv6Hdr, frame: Span[UInt8], l4Off:
             var bestIdx: Int = -1
             var i: Int = 0
             while i < MAX_INET_SOCKS {
-                if tbl.socks[i].inUse && !tbl.socks[i].closing && tbl.socks[i].domain == DOM_INET6
+                if tbl.socks[i].inUse && !tbl.socks[i].closing && tbl.socks[i].vnetId == vnetId && tbl.socks[i].domain == DOM_INET6
                     && tbl.socks[i].sockType == SOCK_DGRAM && tbl.socks[i].bound && tbl.socks[i].local.port == udp.dstPort
                 {
                     let lMatch = netparse.ip6IsZero(tbl.socks[i].local.v6) || netparse.ip6Equal(tbl.socks[i].local.v6, ip6.dst)
@@ -969,7 +976,7 @@ func onRxIpv6(ifIndex: UInt32, ip6: netparse.Ipv6Hdr, frame: Span[UInt8], l4Off:
             let icHdr = netparse.Icmp6Hdr(msgType: 1, code: 4, checksum: 0, rest: 0)
             let _ = do {
                 let _ = try netparse.writeIcmp6(&isp, 0, 8 &+ embLen, src6: ip6.dst, dst6: ip6.src, icHdr)
-                try netstack.netSendIp6(srcOverride: ip6.dst, dst6: ip6.src, nextHdr: netparse.IPPROTO_ICMPV6, hopLimit: 64, payload: icmpBuf.span(), payloadLen: 8 &+ embLen)
+                try netstack.netSendIp6V(vnetId: vnetId, srcOverride: ip6.dst, dst6: ip6.src, nextHdr: netparse.IPPROTO_ICMPV6, hopLimit: 64, payload: icmpBuf.span(), payloadLen: 8 &+ embLen)
                 true
             } catch _ { false }
         }
@@ -993,7 +1000,7 @@ func onRxIpv6(ifIndex: UInt32, ip6: netparse.Ipv6Hdr, frame: Span[UInt8], l4Off:
         let (matched, wakeId, wakeFile, rxN, txN, wakeParentId, wakeParentFile): (Bool, UInt32, UInt32, Bool, Bool, UInt32, UInt32) = gInet.withLock({ tbl =>
             var i: Int = 0
             while i < MAX_INET_SOCKS {
-                if tbl.socks[i].inUse && tbl.socks[i].sockType == SOCK_STREAM && tbl.socks[i].tcpIdx != 0 {
+                if tbl.socks[i].inUse && tbl.socks[i].vnetId == vnetId && tbl.socks[i].sockType == SOCK_STREAM && tbl.socks[i].tcpIdx != 0 {
                     let t = (tbl.socks[i].tcpIdx &- 1).to[Int]()
                     if tbl.tcpConns[t].isIpv6 && tbl.socks[i].local.port == tcp.dstPort && tbl.socks[i].remote.port == tcp.srcPort
                         && netparse.ip6Equal(tbl.socks[i].remote.v6, ip6.src)
@@ -1042,7 +1049,7 @@ func onRxIpv6(ifIndex: UInt32, ip6: netparse.Ipv6Hdr, frame: Span[UInt8], l4Off:
             if (tcp.flags & netparse.TCP_SYN) != 0 && (tcp.flags & netparse.TCP_ACK) == 0 {
                 var li: Int = 0
                 while li < MAX_INET_SOCKS {
-                    if tbl.socks[li].inUse && !tbl.socks[li].closing && tbl.socks[li].listening
+                    if tbl.socks[li].inUse && !tbl.socks[li].closing && tbl.socks[li].vnetId == vnetId && tbl.socks[li].listening
                         && tbl.socks[li].domain == DOM_INET6 && tbl.socks[li].sockType == SOCK_STREAM
                         && tbl.socks[li].local.port == tcp.dstPort
                         && (netparse.ip6IsZero(tbl.socks[li].local.v6) || netparse.ip6Equal(tbl.socks[li].local.v6, ip6.dst))
@@ -1059,6 +1066,7 @@ func onRxIpv6(ifIndex: UInt32, ip6: netparse.Ipv6Hdr, frame: Span[UInt8], l4Off:
                             if tidx != 0 {
                                 tbl.socks[cIdx] = InetSock.empty()
                                 tbl.socks[cIdx].inUse = true
+                                tbl.socks[cIdx].vnetId = vnetId
                                 tbl.socks[cIdx].domain = DOM_INET6
                                 tbl.socks[cIdx].sockType = SOCK_STREAM
                                 tbl.socks[cIdx].proto = netparse.IPPROTO_TCP
@@ -1096,7 +1104,7 @@ func onRxIpv6(ifIndex: UInt32, ip6: netparse.Ipv6Hdr, frame: Span[UInt8], l4Off:
         })
 
         if wb.count > 0 { flushWireBatch(wb) }
-        if !matched { sendStandaloneRst6(src6: ip6.dst, dst6: ip6.src, seg: tcp, payloadLen: payLen) }
+        if !matched { sendStandaloneRst6(vnetId: vnetId, src6: ip6.dst, dst6: ip6.src, seg: tcp, payloadLen: payLen) }
         if wakeId != 0 && (rxN || txN) {
             exec_sched.wchanWakeAll(key: WCHAN_INET_BASE &+ wakeId.to[UInt64]())
             if wakeFile != 0 && (rxN || txN) {
@@ -1157,6 +1165,22 @@ public func inetSetFileId(_ id: UInt32, fileId: UInt32) {
     let idx = (id &- 1).to[Int]()
     gInet.withLock({ tbl =>
         if tbl.socks[idx].inUse { tbl.socks[idx].fileId = fileId }
+    })
+}
+
+public func inetSetVnetId(_ id: UInt32, vnetId: UInt32) {
+    if !validInet(id) { return }
+    let idx = (id &- 1).to[Int]()
+    gInet.withLock({ tbl =>
+        if tbl.socks[idx].inUse { tbl.socks[idx].vnetId = vnetId }
+    })
+}
+
+public func inetGetVnetId(_ id: UInt32) -> UInt32 {
+    if !validInet(id) { return 0 }
+    let idx = (id &- 1).to[Int]()
+    gInet.withLock({ tbl =>
+        if tbl.socks[idx].inUse { tbl.socks[idx].vnetId } else { 0 }
     })
 }
 
@@ -1237,10 +1261,11 @@ public func inetBind(_ id: UInt32, addr: InetAddr) throws(errno.Errno) {
         if dom == DOM_INET && addr.isV6 { return errno.EAFNOSUPPORT }
         if dom == DOM_INET6 && !addr.isV6 { return errno.EAFNOSUPPORT }
         var port = addr.port
+        let vid = tbl.socks[idx].vnetId
         if port == 0 && tbl.socks[idx].sockType != SOCK_RAW {
-            port = allocEphPortLocked(&tbl, domain: dom, sockType: tbl.socks[idx].sockType)
+            port = allocEphPortLocked(&tbl, vnetId: vid, domain: dom, sockType: tbl.socks[idx].sockType)
         } else if port != 0 && tbl.socks[idx].sockType != SOCK_RAW {
-            if portInUseLocked(tbl, domain: dom, sockType: tbl.socks[idx].sockType, port: port, reuseAddr: tbl.socks[idx].reuseAddr, reusePort: tbl.socks[idx].reusePort) {
+            if portInUseLocked(tbl, vnetId: vid, domain: dom, sockType: tbl.socks[idx].sockType, port: port, reuseAddr: tbl.socks[idx].reuseAddr, reusePort: tbl.socks[idx].reusePort) {
                 return errno.EADDRINUSE
             }
         }
@@ -1261,7 +1286,8 @@ public func inetListen(_ id: UInt32, backlog: Int) throws(errno.Errno) {
         if !tbl.socks[idx].inUse || tbl.socks[idx].closing { return errno.EBADF }
         if tbl.socks[idx].sockType != SOCK_STREAM { return errno.EOPNOTSUPP }
         if !tbl.socks[idx].bound {
-            tbl.socks[idx].local.port = allocEphPortLocked(&tbl, domain: tbl.socks[idx].domain, sockType: SOCK_STREAM)
+            let vid = tbl.socks[idx].vnetId
+            tbl.socks[idx].local.port = allocEphPortLocked(&tbl, vnetId: vid, domain: tbl.socks[idx].domain, sockType: SOCK_STREAM)
             tbl.socks[idx].bound = true
         }
         tbl.socks[idx].listening = true
@@ -1314,9 +1340,9 @@ public func inetConnect(_ id: UInt32, dst: InetAddr, nonblock: Bool) using exec_
     let idx = (id &- 1).to[Int]()
 
     // Resolve source IP outside gInet lock first!
-    let (sockType, domain): (UInt8, UInt8) = gInet.withLock({ tbl =>
-        if !tbl.socks[idx].inUse { return (0, 0) }
-        (tbl.socks[idx].sockType, tbl.socks[idx].domain)
+    let (sockType, domain, sockVnet): (UInt8, UInt8, UInt32) = gInet.withLock({ tbl =>
+        if !tbl.socks[idx].inUse { return (0, 0, 0) }
+        (tbl.socks[idx].sockType, tbl.socks[idx].domain, tbl.socks[idx].vnetId)
     })
     if sockType == 0 { throw errno.EBADF }
 
@@ -1332,11 +1358,11 @@ public func inetConnect(_ id: UInt32, dst: InetAddr, nonblock: Bool) using exec_
     var src4: UInt32 = 0
     var src6: [16]UInt8 = [0; 16]
     if useV6 {
-        let (ifIdx, s6, _) = netstack.netSelectSrcIp6(dst6: effDst6)
+        let (ifIdx, s6, _) = netstack.netSelectSrcIp6V(vnetId: sockVnet, dst6: effDst6)
         if ifIdx == 0 { throw errno.ENETUNREACH }
         src6 = s6
     } else {
-        let (ifIdx, s4, _) = netstack.netSelectSrcIp4(dst: effDst4)
+        let (ifIdx, s4, _) = netstack.netSelectSrcIp4V(vnetId: sockVnet, dst: effDst4)
         if ifIdx == 0 { throw errno.ENETUNREACH }
         src4 = s4
     }
@@ -1345,7 +1371,7 @@ public func inetConnect(_ id: UInt32, dst: InetAddr, nonblock: Bool) using exec_
         gInet.withLock({ tbl =>
             if !tbl.socks[idx].inUse { return }
             if !tbl.socks[idx].bound && sockType == SOCK_DGRAM {
-                tbl.socks[idx].local.port = allocEphPortLocked(&tbl, domain: domain, sockType: sockType)
+                tbl.socks[idx].local.port = allocEphPortLocked(&tbl, vnetId: sockVnet, domain: domain, sockType: sockType)
                 tbl.socks[idx].bound = true
             }
             if !useV6 && tbl.socks[idx].local.v4 == 0 { tbl.socks[idx].local.v4 = src4 }
@@ -1370,7 +1396,7 @@ public func inetConnect(_ id: UInt32, dst: InetAddr, nonblock: Bool) using exec_
         let tidx = allocTcpLocked(&tbl)
         if tidx == 0 { return errno.ENOBUFS }
         if !tbl.socks[idx].bound || tbl.socks[idx].local.port == 0 {
-            tbl.socks[idx].local.port = allocEphPortLocked(&tbl, domain: domain, sockType: SOCK_STREAM)
+            tbl.socks[idx].local.port = allocEphPortLocked(&tbl, vnetId: sockVnet, domain: domain, sockType: SOCK_STREAM)
             tbl.socks[idx].bound = true
         }
         if !useV6 {
@@ -1608,12 +1634,13 @@ public func inetSendTo(
     // 2. UDP send (IPv4 or IPv6)
     if sockType == SOCK_DGRAM && proto == netparse.IPPROTO_UDP {
         if len > 1472 { throw errno.EMSGSIZE }
-        let localPort: UInt16 = gInet.withLock({ tbl =>
+        let (localPort, sockVnet): (UInt16, UInt32) = gInet.withLock({ tbl =>
             if !tbl.socks[idx].bound {
-                tbl.socks[idx].local.port = allocEphPortLocked(&tbl, domain: domain, sockType: SOCK_DGRAM)
+                let vid = tbl.socks[idx].vnetId
+                tbl.socks[idx].local.port = allocEphPortLocked(&tbl, vnetId: vid, domain: domain, sockType: SOCK_DGRAM)
                 tbl.socks[idx].bound = true
             }
-            tbl.socks[idx].local.port
+            (tbl.socks[idx].local.port, tbl.socks[idx].vnetId)
         })
         var useV6 = (domain == DOM_INET6)
         var dst4 = target.v4
@@ -1628,24 +1655,25 @@ public func inetSendTo(
         var usp = udpBuf.mutSpan()
 
         if !useV6 {
-            let (ifIdx, routeSrc, _) = netstack.netSelectSrcIp4(dst: dst4)
+            let (ifIdx, routeSrc, _) = netstack.netSelectSrcIp4V(vnetId: sockVnet, dst: dst4)
             if ifIdx == 0 { throw errno.ENETUNREACH }
             let boundSrc = gInet.withLock({ tbl => tbl.socks[idx].local.v4 })
             let src4 = if boundSrc != 0 { boundSrc } else { routeSrc }
             let _ = try netparse.writeUdp4(&usp, 0, src4: src4, dst4: dst4, srcPort: localPort, dstPort: target.port, payloadLen: len)
-            try netstack.netSendIp4(srcOverride: src4, dst: dst4, proto: netparse.IPPROTO_UDP, ttl: ttl, payload: udpBuf.span(), payloadLen: netparse.UDP_HLEN &+ len)
+            try netstack.netSendIp4V(vnetId: sockVnet, srcOverride: src4, dst: dst4, proto: netparse.IPPROTO_UDP, ttl: ttl, payload: udpBuf.span(), payloadLen: netparse.UDP_HLEN &+ len)
         } else {
-            let (ifIdx, routeSrc, _) = netstack.netSelectSrcIp6(dst6: target.v6)
+            let (ifIdx, routeSrc, _) = netstack.netSelectSrcIp6V(vnetId: sockVnet, dst6: target.v6)
             if ifIdx == 0 { throw errno.ENETUNREACH }
             let boundSrc = gInet.withLock({ tbl => tbl.socks[idx].local.v6 })
             let src6 = if !netparse.ip6IsZero(boundSrc) { boundSrc } else { routeSrc }
             let _ = try netparse.writeUdp6(&usp, 0, src6: src6, dst6: target.v6, srcPort: localPort, dstPort: target.port, payloadLen: len)
-            try netstack.netSendIp6(srcOverride: src6, dst6: target.v6, nextHdr: netparse.IPPROTO_UDP, hopLimit: ttl, payload: udpBuf.span(), payloadLen: netparse.UDP_HLEN &+ len)
+            try netstack.netSendIp6V(vnetId: sockVnet, srcOverride: src6, dst6: target.v6, nextHdr: netparse.IPPROTO_UDP, hopLimit: ttl, payload: udpBuf.span(), payloadLen: netparse.UDP_HLEN &+ len)
         }
         return len
     }
 
     // 3. Raw IPv4 / ICMPv4 / ICMPv6 send (ping, ping6!)
+    let rawVnet: UInt32 = gInet.withLock({ tbl => tbl.socks[idx].vnetId })
     if len > 1500 { throw errno.EMSGSIZE }
     var rawBuf: [1500]UInt8 = [0; 1500]
     var i: Int = 0
@@ -1653,9 +1681,9 @@ public func inetSendTo(
 
     if domain == DOM_INET {
         if hdrIncl {
-            let (ifIdx, _, nh) = netstack.netSelectSrcIp4(dst: target.v4)
+            let (ifIdx, _, nh) = netstack.netSelectSrcIp4V(vnetId: rawVnet, dst: target.v4)
             if ifIdx == 0 { throw errno.ENETUNREACH }
-            try netstack.netSendIp4Packet(ifIndex: ifIdx, nextHop: nh, dstIp: target.v4, ipBytes: rawBuf.span(), ipLen: len)
+            try netstack.netSendIp4PacketV(vnetId: rawVnet, ifIndex: ifIdx, nextHop: nh, dstIp: target.v4, ipBytes: rawBuf.span(), ipLen: len)
         } else {
             // Recompute ICMPv4 checksum if zero (for DGRAM ICMP)
             if proto == netparse.IPPROTO_ICMP && len >= 8 && rawBuf[2] == 0 && rawBuf[3] == 0 {
@@ -1663,13 +1691,13 @@ public func inetSendTo(
                 rawBuf[2] = ((csum >> 8) & 0xff).toWrapping[UInt8]()
                 rawBuf[3] = (csum & 0xff).toWrapping[UInt8]()
             }
-            try netstack.netSendIp4(srcOverride: 0, dst: target.v4, proto: proto, ttl: ttl, payload: rawBuf.span(), payloadLen: len)
+            try netstack.netSendIp4V(vnetId: rawVnet, srcOverride: 0, dst: target.v4, proto: proto, ttl: ttl, payload: rawBuf.span(), payloadLen: len)
         }
         return len
     }
 
     // IPv6 RAW (ICMPv6: kernel always computes ICMPv6 checksum per RFC 3542!)
-    let (ifIdx, src6, _) = netstack.netSelectSrcIp6(dst6: target.v6)
+    let (ifIdx, src6, _) = netstack.netSelectSrcIp6V(vnetId: rawVnet, dst6: target.v6)
     if ifIdx == 0 { throw errno.ENETUNREACH }
     if proto == netparse.IPPROTO_ICMPV6 && len >= 8 {
         rawBuf[2] = 0
@@ -1678,7 +1706,7 @@ public func inetSendTo(
         rawBuf[2] = ((csum >> 8) & 0xff).toWrapping[UInt8]()
         rawBuf[3] = (csum & 0xff).toWrapping[UInt8]()
     }
-    try netstack.netSendIp6(srcOverride: src6, dst6: target.v6, nextHdr: proto, hopLimit: ttl, payload: rawBuf.span(), payloadLen: len)
+    try netstack.netSendIp6V(vnetId: rawVnet, srcOverride: src6, dst6: target.v6, nextHdr: proto, hopLimit: ttl, payload: rawBuf.span(), payloadLen: len)
     len
 }
 

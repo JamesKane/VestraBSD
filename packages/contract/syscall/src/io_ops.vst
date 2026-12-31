@@ -9,6 +9,7 @@ forbid RawMemory, Mmio, Asm, Extern
 
 import arch.uaccess
 import contract_syscall.av_ops
+import contract_syscall.c_ops
 import contract_syscall.drm_ops
 import contract_syscall.m5_net_ops
 import contract_syscall.sysctl
@@ -31,6 +32,7 @@ import svc_net.bpf
 import svc_net.netstack
 import svc_net.socket
 import svc_net.transport
+import svc_net.tun
 import svc_sound.sound_svc
 import vfs.fd
 import vfs.pipe
@@ -220,8 +222,23 @@ public func sysOpenAt(dirfd: Int32, pathPtr: UInt64, flags: UInt32, mode: UInt32
             fkind = fd.FILE_DEVCTL
         } else if st2.devKind == vnode.DEV_BPF {
             let bpfId = try bpf.bpfOpen()
+            bpf.bpfSetVnetId(bpfId, vnetId: table.procCurrentVnetId())
             fkind = fd.FILE_BPF
             auxId = bpfId
+        } else if st2.devKind == vnode.DEV_PF {
+            fkind = fd.FILE_PF
+            auxId = table.procCurrentVnetId()
+        } else if st2.devKind == vnode.DEV_TUN || st2.devKind == vnode.DEV_TAP {
+            let rawUnit = vnode.vfsDevUnitOf(vid)
+            let reqU: Int32 = if rawUnit == 0xffff_ffff { -1 } else { rawUnit.toWrapping[Int32]() }
+            let tid = try tun.tunOpen(
+                vnetId: table.procCurrentVnetId(),
+                isTap: st2.devKind == vnode.DEV_TAP,
+                reqUnit: reqU,
+                ownerPid: table.procGetPid()
+            )
+            fkind = fd.FILE_TUN
+            auxId = tid
         } else if st2.devKind == vnode.DEV_PCI {
             fkind = fd.FILE_PCI
         } else if st2.devKind == vnode.DEV_ACPI {
@@ -275,10 +292,13 @@ public func sysOpenAt(dirfd: Int32, pathPtr: UInt64, flags: UInt32, mode: UInt32
         else if fkind == fd.FILE_DSP { sound_svc.dspClose(auxId) }
         else if fkind == fd.FILE_MIXER { sound_svc.mixerClose(auxId) }
         else if fkind == fd.FILE_DRM { accel_svc.drmClientClose(auxId) }
+        else if fkind == fd.FILE_TUN { tun.tunClose(auxId) }
         throw e
     }
     if fkind == fd.FILE_BPF {
         bpf.bpfSetFileId(auxId, fileId: fid)
+    } else if fkind == fd.FILE_TUN {
+        tun.tunSetFileId(auxId, fileId: fid)
     }
     let fdNum: Int = do {
         try table.procFdAlloc(minFd: 0, fileId: fid, cloexec: (flags & fd.O_CLOEXEC) != 0)
@@ -350,6 +370,15 @@ func readFileDesc(
 
     if f.kind == fd.FILE_BPF {
         return try readBpfFileDesc(bpfId: f.auxId, userBuf: userBuf, count: count, nonblock: nonblock)
+    }
+
+    if f.kind == fd.FILE_TUN {
+        var tbuf: [1600]UInt8 = [0; 1600]
+        let lim = if count < 1600 { count } else { 1600 }
+        var tsp = tbuf.mutSpan()
+        let got = try tun.tunRead(f.auxId, dst: &tsp, maxLen: lim, nonblock: nonblock)
+        if got > 0 && !uaccess.archCopyOut(userBuf, src: tbuf.span(), len: got) { throw errno.EFAULT }
+        return got.to[UInt64]()
     }
 
     if f.kind == fd.FILE_EVDEV {
@@ -620,6 +649,15 @@ func writeFileDesc(
 
     if f.kind == fd.FILE_BPF {
         return try writeBpfFrame(auxId: f.auxId, userBuf: userBuf, count: count)
+    }
+
+    if f.kind == fd.FILE_TUN {
+        let lim = if count < 1600 { count } else { 1600 }
+        var tbuf: [1600]UInt8 = [0; 1600]
+        var tsp = tbuf.mutSpan()
+        if !uaccess.archCopyIn(userBuf, dst: &tsp, len: lim) { throw errno.EFAULT }
+        let written = try tun.tunWrite(f.auxId, src: tbuf.span(), len: lim)
+        return written.to[UInt64]()
     }
 
     if f.kind == fd.FILE_EVDEV {
@@ -942,7 +980,7 @@ func writeBpfIov(
         i = i &+ 1
     }
     if total == 0 { return 0 }
-    try netstack.netSendRawL2(ifIndex: ifIdx, hdrCmplt: bpf.bpfGetHdrCmplt(bpfId), frame: fbuf.span(), len: total)
+    try netstack.netSendRawL2V(vnetId: bpf.bpfGetVnetId(bpfId), ifIndex: ifIdx, hdrCmplt: bpf.bpfGetHdrCmplt(bpfId), frame: fbuf.span(), len: total)
     total.to[UInt64]()
 }
 
@@ -1388,6 +1426,14 @@ public func sysIoctl(fdNum: Int, com: UInt64, dataPtr: UInt64) using exec_sched.
         return try m5_net_ops.handleBpfIoctl(bpfId: f.auxId, com: com, dataPtr: dataPtr)
     }
 
+    if f.kind == fd.FILE_PF {
+        return try c_ops.handlePfIoctl(vnetId: f.auxId, com: com, dataPtr: dataPtr)
+    }
+
+    if f.kind == fd.FILE_TUN {
+        return try c_ops.handleTunIoctl(tunId: f.auxId, com: com, dataPtr: dataPtr)
+    }
+
     if f.kind == fd.FILE_EVDEV {
         return try av_ops.handleEvdevIoctl(clientId: f.auxId, com: com, dataPtr: dataPtr)
     }
@@ -1447,7 +1493,7 @@ public func sysIoctl(fdNum: Int, com: UInt64, dataPtr: UInt64) using exec_sched.
     }
 
     if f.kind == fd.FILE_SOCKET {
-        return try m5_net_ops.handleNetIoctl(com: com, dataPtr: dataPtr)
+        return try m5_net_ops.handleNetIoctl(sockId: f.auxId, com: com, dataPtr: dataPtr)
     }
 
     if com == FIODTYPE {

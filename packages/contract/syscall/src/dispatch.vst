@@ -13,6 +13,7 @@ import arch.boot_info
 import arch.console
 import arch.trap
 import arch.uaccess
+import contract_syscall.c_ops
 import contract_syscall.io_ops
 import contract_syscall.kld_ops
 import contract_syscall.m3_selftest
@@ -44,6 +45,7 @@ import foundation.sync
 import machine.graph
 import maps
 import proc.exec
+import proc.jail
 import proc.table
 import signals
 import svc_accel.accel_svc
@@ -549,6 +551,15 @@ func dispatchSyscall(_ req: SyscallReq, _ tf: inout trap.TrapFrame) using exec_s
             try table.procSigFastblock(cmd: a0.toWrapping[Int32](), ptrVa: a1)
             return .val(0)
         }
+
+        // ---- Track C1: Hierarchical Jails & Jail Descriptors ----
+        if n == 338 { return .val(try c_ops.sysJail(jailPtr: a0)) }
+        if n == 436 { return .val(try c_ops.sysJailAttach(jidRaw: a0.toWrapping[Int32]())) }
+        if n == 506 { return .val(try c_ops.sysJailGet(iovPtr: a0, niov: a1.toWrapping[UInt32](), flags: a2.toWrapping[UInt32]())) }
+        if n == 507 { return .val(try c_ops.sysJailSet(iovPtr: a0, niov: a1.toWrapping[UInt32](), flags: a2.toWrapping[UInt32]())) }
+        if n == 508 { return .val(try c_ops.sysJailRemove(jidRaw: a0.toWrapping[Int32]())) }
+        if n == 597 { return .val(try c_ops.sysJailAttachJd(jdFd: a0.toWrapping[Int32]())) }
+        if n == 598 { return .val(try c_ops.sysJailRemoveJd(jdFd: a0.toWrapping[Int32]())) }
 
         // ---- Memory management ----
         if n == 477 {
@@ -1093,6 +1104,8 @@ public func bootstrapSystem(_ info: boot_info.BootInfo, _ mg: machine.graph.Grap
     event.eventRegisterDrmHooks(syncFilePoll: accel_svc.drmSyncFilePoll)
     pipe.pipeRegisterEventWake(event.eventWakeAll)
     netstack.netStackInit()
+    jail.jailInit()
+    jail.jailRegisterVnetHooks(onCreate: netstack.netVnetCreate, onDestroy: netstack.netVnetDestroy)
     transport.inetTransportInit()
 
     if hasMfs {

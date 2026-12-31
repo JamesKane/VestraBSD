@@ -177,6 +177,18 @@ public func main() -> Int32 {
     if !checkClean("panthor-hang-recovery", models.PanthorHangRecoveryModel(bugFreeBeforeReset: false), weak: true) { return 76 }
     if !checkBug("panthor-hang-recovery/free-before-reset", models.PanthorHangRecoveryModel(bugFreeBeforeReset: true), weak: true) { return 77 }
 
-    io.print("VB_CHECK_OK (34/34 clean models passed, 43/43 planted bugs caught)")
+    // Model 35 (Track C1): jail + VNET teardown vs concurrent socket/epair access (clean + 1 planted bug)
+    if !checkClean("jail-vnet-teardown", models.JailVnetTeardownModel(bugReuseBeforeRefZero: false), weak: true) { return 78 }
+    if !checkBug("jail-vnet-teardown/reuse-before-ref-zero", models.JailVnetTeardownModel(bugReuseBeforeRefZero: true), weak: true) { return 79 }
+
+    // Model 36 (Track C3): pf atomic ticketed ruleset swap vs concurrent packet eval (clean + 1 planted bug)
+    if !checkClean("pf-ruleset-swap", models.PfRulesetSwapModel(bugNonAtomicClear: false), weak: false) { return 80 }
+    if !checkBug("pf-ruleset-swap/non-atomic-clear", models.PfRulesetSwapModel(bugNonAtomicClear: true), weak: false) { return 81 }
+
+    // Model 37 (Track C3): bridge FDB forwarding + epair loop freedom (clean + 1 planted bug)
+    if !checkClean("bridge-epair-loop", models.BridgeEpairLoopModel(bugFloodBackToIngress: false), weak: true) { return 82 }
+    if !checkBug("bridge-epair-loop/flood-back-to-ingress", models.BridgeEpairLoopModel(bugFloodBackToIngress: true), weak: true) { return 83 }
+
+    io.print("VB_CHECK_OK (37/37 clean models passed, 46/46 planted bugs caught)")
     0
 }

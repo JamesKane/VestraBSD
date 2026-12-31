@@ -19,6 +19,7 @@ maps       = { path = "../../lib/maps" }
 lease_core = { path = "../../lib/lease" }
 netparse   = { path = "../../lib/netparse" }
 tcplib     = { path = "../../lib/tcp" }
+pflib      = { path = "../../lib/pf" }
 core       = { path = "../../core" }
 drivers    = { path = "../../drivers/bus" }
 vfs        = { path = "../vfs" }
@@ -27,6 +28,8 @@ svc_event  = { path = "../event" }
 [modules]
 "svc_net.packet"    = ["src/packet.vst"]
 "svc_net.bpf"       = ["src/bpf.vst"]
+"svc_net.pf"        = ["src/pf.vst"]
+"svc_net.tun"       = ["src/tun.vst"]
 "svc_net.netstack"  = ["src/netstack.vst"]
 "svc_net.transport" = ["src/transport.vst"]
 "svc_net.socket"    = ["src/socket.vst"]

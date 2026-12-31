@@ -1,0 +1,385 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Native host unit tests & 50,000-iteration fuzz campaign for Track C1 (`jaillib`)
+// and Track C3 (`pflib`) (docs/lld/jails.md, docs/lld/pf.md).
+
+module host_c
+
+import auth
+import foundation.errno
+import jaillib
+import pflib
+import std.io
+
+@extern("C") @symbol("vb_platform_irq_save") public func hostIrqSave() -> UInt64 { 0x200 }
+@extern("C") @symbol("vb_platform_irq_restore") public func hostIrqRestore(_ s: UInt64) { let _ = s }
+@extern("C") @symbol("vb_platform_cpu_relax") public func hostCpuRelax() {}
+@extern("C") @symbol("vb_platform_lock_check_acquire") public func hostLockAcq(_ r: UInt8) { let _ = r }
+@extern("C") @symbol("vb_platform_lock_check_release") public func hostLockRel(_ r: UInt8) { let _ = r }
+@extern("C") @symbol("vb_platform_post_irq_enable") public func hostPostIrq() {}
+@extern("C") @symbol("vb_platform_log_write") public func hostLogWrite(_ buf: Ptr[UInt8], _ len: UInt) {
+    let _ = buf; let _ = len
+}
+
+func fail(_ msg: Str) -> Int {
+    io.print("HOST_C_FAIL: ")
+    io.print(msg)
+    1
+}
+
+func makeName64(_ s: Str) -> ([64]UInt8, Int) {
+    var b: [64]UInt8 = [0; 64]
+    var n: Int = 0
+    for ch in s.bytes() {
+        if n < 63 { b[n] = ch; n = n &+ 1 }
+    }
+    (b, n)
+}
+
+func makeName32(_ s: Str) -> ([32]UInt8, Int) {
+    var b: [32]UInt8 = [0; 32]
+    var n: Int = 0
+    for ch in s.bytes() {
+        if n < 31 { b[n] = ch; n = n &+ 1 }
+    }
+    (b, n)
+}
+
+func makeName16(_ s: Str) -> ([16]UInt8, Int) {
+    var b: [16]UInt8 = [0; 16]
+    var n: Int = 0
+    for ch in s.bytes() {
+        if n < 15 { b[n] = ch; n = n &+ 1 }
+    }
+    (b, n)
+}
+
+func testJailHierarchyAndNarrowing() -> Int {
+    var tbl = jaillib.PrisonTable.empty()
+    jaillib.prisonTableInit(&tbl, rootVnode: 1)
+
+    // 1. Create persistent parent jail with children.max = 2, allow.raw_sockets, VNET 1
+    var sp1 = jaillib.PrisonSpec.empty()
+    let (n1, l1) = makeName64("parent1")
+    sp1.name = n1; sp1.nameLen = l1; sp1.hasName = true
+    sp1.persist = true; sp1.hasPersist = true
+    sp1.childrenMax = 2; sp1.hasChildrenMax = true
+    sp1.hasVnet = true; sp1.vnetMode = jaillib.JAIL_SYS_NEW; sp1.allocatedVnetId = 1
+    sp1.allowSetMask = jaillib.PR_ALLOW_RAW_SOCKETS
+
+    let j1: UInt32 = do { try jaillib.prisonCreate(&tbl, parentJid: 0, requestedJid: 0, spec: sp1) } catch _ { return fail("create parent1") }
+    if j1 != 1 { return fail("expected jid 1") }
+
+    // 2. Create child jail trying to escalate allow.mount (parent doesn't have it) -> MUST be masked off!
+    var sp2 = jaillib.PrisonSpec.empty()
+    let (n2, l2) = makeName64("child1")
+    sp2.name = n2; sp2.nameLen = l2; sp2.hasName = true
+    sp2.persist = true; sp2.hasPersist = true
+    sp2.allowSetMask = jaillib.PR_ALLOW_MOUNT | jaillib.PR_ALLOW_RAW_SOCKETS
+    let j2: UInt32 = do { try jaillib.prisonCreate(&tbl, parentJid: j1, requestedJid: 0, spec: sp2) } catch _ { return fail("create child1") }
+
+    let c2Idx = jaillib.prisonFindIdx(tbl, jid: j2, includeDying: false)
+    if c2Idx < 0 { return fail("find child1") }
+    if (tbl.slots[c2Idx].allowFlags & jaillib.PR_ALLOW_MOUNT) != 0 { return fail("monotonic narrowing failed: mount escalated") }
+    if (tbl.slots[c2Idx].allowFlags & jaillib.PR_ALLOW_RAW_SOCKETS) == 0 { return fail("child1 missing inherited raw_sockets") }
+    if tbl.slots[c2Idx].vnetId != 1 || tbl.slots[c2Idx].ownsVnet { return fail("child1 should inherit parent vnet 1") }
+
+    // 3. Descendant visibility checks
+    if !jaillib.prisonIsDescendant(tbl, ancestorJid: 0, targetJid: j2) { return fail("prison0 must see child1") }
+    if !jaillib.prisonIsDescendant(tbl, ancestorJid: j1, targetJid: j2) { return fail("parent1 must see child1") }
+    if jaillib.prisonIsDescendant(tbl, ancestorJid: j2, targetJid: j1) { return fail("child1 must NOT see parent1") }
+
+    // 4. Non-VNET IPv4 confinement jail
+    var sp3 = jaillib.PrisonSpec.empty()
+    let (n3, l3) = makeName64("ipjail")
+    sp3.name = n3; sp3.nameLen = l3; sp3.hasName = true
+    sp3.persist = true; sp3.hasPersist = true
+    sp3.hasIp4Addrs = true; sp3.ip4Count = 1; sp3.ip4Addrs[0] = 0x0a00_0005 // 10.0.0.5
+    let j3: UInt32 = do { try jaillib.prisonCreate(&tbl, parentJid: 0, requestedJid: 0, spec: sp3) } catch _ { return fail("create ipjail") }
+
+    let mapped: UInt32 = do { try jaillib.prisonCheckBindIp4(tbl, jid: j3, ip: 0) } catch _ { return fail("bind INADDR_ANY in ipjail") }
+    if mapped != 0x0a00_0005 { return fail("INADDR_ANY must map to primary jail IP") }
+    let badBindOk: Bool = do { let _ = try jaillib.prisonCheckBindIp4(tbl, jid: j3, ip: 0x0a00_0009); true } catch _ { false }
+    if badBindOk { return fail("bind to foreign IP in ipjail must fail") }
+
+    // 5. Remove parent1 -> subtree (child1 + parent1) reaped and VNET 1 returned in TeardownVnetInfo!
+    let td = do { try jaillib.prisonMarkDyingSubtree(&tbl, rootJid: j1) } catch _ { return fail("mark dying parent1") }
+    if td.count != 1 || td.vnetIds[0] != 1 || td.parentVnetIds[0] != 0 { return fail("expected vnet 1 teardown to parent 0") }
+    if jaillib.prisonFindIdx(tbl, jid: j1, includeDying: true) >= 0 { return fail("parent1 should be reaped") }
+    if jaillib.prisonFindIdx(tbl, jid: j2, includeDying: true) >= 0 { return fail("child1 should be reaped") }
+
+    // 6. Auth jail scope check
+    var jCred = auth.Cred.root()
+    jCred.jailId = j3
+    jCred.vnetId = 0
+    jCred.jailAllow = jaillib.PR_ALLOW_DEFAULT_CHILD
+    let rebootOk = do { let _ = try auth.authorize(action: .reboot, cred: jCred, targetUid: 0); true } catch _ { false }
+    if rebootOk { return fail("jailed root must not reboot") }
+    let pfNoVnetOk = do { let _ = try auth.authorize(action: .pfAdmin, cred: jCred, targetUid: 0); true } catch _ { false }
+    if pfNoVnetOk { return fail("non-vnet jail must not admin pf") }
+    jCred.vnetId = 2
+    let pfVnetOk = do { let _ = try auth.authorize(action: .pfAdmin, cred: jCred, targetUid: 0); true } catch _ { false }
+    if !pfVnetOk { return fail("vnet jail root must admin own pf") }
+    0
+}
+
+func testPfFilterStateNatAndTables() -> Int {
+    var eng = pflib.PfEngine.empty()
+    let _ = do { try pflib.pfStart(&eng, nowMs: 1000); true } catch _ { return fail("pfStart") }
+
+    // 1. CIDR table with longest-prefix negation: <blocked> = { 10.0.0.0/8, !10.0.1.0/24 }
+    let (tName, tLen) = makeName32("blocked")
+    let ti = pflib.pfEnsureTable(&eng, tName, tLen, flags: 1)
+    if ti < 0 { return fail("pfEnsureTable") }
+    let _ = pflib.pfTableAddAddr(&eng, tblIdx: ti, af: pflib.AF_INET, addr: pflib.pfIp4Bytes(0x0a00_0000), prefixLen: 8, neg: false)
+    let _ = pflib.pfTableAddAddr(&eng, tblIdx: ti, af: pflib.AF_INET, addr: pflib.pfIp4Bytes(0x0a00_0100), prefixLen: 24, neg: true)
+
+    if !pflib.pfTableTestAddr(&eng, tblIdx: ti, af: pflib.AF_INET, addr: pflib.pfIp4Bytes(0x0a00_0205), pktBytes: 64) {
+        return fail("10.0.2.5 must match <blocked>")
+    }
+    if pflib.pfTableTestAddr(&eng, tblIdx: ti, af: pflib.AF_INET, addr: pflib.pfIp4Bytes(0x0a00_0105), pktBytes: 64) {
+        return fail("10.0.1.5 must be excluded by !10.0.1.0/24")
+    }
+
+    // 2. Atomic transaction:
+    //    Rule 0: nat on vtnet0 from 192.168.10.0/24 -> 203.0.113.1
+    //    Rule 1: rdr on vtnet0 proto tcp to 203.0.113.1 port 80 -> 192.168.10.2 port 8080
+    //    Rule 2: block in all
+    //    Rule 3: pass out all keep state
+    //    Rule 4: block in quick from <blocked>
+    //    Rule 5: pass in proto tcp to port 8080 keep state
+    let tkt = pflib.pfBeginTrans(&eng)
+    let (ifVt, ifVtLen) = makeName16("vtnet0")
+
+    var rNat = pflib.PfRule.empty()
+    rNat.action = pflib.PF_NAT
+    rNat.direction = pflib.PF_OUT
+    rNat.af = pflib.AF_INET
+    rNat.ifName = ifVt; rNat.ifNameLen = ifVtLen
+    rNat.src.addr = pflib.pfIp4Bytes(0xc0a8_0a00)
+    rNat.src.mask = pflib.pfMaskFromPrefix4(24)
+    rNat.natAddr = pflib.pfIp4Bytes(0xcb00_7101)
+    rNat.hasNatAddr = true
+
+    var rRdr = pflib.PfRule.empty()
+    rRdr.action = pflib.PF_RDR
+    rRdr.direction = pflib.PF_IN
+    rRdr.af = pflib.AF_INET
+    rRdr.proto = pflib.IPPROTO_TCP
+    rRdr.ifName = ifVt; rRdr.ifNameLen = ifVtLen
+    rRdr.dst.addr = pflib.pfIp4Bytes(0xcb00_7101)
+    rRdr.dst.mask = pflib.pfMaskFromPrefix4(32)
+    rRdr.dst.portOp = pflib.PF_OP_EQ
+    rRdr.dst.portLo = 80
+    rRdr.natAddr = pflib.pfIp4Bytes(0xc0a8_0a02)
+    rRdr.natPortLo = 8080
+    rRdr.hasNatAddr = true
+
+    var rBlockIn = pflib.PfRule.empty()
+    rBlockIn.action = pflib.PF_DROP
+    rBlockIn.direction = pflib.PF_IN
+
+    var rPassOut = pflib.PfRule.empty()
+    rPassOut.action = pflib.PF_PASS
+    rPassOut.direction = pflib.PF_OUT
+    rPassOut.keepState = 1
+
+    var rBlockTbl = pflib.PfRule.empty()
+    rBlockTbl.action = pflib.PF_DROP
+    rBlockTbl.direction = pflib.PF_IN
+    rBlockTbl.quick = true
+    rBlockTbl.src.addrType = pflib.PF_ADDR_TABLE
+    rBlockTbl.src.tableName = tName; rBlockTbl.src.tableNameLen = tLen
+
+    var rPassWeb = pflib.PfRule.empty()
+    rPassWeb.action = pflib.PF_PASS
+    rPassWeb.direction = pflib.PF_IN
+    rPassWeb.proto = pflib.IPPROTO_TCP
+    rPassWeb.dst.portOp = pflib.PF_OP_EQ
+    rPassWeb.dst.portLo = 8080
+    rPassWeb.keepState = 1
+
+    let _ = do {
+        try pflib.pfAddStagedRule(&eng, ticket: tkt, rule: rNat)
+        try pflib.pfAddStagedRule(&eng, ticket: tkt, rule: rRdr)
+        try pflib.pfAddStagedRule(&eng, ticket: tkt, rule: rBlockIn)
+        try pflib.pfAddStagedRule(&eng, ticket: tkt, rule: rPassOut)
+        try pflib.pfAddStagedRule(&eng, ticket: tkt, rule: rBlockTbl)
+        try pflib.pfAddStagedRule(&eng, ticket: tkt, rule: rPassWeb)
+        true
+    } catch _ { return fail("pfAddStagedRule") }
+
+    // Before commit, active ruleset MUST still be empty (default pass)
+    var probe = pflib.PfPktMeta.empty()
+    probe.direction = pflib.PF_IN
+    probe.proto = pflib.IPPROTO_UDP
+    probe.srcAddr = pflib.pfIp4Bytes(0x0a00_0205)
+    probe.dstAddr = pflib.pfIp4Bytes(0xcb00_7101)
+    probe.nowMs = 1010
+    if !pflib.pfEval(&eng, meta: probe).pass { return fail("staged rules must not apply before commit") }
+
+    let _ = do { try pflib.pfCommitTrans(&eng, ticket: tkt); true } catch _ { return fail("pfCommitTrans") }
+
+    // Blocked table source must be dropped even to port 8080 (quick!)
+    probe.proto = pflib.IPPROTO_TCP
+    probe.dstPort = 8080
+    if pflib.pfEval(&eng, meta: probe).pass { return fail("blocked table IP must be dropped by quick rule") }
+
+    // Outbound SNAT from jail 192.168.10.2:41000 -> 1.1.1.1:443
+    var outPkt = pflib.PfPktMeta.empty()
+    outPkt.direction = pflib.PF_OUT
+    outPkt.ifName = ifVt; outPkt.ifNameLen = ifVtLen
+    outPkt.proto = pflib.IPPROTO_TCP
+    outPkt.srcAddr = pflib.pfIp4Bytes(0xc0a8_0a02)
+    outPkt.srcPort = 41000
+    outPkt.dstAddr = pflib.pfIp4Bytes(0x0101_0101)
+    outPkt.dstPort = 443
+    outPkt.tcpFlags = pflib.TH_SYN
+    outPkt.nowMs = 1020
+    let vOut = pflib.pfEval(&eng, meta: outPkt)
+    if !vOut.pass || !vOut.rewriteSrc || pflib.pfBytesToIp4(vOut.newSrcAddr) != 0xcb00_7101 {
+        return fail("outbound SNAT failed")
+    }
+
+    // Inbound reply 1.1.1.1:443 -> 203.0.113.1:natPort must match state and reverse-NAT back to 192.168.10.2:41000!
+    var retPkt = pflib.PfPktMeta.empty()
+    retPkt.direction = pflib.PF_IN
+    retPkt.ifName = ifVt; retPkt.ifNameLen = ifVtLen
+    retPkt.proto = pflib.IPPROTO_TCP
+    retPkt.srcAddr = pflib.pfIp4Bytes(0x0101_0101)
+    retPkt.srcPort = 443
+    retPkt.dstAddr = pflib.pfIp4Bytes(0xcb00_7101)
+    retPkt.dstPort = vOut.newSrcPort
+    retPkt.tcpFlags = pflib.TH_SYN | pflib.TH_ACK
+    retPkt.nowMs = 1030
+    let vRet = pflib.pfEval(&eng, meta: retPkt)
+    if !vRet.pass || !vRet.matchedState || !vRet.rewriteDst
+        || pflib.pfBytesToIp4(vRet.newDstAddr) != 0xc0a8_0a02 || vRet.newDstPort != 41000 {
+        return fail("stateful reverse SNAT failed")
+    }
+
+    // Inbound RDR: 8.8.8.8:55555 -> 203.0.113.1:80 => 192.168.10.2:8080!
+    var rdrIn = pflib.PfPktMeta.empty()
+    rdrIn.direction = pflib.PF_IN
+    rdrIn.ifName = ifVt; rdrIn.ifNameLen = ifVtLen
+    rdrIn.proto = pflib.IPPROTO_TCP
+    rdrIn.srcAddr = pflib.pfIp4Bytes(0x0808_0808)
+    rdrIn.srcPort = 55555
+    rdrIn.dstAddr = pflib.pfIp4Bytes(0xcb00_7101)
+    rdrIn.dstPort = 80
+    rdrIn.tcpFlags = pflib.TH_SYN
+    rdrIn.nowMs = 1040
+    let vRdr = pflib.pfEval(&eng, meta: rdrIn)
+    if !vRdr.pass || !vRdr.rewriteDst || pflib.pfBytesToIp4(vRdr.newDstAddr) != 0xc0a8_0a02 || vRdr.newDstPort != 8080 {
+        return fail("inbound RDR failed")
+    }
+
+    // RFC 1624 checksum round-trip invariance test
+    let ck0: UInt16 = 0x1234
+    let ck1 = pflib.pfCksumAdjust32(ck0, 0xc0a8_0a02, 0xcb00_7101)
+    let ck2 = pflib.pfCksumAdjust32(ck1, 0xcb00_7101, 0xc0a8_0a02)
+    if ck2 != ck0 { return fail("RFC 1624 checksum round-trip mismatch") }
+
+    // Rollback discards staged rules without altering active ruleset
+    let _ = pflib.pfBeginTrans(&eng)
+    pflib.pfRollbackTrans(&eng)
+    if eng.activeCount != 6 { return fail("rollback altered active rule count") }
+    0
+}
+
+func fuzzJailAndPf50k() -> Int {
+    var rng: UInt64 = 0x9e37_79b9_7f4a_7c15
+    var tbl = jaillib.PrisonTable.empty()
+    jaillib.prisonTableInit(&tbl, rootVnode: 1)
+    var eng = pflib.PfEngine.empty()
+    let _ = try? pflib.pfStart(&eng, nowMs: 0)
+
+    // Install a mixed filter/NAT/table ruleset
+    let (tn, tl) = makeName32("fuzz")
+    let ti = pflib.pfEnsureTable(&eng, tn, tl, flags: 1)
+    let _ = pflib.pfTableAddAddr(&eng, tblIdx: ti, af: pflib.AF_INET, addr: pflib.pfIp4Bytes(0x0a00_0000), prefixLen: 16, neg: false)
+    let _ = pflib.pfTableAddAddr(&eng, tblIdx: ti, af: pflib.AF_INET, addr: pflib.pfIp4Bytes(0x0a00_0100), prefixLen: 24, neg: true)
+    let tkt = pflib.pfBeginTrans(&eng)
+    var r0 = pflib.PfRule.empty()
+    r0.action = pflib.PF_DROP; r0.direction = pflib.PF_IN; r0.quick = true
+    r0.src.addrType = pflib.PF_ADDR_TABLE; r0.src.tableName = tn; r0.src.tableNameLen = tl
+    var r1 = pflib.PfRule.empty()
+    r1.action = pflib.PF_PASS; r1.direction = pflib.PF_INOUT; r1.keepState = 1
+    let _ = try? pflib.pfAddStagedRule(&eng, ticket: tkt, rule: r0)
+    let _ = try? pflib.pfAddStagedRule(&eng, ticket: tkt, rule: r1)
+    let _ = try? pflib.pfCommitTrans(&eng, ticket: tkt)
+
+    var iter: Int = 0
+    while iter < 50_000 {
+        rng = rng ^ (rng << 13)
+        rng = rng ^ (rng >> 7)
+        rng = rng ^ (rng << 17)
+        let op = (rng & 7).to[Int]()
+
+        if op == 0 {
+            // Random jail create
+            var sp = jaillib.PrisonSpec.empty()
+            sp.persist = (rng & 8) != 0; sp.hasPersist = true
+            sp.childrenMax = 4; sp.hasChildrenMax = true
+            sp.allowSetMask = (rng >> 8) & 0xff
+            let parent = if (rng & 16) != 0 && tbl.slots[1].state == jaillib.PRISON_STATE_ALIVE { tbl.slots[1].jid } else { 0 }
+            let _ = try? jaillib.prisonCreate(&tbl, parentJid: parent, requestedJid: 0, spec: sp)
+        } else if op == 1 {
+            // Random jail remove
+            let slot = 1 &+ ((rng >> 4) % 15).to[Int]()
+            if tbl.slots[slot].state == jaillib.PRISON_STATE_ALIVE {
+                let _ = try? jaillib.prisonMarkDyingSubtree(&tbl, rootJid: tbl.slots[slot].jid)
+            }
+        } else if op == 2 {
+            // Random pfEval packet
+            var m = pflib.PfPktMeta.empty()
+            m.direction = if (rng & 8) != 0 { pflib.PF_IN } else { pflib.PF_OUT }
+            m.proto = if (rng & 16) != 0 { pflib.IPPROTO_TCP } else { pflib.IPPROTO_UDP }
+            m.srcAddr = pflib.pfIp4Bytes(0x0a00_0000 | ((rng >> 8) & 0x03ff).toWrapping[UInt32]())
+            m.dstAddr = pflib.pfIp4Bytes(0xc0a8_0000 | ((rng >> 20) & 0x00ff).toWrapping[UInt32]())
+            m.srcPort = (1024 &+ ((rng >> 28) & 0x3f)).toWrapping[UInt16]()
+            m.dstPort = (80 &+ ((rng >> 36) & 0x0f)).toWrapping[UInt16]()
+            m.tcpFlags = pflib.TH_SYN
+            m.nowMs = iter.to[UInt64]() &* 10
+            let _ = pflib.pfEval(&eng, meta: m)
+        } else if op == 3 {
+            // Random checksum round-trip
+            let c0 = (rng & 0xffff).toWrapping[UInt16]()
+            let a = ((rng >> 16) & 0xffff_ffff).toWrapping[UInt32]()
+            let b = ((rng >> 32) & 0xffff_ffff).toWrapping[UInt32]()
+            let c1 = pflib.pfCksumAdjust32(c0, a, b)
+            let c2 = pflib.pfCksumAdjust32(c1, b, a)
+            if c2 != c0 && !(c0 == 0xffff && c2 == 0) && !(c0 == 0 && c2 == 0xffff) {
+                return fail("fuzz RFC 1624 checksum invariance failed")
+            }
+        } else {
+            // Random pf state purge
+            pflib.pfPurgeExpiredStates(&eng, nowMs: iter.to[UInt64]() &* 10)
+        }
+        iter = iter &+ 1
+    }
+
+    // Invariant: activeStateCount must equal exact count of inUse slots
+    var actual: UInt32 = 0
+    var s: Int = 0
+    while s < pflib.MAX_PF_STATES {
+        if eng.states[s].inUse { actual = actual &+ 1 }
+        s = s &+ 1
+    }
+    if actual != eng.activeStateCount {
+        return fail("pf activeStateCount drift after 50k fuzz")
+    }
+    0
+}
+
+public func main() -> Int32 {
+    let r1 = testJailHierarchyAndNarrowing()
+    if r1 != 0 { return r1.toWrapping[Int32]() }
+    let r2 = testPfFilterStateNatAndTables()
+    if r2 != 0 { return r2.toWrapping[Int32]() }
+    let r3 = fuzzJailAndPf50k()
+    if r3 != 0 { return r3.toWrapping[Int32]() }
+    io.print("HOST_C_OK (jail hierarchy + VNET + IP confinement + pf filter/state/NAT/RDR/tables + 50k fuzz)")
+    0
+}
