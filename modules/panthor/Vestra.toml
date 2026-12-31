@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: BSD-2-Clause
+# Copyright (c) 2026, James R Kane
+#
+# Layer 7 zero-unsafe loadable `.ko` driver for Arm Mali-G720-Immortalis CSF GPU (`panthor.ko`).
+# Supports dynamic `kldload panthor` / `kldunload panthor` after forced unbind,
+# binding cleanly to the kernel lease hierarchy with zero unsafe code in `impl`.
+
+[package]
+name = "panthor"
+targets = ["vestrabsd-amd64", "vestrabsd-arm64", "vestrabsd-riscv64"]
+
+[dependencies]
+foundation = { path = "../../packages/foundation" }
+vb_ko_rt   = { path = "../vb_ko_rt" }
+
+[modules]
+"panthor.impl"  = ["src/impl.vst"]
+"panthor.entry" = ["src/entry.vst"]
+
+[[image]]
+name  = "panthor"
+kind  = "program"
+entry = "vb_ko_entry"
+pie   = true
+
+[build]
+nofp = true

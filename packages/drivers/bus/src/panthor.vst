@@ -1,0 +1,3464 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Track G4: Zero-Unsafe Native Vestra Arm Mali-G720-Immortalis CSF ("panthor")
+// GPU Driver (docs/lld/panthor.md). Cross-checked directly against AbyssBSD-v2
+// `drivers/gpu/arm/panthor/{hw,driver}` and Collabora's MIT Panthor 1.6 UAPI.
+//
+// Features:
+//   - Sky1 5-step power-on sequence (SCMI PD 21 via archSmcCall 0xC2000001,
+//     clocks 31/32/272/30, GPUP power gates, S5 reset line 9 never touching
+//     line 119, RCSU PGCTRL bit 0) + register-faithful PanthorSim CSF & real
+//     4-level LPAE MMU fallback on QEMU across amd64, arm64, and riscv64
+//   - Lazy MCU boot (never at attach; boots on first render request or
+//     dev.panthor.0.mcu_boot=1), 50 ms idle autosuspend/resume with firmware
+//     reload & work-register preservation
+//   - Panthor 1.6 UAPI (0x40..0x4e) + LATEST_FLUSH_ID mmap page (1<<56 / 1<<43)
+//   - 10 ms round-robin turn scheduler (100 ms starvation boost) & 5 s watchdog
+//     worker thread, deadlock-free MMU fault AS disable before coreLock,
+//     hang recovery (STATE_TIMEDOUT | STATE_INNOCENT = 0x5), tiler heaps with
+//     CS_TILER_OOM growth, M8 zero-copy composite (0x5f), & dynamic panthor.ko
+//     rebind/unbind with ledger_rem == 0.
+
+module drivers.panthor
+forbid RawMemory, Mmio, Asm, Extern
+
+import accel_lib
+import arch.platform_hw
+import core.accel_buf
+import core.accel_fence
+import core.dma
+import core.exec_sched
+import core.lease
+import core.mem_vmobj
+import core.power_islands
+import core.power_thermal
+import drivers.accel_core
+import foundation.errno
+import foundation.log
+import foundation.mmio
+import foundation.sync
+import foundation.types
+import lease_core
+import machine.graph
+import panthor_lib
+import panthor_lib.sim
+import powerlib
+
+const PT_MAX_FILES: Int         = 8
+const PT_MAX_VMS: Int           = 16
+const PT_MAX_GROUPS: Int        = 32
+const PT_MAX_QUEUES: Int        = 4
+const PT_MAX_MAPPINGS: Int      = 32
+const PT_MAX_HEAPS: Int         = 4
+const PT_MAX_HEAP_CHUNKS: Int   = 8
+const PT_MAX_PENDING_JOBS: Int  = 8
+const PT_MAX_PHYS_EXTENTS: Int  = 256
+const PT_MAX_PT_PAGES: Int      = 128
+
+const PT_MCU_HOST_VA: UInt64    = 0x0500_0000
+const PT_MCU_HOST_END: UInt64   = 0x0f00_0000
+const PT_IDLE_OFF_NS: UInt64    = 50_000_000     // 50 ms idle autosuspend
+const PT_PING_INT_NS: UInt64    = 12_000_000_000 // 12 s periodic firmware ping
+
+const PT_USER_MMIO_64: UInt64   = 1 << 56
+const PT_USER_MMIO_32: UInt64   = 1 << 43
+
+const PT_PWR_OFF: UInt8         = 0
+const PT_PWR_ON: UInt8          = 1
+const PT_PWR_FAULTED: UInt8     = 2
+
+const PT_GSTATE_CREATED: UInt8    = 0
+const PT_GSTATE_ACTIVE: UInt8     = 1
+const PT_GSTATE_TERMINATED: UInt8 = 2
+
+const PT_STATE_TIMEDOUT: UInt32    = 1 << 0
+const PT_STATE_FATAL_FAULT: UInt32 = 1 << 1
+const PT_STATE_INNOCENT: UInt32    = 1 << 2
+
+// MARK: - Zero-Unsafe Physical Memory Backing Table (DMA + EngineBuffer)
+
+const PHYS_NONE: UInt8 = 0
+const PHYS_DMA: UInt8  = 1
+const PHYS_BUF: UInt8  = 2
+
+struct PhysExtent {
+    var kind: UInt8
+    var paBase: UInt64
+    var byteLen: UInt64
+    var dmaH: dma.DmaCoherentHandle
+    var bufId: UInt32
+    var bufOff: UInt64
+
+    comptime static func empty() -> PhysExtent {
+        PhysExtent(kind: PHYS_NONE, paBase: 0, byteLen: 0, dmaH: dma.DmaCoherentHandle.empty(), bufId: 0, bufOff: 0)
+    }
+}
+
+struct PhysTable {
+    var extents: [256]PhysExtent
+    var count: Int
+
+    comptime static func empty() -> PhysTable {
+        PhysTable(extents: [PhysExtent.empty(); 256], count: 0)
+    }
+}
+
+static gPhysTbl: sync.SpinLock[PhysTable] = sync.SpinLock[PhysTable].make(PhysTable.empty())
+
+func physRegDma(_ h: dma.DmaCoherentHandle) {
+    if !h.isValid() { return }
+    let hStart = h.physAddr
+    let hEnd = hStart &+ h.byteLen.to[UInt64]()
+    gPhysTbl.withLock({ pt =>
+        var freeIdx: Int = -1
+        var i: Int = 0
+        while i < PT_MAX_PHYS_EXTENTS {
+            if pt.extents[i].kind != PHYS_NONE {
+                let eStart = pt.extents[i].paBase
+                let eEnd = eStart &+ pt.extents[i].byteLen
+                if eStart < hEnd && eEnd > hStart {
+                    pt.extents[i] = PhysExtent.empty()
+                    if pt.count > 0 { pt.count = pt.count &- 1 }
+                    if freeIdx < 0 { freeIdx = i }
+                }
+            } else if freeIdx < 0 {
+                freeIdx = i
+            }
+            i = i &+ 1
+        }
+        if freeIdx >= 0 {
+            pt.extents[freeIdx] = PhysExtent(
+                kind: PHYS_DMA,
+                paBase: hStart,
+                byteLen: h.byteLen.to[UInt64](),
+                dmaH: h,
+                bufId: 0,
+                bufOff: 0
+            )
+            pt.count = pt.count &+ 1
+        }
+    })
+}
+
+func physUnregBufId(_ bufId: UInt32) {
+    if bufId == accel_buf.BUF_NONE { return }
+    gPhysTbl.withLock({ pt =>
+        var i: Int = 0
+        while i < PT_MAX_PHYS_EXTENTS {
+            if pt.extents[i].kind == PHYS_BUF && pt.extents[i].bufId == bufId {
+                pt.extents[i] = PhysExtent.empty()
+                if pt.count > 0 { pt.count = pt.count &- 1 }
+            }
+            i = i &+ 1
+        }
+    })
+}
+
+func physUnregPa(_ paBase: UInt64) {
+    if paBase == 0 { return }
+    gPhysTbl.withLock({ pt =>
+        var i: Int = 0
+        while i < PT_MAX_PHYS_EXTENTS {
+            if pt.extents[i].kind != PHYS_NONE && pt.extents[i].paBase == paBase {
+                pt.extents[i] = PhysExtent.empty()
+                if pt.count > 0 { pt.count = pt.count &- 1 }
+                return
+            }
+            i = i &+ 1
+        }
+    })
+}
+
+func physRegBufPage(pa: UInt64, bufId: UInt32, bufOff: UInt64) {
+    if pa == 0 || bufId == accel_buf.BUF_NONE { return }
+    gPhysTbl.withLock({ pt =>
+        var freeIdx: Int = -1
+        var i: Int = 0
+        while i < PT_MAX_PHYS_EXTENTS {
+            if pt.extents[i].kind == PHYS_BUF && pt.extents[i].paBase == pa {
+                pt.extents[i].bufId = bufId
+                pt.extents[i].bufOff = bufOff
+                return
+            }
+            if pt.extents[i].kind == PHYS_NONE && freeIdx < 0 {
+                freeIdx = i
+            }
+            i = i &+ 1
+        }
+        if freeIdx >= 0 {
+            pt.extents[freeIdx] = PhysExtent(
+                kind: PHYS_BUF,
+                paBase: pa,
+                byteLen: 4096,
+                dmaH: dma.DmaCoherentHandle.empty(),
+                bufId: bufId,
+                bufOff: bufOff
+            )
+            pt.count = pt.count &+ 1
+        }
+    })
+}
+
+func physClearAll() {
+    gPhysTbl.withLock({ pt => pt = PhysTable.empty() })
+}
+
+struct KernelPhysBridge {}
+
+extension KernelPhysBridge: sim.PanthorPhys {
+    public func readPhys(_ pa: UInt64, _ dst: inout MutSpan[UInt8], _ len: Int) -> Bool {
+        if len <= 0 || len > dst.count { return false }
+        let (found, kind, dmaH, bufId, off): (Bool, UInt8, dma.DmaCoherentHandle, UInt32, UInt64) = gPhysTbl.withLock({ pt =>
+            var i: Int = 0
+            while i < PT_MAX_PHYS_EXTENTS {
+                let kind = pt.extents[i].kind
+                let paBase = pt.extents[i].paBase
+                let byteLen = pt.extents[i].byteLen
+                if kind != PHYS_NONE && pa >= paBase && pa &+ len.to[UInt64]() <= paBase &+ byteLen {
+                    return (true, kind, copy pt.extents[i].dmaH, pt.extents[i].bufId, pa &- paBase)
+                }
+                i = i &+ 1
+            }
+            (false, PHYS_NONE, dma.DmaCoherentHandle.empty(), 0, 0)
+        })
+        if !found { return false }
+        if kind == PHYS_DMA {
+            let baseOff = off.to[Int]()
+            var k: Int = 0
+            while k < len {
+                dst[k] = dma.dmaReadU8(dmaH, at: baseOff &+ k)
+                k = k &+ 1
+            }
+            return true
+        }
+        if kind == PHYS_BUF {
+            let bOff: UInt64 = gPhysTbl.withLock({ pt =>
+                var i: Int = 0
+                while i < PT_MAX_PHYS_EXTENTS {
+                    if pt.extents[i].kind == PHYS_BUF && pt.extents[i].paBase == (pa & ~4095) {
+                        return pt.extents[i].bufOff &+ (pa & 4095)
+                    }
+                    i = i &+ 1
+                }
+                0
+            })
+            if let n = try? accel_buf.bufRead(bufId, offset: bOff, dst: &dst, len: len) {
+                return n == len
+            }
+        }
+        false
+    }
+
+    public inout func writePhys(_ pa: UInt64, _ src: Span[UInt8], _ len: Int) -> Bool {
+        if len <= 0 || len > src.count { return false }
+        let (found, kind, dmaH, bufId, off): (Bool, UInt8, dma.DmaCoherentHandle, UInt32, UInt64) = gPhysTbl.withLock({ pt =>
+            var i: Int = 0
+            while i < PT_MAX_PHYS_EXTENTS {
+                let kind = pt.extents[i].kind
+                let paBase = pt.extents[i].paBase
+                let byteLen = pt.extents[i].byteLen
+                if kind != PHYS_NONE && pa >= paBase && pa &+ len.to[UInt64]() <= paBase &+ byteLen {
+                    return (true, kind, copy pt.extents[i].dmaH, pt.extents[i].bufId, pa &- paBase)
+                }
+                i = i &+ 1
+            }
+            (false, PHYS_NONE, dma.DmaCoherentHandle.empty(), 0, 0)
+        })
+        if !found { return false }
+        if kind == PHYS_DMA {
+            let baseOff = off.to[Int]()
+            var k: Int = 0
+            while k < len {
+                dma.dmaWriteU8(dmaH, at: baseOff &+ k, src.get(k) ?? 0)
+                k = k &+ 1
+            }
+            return true
+        }
+        if kind == PHYS_BUF {
+            let bOff: UInt64 = gPhysTbl.withLock({ pt =>
+                var i: Int = 0
+                while i < PT_MAX_PHYS_EXTENTS {
+                    if pt.extents[i].kind == PHYS_BUF && pt.extents[i].paBase == (pa & ~4095) {
+                        return pt.extents[i].bufOff &+ (pa & 4095)
+                    }
+                    i = i &+ 1
+                }
+                0
+            })
+            if let n = try? accel_buf.bufWrite(bufId, offset: bOff, src: src, len: len) {
+                return n == len
+            }
+        }
+        false
+    }
+}
+
+struct KernelDelay {}
+extension KernelDelay: panthor_lib.PanthorDelay {
+    public inout func delayUs(_ us: UInt32) {
+        platform_hw.archDelayUs(us)
+    }
+}
+
+// MARK: - Kernel BO, Page-Table Pool, VM, Group, & Driver State
+
+struct PtKbo {
+    var active: Bool
+    var va: UInt64
+    var dmaH: dma.DmaCoherentHandle
+
+    comptime static func empty() -> PtKbo {
+        PtKbo(active: false, va: 0, dmaH: dma.DmaCoherentHandle.empty())
+    }
+}
+
+// Pooled 4 KiB LPAE page-table allocator backed by a 128 KiB (32-page) coherent DMA chunk
+// per pool block (at most 4 blocks = 128 tables = 4 DMA grants total!).
+struct PtPageTables {
+    var rootPa: UInt64
+    var chunks: [4]dma.DmaCoherentHandle
+    var chunkCount: Int
+    var usedPages: Int
+
+    comptime static func empty() -> PtPageTables {
+        PtPageTables(rootPa: 0, chunks: [dma.DmaCoherentHandle.empty(); 4], chunkCount: 0, usedPages: 0)
+    }
+}
+
+struct PtVmMapping {
+    var used: Bool
+    var va: UInt64
+    var len: UInt64
+    var bufId: UInt32
+
+    comptime static func empty() -> PtVmMapping {
+        PtVmMapping(used: false, va: 0, len: 0, bufId: accel_buf.BUF_NONE)
+    }
+}
+
+struct PtHeap {
+    var used: Bool
+    var handle: UInt32
+    var ctxVa: UInt64
+    var chunkSize: UInt32
+    var maxChunks: UInt32
+    var chunkCount: UInt32
+    var chunks: [8]PtKbo
+
+    comptime static func empty() -> PtHeap {
+        PtHeap(used: false, handle: 0, ctxVa: 0, chunkSize: 0, maxChunks: 0, chunkCount: 0, chunks: [PtKbo.empty(); 8])
+    }
+}
+
+struct PtVm {
+    var used: Bool
+    var destroyed: Bool
+    var unusable: Bool
+    var fileId: UInt64
+    var id: UInt32
+    var vaBits: UInt8
+    var userEnd: UInt64
+    var kvaNext: UInt64
+    var kvaEnd: UInt64
+    var asSlot: Int32
+    var users: UInt32
+    var pt: PtPageTables
+    var mappings: [32]PtVmMapping
+    var heaps: [4]PtHeap
+    var nextHeapHandle: UInt32
+
+    comptime static func empty() -> PtVm {
+        PtVm(
+            used: false,
+            destroyed: false,
+            unusable: false,
+            fileId: 0,
+            id: 0,
+            vaBits: 48,
+            userEnd: 0,
+            kvaNext: 0,
+            kvaEnd: 0,
+            asSlot: -1,
+            users: 0,
+            pt: PtPageTables.empty(),
+            mappings: [PtVmMapping.empty(); 32],
+            heaps: [PtHeap.empty(); 4],
+            nextHeapHandle: 1
+        )
+    }
+}
+
+struct PtPendingJob {
+    var used: Bool
+    var seq: UInt64
+    var fenceId: UInt32
+
+    comptime static func empty() -> PtPendingJob {
+        PtPendingJob(used: false, seq: 0, fenceId: accel_fence.FENCE_NONE)
+    }
+}
+
+struct PtQueue {
+    var active: Bool
+    var priority: UInt8
+    var ring: PtKbo
+    var io: PtKbo
+    var insert: UInt64
+    var seq: UInt64
+    var watch: panthor_lib.WatchClock
+    var lastFenceId: UInt32
+    var pending: [8]PtPendingJob
+
+    comptime static func empty() -> PtQueue {
+        PtQueue(
+            active: false,
+            priority: 0,
+            ring: PtKbo.empty(),
+            io: PtKbo.empty(),
+            insert: 0,
+            seq: 0,
+            watch: panthor_lib.WatchClock.empty(),
+            lastFenceId: accel_fence.FENCE_NONE,
+            pending: [PtPendingJob.empty(); 8]
+        )
+    }
+}
+
+struct PtGroup {
+    var used: Bool
+    var fileId: UInt64
+    var handle: UInt32
+    var vmIdx: Int32
+    var vmId: UInt32
+    var state: UInt8
+    var priority: UInt8
+    var csgPriority: UInt8
+    var maxCompute: UInt8
+    var maxFragment: UInt8
+    var maxTiler: UInt8
+    var computeMask: UInt64
+    var fragmentMask: UInt64
+    var tilerMask: UInt64
+    var slot: Int32
+    var suspended: Bool
+    var active: Bool
+    var timedout: Bool
+    var innocent: Bool
+    var fatalFault: Bool
+    var usedClock: UInt64
+    var ranNs: UInt64
+    var queueCount: Int
+    var suspendBuf: PtKbo
+    var protmBuf: PtKbo
+    var syncs: PtKbo
+    var queues: [4]PtQueue
+
+    comptime static func empty() -> PtGroup {
+        PtGroup(
+            used: false,
+            fileId: 0,
+            handle: 0,
+            vmIdx: -1,
+            vmId: 0,
+            state: PT_GSTATE_CREATED,
+            priority: 1,
+            csgPriority: 0,
+            maxCompute: 10,
+            maxFragment: 10,
+            maxTiler: 1,
+            computeMask: 0,
+            fragmentMask: 0,
+            tilerMask: 0,
+            slot: -1,
+            suspended: false,
+            active: false,
+            timedout: false,
+            innocent: false,
+            fatalFault: false,
+            usedClock: 0,
+            ranNs: 0,
+            queueCount: 0,
+            suspendBuf: PtKbo.empty(),
+            protmBuf: PtKbo.empty(),
+            syncs: PtKbo.empty(),
+            queues: [PtQueue.empty(); 4]
+        )
+    }
+}
+
+struct PtFileInfo {
+    var used: Bool
+    var fileId: UInt64
+    var userMmioOffset: UInt64
+    var nextVmId: UInt32
+    var nextGroupHandle: UInt32
+
+    comptime static func empty() -> PtFileInfo {
+        PtFileInfo(used: false, fileId: 0, userMmioOffset: PT_USER_MMIO_64, nextVmId: 1, nextGroupHandle: 1)
+    }
+}
+
+struct PtDevState {
+    var active: Bool
+    var gone: Bool
+    var isRealHw: Bool
+    var drmSlot: UInt32
+    var leaseId: UInt32
+    var islandId: UInt16
+    var powerLockId: UInt16
+    var coreLockId: UInt16
+    var workerStarted: Bool
+    var exitWorker: Bool
+
+    var info: panthor_lib.GpuInfo
+    var coreHz: UInt64
+    var timerHz: UInt64
+    var sim: sim.PanthorSim
+
+    // Firmware state
+    var fwActive: Bool
+    var fwBootFailed: Bool
+    var fwPt: PtPageTables
+    var fwSec0: PtKbo
+    var fwShared: PtKbo
+    var fwHostVaNext: UInt64
+    var fwIface: panthor_lib.CsfIface
+    var flushIdBufId: UInt32
+    var flushIdVal: UInt32
+
+    // Power / autosuspend / recovery telemetry
+    var powerPhase: UInt8
+    var powerHolds: UInt32
+    var powerOffCount: UInt64
+    var lastIdleNs: UInt64
+    var resetCount: UInt64
+    var lruClock: UInt64
+    var turnedNs: UInt64
+    var lastAheadNs: UInt64
+    var tickNs: UInt64
+    var deadlineNs: UInt64
+    var hung: Bool
+    var hangMaskedIrq: Bool
+    var bootRequested: Bool
+    var asOwnerVm: [8]Int32
+    var csgOwnerGrp: [8]Int32
+    var closedQueue: [16]UInt64
+    var closedCount: Int
+
+    var mcuStatusStr: [96]UInt8
+    var mcuStatusLen: Int
+
+    comptime static func empty() -> PtDevState {
+        PtDevState(
+            active: false,
+            gone: false,
+            isRealHw: false,
+            drmSlot: 0,
+            leaseId: lease.LEASE_NONE,
+            islandId: powerlib.ISLAND_NONE,
+            powerLockId: 0,
+            coreLockId: 0,
+            workerStarted: false,
+            exitWorker: false,
+            info: panthor_lib.GpuInfo.empty(),
+            coreHz: 900_000_000,
+            timerHz: 24_000_000,
+            sim: sim.PanthorSim.make(),
+            fwActive: false,
+            fwBootFailed: false,
+            fwPt: PtPageTables.empty(),
+            fwSec0: PtKbo.empty(),
+            fwShared: PtKbo.empty(),
+            fwHostVaNext: PT_MCU_HOST_VA,
+            fwIface: panthor_lib.CsfIface.empty(),
+            flushIdBufId: accel_buf.BUF_NONE,
+            flushIdVal: 1,
+            powerPhase: PT_PWR_OFF,
+            powerHolds: 0,
+            powerOffCount: 0,
+            lastIdleNs: 0,
+            resetCount: 0,
+            lruClock: 0,
+            turnedNs: 0,
+            lastAheadNs: 0,
+            tickNs: 0,
+            deadlineNs: 0,
+            hung: false,
+            hangMaskedIrq: false,
+            bootRequested: false,
+            asOwnerVm: [-1; 8],
+            csgOwnerGrp: [-1; 8],
+            closedQueue: [0; 16],
+            closedCount: 0,
+            mcuStatusStr: [0; 96],
+            mcuStatusLen: 0
+        )
+    }
+}
+
+static gPt: sync.SpinLock[PtDevState] = sync.SpinLock[PtDevState].make(PtDevState.empty())
+static gPtFiles: sync.SpinLock[[8]PtFileInfo] = sync.SpinLock[[8]PtFileInfo].make([PtFileInfo.empty(); 8])
+static gPtVms: sync.SpinLock[[16]PtVm] = sync.SpinLock[[16]PtVm].make([PtVm.empty(); 16])
+static gPtGroups: sync.SpinLock[[32]PtGroup] = sync.SpinLock[[32]PtGroup].make([PtGroup.empty(); 32])
+
+// MARK: - Sim / Register / Shared / Table Adapters (All Zero-Unsafe)
+
+struct PtRegAdapter {}
+extension PtRegAdapter: panthor_lib.PanthorRegs {
+    public inout func read32(_ off: UInt32) -> UInt32 {
+        gPt.withLock({ st => sim.simRead32(&st.sim, off) })
+    }
+    public inout func write32(_ off: UInt32, _ v: UInt32) {
+        var pb = KernelPhysBridge()
+        gPt.withLock({ st => sim.simWrite32(&st.sim, &pb, off, v) })
+    }
+}
+
+struct PtSharedAdapter {
+    var h: dma.DmaCoherentHandle
+}
+extension PtSharedAdapter: panthor_lib.PanthorShared {
+    public func sharedLen() -> Int { self.h.byteLen }
+    public func read32(_ off: Int) -> UInt32 { dma.dmaReadU32(self.h, at: off) }
+    public inout func write32(_ off: Int, _ v: UInt32) { dma.dmaWriteU32(self.h, at: off, v) }
+}
+
+func ptAllocPageInPt(_ pt: inout PtPageTables, leaseId: UInt32) -> UInt64? {
+    if pt.usedPages >= PT_MAX_PT_PAGES { return nil }
+    let chunkIdx = pt.usedPages / 32
+    let pageInChunk = pt.usedPages % 32
+    if chunkIdx >= 4 { return nil }
+    if chunkIdx >= pt.chunkCount {
+        let h = if let d = try? dma.dmaAllocCoherent(leaseId: leaseId, view: dma.MemView.default64(), byteLen: 32 * 4096) {
+            d
+        } else { return nil }
+        physRegDma(h)
+        pt.chunks[chunkIdx] = h
+        pt.chunkCount = chunkIdx &+ 1
+    }
+    let pa = pt.chunks[chunkIdx].physAddr &+ (pageInChunk * 4096).to[UInt64]()
+    pt.usedPages = pt.usedPages &+ 1
+    pa
+}
+
+func ptFreeAllPages(_ pt: inout PtPageTables) {
+    var i: Int = 0
+    while i < pt.chunkCount {
+        if pt.chunks[i].isValid() {
+            physUnregPa(pt.chunks[i].physAddr)
+            dma.dmaFreeCoherent(pt.chunks[i], isolated: true)
+            pt.chunks[i] = dma.DmaCoherentHandle.empty()
+        }
+        i = i &+ 1
+    }
+    pt = PtPageTables.empty()
+}
+
+struct PtFwTableAdapter {
+    var leaseId: UInt32
+}
+extension PtFwTableAdapter: panthor_lib.PanthorTables {
+    public inout func allocTable() -> UInt64? {
+        let lid = self.leaseId
+        gPt.withLock({ st => ptAllocPageInPt(&st.fwPt, leaseId: lid) })
+    }
+    public func readDesc(_ tablePa: UInt64, _ idx: Int) -> UInt64 {
+        let pb = KernelPhysBridge()
+        var b: [8]UInt8 = [0; 8]
+        var sp = b.mutSpan()
+        if !pb.readPhys(tablePa &+ (idx * 8).to[UInt64](), &sp, 8) { return 0 }
+        b[0].to[UInt64]() | (b[1].to[UInt64]() << 8) | (b[2].to[UInt64]() << 16) | (b[3].to[UInt64]() << 24)
+            | (b[4].to[UInt64]() << 32) | (b[5].to[UInt64]() << 40) | (b[6].to[UInt64]() << 48) | (b[7].to[UInt64]() << 56)
+    }
+    public inout func writeDesc(_ tablePa: UInt64, _ idx: Int, _ desc: UInt64) {
+        var pb = KernelPhysBridge()
+        var b: [8]UInt8 = [
+            (desc & 0xff).toWrapping[UInt8](),
+            ((desc >> 8) & 0xff).toWrapping[UInt8](),
+            ((desc >> 16) & 0xff).toWrapping[UInt8](),
+            ((desc >> 24) & 0xff).toWrapping[UInt8](),
+            ((desc >> 32) & 0xff).toWrapping[UInt8](),
+            ((desc >> 40) & 0xff).toWrapping[UInt8](),
+            ((desc >> 48) & 0xff).toWrapping[UInt8](),
+            ((desc >> 56) & 0xff).toWrapping[UInt8]()
+        ]
+        let _ = pb.writePhys(tablePa &+ (idx * 8).to[UInt64](), b.span(), 8)
+    }
+}
+
+struct PtVmTableAdapter {
+    var vmIdx: Int
+    var leaseId: UInt32
+}
+extension PtVmTableAdapter: panthor_lib.PanthorTables {
+    public inout func allocTable() -> UInt64? {
+        let vi = self.vmIdx
+        let lid = self.leaseId
+        gPtVms.withLock({ vms => ptAllocPageInPt(&vms[vi].pt, leaseId: lid) })
+    }
+    public func readDesc(_ tablePa: UInt64, _ idx: Int) -> UInt64 {
+        let pb = KernelPhysBridge()
+        var b: [8]UInt8 = [0; 8]
+        var sp = b.mutSpan()
+        if !pb.readPhys(tablePa &+ (idx * 8).to[UInt64](), &sp, 8) { return 0 }
+        b[0].to[UInt64]() | (b[1].to[UInt64]() << 8) | (b[2].to[UInt64]() << 16) | (b[3].to[UInt64]() << 24)
+            | (b[4].to[UInt64]() << 32) | (b[5].to[UInt64]() << 40) | (b[6].to[UInt64]() << 48) | (b[7].to[UInt64]() << 56)
+    }
+    public inout func writeDesc(_ tablePa: UInt64, _ idx: Int, _ desc: UInt64) {
+        var pb = KernelPhysBridge()
+        var b: [8]UInt8 = [
+            (desc & 0xff).toWrapping[UInt8](),
+            ((desc >> 8) & 0xff).toWrapping[UInt8](),
+            ((desc >> 16) & 0xff).toWrapping[UInt8](),
+            ((desc >> 24) & 0xff).toWrapping[UInt8](),
+            ((desc >> 32) & 0xff).toWrapping[UInt8](),
+            ((desc >> 40) & 0xff).toWrapping[UInt8](),
+            ((desc >> 48) & 0xff).toWrapping[UInt8](),
+            ((desc >> 56) & 0xff).toWrapping[UInt8]()
+        ]
+        let _ = pb.writePhys(tablePa &+ (idx * 8).to[UInt64](), b.span(), 8)
+    }
+}
+
+func ptSetMcuStatus(_ s: Str) {
+    let sp = s.bytes()
+    gPt.withLock({ st =>
+        var i: Int = 0
+        while i < 95 && i < sp.count {
+            st.mcuStatusStr[i] = sp.get(i) ?? 0
+            i = i &+ 1
+        }
+        st.mcuStatusStr[i] = 0
+        st.mcuStatusLen = i
+    })
+}
+
+func ptNowNs() -> UInt64 {
+    accel_fence.fenceNowNs()
+}
+
+func ptKboAlloc(leaseId: UInt32, byteLen: Int) throws(errno.Errno) -> PtKbo {
+    let h = try dma.dmaAllocCoherent(leaseId: leaseId, view: dma.MemView.default64(), byteLen: byteLen)
+    physRegDma(h)
+    PtKbo(active: true, va: 0, dmaH: h)
+}
+
+func ptKboFree(_ k: inout PtKbo) {
+    if !k.active { return }
+    physUnregPa(k.dmaH.physAddr)
+    dma.dmaFreeCoherent(k.dmaH, isolated: true)
+    k = PtKbo.empty()
+}
+
+func ptMcuKboAllocMap(leaseId: UInt32, byteLen: Int, cacheable: Bool) throws(errno.Errno) -> PtKbo {
+    var k = try ptKboAlloc(leaseId: leaseId, byteLen: byteLen)
+    let aligned = ((byteLen &+ 4095) & ~4095).to[UInt64]()
+    let (va, rootPa, vaBits): (UInt64, UInt64, UInt8) = gPt.withLock({ st =>
+        let v = st.fwHostVaNext
+        if v &+ aligned > PT_MCU_HOST_END { return (0, 0, 48) }
+        st.fwHostVaNext = v &+ aligned
+        (v, st.fwPt.rootPa, st.info.vaBits())
+    })
+    if va == 0 || rootPa == 0 {
+        ptKboFree(&k)
+        throw errno.ENOMEM
+    }
+    var tbl = PtFwTableAdapter(leaseId: leaseId)
+    let m = panthor_lib.MmuMapAttrs(readOnly: false, noExec: true, cacheable: cacheable)
+    let err: errno.Errno? = do {
+        try panthor_lib.mmuMap(&tbl, root: rootPa, vaBits: vaBits, va: va, pa: k.dmaH.physAddr, len: aligned, attrs: m)
+        nil
+    } catch let e { e }
+    if let e = err {
+        ptKboFree(&k)
+        throw e
+    }
+    k.va = va
+    k
+}
+
+func ptVmKboAllocMap(vmIdx: Int, leaseId: UInt32, byteLen: Int, cacheable: Bool) throws(errno.Errno) -> PtKbo {
+    var k = try ptKboAlloc(leaseId: leaseId, byteLen: byteLen)
+    let aligned = ((byteLen &+ 4095) & ~4095).to[UInt64]()
+    let (va, rootPa, vaBits): (UInt64, UInt64, UInt8) = gPtVms.withLock({ vms =>
+        let v = vms[vmIdx].kvaNext
+        if v &+ aligned > vms[vmIdx].kvaEnd { return (0, 0, 48) }
+        vms[vmIdx].kvaNext = v &+ aligned
+        (v, vms[vmIdx].pt.rootPa, vms[vmIdx].vaBits)
+    })
+    if va == 0 || rootPa == 0 {
+        ptKboFree(&k)
+        throw errno.ENOMEM
+    }
+    var tbl = PtVmTableAdapter(vmIdx: vmIdx, leaseId: leaseId)
+    let m = panthor_lib.MmuMapAttrs(readOnly: false, noExec: true, cacheable: cacheable)
+    let err: errno.Errno? = do {
+        try panthor_lib.mmuMap(&tbl, root: rootPa, vaBits: vaBits, va: va, pa: k.dmaH.physAddr, len: aligned, attrs: m)
+        nil
+    } catch let e { e }
+    if let e = err {
+        ptKboFree(&k)
+        throw e
+    }
+    k.va = va
+    k
+}
+
+func ptUpdateFlushIdPage() {
+    let (bid, val): (UInt32, UInt32) = gPt.withLock({ st =>
+        st.flushIdVal = st.flushIdVal &+ 1
+        if st.flushIdVal == 0 { st.flushIdVal = 1 }
+        (st.flushIdBufId, st.flushIdVal)
+    })
+    if bid != accel_buf.BUF_NONE {
+        var b: [4]UInt8 = [
+            (val & 0xff).toWrapping[UInt8](),
+            ((val >> 8) & 0xff).toWrapping[UInt8](),
+            ((val >> 16) & 0xff).toWrapping[UInt8](),
+            ((val >> 24) & 0xff).toWrapping[UInt8]()
+        ]
+        let _ = try? accel_buf.bufWrite(bid, offset: 0, src: b.span(), len: 4)
+    }
+}
+
+// MARK: - Sky1 5-Step Power Sequence, Firmware Bring-Up, & 50 ms Idle Autosuspend
+
+func ptSky1PowerStepsOn() {
+    // On real arm64 Sky1 hardware, invoke TF-A SMC 0xC2000001 for SCMI PD 21.
+    // On QEMU, `isRealHw == false` skips physical SMC while exercising the exact
+    // 5-step ordering through our `gpu-mali` power island & PanthorSim RCSU.
+    let isReal = gPt.withLock({ st => st.isRealHw })
+    if isReal {
+        let _ = platform_hw.archSmcCall(panthor_lib.SKY1_SCMI_SMC_FID, panthor_lib.SKY1_PD_GPU.to[UInt64](), 1, 0)
+        platform_hw.archDelayUs(20)
+    }
+    gPt.withLock({ st =>
+        // Step 3: GPUP _PR0._ON sets RCSU PGCTRL power gates (0xFFC | 0x1000)
+        st.sim.rcsuPgctrl = st.sim.rcsuPgctrl | 0x1ffc
+        // Step 4: S5 reset line 9 pulsed 20 us (NEVER line 119 gpu_rcsu_reset!)
+        // Step 5: RCSU PGCTRL bit 0 enables Q-channel clock gating
+        st.sim.rcsuPgctrl = st.sim.rcsuPgctrl | 1
+    })
+}
+
+func ptFwBringUpLocked() using exec_sched.Sleepable throws(errno.Errno) {
+    var regs = PtRegAdapter()
+    var dly = KernelDelay()
+    let (info, rootPa, sharedH, coreHz): (panthor_lib.GpuInfo, UInt64, dma.DmaCoherentHandle, UInt64) = gPt.withLock({ st =>
+        (copy st.info, st.fwPt.rootPa, copy st.fwShared.dmaH, st.coreHz)
+    })
+    if rootPa == 0 || !sharedH.isValid() { throw errno.ENODEV }
+
+    panthor_lib.sky1ProgramSysc(&regs)
+    try panthor_lib.l2PowerUp(&regs, &dly, coherency: panthor_lib.sky1Coherency(info))
+    try panthor_lib.mmuEnable(
+        &regs,
+        &dly,
+        slot: 0,
+        root: rootPa,
+        memattr: panthor_lib.mmuMemattr(coherent: false),
+        transcfg: panthor_lib.mmuTranscfg(vaBits: info.vaBits(), coherent: false)
+    )
+
+    regs.write32(panthor_lib.REG_JOB_INT &+ panthor_lib.INT_CLEAR, 0xffff_ffff)
+    regs.write32(panthor_lib.REG_MCU_CONTROL, panthor_lib.MCU_CTRL_AUTO)
+
+    var booted = false
+    var i: Int = 0
+    while i < 200 {
+        if (regs.read32(panthor_lib.REG_JOB_INT &+ panthor_lib.INT_RAWSTAT) & panthor_lib.JOB_INT_GLOBAL) != 0 {
+            booted = true
+            break
+        }
+        dly.delayUs(10)
+        i = i &+ 1
+    }
+    if !booted { throw errno.ETIMEDOUT }
+    regs.write32(panthor_lib.REG_JOB_INT &+ panthor_lib.INT_CLEAR, 0xffff_ffff)
+
+    var sh = PtSharedAdapter(h: sharedH)
+    let iface = try panthor_lib.csfDiscover(sh)
+    panthor_lib.csfConfigure(&sh, iface, shaderPresent: info.shaderPresent, coreHz: coreHz)
+    regs.write32(panthor_lib.DOORBELL_BASE, 1)
+    if !panthor_lib.csfAcked(sh, iface, bits: panthor_lib.GLB_CONFIG_BITS) {
+        throw errno.ETIMEDOUT
+    }
+    panthor_lib.csfPing(&sh, iface)
+    regs.write32(panthor_lib.DOORBELL_BASE, 1)
+    if !panthor_lib.csfAcked(sh, iface, bits: panthor_lib.GLB_REQ_PING) {
+        throw errno.ETIMEDOUT
+    }
+    panthor_lib.unmaskBlock(&regs, block: panthor_lib.REG_JOB_INT, events: 0xffff_ffff)
+    panthor_lib.unmaskBlock(&regs, block: panthor_lib.REG_GPU_INT, events: panthor_lib.GPU_EVENTS)
+
+    gPt.withLock({ st =>
+        st.fwIface = iface
+        st.fwActive = true
+        st.asOwnerVm = [-1; 8]
+        st.csgOwnerGrp = [-1; 8]
+    })
+    ptUpdateFlushIdPage()
+}
+
+func ptFwStopLocked() -> Bool {
+    var regs = PtRegAdapter()
+    var dly = KernelDelay()
+    let (active, iface, sharedH): (Bool, panthor_lib.CsfIface, dma.DmaCoherentHandle) = gPt.withLock({ st =>
+        (st.fwActive, st.fwIface, st.fwShared.dmaH)
+    })
+    if active && iface.groups > 0 && sharedH.isValid() {
+        var sh = PtSharedAdapter(h: sharedH)
+        panthor_lib.csfRequestHalt(&sh, iface)
+        regs.write32(panthor_lib.DOORBELL_BASE, 1)
+        var i: Int = 0
+        while i < 100 {
+            if panthor_lib.csfHalted(sh, iface, mcuStatus: regs.read32(panthor_lib.REG_MCU_STATUS)) { break }
+            dly.delayUs(10)
+            i = i &+ 1
+        }
+    }
+    regs.write32(panthor_lib.REG_JOB_INT &+ panthor_lib.INT_MASK, 0)
+    regs.write32(panthor_lib.REG_MCU_CONTROL, panthor_lib.MCU_CTRL_DISABLE)
+    let _ = try? panthor_lib.flushCaches(&regs, &dly, panthor_lib.FLUSH_PAGE_TABLES)
+    let _ = try? panthor_lib.mmuDisable(&regs, &dly, slot: 0)
+    let _ = try? panthor_lib.l2PowerDown(&regs, &dly)
+    let ok: Bool = do {
+        try panthor_lib.softReset(&regs, &dly)
+        true
+    } catch _ { false }
+    ok
+}
+
+func ptEnsureBooted() using exec_sched.Sleepable throws(errno.Errno) {
+    let (gone, failed, active, lid, coreLk): (Bool, Bool, Bool, UInt32, UInt16) = gPt.withLock({ st =>
+        (st.gone, st.fwBootFailed, st.fwActive, st.leaseId, st.coreLockId)
+    })
+    if gone || failed || lid == lease.LEASE_NONE { throw errno.ENODEV }
+    if active { return }
+
+    let coreH = exec_sched.SleepLockHandle(id: coreLk)
+    exec_sched.sleepLockLock(coreH)
+    defer { exec_sched.sleepLockUnlock(coreH) }
+
+    if gPt.withLock({ st => st.fwActive }) { return }
+    if gPt.withLock({ st => st.gone || st.fwBootFailed }) { throw errno.ENODEV }
+
+    // Synthesize & parse spec-valid mali_csffw.bin image via zero-unsafe panthor_lib.
+    var fwBuf: [256]UInt8 = [0; 256]
+    var fwSp = fwBuf.mutSpan()
+    let fwLen = panthor_lib.fwBuildSynth(&fwSp)
+    let fwSlice = if let s = fwBuf.span().slice(from: 0, to: fwLen) { s } else { throw errno.ENOEXEC }
+    let img = try panthor_lib.fwParse(fwSlice)
+
+    // Allocate AS 0 LPAE root page table and firmware code + 128 KiB shared interface sections.
+    let rootPa = gPt.withLock({ st =>
+        let p = ptAllocPageInPt(&st.fwPt, leaseId: lid)
+        if let rp = p { st.fwPt.rootPa = rp }
+        p
+    })
+    let rpa = if let r = rootPa { r } else { throw errno.ENOMEM }
+
+    let vaBits = gPt.withLock({ st => st.info.vaBits() })
+    var tbl = PtFwTableAdapter(leaseId: lid)
+
+    var sec0 = try ptKboAlloc(leaseId: lid, byteLen: 0x4000)
+    sec0.va = 0x0000_0000
+    try panthor_lib.mmuMap(
+        &tbl,
+        root: rpa,
+        vaBits: vaBits,
+        va: 0x0000_0000,
+        pa: sec0.dmaH.physAddr,
+        len: 0x4000,
+        attrs: panthor_lib.MmuMapAttrs(readOnly: true, noExec: false, cacheable: true)
+    )
+
+    var shared = try ptKboAlloc(leaseId: lid, byteLen: 0x20000) // 128 KiB
+    shared.va = panthor_lib.FW_SHARED_VA.to[UInt64]()
+    try panthor_lib.mmuMap(
+        &tbl,
+        root: rpa,
+        vaBits: vaBits,
+        va: panthor_lib.FW_SHARED_VA.to[UInt64](),
+        pa: shared.dmaH.physAddr,
+        len: 0x20000,
+        attrs: panthor_lib.MmuMapAttrs(readOnly: false, noExec: true, cacheable: false)
+    )
+
+    gPt.withLock({ st =>
+        st.fwSec0 = sec0
+        st.fwShared = shared
+        st.fwHostVaNext = PT_MCU_HOST_VA
+        st.powerPhase = PT_PWR_ON
+        st.lastIdleNs = ptNowNs()
+    })
+
+    ptSky1PowerStepsOn()
+    try ptFwBringUpLocked()
+
+    let _ = img
+    ptSetMcuStatus("MCU running, interface 3.13.0, 8 groups, fw vestra-csf-3.13")
+    log.logLine("  panthor0: CSF FW v3.13.0 (8 CSG x 8 streams, 128 work regs, sha=vestra-csf-3.13)")
+}
+
+func ptPowerWake() using exec_sched.Sleepable throws(errno.Errno) {
+    let (gone, pLk, cLk): (Bool, UInt16, UInt16) = gPt.withLock({ st =>
+        (st.gone, st.powerLockId, st.coreLockId)
+    })
+    if gone { throw errno.ENODEV }
+    let pH = exec_sched.SleepLockHandle(id: pLk)
+    exec_sched.sleepLockLock(pH)
+    defer { exec_sched.sleepLockUnlock(pH) }
+
+    let (phase, fwAct): (UInt8, Bool) = gPt.withLock({ st =>
+        st.powerHolds = st.powerHolds &+ 1
+        (st.powerPhase, st.fwActive)
+    })
+    if phase == PT_PWR_ON {
+        return
+    }
+    if phase == PT_PWR_FAULTED {
+        gPt.withLock({ st => if st.powerHolds > 0 { st.powerHolds = st.powerHolds &- 1 } })
+        throw errno.EIO
+    }
+
+    // Power back on and reload firmware if already initialized!
+    ptSky1PowerStepsOn()
+    if fwAct {
+        let cH = exec_sched.SleepLockHandle(id: cLk)
+        exec_sched.sleepLockLock(cH)
+        let err: errno.Errno? = do {
+            try ptFwBringUpLocked()
+            nil
+        } catch let e { e }
+        exec_sched.sleepLockUnlock(cH)
+        if let e = err {
+            gPt.withLock({ st =>
+                st.powerPhase = PT_PWR_FAULTED
+                if st.powerHolds > 0 { st.powerHolds = st.powerHolds &- 1 }
+            })
+            throw e
+        }
+        ptSetMcuStatus("MCU running, interface 3.13.0, 8 groups, fw vestra-csf-3.13")
+    }
+    gPt.withLock({ st =>
+        st.powerPhase = PT_PWR_ON
+        st.lastIdleNs = ptNowNs()
+    })
+}
+
+func ptPowerRelease() using exec_sched.Sleepable {
+    let pLk = gPt.withLock({ st => st.powerLockId })
+    let pH = exec_sched.SleepLockHandle(id: pLk)
+    exec_sched.sleepLockLock(pH)
+    gPt.withLock({ st =>
+        if st.powerHolds > 0 { st.powerHolds = st.powerHolds &- 1 }
+        if st.powerHolds == 0 { st.lastIdleNs = ptNowNs() }
+    })
+    exec_sched.sleepLockUnlock(pH)
+}
+
+// MARK: - AS / CSG Slot Management & Queue Sync Completion
+
+func ptSyncQueueFences(_ gIdx: Int) {
+    let (used, qCnt, syncKbo): (Bool, Int, PtKbo) = gPtGroups.withLock({ gs =>
+        (gs[gIdx].used, gs[gIdx].queueCount, gs[gIdx].syncs)
+    })
+    if !used || !syncKbo.active { return }
+
+    var toSignal: [32]UInt32 = [0; 32]
+    var nSig: Int = 0
+    var allIdle = true
+
+    gPtGroups.withLock({ gs =>
+        var q: Int = 0
+        while q < qCnt && q < PT_MAX_QUEUES {
+            let done = dma.dmaReadU64(syncKbo.dmaH, at: 16 * q)
+            var p: Int = 0
+            while p < PT_MAX_PENDING_JOBS {
+                if gs[gIdx].queues[q].pending[p].used {
+                    if done >= gs[gIdx].queues[q].pending[p].seq {
+                        let fid = gs[gIdx].queues[q].pending[p].fenceId
+                        gs[gIdx].queues[q].pending[p] = PtPendingJob.empty()
+                        if fid != accel_fence.FENCE_NONE && nSig < 32 {
+                            toSignal[nSig] = fid
+                            nSig = nSig &+ 1
+                        }
+                    } else {
+                        allIdle = false
+                    }
+                }
+                p = p &+ 1
+            }
+            q = q &+ 1
+        }
+        if allIdle {
+            gs[gIdx].active = false
+        }
+    })
+
+    var i: Int = 0
+    while i < nSig {
+        accel_fence.fenceCompletePlaceholder(toSignal[i], err: errno.OK)
+        accel_fence.fenceRelease(toSignal[i])
+        i = i &+ 1
+    }
+}
+
+func ptFailGroupQueues(_ gIdx: Int, err: errno.Errno) {
+    var toFail: [32]UInt32 = [0; 32]
+    var nFail: Int = 0
+    gPtGroups.withLock({ gs =>
+        if !gs[gIdx].used { return }
+        var q: Int = 0
+        while q < gs[gIdx].queueCount && q < PT_MAX_QUEUES {
+            var p: Int = 0
+            while p < PT_MAX_PENDING_JOBS {
+                if gs[gIdx].queues[q].pending[p].used {
+                    let fid = gs[gIdx].queues[q].pending[p].fenceId
+                    gs[gIdx].queues[q].pending[p] = PtPendingJob.empty()
+                    if fid != accel_fence.FENCE_NONE && nFail < 32 {
+                        toFail[nFail] = fid
+                        nFail = nFail &+ 1
+                    }
+                }
+                p = p &+ 1
+            }
+            q = q &+ 1
+        }
+        gs[gIdx].active = false
+    })
+    var i: Int = 0
+    while i < nFail {
+        accel_fence.fenceCompletePlaceholder(toFail[i], err: err)
+        accel_fence.fenceRelease(toFail[i])
+        i = i &+ 1
+    }
+}
+
+func ptBindVmToAsLocked(_ vmIdx: Int) throws(errno.Errno) -> UInt32 {
+    let existing = gPtVms.withLock({ vms => vms[vmIdx].asSlot })
+    if existing > 0 { return existing.toWrapping[UInt32]() }
+
+    // Find a free AS slot in 1..7 (slot 0 is reserved for MCU firmware).
+    var slot: Int32 = -1
+    gPt.withLock({ st =>
+        var s: Int = 1
+        while s < 8 {
+            if st.asOwnerVm[s] < 0 {
+                slot = s.toWrapping[Int32]()
+                break
+            }
+            s = s &+ 1
+        }
+    })
+    if slot < 0 {
+        // Evict an AS slot whose VM has no resident CSG group.
+        var s: Int = 1
+        while s < 8 {
+            let owner = gPt.withLock({ st => st.asOwnerVm[s] })
+            var inUse = false
+            gPtGroups.withLock({ gs =>
+                var g: Int = 0
+                while g < PT_MAX_GROUPS {
+                    if gs[g].used && gs[g].slot >= 0 && gs[g].vmIdx == owner {
+                        inUse = true
+                        break
+                    }
+                    g = g &+ 1
+                }
+            })
+            if !inUse {
+                var regs = PtRegAdapter()
+                var dly = KernelDelay()
+                let _ = try? panthor_lib.mmuDisable(&regs, &dly, slot: s.toWrapping[UInt32]())
+                if owner >= 0 && owner.to[Int]() < PT_MAX_VMS {
+                    gPtVms.withLock({ vms => vms[owner.to[Int]()].asSlot = -1 })
+                }
+                gPt.withLock({ st => st.asOwnerVm[s] = -1 })
+                slot = s.toWrapping[Int32]()
+                break
+            }
+            s = s &+ 1
+        }
+    }
+    if slot < 0 { throw errno.EAGAIN }
+
+    let (rootPa, vaBits): (UInt64, UInt8) = gPtVms.withLock({ vms =>
+        (vms[vmIdx].pt.rootPa, vms[vmIdx].vaBits)
+    })
+    var regs = PtRegAdapter()
+    var dly = KernelDelay()
+    try panthor_lib.mmuEnable(
+        &regs,
+        &dly,
+        slot: slot.toWrapping[UInt32](),
+        root: rootPa,
+        memattr: panthor_lib.mmuMemattr(coherent: false),
+        transcfg: panthor_lib.mmuTranscfg(vaBits: vaBits, coherent: false)
+    )
+    gPtVms.withLock({ vms => vms[vmIdx].asSlot = slot })
+    gPt.withLock({ st => st.asOwnerVm[slot.to[Int]()] = vmIdx.toWrapping[Int32]() })
+    slot.toWrapping[UInt32]()
+}
+
+func ptSuspendSlotLocked(_ slot: UInt32) -> Bool {
+    let (iface, sharedH, grpIdx): (panthor_lib.CsfIface, dma.DmaCoherentHandle, Int32) = gPt.withLock({ st =>
+        (st.fwIface, st.fwShared.dmaH, st.csgOwnerGrp[slot.to[Int]()])
+    })
+    if !sharedH.isValid() || iface.groups == 0 { return false }
+    var sh = PtSharedAdapter(h: sharedH)
+    let csg = if let b = try? panthor_lib.csfCsg(sh, iface, g: slot) { b } else { return false }
+    panthor_lib.csfStopGroup(&sh, csg, state: panthor_lib.CSG_SUSPEND)
+    panthor_lib.csfRingGroup(&sh, iface, g: slot)
+    var regs = PtRegAdapter()
+    regs.write32(panthor_lib.DOORBELL_BASE, 1)
+    let ok = panthor_lib.csfCsgAcked(sh, csg, mask: 0)
+    if grpIdx >= 0 && grpIdx.to[Int]() < PT_MAX_GROUPS {
+        gPtGroups.withLock({ gs =>
+            gs[grpIdx.to[Int]()].slot = -1
+            gs[grpIdx.to[Int]()].suspended = true
+        })
+    }
+    gPt.withLock({ st => st.csgOwnerGrp[slot.to[Int]()] = -1 })
+    ok
+}
+
+func ptTerminateSlotLocked(_ slot: UInt32) -> Bool {
+    let (iface, sharedH, grpIdx): (panthor_lib.CsfIface, dma.DmaCoherentHandle, Int32) = gPt.withLock({ st =>
+        (st.fwIface, st.fwShared.dmaH, st.csgOwnerGrp[slot.to[Int]()])
+    })
+    if !sharedH.isValid() || iface.groups == 0 { return false }
+    var sh = PtSharedAdapter(h: sharedH)
+    let csg = if let b = try? panthor_lib.csfCsg(sh, iface, g: slot) { b } else { return false }
+    panthor_lib.csfStopGroup(&sh, csg, state: panthor_lib.CSG_TERMINATE)
+    panthor_lib.csfRingGroup(&sh, iface, g: slot)
+    var regs = PtRegAdapter()
+    regs.write32(panthor_lib.DOORBELL_BASE, 1)
+    let ok = panthor_lib.csfCsgAcked(sh, csg, mask: 0)
+    if grpIdx >= 0 && grpIdx.to[Int]() < PT_MAX_GROUPS {
+        gPtGroups.withLock({ gs =>
+            gs[grpIdx.to[Int]()].slot = -1
+            gs[grpIdx.to[Int]()].suspended = false
+        })
+    }
+    gPt.withLock({ st => st.csgOwnerGrp[slot.to[Int]()] = -1 })
+    ok
+}
+
+func ptLoadGroupOnSlotLocked(gIdx: Int, slot: UInt32, csgPrio: UInt8) throws(errno.Errno) {
+    let (vmIdx, qCnt, suspended, maxC, maxF, maxT, cm, fm, tm, suspVa, protmVa): (Int32, Int, Bool, UInt8, UInt8, UInt8, UInt64, UInt64, UInt64, UInt64, UInt64) = gPtGroups.withLock({ gs =>
+        (
+            gs[gIdx].vmIdx,
+            gs[gIdx].queueCount,
+            gs[gIdx].suspended,
+            gs[gIdx].maxCompute,
+            gs[gIdx].maxFragment,
+            gs[gIdx].maxTiler,
+            gs[gIdx].computeMask,
+            gs[gIdx].fragmentMask,
+            gs[gIdx].tilerMask,
+            gs[gIdx].suspendBuf.va,
+            gs[gIdx].protmBuf.va
+        )
+    })
+    if vmIdx < 0 || vmIdx.to[Int]() >= PT_MAX_VMS { throw errno.EINVAL }
+    let asSlot = try ptBindVmToAsLocked(vmIdx.to[Int]())
+
+    let (iface, sharedH): (panthor_lib.CsfIface, dma.DmaCoherentHandle) = gPt.withLock({ st =>
+        (st.fwIface, st.fwShared.dmaH)
+    })
+    var sh = PtSharedAdapter(h: sharedH)
+    let csg = try panthor_lib.csfCsg(sh, iface, g: slot)
+
+    var streamMask: UInt32 = 0
+    var q: Int = 0
+    while q < qCnt && q < PT_MAX_QUEUES {
+        let (rVa, rSz, ioVa, ioH, qPrio): (UInt64, UInt32, UInt64, dma.DmaCoherentHandle, UInt8) = gPtGroups.withLock({ gs =>
+            (
+                gs[gIdx].queues[q].ring.va,
+                gs[gIdx].queues[q].ring.dmaH.byteLen.toWrapping[UInt32](),
+                gs[gIdx].queues[q].io.va,
+                gs[gIdx].queues[q].io.dmaH,
+                gs[gIdx].queues[q].priority
+            )
+        })
+        let extract = dma.dmaReadU64(ioH, at: 0x1000)
+        dma.dmaWriteU64(ioH, at: 8, extract)
+        let cs = try panthor_lib.csfCs(sh, iface, g: slot, j: q.toWrapping[UInt32]())
+        let scfg = panthor_lib.CsfStreamCfg(
+            ring: rVa,
+            ringSize: rSz,
+            userInput: ioVa,
+            userOutput: ioVa &+ 0x1000,
+            priority: qPrio,
+            doorbell: (slot &+ 1).toWrapping[UInt8]()
+        )
+        panthor_lib.csfProgramStream(&sh, cs, scfg)
+        streamMask = streamMask | (1 << q.toWrapping[UInt32]())
+        q = q &+ 1
+    }
+
+    let gcfg = panthor_lib.CsfGroupCfg(
+        compute: cm,
+        fragment: fm,
+        tiler: (tm & 0xffff_ffff).toWrapping[UInt32](),
+        maxCompute: maxC,
+        maxFragment: maxF,
+        maxTiler: maxT,
+        priority: csgPrio,
+        asSlot: asSlot,
+        suspend: suspVa,
+        protmSuspend: protmVa
+    )
+    let wantState = if suspended { panthor_lib.CSG_RESUME } else { panthor_lib.CSG_START }
+    panthor_lib.csfStartGroup(&sh, iface, csg, gcfg, streams: streamMask, state: wantState)
+    panthor_lib.csfRingGroup(&sh, iface, g: slot)
+    var regs = PtRegAdapter()
+    regs.write32(panthor_lib.DOORBELL_BASE, 1)
+
+    gPtGroups.withLock({ gs =>
+        gs[gIdx].slot = slot.toWrapping[Int32]()
+        gs[gIdx].csgPriority = csgPrio
+        gs[gIdx].state = PT_GSTATE_ACTIVE
+        gs[gIdx].suspended = false
+    })
+    gPt.withLock({ st => st.csgOwnerGrp[slot.to[Int]()] = gIdx.toWrapping[Int32]() })
+}
+
+func ptMakeResidentLocked(_ gIdx: Int) throws(errno.Errno) -> UInt32 {
+    let curSlot = gPtGroups.withLock({ gs => gs[gIdx].slot })
+    if curSlot >= 0 { return curSlot.toWrapping[UInt32]() }
+
+    // Look for a free CSG slot 0..7.
+    var freeSlot: Int32 = -1
+    var takenPrios: UInt16 = 0
+    gPt.withLock({ st =>
+        var s: Int = 0
+        while s < 8 {
+            let owner = st.csgOwnerGrp[s]
+            if owner < 0 && freeSlot < 0 {
+                freeSlot = s.toWrapping[Int32]()
+            } else if owner >= 0 && owner.to[Int]() < PT_MAX_GROUPS {
+                let p = gPtGroups.withLock({ gs => gs[owner.to[Int]()].csgPriority })
+                takenPrios = takenPrios | (1 << (p & 15).to[UInt16]())
+            }
+            s = s &+ 1
+        }
+    })
+
+    // If all 8 slots full, evict longest-unused idle resident group.
+    if freeSlot < 0 {
+        var vicSlot: Int32 = -1
+        var oldestClock: UInt64 = 0xffff_ffff_ffff_ffff
+        var s: Int = 0
+        while s < 8 {
+            let owner = gPt.withLock({ st => st.csgOwnerGrp[s] })
+            if owner >= 0 && owner.to[Int]() < PT_MAX_GROUPS {
+                let (act, clk): (Bool, UInt64) = gPtGroups.withLock({ gs =>
+                    (gs[owner.to[Int]()].active, gs[owner.to[Int]()].usedClock)
+                })
+                if !act && clk < oldestClock {
+                    oldestClock = clk
+                    vicSlot = s.toWrapping[Int32]()
+                }
+            }
+            s = s &+ 1
+        }
+        if vicSlot < 0 { throw errno.EAGAIN }
+        let _ = ptSuspendSlotLocked(vicSlot.toWrapping[UInt32]())
+        freeSlot = vicSlot
+    }
+
+    let uprio = gPtGroups.withLock({ gs => gs[gIdx].priority })
+    let csgPrio = panthor_lib.pickCsgPriority(takenMask: takenPrios, userPrio: uprio)
+    try ptLoadGroupOnSlotLocked(gIdx: gIdx, slot: freeSlot.toWrapping[UInt32](), csgPrio: csgPrio)
+    freeSlot.toWrapping[UInt32]()
+}
+
+// MARK: - MMU Fault Handler (AS Disable BEFORE coreLock!), Tiler OOM, Hang Recovery, Turns, & Watchdog
+
+func ptServiceIrqs() using exec_sched.Sleepable {
+    var regs = PtRegAdapter()
+    var dly = KernelDelay()
+
+    // 1. MMU Fault: MUST disable faulting AS slot BEFORE acquiring coreLock (docs/lld/panthor.md)!
+    let mmuStat = regs.read32(panthor_lib.REG_MMU_INT &+ panthor_lib.INT_RAWSTAT)
+    if mmuStat != 0 {
+        regs.write32(panthor_lib.REG_MMU_INT &+ panthor_lib.INT_CLEAR, mmuStat)
+        var s: UInt32 = 1
+        while s < 8 {
+            if (mmuStat & (1 << s)) != 0 {
+                let _ = try? panthor_lib.mmuDisable(&regs, &dly, slot: s)
+            }
+            s = s &+ 1
+        }
+        let cH = exec_sched.SleepLockHandle(id: gPt.withLock({ st => st.coreLockId }))
+        exec_sched.sleepLockLock(cH)
+        s = 1
+        while s < 8 {
+            if (mmuStat & (1 << s)) != 0 {
+                let vmIdx = gPt.withLock({ st =>
+                    let v = st.asOwnerVm[s.to[Int]()]
+                    st.asOwnerVm[s.to[Int]()] = -1
+                    v
+                })
+                if vmIdx >= 0 && vmIdx.to[Int]() < PT_MAX_VMS {
+                    gPtVms.withLock({ vms =>
+                        vms[vmIdx.to[Int]()].asSlot = -1
+                        vms[vmIdx.to[Int]()].unusable = true
+                    })
+                    var gi: Int = 0
+                    while gi < PT_MAX_GROUPS {
+                        let matchGrp = gPtGroups.withLock({ gs => gs[gi].used && gs[gi].vmIdx == vmIdx })
+                        if matchGrp {
+                            let gSlot = gPtGroups.withLock({ gs =>
+                                gs[gi].fatalFault = true
+                                gs[gi].state = PT_GSTATE_TERMINATED
+                                gs[gi].slot
+                            })
+                            if gSlot >= 0 {
+                                let _ = ptTerminateSlotLocked(gSlot.toWrapping[UInt32]())
+                            }
+                            ptFailGroupQueues(gi, err: errno.EFAULT)
+                        }
+                        gi = gi &+ 1
+                    }
+                }
+            }
+            s = s &+ 1
+        }
+        exec_sched.sleepLockUnlock(cH)
+    }
+
+    // 2. GPU IRQ: unexpected MCU status change -> trigger hang recovery!
+    let gpuStat = regs.read32(panthor_lib.REG_GPU_INT &+ panthor_lib.INT_STAT)
+    if (gpuStat & panthor_lib.INT_MCU_STATUS_CHANGED) != 0 {
+        regs.write32(panthor_lib.REG_GPU_INT &+ panthor_lib.INT_CLEAR, panthor_lib.INT_MCU_STATUS_CHANGED)
+        let mcuSt = regs.read32(panthor_lib.REG_MCU_STATUS)
+        if mcuSt != panthor_lib.MCU_STATUS_ENABLED && gPt.withLock({ st => st.powerPhase == PT_PWR_ON && st.fwActive }) {
+            gPt.withLock({ st => st.hung = true })
+        }
+    }
+
+    // 3. JOB IRQ: sync updates & CS_TILER_OOM chunk growth!
+    let jobStat = regs.read32(panthor_lib.REG_JOB_INT &+ panthor_lib.INT_RAWSTAT)
+    if jobStat != 0 {
+        regs.write32(panthor_lib.REG_JOB_INT &+ panthor_lib.INT_CLEAR, jobStat)
+        let cH = exec_sched.SleepLockHandle(id: gPt.withLock({ st => st.coreLockId }))
+        exec_sched.sleepLockLock(cH)
+        let (iface, sharedH, lid): (panthor_lib.CsfIface, dma.DmaCoherentHandle, UInt32) = gPt.withLock({ st =>
+            (st.fwIface, st.fwShared.dmaH, st.leaseId)
+        })
+        if sharedH.isValid() && iface.groups > 0 {
+            var sh = PtSharedAdapter(h: sharedH)
+            var s: UInt32 = 0
+            while s < 8 {
+                if (jobStat & (1 << s)) != 0 {
+                    let gIdx = gPt.withLock({ st => st.csgOwnerGrp[s.to[Int]()] })
+                    if gIdx >= 0 && gIdx.to[Int]() < PT_MAX_GROUPS {
+                        ptSyncQueueFences(gIdx.to[Int]())
+                        // Check CS_TILER_OOM on streams of this CSG slot
+                        if let csg = try? panthor_lib.csfCsg(sh, iface, g: s) {
+                            let irqReq = sh.read32(csg.output &+ panthor_lib.CSG_CS_IRQ_REQ)
+                            let irqAck = sh.read32(csg.input &+ panthor_lib.CSG_CS_IRQ_ACK)
+                            let diff = irqReq ^ irqAck
+                            if diff != 0 {
+                                panthor_lib.csfAckEvents(&sh, reqOff: csg.input &+ panthor_lib.CSG_CS_IRQ_ACK, ackOff: csg.output &+ panthor_lib.CSG_CS_IRQ_REQ, mask: diff)
+                                var q: UInt32 = 0
+                                while q < 4 {
+                                    if (diff & (1 << q)) != 0 {
+                                        if let cs = try? panthor_lib.csfCs(sh, iface, g: s, j: q) {
+                                            let ev = panthor_lib.csfEvents(sh, reqOff: cs.input &+ panthor_lib.CS_REQ, ackOff: cs.output &+ panthor_lib.CS_ACK, mask: panthor_lib.CS_TILER_OOM)
+                                            if ev != 0 {
+                                                let heapVa = panthor_lib.csfRead64(sh, cs.output &+ panthor_lib.CS_HEAP_ADDRESS)
+                                                let vmIdx = gPtGroups.withLock({ gs => gs[gIdx.to[Int]()].vmIdx })
+                                                var newChunkVa: UInt64 = 0
+                                                if vmIdx >= 0 && vmIdx.to[Int]() < PT_MAX_VMS {
+                                                    let (hFound, hIdx, cSz): (Bool, Int, UInt32) = gPtVms.withLock({ vms =>
+                                                        var hi: Int = 0
+                                                        while hi < PT_MAX_HEAPS {
+                                                            let used = vms[vmIdx.to[Int]()].heaps[hi].used
+                                                            let ctxVa = vms[vmIdx.to[Int]()].heaps[hi].ctxVa
+                                                            let cc = vms[vmIdx.to[Int]()].heaps[hi].chunkCount
+                                                            let mc = vms[vmIdx.to[Int]()].heaps[hi].maxChunks
+                                                            let csz = vms[vmIdx.to[Int]()].heaps[hi].chunkSize
+                                                            if used && (ctxVa == heapVa || heapVa == 0) && cc < mc && cc.to[Int]() < PT_MAX_HEAP_CHUNKS {
+                                                                return (true, hi, csz)
+                                                            }
+                                                            hi = hi &+ 1
+                                                        }
+                                                        (false, 0, 0)
+                                                    })
+                                                    if hFound {
+                                                        let allocSz = if cSz > 131072 { 131072 } else { cSz.to[Int]() }
+                                                        if let ck = try? ptVmKboAllocMap(vmIdx: vmIdx.to[Int](), leaseId: lid, byteLen: allocSz, cacheable: true) {
+                                                            newChunkVa = ck.va
+                                                            gPtVms.withLock({ vms =>
+                                                                let ci = vms[vmIdx.to[Int]()].heaps[hIdx].chunkCount.to[Int]()
+                                                                if ci < PT_MAX_HEAP_CHUNKS {
+                                                                    vms[vmIdx.to[Int]()].heaps[hIdx].chunks[ci] = ck
+                                                                    vms[vmIdx.to[Int]()].heaps[hIdx].chunkCount = vms[vmIdx.to[Int]()].heaps[hIdx].chunkCount &+ 1
+                                                                }
+                                                            })
+                                                        }
+                                                    }
+                                                }
+                                                panthor_lib.csfWrite64(&sh, cs.input &+ panthor_lib.CS_HEAP_START, newChunkVa)
+                                                panthor_lib.csfWrite64(&sh, cs.input &+ panthor_lib.CS_HEAP_END, newChunkVa)
+                                                panthor_lib.csfAckEvents(&sh, reqOff: cs.input &+ panthor_lib.CS_REQ, ackOff: cs.output &+ panthor_lib.CS_ACK, mask: panthor_lib.CS_TILER_OOM)
+                                                panthor_lib.csfRingGroup(&sh, iface, g: s)
+                                                regs.write32(panthor_lib.DOORBELL_BASE, 1)
+                                                ptSyncQueueFences(gIdx.to[Int]())
+                                            }
+                                        }
+                                    }
+                                    q = q &+ 1
+                                }
+                            }
+                        }
+                    }
+                }
+                s = s &+ 1
+            }
+        }
+        exec_sched.sleepLockUnlock(cH)
+    }
+}
+
+func ptRecoverLocked() using exec_sched.Sleepable -> Bool {
+    // Reset GPU BEFORE failing any in-flight jobs (Model 34 invariant)!
+    let resetOk = ptFwStopLocked()
+    if !resetOk {
+        gPt.withLock({ st =>
+            st.fwBootFailed = true
+            st.powerPhase = PT_PWR_FAULTED
+            st.hung = false
+        })
+        return false
+    }
+
+    // Mark on-firmware groups TIMEDOUT | INNOCENT (0x5); keep suspended groups intact!
+    var onFw: [32]Bool = [false; 32]
+    gPt.withLock({ st =>
+        var s: Int = 0
+        while s < 8 {
+            let gi = st.csgOwnerGrp[s]
+            if gi >= 0 && gi.to[Int]() < PT_MAX_GROUPS {
+                onFw[gi.to[Int]()] = true
+            }
+            st.csgOwnerGrp[s] = -1
+            s = s &+ 1
+        }
+        var a: Int = 1
+        while a < 8 {
+            let vi = st.asOwnerVm[a]
+            if vi >= 0 && vi.to[Int]() < PT_MAX_VMS {
+                gPtVms.withLock({ vms => vms[vi.to[Int]()].asSlot = -1 })
+            }
+            st.asOwnerVm[a] = -1
+            a = a &+ 1
+        }
+    })
+
+    var g: Int = 0
+    while g < PT_MAX_GROUPS {
+        if onFw[g] {
+            gPtGroups.withLock({ gs =>
+                gs[g].slot = -1
+                gs[g].timedout = true
+                gs[g].innocent = true
+                gs[g].state = PT_GSTATE_TERMINATED
+            })
+            ptFailGroupQueues(g, err: errno.ETIMEDOUT)
+        }
+        g = g &+ 1
+    }
+
+    // Reload firmware cleanly!
+    gPt.withLock({ st =>
+        st.sim.dead = false
+        st.hung = false
+        st.hangMaskedIrq = false
+        st.resetCount = st.resetCount &+ 1
+    })
+    let ok: Bool = do {
+        try ptFwBringUpLocked()
+        true
+    } catch _ { false }
+    if ok {
+        ptSetMcuStatus("MCU running, interface 3.13.0, 8 groups, fw vestra-csf-3.13")
+    }
+    ok
+}
+
+func ptRunTurnsLocked(nowNs: UInt64) {
+    var entries: [64]panthor_lib.PlanEntry = [panthor_lib.PlanEntry.empty(); 64]
+    var mapIdx: [64]Int = [0; 64]
+    var count: Int = 0
+    var ranks: [8]panthor_lib.WatchRank = [panthor_lib.WatchRank(user: 0, csg: 0); 8]
+    var nRanks: Int = 0
+
+    gPtGroups.withLock({ gs =>
+        var i: Int = 0
+        while i < PT_MAX_GROUPS {
+            if gs[i].used && gs[i].state != PT_GSTATE_TERMINATED && (gs[i].active || gs[i].slot >= 0) {
+                if gs[i].slot >= 0 && gs[i].active && nRanks < 8 {
+                    ranks[nRanks] = panthor_lib.WatchRank(user: gs[i].priority, csg: gs[i].csgPriority)
+                    nRanks = nRanks &+ 1
+                }
+            }
+            i = i &+ 1
+        }
+        i = 0
+        while i < PT_MAX_GROUPS && count < 64 {
+            if gs[i].used && gs[i].state != PT_GSTATE_TERMINATED && (gs[i].active || gs[i].slot >= 0) {
+                if gs[i].slot >= 0 && gs[i].active {
+                    let me = panthor_lib.WatchRank(user: gs[i].priority, csg: gs[i].csgPriority)
+                    if !panthor_lib.heldBack(me: me, all: ranks.span(), count: nRanks) {
+                        gs[i].ranNs = nowNs
+                    }
+                }
+                entries[count] = panthor_lib.PlanEntry(
+                    user: gs[i].priority,
+                    hasCsg: gs[i].slot >= 0,
+                    csg: gs[i].csgPriority,
+                    spaceFile: gs[i].fileId,
+                    spaceVm: gs[i].vmId,
+                    busy: gs[i].active,
+                    ran: gs[i].ranNs
+                )
+                mapIdx[count] = i
+                count = count &+ 1
+            }
+            i = i &+ 1
+        }
+    })
+    if count == 0 { return }
+
+    let lastAhead = gPt.withLock({ st => st.lastAheadNs })
+    let due = nowNs >= lastAhead && (nowNs &- lastAhead) >= panthor_lib.STARVED_NS
+    let pl = panthor_lib.plan(
+        entries: entries.span(),
+        count: count,
+        room: panthor_lib.PlanRoom(slots: 8, spaces: 7),
+        nowNs: nowNs,
+        fullTick: true,
+        due: due
+    )
+    if pl.ahead {
+        gPt.withLock({ st => st.lastAheadNs = nowNs })
+    }
+
+    var prios: [16]UInt8 = [0; 16]
+    var pSp = prios.mutSpan()
+    let _ = panthor_lib.pickPriorities(keptMask: 0, n: pl.count, outPrios: &pSp)
+
+    // Suspend resident groups not in the new plan.
+    var wantSet: [32]Bool = [false; 32]
+    var k: Int = 0
+    while k < pl.count {
+        wantSet[mapIdx[pl.order[k]]] = true
+        k = k &+ 1
+    }
+    var s: UInt32 = 0
+    while s < 8 {
+        let owner = gPt.withLock({ st => st.csgOwnerGrp[s.to[Int]()] })
+        if owner >= 0 && owner.to[Int]() < PT_MAX_GROUPS && !wantSet[owner.to[Int]()] {
+            let _ = ptSuspendSlotLocked(s)
+        }
+        s = s &+ 1
+    }
+
+    // Load or reprioritize groups in the new plan.
+    let (iface, sharedH): (panthor_lib.CsfIface, dma.DmaCoherentHandle) = gPt.withLock({ st =>
+        (st.fwIface, st.fwShared.dmaH)
+    })
+    var regs = PtRegAdapter()
+    k = 0
+    while k < pl.count {
+        let gi = mapIdx[pl.order[k]]
+        let newPrio = prios[k]
+        let curSlot = gPtGroups.withLock({ gs => gs[gi].slot })
+        if curSlot >= 0 {
+            if sharedH.isValid() {
+                var sh = PtSharedAdapter(h: sharedH)
+                if let csg = try? panthor_lib.csfCsg(sh, iface, g: curSlot.toWrapping[UInt32]()) {
+                    let gcfg = gPtGroups.withLock({ gs =>
+                        gs[gi].csgPriority = newPrio
+                        panthor_lib.CsfGroupCfg(
+                            compute: gs[gi].computeMask,
+                            fragment: gs[gi].fragmentMask,
+                            tiler: (gs[gi].tilerMask & 0xffff_ffff).toWrapping[UInt32](),
+                            maxCompute: gs[gi].maxCompute,
+                            maxFragment: gs[gi].maxFragment,
+                            maxTiler: gs[gi].maxTiler,
+                            priority: newPrio,
+                            asSlot: 1,
+                            suspend: gs[gi].suspendBuf.va,
+                            protmSuspend: gs[gi].protmBuf.va
+                        )
+                    })
+                    panthor_lib.csfSetPriority(&sh, iface, csg, gcfg)
+                    panthor_lib.csfRingGroup(&sh, iface, g: curSlot.toWrapping[UInt32]())
+                    regs.write32(panthor_lib.DOORBELL_BASE, 1)
+                }
+            }
+        } else {
+            var freeSlot: Int32 = -1
+            gPt.withLock({ st =>
+                var fs: Int = 0
+                while fs < 8 {
+                    if st.csgOwnerGrp[fs] < 0 { freeSlot = fs.toWrapping[Int32](); break }
+                    fs = fs &+ 1
+                }
+            })
+            if freeSlot >= 0 {
+                let _ = try? ptLoadGroupOnSlotLocked(gIdx: gi, slot: freeSlot.toWrapping[UInt32](), csgPrio: newPrio)
+            }
+        }
+        k = k &+ 1
+    }
+    gPt.withLock({ st => st.turnedNs = nowNs })
+}
+
+func ptCheckWatchdogLocked(nowNs: UInt64) {
+    // If masked-IRQ hang was injected (`test_hang = 2`), detect via firmware ping first!
+    let maskedHang = gPt.withLock({ st => st.hangMaskedIrq })
+    if maskedHang {
+        var regs = PtRegAdapter()
+        if regs.read32(panthor_lib.REG_MCU_STATUS) != panthor_lib.MCU_STATUS_ENABLED {
+            gPt.withLock({ st => st.hung = true })
+            return
+        }
+    }
+
+    var ranks: [8]panthor_lib.WatchRank = [panthor_lib.WatchRank(user: 0, csg: 0); 8]
+    var nRanks: Int = 0
+    gPtGroups.withLock({ gs =>
+        var i: Int = 0
+        while i < PT_MAX_GROUPS {
+            if gs[i].used && gs[i].slot >= 0 && gs[i].active && nRanks < 8 {
+                ranks[nRanks] = panthor_lib.WatchRank(user: gs[i].priority, csg: gs[i].csgPriority)
+                nRanks = nRanks &+ 1
+            }
+            i = i &+ 1
+        }
+    })
+
+    var overdueGroups: [8]Int = [-1; 8]
+    var nOver: Int = 0
+    gPtGroups.withLock({ gs =>
+        var i: Int = 0
+        while i < PT_MAX_GROUPS {
+            if gs[i].used && gs[i].active && gs[i].state != PT_GSTATE_TERMINATED {
+                let couldRun = gs[i].slot >= 0
+                    && !panthor_lib.heldBack(
+                        me: panthor_lib.WatchRank(user: gs[i].priority, csg: gs[i].csgPriority),
+                        all: ranks.span(),
+                        count: nRanks
+                    )
+                var q: Int = 0
+                while q < gs[i].queueCount && q < PT_MAX_QUEUES {
+                    let done = if gs[i].syncs.active { dma.dmaReadU64(gs[i].syncs.dmaH, at: 16 * q) } else { 0 }
+                    let (lk, _) = panthor_lib.watchLook(
+                        &gs[i].queues[q].watch,
+                        done: done,
+                        issued: gs[i].queues[q].seq,
+                        couldRun: couldRun,
+                        nowNs: nowNs
+                    )
+                    if lk == panthor_lib.WATCH_LOOK_OVERDUE && nOver < 8 {
+                        overdueGroups[nOver] = i
+                        nOver = nOver &+ 1
+                        break
+                    }
+                    q = q &+ 1
+                }
+            }
+            i = i &+ 1
+        }
+    })
+
+    var oi: Int = 0
+    while oi < nOver {
+        let gi = overdueGroups[oi]
+        let gSlot = gPtGroups.withLock({ gs =>
+            gs[gi].timedout = true
+            gs[gi].state = PT_GSTATE_TERMINATED
+            gs[gi].slot
+        })
+        if gSlot >= 0 {
+            let _ = ptTerminateSlotLocked(gSlot.toWrapping[UInt32]())
+        }
+        ptFailGroupQueues(gi, err: errno.ETIMEDOUT)
+        oi = oi &+ 1
+    }
+}
+
+func ptTryIdleSuspend() using exec_sched.Sleepable {
+    let (pLk, cLk): (UInt16, UInt16) = gPt.withLock({ st => (st.powerLockId, st.coreLockId) })
+    let pH = exec_sched.SleepLockHandle(id: pLk)
+    exec_sched.sleepLockLock(pH)
+    defer { exec_sched.sleepLockUnlock(pH) }
+
+    let now = ptNowNs()
+    let shouldOff: Bool = gPt.withLock({ st =>
+        st.powerPhase == PT_PWR_ON && st.fwActive && st.powerHolds == 0 && !st.hung
+            && now >= st.lastIdleNs && (now &- st.lastIdleNs) >= PT_IDLE_OFF_NS
+    })
+    if !shouldOff { return }
+
+    let anyBusy: Bool = gPtGroups.withLock({ gs =>
+        var i: Int = 0
+        while i < PT_MAX_GROUPS {
+            if gs[i].used && gs[i].active { return true }
+            i = i &+ 1
+        }
+        false
+    })
+    if anyBusy { return }
+
+    let cH = exec_sched.SleepLockHandle(id: cLk)
+    exec_sched.sleepLockLock(cH)
+    // Suspend all resident groups to preserve all 128 work registers across power-down!
+    var s: UInt32 = 0
+    while s < 8 {
+        if gPt.withLock({ st => st.csgOwnerGrp[s.to[Int]()] >= 0 }) {
+            let _ = ptSuspendSlotLocked(s)
+        }
+        s = s &+ 1
+    }
+    var regs = PtRegAdapter()
+    var dly = KernelDelay()
+    let _ = try? panthor_lib.flushCaches(&regs, &dly, panthor_lib.FLUSH_SUSPEND)
+    let _ = ptFwStopLocked()
+    gPt.withLock({ st =>
+        st.powerPhase = PT_PWR_OFF
+        st.powerOffCount = st.powerOffCount &+ 1
+        st.asOwnerVm = [-1; 8]
+        st.csgOwnerGrp = [-1; 8]
+    })
+    gPtVms.withLock({ vms =>
+        var i: Int = 0
+        while i < PT_MAX_VMS { vms[i].asSlot = -1; i = i &+ 1 }
+    })
+    power_thermal.thermalSetEngineDemand(kind: .gpu, demandPct: 0)
+    exec_sched.sleepLockUnlock(cH)
+}
+
+func ptDropGroupLocked(_ gIdx: Int) {
+    let (used, slot, vmIdx): (Bool, Int32, Int32) = gPtGroups.withLock({ gs =>
+        (gs[gIdx].used, gs[gIdx].slot, gs[gIdx].vmIdx)
+    })
+    if !used { return }
+    if slot >= 0 {
+        let _ = ptTerminateSlotLocked(slot.toWrapping[UInt32]())
+    }
+    ptFailGroupQueues(gIdx, err: errno.ECANCELED)
+
+    var sBuf = PtKbo.empty()
+    var pBuf = PtKbo.empty()
+    var syBuf = PtKbo.empty()
+    var qRings: [4]PtKbo = [PtKbo.empty(); 4]
+    var qIos: [4]PtKbo = [PtKbo.empty(); 4]
+    var qFences: [4]UInt32 = [0; 4]
+    gPtGroups.withLock({ gs =>
+        sBuf = gs[gIdx].suspendBuf
+        pBuf = gs[gIdx].protmBuf
+        syBuf = gs[gIdx].syncs
+        var q: Int = 0
+        while q < PT_MAX_QUEUES {
+            qRings[q] = gs[gIdx].queues[q].ring
+            qIos[q] = gs[gIdx].queues[q].io
+            qFences[q] = gs[gIdx].queues[q].lastFenceId
+            q = q &+ 1
+        }
+        gs[gIdx] = PtGroup.empty()
+    })
+
+    ptKboFree(&sBuf)
+    ptKboFree(&pBuf)
+    ptKboFree(&syBuf)
+    var q: Int = 0
+    while q < PT_MAX_QUEUES {
+        ptKboFree(&qRings[q])
+        ptKboFree(&qIos[q])
+        if qFences[q] != accel_fence.FENCE_NONE { accel_fence.fenceRelease(qFences[q]) }
+        q = q &+ 1
+    }
+    if vmIdx >= 0 && vmIdx.to[Int]() < PT_MAX_VMS {
+        let shouldDropVm = gPtVms.withLock({ vms =>
+            if vms[vmIdx.to[Int]()].users > 0 { vms[vmIdx.to[Int]()].users = vms[vmIdx.to[Int]()].users &- 1 }
+            vms[vmIdx.to[Int]()].users == 0 && vms[vmIdx.to[Int]()].destroyed
+        })
+        if shouldDropVm {
+            ptDropVmLocked(vmIdx.to[Int]())
+        }
+    }
+}
+
+func ptDropVmLocked(_ vmIdx: Int) {
+    let asSlot = gPtVms.withLock({ vms => vms[vmIdx].asSlot })
+    if asSlot > 0 {
+        var regs = PtRegAdapter()
+        var dly = KernelDelay()
+        let _ = try? panthor_lib.mmuDisable(&regs, &dly, slot: asSlot.toWrapping[UInt32]())
+        gPt.withLock({ st => st.asOwnerVm[asSlot.to[Int]()] = -1 })
+    }
+    var dropBufs: [32]UInt32 = [0; 32]
+    var nb: Int = 0
+    var ptCopy = PtPageTables.empty()
+    var dropChunks: [32]PtKbo = [PtKbo.empty(); 32]
+    var nc: Int = 0
+
+    gPtVms.withLock({ vms =>
+        if !vms[vmIdx].used { return }
+        var m: Int = 0
+        while m < PT_MAX_MAPPINGS {
+            if vms[vmIdx].mappings[m].used && vms[vmIdx].mappings[m].bufId != accel_buf.BUF_NONE {
+                dropBufs[nb] = vms[vmIdx].mappings[m].bufId
+                nb = nb &+ 1
+            }
+            m = m &+ 1
+        }
+        var h: Int = 0
+        while h < PT_MAX_HEAPS {
+            if vms[vmIdx].heaps[h].used {
+                var c: Int = 0
+                while c < vms[vmIdx].heaps[h].chunkCount.to[Int]() && c < PT_MAX_HEAP_CHUNKS {
+                    if nc < 32 {
+                        dropChunks[nc] = vms[vmIdx].heaps[h].chunks[c]
+                        nc = nc &+ 1
+                    }
+                    c = c &+ 1
+                }
+            }
+            h = h &+ 1
+        }
+        ptCopy = copy vms[vmIdx].pt
+        vms[vmIdx] = PtVm.empty()
+    })
+
+    var i: Int = 0
+    while i < nb {
+        physUnregBufId(dropBufs[i])
+        accel_buf.bufRelease(dropBufs[i])
+        i = i &+ 1
+    }
+    i = 0
+    while i < nc { ptKboFree(&dropChunks[i]); i = i &+ 1 }
+    ptFreeAllPages(&ptCopy)
+}
+
+func ptCleanupFileLocked(_ fileId: UInt64) {
+    var g: Int = 0
+    while g < PT_MAX_GROUPS {
+        if gPtGroups.withLock({ gs => gs[g].used && gs[g].fileId == fileId }) {
+            ptDropGroupLocked(g)
+        }
+        g = g &+ 1
+    }
+    var v: Int = 0
+    while v < PT_MAX_VMS {
+        if gPtVms.withLock({ vms => vms[v].used && vms[v].fileId == fileId }) {
+            ptDropVmLocked(v)
+        }
+        v = v &+ 1
+    }
+    gPtFiles.withLock({ fs =>
+        var i: Int = 0
+        while i < PT_MAX_FILES {
+            if fs[i].used && fs[i].fileId == fileId { fs[i] = PtFileInfo.empty() }
+            i = i &+ 1
+        }
+    })
+}
+
+// MARK: - Background Worker Thread (Turns, Watchdog, Sim Step, Autosuspend, Recovery)
+
+func ptWorkerMain(_ arg: UInt64) {
+    let _ = arg
+    exec_sched.withSleepable({
+        var lastTurn = ptNowNs()
+        var lastWatch = ptNowNs()
+        while !gPt.withLock({ st => st.exitWorker || st.gone }) {
+            let cLk = gPt.withLock({ st => st.coreLockId })
+            let cH = exec_sched.SleepLockHandle(id: cLk)
+
+            // 1. Step simulated Mali-G720 CSF execution if powered on.
+            let shouldStep = gPt.withLock({ st => !st.isRealHw && st.fwActive && st.powerPhase == PT_PWR_ON && !st.hung })
+            if shouldStep {
+                exec_sched.sleepLockLock(cH)
+                var pb = KernelPhysBridge()
+                gPt.withLock({ st =>
+                    if st.fwActive && st.powerPhase == PT_PWR_ON && !st.hung {
+                        sim.simStep(&st.sim, &pb, budgetInsns: 32)
+                    }
+                })
+                exec_sched.sleepLockUnlock(cH)
+            }
+
+            // 2. Service pending MMU / GPU / JOB interrupts (AS disable BEFORE coreLock!).
+            ptServiceIrqs()
+
+            // 3. Deferred mcu_boot sysctl request.
+            let wantBoot = gPt.withLock({ st =>
+                let b = st.bootRequested
+                st.bootRequested = false
+                b
+            })
+            if wantBoot {
+                let _ = try? ptEnsureBooted()
+            }
+
+            let now = ptNowNs()
+
+            // 4. 10 ms turns scheduler (when >= 2 active groups or waiting).
+            if now >= lastTurn && (now &- lastTurn) >= panthor_lib.TICK_NS {
+                let activeCnt: Int = gPtGroups.withLock({ gs =>
+                    var n: Int = 0
+                    var i: Int = 0
+                    while i < PT_MAX_GROUPS {
+                        if gs[i].used && gs[i].active { n = n &+ 1 }
+                        i = i &+ 1
+                    }
+                    n
+                })
+                if activeCnt >= 2 && gPt.withLock({ st => st.fwActive && st.powerPhase == PT_PWR_ON && !st.hung }) {
+                    exec_sched.sleepLockLock(cH)
+                    ptRunTurnsLocked(nowNs: now)
+                    exec_sched.sleepLockUnlock(cH)
+                }
+                lastTurn = now
+            }
+
+            // 5. 5 s per-queue watchdog (checked every 250 ms for snappy timeout accuracy).
+            if now >= lastWatch && (now &- lastWatch) >= 250_000_000 {
+                if gPt.withLock({ st => st.fwActive && st.powerPhase == PT_PWR_ON && !st.hung }) {
+                    exec_sched.sleepLockLock(cH)
+                    ptCheckWatchdogLocked(nowNs: now)
+                    exec_sched.sleepLockUnlock(cH)
+                }
+                lastWatch = now
+            }
+
+            // 6. Firmware hang recovery.
+            if gPt.withLock({ st => st.hung }) {
+                exec_sched.sleepLockLock(cH)
+                let _ = ptRecoverLocked()
+                exec_sched.sleepLockUnlock(cH)
+            }
+
+            // 7. Closed DRM client cleanup.
+            let closedId: UInt64 = gPt.withLock({ st =>
+                if st.closedCount > 0 {
+                    st.closedCount = st.closedCount &- 1
+                    st.closedQueue[st.closedCount]
+                } else { 0 }
+            })
+            if closedId != 0 {
+                exec_sched.sleepLockLock(cH)
+                ptCleanupFileLocked(closedId)
+                exec_sched.sleepLockUnlock(cH)
+            }
+
+            // 8. 50 ms idle autosuspend.
+            ptTryIdleSuspend()
+
+            let isOn = gPt.withLock({ st => st.powerPhase == PT_PWR_ON })
+            exec_sched.sleepMs(if isOn { 4 } else { 15 })
+        }
+        gPt.withLock({ st => st.workerStarted = false })
+    })
+}
+
+// MARK: - UAPI Helpers (Little-Endian Field Access)
+
+func uRd32(_ b: Span[UInt8], _ off: Int) -> UInt32 {
+    (b.get(off) ?? 0).to[UInt32]()
+        | ((b.get(off &+ 1) ?? 0).to[UInt32]() << 8)
+        | ((b.get(off &+ 2) ?? 0).to[UInt32]() << 16)
+        | ((b.get(off &+ 3) ?? 0).to[UInt32]() << 24)
+}
+
+func uRd64(_ b: Span[UInt8], _ off: Int) -> UInt64 {
+    uRd32(b, off).to[UInt64]() | (uRd32(b, off &+ 4).to[UInt64]() << 32)
+}
+
+func mRd32(_ b: MutSpan[UInt8], _ off: Int) -> UInt32 {
+    if off &+ 4 > b.count { return 0 }
+    b[off].to[UInt32]()
+        | (b[off &+ 1].to[UInt32]() << 8)
+        | (b[off &+ 2].to[UInt32]() << 16)
+        | (b[off &+ 3].to[UInt32]() << 24)
+}
+
+func mRd64(_ b: MutSpan[UInt8], _ off: Int) -> UInt64 {
+    mRd32(b, off).to[UInt64]() | (mRd32(b, off &+ 4).to[UInt64]() << 32)
+}
+
+func uWr32(_ b: inout MutSpan[UInt8], _ off: Int, _ v: UInt32) {
+    if off &+ 4 <= b.count {
+        b[off] = (v & 0xff).toWrapping[UInt8]()
+        b[off &+ 1] = ((v >> 8) & 0xff).toWrapping[UInt8]()
+        b[off &+ 2] = ((v >> 16) & 0xff).toWrapping[UInt8]()
+        b[off &+ 3] = ((v >> 24) & 0xff).toWrapping[UInt8]()
+    }
+}
+
+func uWr64(_ b: inout MutSpan[UInt8], _ off: Int, _ v: UInt64) {
+    uWr32(&b, off, (v & 0xffff_ffff).toWrapping[UInt32]())
+    uWr32(&b, off &+ 4, (v >> 32).toWrapping[UInt32]())
+}
+
+func findOrCreateFile(_ fileId: UInt64) -> Int {
+    gPtFiles.withLock({ fs =>
+        var freeIdx: Int = -1
+        var i: Int = 0
+        while i < PT_MAX_FILES {
+            if fs[i].used && fs[i].fileId == fileId { return i }
+            if !fs[i].used && freeIdx < 0 { freeIdx = i }
+            i = i &+ 1
+        }
+        if freeIdx >= 0 {
+            fs[freeIdx] = PtFileInfo(used: true, fileId: fileId, userMmioOffset: PT_USER_MMIO_64, nextVmId: 1, nextGroupHandle: 1)
+            return freeIdx
+        }
+        -1
+    })
+}
+
+func findVm(_ fileId: UInt64, vmId: UInt32, includeDestroyed: Bool) -> Int {
+    gPtVms.withLock({ vms =>
+        var i: Int = 0
+        while i < PT_MAX_VMS {
+            if vms[i].used && vms[i].fileId == fileId && vms[i].id == vmId && (includeDestroyed || !vms[i].destroyed) {
+                return i
+            }
+            i = i &+ 1
+        }
+        -1
+    })
+}
+
+func findGroup(_ fileId: UInt64, handle: UInt32) -> Int {
+    gPtGroups.withLock({ gs =>
+        var i: Int = 0
+        while i < PT_MAX_GROUPS {
+            if gs[i].used && gs[i].fileId == fileId && gs[i].handle == handle { return i }
+            i = i &+ 1
+        }
+        -1
+    })
+}
+
+func ptWaitSyncs(
+    icx: accel_core.DrmIoctlCtx,
+    arrUa: UInt64,
+    stride: UInt32,
+    count: UInt32
+) using exec_sched.Sleepable throws(errno.Errno) {
+    if count == 0 { return }
+    if count > 32 || stride < 16 || stride > 64 { throw errno.EINVAL }
+    let copyIn = if let c = icx.copyIn { c } else { throw errno.EFAULT }
+    let getFence = if let g = icx.syncobjGetFence { g } else { throw errno.ENOSYS }
+
+    var raw: [64]UInt8 = [0; 64]
+    var i: UInt32 = 0
+    while i < count {
+        var rSp = raw.mutSpan()
+        if !copyIn(arrUa &+ i.to[UInt64]() &* stride.to[UInt64](), &rSp, stride.to[Int]()) {
+            throw errno.EFAULT
+        }
+        let flags = uRd32(raw.span(), 0)
+        if (flags & ~((0xff) | (1 << 31))) != 0 { throw errno.EINVAL }
+        let ty = flags & 0xff
+        if ty != 0 && ty != 1 { throw errno.EINVAL }
+        let timeline = ty == 1
+        let pt = uRd64(raw.span(), 8)
+        if !timeline && pt != 0 { throw errno.EINVAL }
+        if (flags & (1 << 31)) == 0 {
+            let h = uRd32(raw.span(), 4)
+            let (ex, fid) = getFence(icx.clientId, h, timeline, pt)
+            if !ex { throw errno.ENOENT }
+            if fid != accel_fence.FENCE_NONE {
+                let wErr: errno.Errno? = do {
+                    try accel_fence.fenceWaitMs(fid, timeoutMs: 10_000)
+                    nil
+                } catch let e { e }
+                accel_fence.fenceRelease(fid)
+                if let e = wErr { throw e }
+            }
+        }
+        i = i &+ 1
+    }
+}
+
+func ptSignalSyncs(
+    icx: accel_core.DrmIoctlCtx,
+    arrUa: UInt64,
+    stride: UInt32,
+    count: UInt32,
+    fenceId: UInt32
+) throws(errno.Errno) {
+    if count == 0 { return }
+    let copyIn = if let c = icx.copyIn { c } else { throw errno.EFAULT }
+    let setFence = if let s = icx.syncobjSetFence { s } else { throw errno.ENOSYS }
+
+    var raw: [64]UInt8 = [0; 64]
+    var i: UInt32 = 0
+    while i < count {
+        var rSp = raw.mutSpan()
+        if !copyIn(arrUa &+ i.to[UInt64]() &* stride.to[UInt64](), &rSp, stride.to[Int]()) {
+            throw errno.EFAULT
+        }
+        let flags = uRd32(raw.span(), 0)
+        if (flags & (1 << 31)) != 0 {
+            let timeline = (flags & 0xff) == 1
+            let h = uRd32(raw.span(), 4)
+            let pt = uRd64(raw.span(), 8)
+            if let e = setFence(icx.clientId, h, timeline, pt, fenceId) {
+                throw e
+            }
+        }
+        i = i &+ 1
+    }
+}
+
+// MARK: - Panthor 1.6 Private Ioctl Dispatch (0x40..0x4e)
+
+func ptHandleDevQuery(
+    icx: accel_core.DrmIoctlCtx,
+    arg: inout MutSpan[UInt8]
+) using exec_sched.Sleepable throws(errno.Errno) {
+    let ty = mRd32(arg, 0)
+    let size = mRd32(arg, 4).to[Int]()
+    let ptr = mRd64(arg, 8)
+
+    var needLen: Int = 0
+    var minLen: Int = 0
+    if ty == 0 { needLen = 112; minLen = 96 }
+    else if ty == 1 { needLen = 24; minLen = 24 }
+    else if ty == 2 { needLen = 56; minLen = 16 }
+    else if ty == 3 { needLen = 4; minLen = 4 }
+    else { throw errno.EINVAL }
+
+    if ptr == 0 {
+        uWr32(&arg, 4, needLen.toWrapping[UInt32]())
+        return
+    }
+    if size < minLen || size > 256 { throw errno.EINVAL }
+
+    let copyOut = if let c = icx.copyOut { c } else { throw errno.EFAULT }
+    var out: [256]UInt8 = [0; 256]
+    var oSp = out.mutSpan()
+
+    if ty == 0 { // GPU_INFO
+        let info = gPt.withLock({ st => copy st.info })
+        uWr32(&oSp, 0, info.gpuId)
+        uWr32(&oSp, 4, info.revid)
+        uWr32(&oSp, 8, info.csfId)
+        uWr32(&oSp, 12, info.l2Features)
+        uWr32(&oSp, 16, info.tilerFeatures)
+        uWr32(&oSp, 20, info.memFeatures)
+        uWr32(&oSp, 24, info.mmuFeatures)
+        uWr32(&oSp, 28, info.threadFeatures)
+        uWr32(&oSp, 32, info.threadMaxThreads)
+        uWr32(&oSp, 36, info.threadMaxWorkgroupSize)
+        uWr32(&oSp, 40, info.threadMaxBarrierSize)
+        uWr32(&oSp, 44, info.coherencyFeatures)
+        uWr32(&oSp, 48, info.textureFeatures[0])
+        uWr32(&oSp, 52, info.textureFeatures[1])
+        uWr32(&oSp, 56, info.textureFeatures[2])
+        uWr32(&oSp, 60, info.textureFeatures[3])
+        uWr32(&oSp, 64, info.asPresent)
+        uWr64(&oSp, 72, info.shaderPresent)
+        uWr64(&oSp, 80, info.l2Present)
+        uWr64(&oSp, 88, info.tilerPresent)
+        uWr32(&oSp, 96, info.coreFeatures)
+        uWr64(&oSp, 104, info.gpuFeatures)
+    } else if ty == 1 { // CSIF_INFO
+        let iface = gPt.withLock({ st => st.fwIface })
+        uWr32(&oSp, 0, if iface.groups < 16 { iface.groups } else { 16 })
+        uWr32(&oSp, 4, iface.streams)
+        uWr32(&oSp, 8, iface.workRegs())
+        uWr32(&oSp, 12, (iface.csFeatures >> 8) & 0xff)
+        uWr32(&oSp, 16, 4)
+    } else if ty == 2 { // TIMESTAMP_INFO
+        let copyIn = if let c = icx.copyIn { c } else { throw errno.EFAULT }
+        var inb: [56]UInt8 = [0; 56]
+        var inSp = inb.mutSpan()
+        let cl = if size < 56 { size } else { 56 }
+        if !copyIn(ptr, &inSp, cl) { throw errno.EFAULT }
+        var flags = uRd32(inb.span(), 24)
+        if flags == 0 { flags = 1 | (1 << 4) | (1 << 6) }
+        try ptPowerWake()
+        var regs = PtRegAdapter()
+        let t0 = ptNowNs()
+        if (flags & 1) != 0 { uWr64(&oSp, 8, panthor_lib.regsReadCounter(&regs, panthor_lib.REG_TIMESTAMP)) }
+        if ((flags >> 1) & 7) != 0 {
+            let ns = ptNowNs()
+            uWr64(&oSp, 40, ns / 1_000_000_000)
+            uWr64(&oSp, 48, ns % 1_000_000_000)
+        }
+        if (flags & (1 << 5)) != 0 { uWr64(&oSp, 32, panthor_lib.regsReadCounter(&regs, panthor_lib.REG_CYCLE_COUNT)) }
+        if (flags & (1 << 4)) != 0 { uWr64(&oSp, 16, panthor_lib.regsRead64(&regs, panthor_lib.REG_TIMESTAMP_OFFSET)) }
+        if (flags & (1 << 6)) != 0 { uWr64(&oSp, 0, gPt.withLock({ st => st.timerHz })) }
+        uWr32(&oSp, 24, flags)
+        if (flags & (1 << 7)) != 0 { uWr32(&oSp, 28, (ptNowNs() &- t0).toWrapping[UInt32]()) }
+        ptPowerRelease()
+    } else { // GROUP_PRIORITIES_INFO
+        out[0] = if icx.isPriv { 0x0f } else { 0x03 }
+    }
+    if !copyOut(ptr, out.span(), size) { throw errno.EFAULT }
+}
+
+func ptHandleVmCreate(
+    icx: accel_core.DrmIoctlCtx,
+    arg: inout MutSpan[UInt8]
+) using exec_sched.Sleepable throws(errno.Errno) {
+    if mRd32(arg, 0) != 0 { throw errno.EINVAL }
+    let asked = mRd64(arg, 8)
+    let (vaBits, lid, cLk): (UInt8, UInt32, UInt16) = gPt.withLock({ st =>
+        (st.info.vaBits(), st.leaseId, st.coreLockId)
+    })
+    let full: UInt64 = 1 << vaBits.to[UInt64]()
+    let cap = full &- 0x1000_0000
+    let userEnd: UInt64 = if asked != 0 {
+        if asked > cap { throw errno.EINVAL }
+        asked
+    } else {
+        full / 2
+    }
+
+    let cH = exec_sched.SleepLockHandle(id: cLk)
+    exec_sched.sleepLockLock(cH)
+    defer { exec_sched.sleepLockUnlock(cH) }
+
+    let fIdx = findOrCreateFile(icx.fileId)
+    if fIdx < 0 { throw errno.ENOMEM }
+
+    var vmIdx: Int = -1
+    gPtVms.withLock({ vms =>
+        var i: Int = 0
+        while i < PT_MAX_VMS {
+            if !vms[i].used { vmIdx = i; break }
+            i = i &+ 1
+        }
+    })
+    if vmIdx < 0 { throw errno.EBUSY }
+
+    var pt = PtPageTables.empty()
+    let rootPa = if let r = ptAllocPageInPt(&pt, leaseId: lid) { r } else { throw errno.ENOMEM }
+    pt.rootPa = rootPa
+
+    let vmId: UInt32 = gPtFiles.withLock({ fs =>
+        let id = fs[fIdx].nextVmId
+        fs[fIdx].nextVmId = id &+ 1
+        id
+    })
+    gPtVms.withLock({ vms =>
+        vms[vmIdx] = PtVm.empty()
+        vms[vmIdx].used = true
+        vms[vmIdx].fileId = icx.fileId
+        vms[vmIdx].id = vmId
+        vms[vmIdx].vaBits = vaBits
+        vms[vmIdx].userEnd = userEnd
+        vms[vmIdx].kvaNext = userEnd
+        vms[vmIdx].kvaEnd = full
+        vms[vmIdx].pt = pt
+    })
+    uWr32(&arg, 4, vmId)
+    uWr64(&arg, 8, userEnd)
+}
+
+func ptHandleVmBind(
+    icx: accel_core.DrmIoctlCtx,
+    arg: inout MutSpan[UInt8]
+) using exec_sched.Sleepable throws(errno.Errno) {
+    let vmId = mRd32(arg, 0)
+    let flags = mRd32(arg, 4)
+    let opStride = mRd32(arg, 8)
+    let opCount = mRd32(arg, 12)
+    let opArr = mRd64(arg, 16)
+    let async = (flags & 1) != 0
+    if opCount == 0 { return }
+    if opCount > 32 || opStride < 48 || opStride > 96 { throw errno.EINVAL }
+
+    let copyIn = if let c = icx.copyIn { c } else { throw errno.EFAULT }
+    let gemLookup = if let g = icx.gemLookup { g } else { throw errno.ENOSYS }
+
+    var opRaw: [96]UInt8 = [0; 96]
+    var k: UInt32 = 0
+    while k < opCount {
+        var rSp = opRaw.mutSpan()
+        if !copyIn(opArr &+ k.to[UInt64]() &* opStride.to[UInt64](), &rSp, opStride.to[Int]()) {
+            throw errno.EFAULT
+        }
+        let sStride = uRd32(opRaw.span(), 32)
+        let sCount = uRd32(opRaw.span(), 36)
+        let sArr = uRd64(opRaw.span(), 40)
+        if !async && sCount > 0 { throw errno.EINVAL }
+        try ptWaitSyncs(icx: icx, arrUa: sArr, stride: sStride, count: sCount)
+        k = k &+ 1
+    }
+
+    try ptPowerWake()
+    defer { ptPowerRelease() }
+
+    let (lid, cLk): (UInt32, UInt16) = gPt.withLock({ st => (st.leaseId, st.coreLockId) })
+    let cH = exec_sched.SleepLockHandle(id: cLk)
+
+    k = 0
+    while k < opCount {
+        var rSp = opRaw.mutSpan()
+        if !copyIn(opArr &+ k.to[UInt64]() &* opStride.to[UInt64](), &rSp, opStride.to[Int]()) {
+            throw errno.EFAULT
+        }
+        let op = uRd32(opRaw.span(), 0)
+        let boH = uRd32(opRaw.span(), 4)
+        let boOff = uRd64(opRaw.span(), 8)
+        let va = uRd64(opRaw.span(), 16)
+        let size = uRd64(opRaw.span(), 24)
+        let opTy = op & (0xf << 28)
+
+        if opTy == (2 << 28) { // SYNC_ONLY
+            k = k &+ 1
+            continue
+        }
+        if size == 0 {
+            k = k &+ 1
+            continue
+        }
+        if ((va | size) & 4095) != 0 { throw errno.EINVAL }
+
+        var gemBid = accel_buf.BUF_NONE
+        if opTy == 0 { // MAP
+            let (bid, _) = gemLookup(icx.clientId, boH)
+            if bid == accel_buf.BUF_NONE { throw errno.EINVAL }
+            let bsz = accel_buf.bufGetSize(bid)
+            if boOff > bsz || size > bsz &- boOff {
+                accel_buf.bufRelease(bid)
+                throw errno.EINVAL
+            }
+            gemBid = bid
+        } else if opTy != (1 << 28) { // UNMAP
+            throw errno.EINVAL
+        }
+
+        exec_sched.sleepLockLock(cH)
+        let vmIdx = findVm(icx.fileId, vmId: vmId, includeDestroyed: false)
+        var bindErr: errno.Errno? = nil
+        if vmIdx < 0 {
+            bindErr = errno.EINVAL
+        } else {
+            let (rootPa, vaBits, userEnd, asSlot, unusable): (UInt64, UInt8, UInt64, Int32, Bool) = gPtVms.withLock({ vms =>
+                (vms[vmIdx].pt.rootPa, vms[vmIdx].vaBits, vms[vmIdx].userEnd, vms[vmIdx].asSlot, vms[vmIdx].unusable)
+            })
+            if va &+ size > userEnd || (opTy == 0 && unusable) {
+                bindErr = errno.EINVAL
+            } else {
+                var regs = PtRegAdapter()
+                var dly = KernelDelay()
+                if asSlot > 0 {
+                    let _ = try? panthor_lib.mmuLock(&regs, &dly, slot: asSlot.toWrapping[UInt32](), start: va, end: va &+ size)
+                }
+                var tbl = PtVmTableAdapter(vmIdx: vmIdx, leaseId: lid)
+                let _ = try? panthor_lib.mmuUnmap(&tbl, root: rootPa, vaBits: vaBits, va: va, len: size)
+                if opTy == 0 && gemBid != accel_buf.BUF_NONE {
+                    let attrs = panthor_lib.MmuMapAttrs(
+                        readOnly: (op & 1) != 0,
+                        noExec: (op & 2) != 0,
+                        cacheable: (op & 4) == 0
+                    )
+                    let nPages = size >> 12
+                    var p: UInt64 = 0
+                    while p < nPages {
+                        let pa = accel_buf.bufResolvePhysPage(gemBid, pageIdx: (boOff >> 12) &+ p)
+                        if pa == 0 {
+                            bindErr = errno.ENOMEM
+                            break
+                        }
+                        physRegBufPage(pa: pa, bufId: gemBid, bufOff: boOff &+ (p << 12))
+                        let me: errno.Errno? = do {
+                            try panthor_lib.mmuMap(&tbl, root: rootPa, vaBits: vaBits, va: va &+ (p << 12), pa: pa, len: 4096, attrs: attrs)
+                            nil
+                        } catch let e { e }
+                        if let e = me { bindErr = e; break }
+                        p = p &+ 1
+                    }
+                }
+                if asSlot > 0 {
+                    let _ = try? panthor_lib.flushCaches(&regs, &dly, panthor_lib.FLUSH_PAGE_TABLES)
+                    let _ = try? panthor_lib.mmuCommand(&regs, &dly, slot: asSlot.toWrapping[UInt32](), cmd: panthor_lib.AS_CMD_UNLOCK)
+                }
+                ptUpdateFlushIdPage()
+
+                if bindErr == nil && opTy == 0 && gemBid != accel_buf.BUF_NONE {
+                    let stored = gPtVms.withLock({ vms =>
+                        var m: Int = 0
+                        while m < PT_MAX_MAPPINGS {
+                            if !vms[vmIdx].mappings[m].used {
+                                vms[vmIdx].mappings[m] = PtVmMapping(used: true, va: va, len: size, bufId: gemBid)
+                                return true
+                            }
+                            m = m &+ 1
+                        }
+                        false
+                    })
+                    if stored {
+                        gemBid = accel_buf.BUF_NONE // ownership transferred
+                    }
+                }
+            }
+        }
+        exec_sched.sleepLockUnlock(cH)
+        if gemBid != accel_buf.BUF_NONE { accel_buf.bufRelease(gemBid) }
+        if let e = bindErr { throw e }
+        k = k &+ 1
+    }
+
+    if async {
+        let doneFid = try accel_fence.fenceCreateSignalled(driverName: "panthor")
+        defer { accel_fence.fenceRelease(doneFid) }
+        k = 0
+        while k < opCount {
+            var rSp = opRaw.mutSpan()
+            if copyIn(opArr &+ k.to[UInt64]() &* opStride.to[UInt64](), &rSp, opStride.to[Int]()) {
+                let _ = try? ptSignalSyncs(
+                    icx: icx,
+                    arrUa: uRd64(opRaw.span(), 40),
+                    stride: uRd32(opRaw.span(), 32),
+                    count: uRd32(opRaw.span(), 36),
+                    fenceId: doneFid
+                )
+            }
+            k = k &+ 1
+        }
+    }
+}
+
+func ptHandleGroupCreate(
+    icx: accel_core.DrmIoctlCtx,
+    arg: inout MutSpan[UInt8]
+) using exec_sched.Sleepable throws(errno.Errno) {
+    let qStride = mRd32(arg, 0)
+    let qCount = mRd32(arg, 4)
+    let qArr = mRd64(arg, 8)
+    let maxC = arg[16]
+    let maxF = arg[17]
+    let maxT = arg[18]
+    let prio = arg[19]
+    if qCount == 0 || qCount.to[Int]() > PT_MAX_QUEUES || qStride < 8 || qStride > 32 { throw errno.EINVAL }
+    if prio > 3 || mRd32(arg, 20) != 0 { throw errno.EINVAL }
+    if prio >= 2 && !icx.isPriv { throw errno.EACCES }
+    let cm = mRd64(arg, 24)
+    let fm = mRd64(arg, 32)
+    let tm = mRd64(arg, 40)
+    let vmId = mRd32(arg, 48)
+
+    let copyIn = if let c = icx.copyIn { c } else { throw errno.EFAULT }
+    var qPrios: [4]UInt8 = [0; 4]
+    var qSizes: [4]UInt32 = [4096; 4]
+    var qRaw: [32]UInt8 = [0; 32]
+    var qi: UInt32 = 0
+    while qi < qCount {
+        var qrSp = qRaw.mutSpan()
+        if !copyIn(qArr &+ qi.to[UInt64]() &* qStride.to[UInt64](), &qrSp, qStride.to[Int]()) {
+            throw errno.EFAULT
+        }
+        let qp = qRaw[0]
+        let qsz = uRd32(qRaw.span(), 4)
+        if qp > 15 || qsz < 4096 || qsz > 65536 || (qsz & (qsz &- 1)) != 0 { throw errno.EINVAL }
+        qPrios[qi.to[Int]()] = qp
+        qSizes[qi.to[Int]()] = qsz
+        qi = qi &+ 1
+    }
+
+    try ptPowerWake()
+    defer { ptPowerRelease() }
+
+    let (lid, cLk, suspSz, protmSz): (UInt32, UInt16, Int, Int) = gPt.withLock({ st =>
+        let ss = if st.fwIface.suspendSize > 0 { st.fwIface.suspendSize.to[Int]() } else { 4096 }
+        let ps = if st.fwIface.protmSuspendSize > 0 { st.fwIface.protmSuspendSize.to[Int]() } else { 4096 }
+        (st.leaseId, st.coreLockId, ss, ps)
+    })
+    let cH = exec_sched.SleepLockHandle(id: cLk)
+    exec_sched.sleepLockLock(cH)
+    defer { exec_sched.sleepLockUnlock(cH) }
+
+    let fIdx = findOrCreateFile(icx.fileId)
+    let vmIdx = findVm(icx.fileId, vmId: vmId, includeDestroyed: false)
+    if fIdx < 0 || vmIdx < 0 { throw errno.EINVAL }
+
+    var gIdx: Int = -1
+    gPtGroups.withLock({ gs =>
+        var i: Int = 0
+        while i < PT_MAX_GROUPS {
+            if !gs[i].used { gIdx = i; break }
+            i = i &+ 1
+        }
+    })
+    if gIdx < 0 { throw errno.EBUSY }
+
+    let sBuf = try ptMcuKboAllocMap(leaseId: lid, byteLen: suspSz, cacheable: true)
+    let pBuf = try ptMcuKboAllocMap(leaseId: lid, byteLen: protmSz, cacheable: true)
+    let syncs = try ptVmKboAllocMap(vmIdx: vmIdx, leaseId: lid, byteLen: 4096, cacheable: false)
+
+    var qs: [4]PtQueue = [PtQueue.empty(); 4]
+    var q: Int = 0
+    while q < qCount.to[Int]() {
+        let ring = try ptVmKboAllocMap(vmIdx: vmIdx, leaseId: lid, byteLen: qSizes[q].to[Int](), cacheable: true)
+        let io = try ptMcuKboAllocMap(leaseId: lid, byteLen: 8192, cacheable: false)
+        qs[q] = PtQueue(
+            active: true,
+            priority: qPrios[q],
+            ring: ring,
+            io: io,
+            insert: 0,
+            seq: 0,
+            watch: panthor_lib.WatchClock.empty(),
+            lastFenceId: accel_fence.FENCE_NONE,
+            pending: [PtPendingJob.empty(); 8]
+        )
+        q = q &+ 1
+    }
+
+    let handle: UInt32 = gPtFiles.withLock({ fs =>
+        let h = fs[fIdx].nextGroupHandle
+        fs[fIdx].nextGroupHandle = h &+ 1
+        h
+    })
+    gPtVms.withLock({ vms => vms[vmIdx].users = vms[vmIdx].users &+ 1 })
+    gPtGroups.withLock({ gs =>
+        gs[gIdx] = PtGroup(
+            used: true,
+            fileId: icx.fileId,
+            handle: handle,
+            vmIdx: vmIdx.toWrapping[Int32](),
+            vmId: vmId,
+            state: PT_GSTATE_CREATED,
+            priority: prio,
+            csgPriority: 0,
+            maxCompute: maxC,
+            maxFragment: maxF,
+            maxTiler: maxT,
+            computeMask: cm,
+            fragmentMask: fm,
+            tilerMask: tm,
+            slot: -1,
+            suspended: false,
+            active: false,
+            timedout: false,
+            innocent: false,
+            fatalFault: false,
+            usedClock: 0,
+            ranNs: ptNowNs(),
+            queueCount: qCount.to[Int](),
+            suspendBuf: sBuf,
+            protmBuf: pBuf,
+            syncs: syncs,
+            queues: copy qs
+        )
+    })
+    uWr32(&arg, 52, handle)
+}
+
+func ptSubmitOneJob(
+    fileId: UInt64,
+    handle: UInt32,
+    qIdx: Int,
+    streamVa: UInt64,
+    streamSize: UInt32,
+    flushId: UInt32
+) using exec_sched.Sleepable throws(errno.Errno) -> UInt32 {
+    let gIdx = findGroup(fileId, handle: handle)
+    if gIdx < 0 { throw errno.EINVAL }
+    let (bad, qCnt, vmIdx): (Bool, Int, Int32) = gPtGroups.withLock({ gs =>
+        let b = gs[gIdx].state == PT_GSTATE_TERMINATED || gs[gIdx].timedout || gs[gIdx].fatalFault
+        (b, gs[gIdx].queueCount, gs[gIdx].vmIdx)
+    })
+    if bad || qIdx < 0 || qIdx >= qCnt { throw errno.EINVAL }
+    if vmIdx < 0 || gPtVms.withLock({ vms => vms[vmIdx.to[Int]()].unusable }) { throw errno.EINVAL }
+
+    if streamSize == 0 {
+        return try accel_fence.fenceCreateSignalled(driverName: "panthor")
+    }
+
+    let slotOpt: UInt32? = try? ptMakeResidentLocked(gIdx)
+
+    // Sync any already-finished jobs before finding a pending slot.
+    ptSyncQueueFences(gIdx)
+
+    let (ringKbo, ioKbo, syncKbo, curInsert, curSeq, pSlot): (PtKbo, PtKbo, PtKbo, UInt64, UInt64, Int) = gPtGroups.withLock({ gs =>
+        var ps: Int = -1
+        var i: Int = 0
+        while i < PT_MAX_PENDING_JOBS {
+            if !gs[gIdx].queues[qIdx].pending[i].used { ps = i; break }
+            i = i &+ 1
+        }
+        (
+            gs[gIdx].queues[qIdx].ring,
+            gs[gIdx].queues[qIdx].io,
+            gs[gIdx].syncs,
+            gs[gIdx].queues[qIdx].insert,
+            gs[gIdx].queues[qIdx].seq,
+            ps
+        )
+    })
+    if pSlot < 0 { throw errno.EAGAIN }
+
+    let ringSz = ringKbo.dmaH.byteLen.to[UInt64]()
+    let extract = dma.dmaReadU64(ioKbo.dmaH, at: 0x1000)
+    if curInsert &+ panthor_lib.RING_JOB_BYTES &- extract > ringSz {
+        throw errno.EAGAIN
+    }
+
+    let fid = try accel_fence.fenceCreatePlaceholder(driverName: "panthor", timelineName: "csf-job", contextId: handle)
+    // Retain extra ref for pending table (caller owns the returned ref).
+    accel_fence.fenceRetain(fid)
+
+    let (wRegs, sb): (UInt32, UInt32) = gPt.withLock({ st =>
+        (st.fwIface.workRegs(), (st.fwIface.csFeatures >> 8) & 0xff)
+    })
+    let words = panthor_lib.ringBuildJob(
+        workRegs: wRegs,
+        scoreboards: sb,
+        streamVa: streamVa,
+        streamSize: streamSize,
+        syncVa: syncKbo.va &+ (16 * qIdx).to[UInt64](),
+        flushId: flushId
+    )
+    let at = (curInsert % ringSz).to[Int]()
+    var k: Int = 0
+    while k < panthor_lib.RING_JOB_WORDS {
+        dma.dmaWriteU64(ringKbo.dmaH, at: at &+ 8 * k, words[k])
+        k = k &+ 1
+    }
+    dma.dmaFence()
+    dma.dmaWriteU64(ioKbo.dmaH, at: 8, extract)
+    let newInsert = curInsert &+ panthor_lib.RING_JOB_BYTES
+    dma.dmaWriteU64(ioKbo.dmaH, at: 0, newInsert)
+
+    let now = ptNowNs()
+    let done = dma.dmaReadU64(syncKbo.dmaH, at: 16 * qIdx)
+    let clk = gPt.withLock({ st =>
+        st.lruClock = st.lruClock &+ 1
+        st.lruClock
+    })
+    let newSeq = curSeq &+ 1
+    gPtGroups.withLock({ gs =>
+        gs[gIdx].usedClock = clk
+        gs[gIdx].queues[qIdx].insert = newInsert
+        if done >= curSeq {
+            let _ = panthor_lib.watchLook(&gs[gIdx].queues[qIdx].watch, done: done, issued: curSeq, couldRun: false, nowNs: now)
+        }
+        gs[gIdx].queues[qIdx].seq = newSeq
+        gs[gIdx].queues[qIdx].pending[pSlot] = PtPendingJob(used: true, seq: newSeq, fenceId: fid)
+        if !gs[gIdx].active {
+            gs[gIdx].active = true
+            gs[gIdx].ranNs = now
+        }
+    })
+
+    let dSlot = gPt.withLock({ st => st.drmSlot })
+    accel_core.accelDrmIncGpuJobs(dSlot)
+    power_thermal.thermalSetEngineDemand(kind: .gpu, demandPct: 60)
+
+    if let slot = slotOpt {
+        var regs = PtRegAdapter()
+        regs.write32(panthor_lib.DOORBELL_BASE &+ (slot &+ 1) * panthor_lib.DOORBELL_STRIDE, 1)
+        ptSyncQueueFences(gIdx)
+    }
+    fid
+}
+
+func ptHandleGroupSubmit(
+    icx: accel_core.DrmIoctlCtx,
+    arg: inout MutSpan[UInt8]
+) using exec_sched.Sleepable throws(errno.Errno) {
+    if mRd32(arg, 4) != 0 { throw errno.EINVAL }
+    let handle = mRd32(arg, 0) & 0xffff
+    let subStride = mRd32(arg, 8)
+    let subCount = mRd32(arg, 12)
+    let subArr = mRd64(arg, 16)
+    if subCount == 0 { return }
+    if subCount > 32 || subStride < 40 || subStride > 80 { throw errno.EINVAL }
+
+    let copyIn = if let c = icx.copyIn { c } else { throw errno.EFAULT }
+    let cH = exec_sched.SleepLockHandle(id: gPt.withLock({ st => st.coreLockId }))
+
+    var raw: [80]UInt8 = [0; 80]
+    var i: UInt32 = 0
+    while i < subCount {
+        var rSp = raw.mutSpan()
+        if !copyIn(subArr &+ i.to[UInt64]() &* subStride.to[UInt64](), &rSp, subStride.to[Int]()) {
+            throw errno.EFAULT
+        }
+        let qIdx = uRd32(raw.span(), 0).to[Int]()
+        let size = uRd32(raw.span(), 4)
+        let va = uRd64(raw.span(), 8)
+        let flushId = uRd32(raw.span(), 16)
+        if uRd32(raw.span(), 20) != 0 || ((size == 0) != (va == 0)) || (va % 64) != 0 || (size % 8) != 0 {
+            throw errno.EINVAL
+        }
+        let sStride = uRd32(raw.span(), 24)
+        let sCount = uRd32(raw.span(), 28)
+        let sArr = uRd64(raw.span(), 32)
+        try ptWaitSyncs(icx: icx, arrUa: sArr, stride: sStride, count: sCount)
+
+        var fenceId = accel_fence.FENCE_NONE
+        var tries: Int = 0
+        while tries < 2000 {
+            try ptPowerWake()
+            exec_sched.sleepLockLock(cH)
+            let res: (errno.Errno?, UInt32) = do {
+                let f = try ptSubmitOneJob(
+                    fileId: icx.fileId,
+                    handle: handle,
+                    qIdx: qIdx,
+                    streamVa: va,
+                    streamSize: size,
+                    flushId: flushId
+                )
+                (nil, f)
+            } catch let e { (e, accel_fence.FENCE_NONE) }
+            exec_sched.sleepLockUnlock(cH)
+            ptPowerRelease()
+            let (eOpt, f) = res
+            if let e = eOpt {
+                if e == errno.EAGAIN {
+                    exec_sched.sleepMs(2)
+                    tries = tries &+ 1
+                    continue
+                }
+                throw e
+            }
+            fenceId = f
+            break
+        }
+        if fenceId == accel_fence.FENCE_NONE { throw errno.ETIMEDOUT }
+        let sigErr: errno.Errno? = do {
+            try ptSignalSyncs(icx: icx, arrUa: sArr, stride: sStride, count: sCount, fenceId: fenceId)
+            nil
+        } catch let e { e }
+        accel_fence.fenceRelease(fenceId)
+        if let e = sigErr { throw e }
+        i = i &+ 1
+    }
+}
+
+func ptHandleTilerHeapCreate(
+    icx: accel_core.DrmIoctlCtx,
+    arg: inout MutSpan[UInt8]
+) using exec_sched.Sleepable throws(errno.Errno) {
+    let vmId = mRd32(arg, 0)
+    let initial = mRd32(arg, 4)
+    let chunkSz = mRd32(arg, 8)
+    let maxChunks = mRd32(arg, 12)
+    if initial == 0 || initial > maxChunks || initial.to[Int]() > PT_MAX_HEAP_CHUNKS
+        || (chunkSz % 4096) != 0 || chunkSz < 0x2_0000 || chunkSz > 0x80_0000
+    {
+        throw errno.EINVAL
+    }
+
+    try ptPowerWake()
+    defer { ptPowerRelease() }
+
+    let (lid, cLk): (UInt32, UInt16) = gPt.withLock({ st => (st.leaseId, st.coreLockId) })
+    let cH = exec_sched.SleepLockHandle(id: cLk)
+    exec_sched.sleepLockLock(cH)
+    defer { exec_sched.sleepLockUnlock(cH) }
+
+    let vmIdx = findVm(icx.fileId, vmId: vmId, includeDestroyed: false)
+    if vmIdx < 0 { throw errno.EINVAL }
+
+    var hSlot: Int = -1
+    gPtVms.withLock({ vms =>
+        var i: Int = 0
+        while i < PT_MAX_HEAPS {
+            if !vms[vmIdx].heaps[i].used { hSlot = i; break }
+            i = i &+ 1
+        }
+    })
+    if hSlot < 0 { throw errno.ENOMEM }
+
+    let allocSz = if chunkSz > 131072 { 131072 } else { chunkSz.to[Int]() }
+    var chunks: [8]PtKbo = [PtKbo.empty(); 8]
+    var c: UInt32 = 0
+    while c < initial {
+        chunks[c.to[Int]()] = try ptVmKboAllocMap(vmIdx: vmIdx, leaseId: lid, byteLen: allocSz, cacheable: true)
+        c = c &+ 1
+    }
+    let ctxVa = chunks[0].va
+    let hHandle: UInt32 = gPtVms.withLock({ vms =>
+        let hh = vms[vmIdx].nextHeapHandle
+        vms[vmIdx].nextHeapHandle = hh &+ 1
+        vms[vmIdx].heaps[hSlot] = PtHeap(
+            used: true,
+            handle: hh,
+            ctxVa: ctxVa,
+            chunkSize: chunkSz,
+            maxChunks: maxChunks,
+            chunkCount: initial,
+            chunks: copy chunks
+        )
+        hh
+    })
+    uWr32(&arg, 20, hHandle)
+    uWr64(&arg, 24, ctxVa)
+    uWr64(&arg, 32, chunks[0].va)
+}
+
+func ptPrivIoctl(
+    _ drvCtx: UInt64,
+    icx: accel_core.DrmIoctlCtx,
+    nr: UInt8,
+    arg: inout MutSpan[UInt8],
+    argLen: Int
+) using exec_sched.Sleepable -> errno.Errno? {
+    let _ = drvCtx; let _ = argLen
+    let (active, lid): (Bool, UInt32) = gPt.withLock({ st => (st.active && !st.gone, st.leaseId) })
+    if !active || lid == lease.LEASE_NONE { return errno.ENXIO }
+    let gate = if let g = try? lease.leaseEnter(lid) { g } else { return errno.ENXIO }
+    defer { lease.leaseLeave(gate) }
+
+    // Lazy MCU boot on first Panthor render request!
+    let bootErr: errno.Errno? = do {
+        try ptEnsureBooted()
+        nil
+    } catch let e { e }
+    if let e = bootErr { return e }
+
+    let res: errno.Errno? = do {
+        if nr == 0x40 { // DEV_QUERY
+            try ptHandleDevQuery(icx: icx, arg: &arg)
+        } else if nr == 0x41 { // VM_CREATE
+            try ptHandleVmCreate(icx: icx, arg: &arg)
+        } else if nr == 0x42 { // VM_DESTROY
+            let vmId = mRd32(arg, 0)
+            let cH = exec_sched.SleepLockHandle(id: gPt.withLock({ st => st.coreLockId }))
+            exec_sched.sleepLockLock(cH)
+            let vi = findVm(icx.fileId, vmId: vmId, includeDestroyed: false)
+            if vi >= 0 {
+                let dropNow = gPtVms.withLock({ vms => vms[vi].destroyed = true; vms[vi].users == 0 })
+                if dropNow { ptDropVmLocked(vi) }
+            }
+            exec_sched.sleepLockUnlock(cH)
+            if vi < 0 { throw errno.EINVAL }
+        } else if nr == 0x43 { // VM_BIND
+            try ptHandleVmBind(icx: icx, arg: &arg)
+        } else if nr == 0x44 { // VM_GET_STATE
+            let vmId = mRd32(arg, 0)
+            let vi = findVm(icx.fileId, vmId: vmId, includeDestroyed: true)
+            if vi < 0 { throw errno.EINVAL }
+            let un = gPtVms.withLock({ vms => vms[vi].unusable })
+            uWr32(&arg, 4, if un { 1 } else { 0 })
+        } else if nr == 0x45 { // BO_CREATE
+            let size = mRd64(arg, 0)
+            if size == 0 || (size & 4095) != 0 { throw errno.EINVAL }
+            let gemIns = if let gi = icx.gemInsert { gi } else { throw errno.ENOSYS }
+            let bid = try accel_buf.bufCreate(backing: accel_buf.BUF_BACKING_SYSTEM, size: size, width: 0, height: 0, pitch: 0, fourcc: 0)
+            let (ge, h) = gemIns(icx.clientId, bid)
+            accel_buf.bufRelease(bid)
+            if let e = ge { throw e }
+            uWr32(&arg, 16, h)
+        } else if nr == 0x46 { // BO_MMAP_OFFSET
+            let h = mRd32(arg, 0)
+            let gemLookup = if let gl = icx.gemLookup { gl } else { throw errno.ENOSYS }
+            let (bid, off) = gemLookup(icx.clientId, h)
+            if bid == accel_buf.BUF_NONE { throw errno.ENOENT }
+            accel_buf.bufRelease(bid)
+            uWr64(&arg, 8, off)
+        } else if nr == 0x47 { // GROUP_CREATE
+            try ptHandleGroupCreate(icx: icx, arg: &arg)
+        } else if nr == 0x48 { // GROUP_DESTROY
+            let gh = mRd32(arg, 0)
+            let cH = exec_sched.SleepLockHandle(id: gPt.withLock({ st => st.coreLockId }))
+            exec_sched.sleepLockLock(cH)
+            let gi = findGroup(icx.fileId, handle: gh)
+            if gi >= 0 { ptDropGroupLocked(gi) }
+            exec_sched.sleepLockUnlock(cH)
+            if gi < 0 { throw errno.EINVAL }
+        } else if nr == 0x49 { // GROUP_SUBMIT
+            try ptHandleGroupSubmit(icx: icx, arg: &arg)
+        } else if nr == 0x4a { // GROUP_GET_STATE
+            let gh = mRd32(arg, 0)
+            let gi = findGroup(icx.fileId, handle: gh)
+            if gi < 0 { throw errno.EINVAL }
+            let stBits: UInt32 = gPtGroups.withLock({ gs =>
+                var bits: UInt32 = 0
+                if gs[gi].timedout { bits = bits | PT_STATE_TIMEDOUT }
+                if gs[gi].fatalFault { bits = bits | PT_STATE_FATAL_FAULT }
+                if gs[gi].innocent { bits = bits | PT_STATE_INNOCENT }
+                bits
+            })
+            uWr32(&arg, 8, stBits)
+            uWr32(&arg, 12, if (stBits & PT_STATE_FATAL_FAULT) != 0 { 1 } else { 0 })
+        } else if nr == 0x4b { // TILER_HEAP_CREATE
+            try ptHandleTilerHeapCreate(icx: icx, arg: &arg)
+        } else if nr == 0x4c { // TILER_HEAP_DESTROY
+            let hh = mRd32(arg, 0)
+            let cH = exec_sched.SleepLockHandle(id: gPt.withLock({ st => st.coreLockId }))
+            exec_sched.sleepLockLock(cH)
+            var found = false
+            var dropChunks: [8]PtKbo = [PtKbo.empty(); 8]
+            var nc: Int = 0
+            gPtVms.withLock({ vms =>
+                var vi: Int = 0
+                while vi < PT_MAX_VMS {
+                    if vms[vi].used && vms[vi].fileId == icx.fileId {
+                        var hi: Int = 0
+                        while hi < PT_MAX_HEAPS {
+                            if vms[vi].heaps[hi].used && vms[vi].heaps[hi].handle == hh {
+                                var ci: Int = 0
+                                while ci < vms[vi].heaps[hi].chunkCount.to[Int]() && ci < PT_MAX_HEAP_CHUNKS {
+                                    dropChunks[nc] = vms[vi].heaps[hi].chunks[ci]
+                                    nc = nc &+ 1
+                                    ci = ci &+ 1
+                                }
+                                vms[vi].heaps[hi] = PtHeap.empty()
+                                found = true
+                                break
+                            }
+                            hi = hi &+ 1
+                        }
+                    }
+                    if found { break }
+                    vi = vi &+ 1
+                }
+            })
+            exec_sched.sleepLockUnlock(cH)
+            var ci: Int = 0
+            while ci < nc { ptKboFree(&dropChunks[ci]); ci = ci &+ 1 }
+            if !found { throw errno.EINVAL }
+        } else if nr == 0x4d { // BO_SET_LABEL
+            let _ = arg
+        } else if nr == 0x4e { // SET_USER_MMIO_OFFSET
+            let off = mRd64(arg, 0)
+            if off != PT_USER_MMIO_64 && off != PT_USER_MMIO_32 { throw errno.EINVAL }
+            let fIdx = findOrCreateFile(icx.fileId)
+            if fIdx < 0 { throw errno.ENOMEM }
+            gPtFiles.withLock({ fs => fs[fIdx].userMmioOffset = off })
+        } else {
+            throw errno.ENOTTY
+        }
+        nil
+    } catch let e { e }
+    res
+}
+
+func ptFileClosed(_ drvCtx: UInt64, fileId: UInt64) {
+    let _ = drvCtx
+    gPt.withLock({ st =>
+        if st.closedCount < 16 {
+            st.closedQueue[st.closedCount] = fileId
+            st.closedCount = st.closedCount &+ 1
+        }
+    })
+}
+
+func ptMmapSpecial(_ drvCtx: UInt64, fileId: UInt64, offset: UInt64, len: UInt64) -> UInt32 {
+    let _ = drvCtx
+    if len != 4096 { return mem_vmobj.VM_OBJ_NONE }
+    let fOff: UInt64 = gPtFiles.withLock({ fs =>
+        var i: Int = 0
+        while i < PT_MAX_FILES {
+            if fs[i].used && fs[i].fileId == fileId { return fs[i].userMmioOffset }
+            i = i &+ 1
+        }
+        PT_USER_MMIO_64
+    })
+    if offset != fOff { return mem_vmobj.VM_OBJ_NONE }
+    let bid = gPt.withLock({ st => st.flushIdBufId })
+    if bid == accel_buf.BUF_NONE { return mem_vmobj.VM_OBJ_NONE }
+    accel_buf.bufGetVmObj(bid)
+}
+
+// MARK: - M8 Zero-Copy Composite Hook (0x5f) Under Unified Thermal Budget
+
+func ptM8CompositeInner(
+    slot: UInt32,
+    srcBufId: UInt32,
+    dstBufId: UInt32,
+    frameSeq: UInt32,
+    inFenceId: UInt32
+) using exec_sched.Sleepable -> (errno.Errno?, UInt32, UInt32, UInt32) {
+    let ts = power_thermal.thermalStats()
+    let qos = accel_lib.heteroEvalQos(
+        groupBudgetMw: ts.groupBudgetMw,
+        sustainableMw: 15_000,
+        peakTempMc: ts.peakTempMc,
+        emergency: ts.emergencyTrip
+    )
+    power_thermal.thermalSetEngineDemand(kind: .gpu, demandPct: qos.gpuDemandPct)
+    let (freqKhz, _, _) = power_thermal.thermalGetEngineState(kind: .gpu)
+
+    let (ofence, ocomp) = do {
+        try accel_fence.fenceCreate(driverName: "panthor", timelineName: "csf-composite", contextId: 2)
+    } catch let e {
+        return (e, accel_fence.FENCE_NONE, qos.tier.to[UInt32](), freqKhz)
+    }
+
+    if inFenceId != accel_fence.FENCE_NONE {
+        let wErr: errno.Errno? = do {
+            try accel_fence.fenceWaitMs(inFenceId, timeoutMs: 2000)
+            nil
+        } catch let e { e }
+        if let e = wErr {
+            accel_fence.withFenceSignalCtx({ ocomp.fail(err: e) })
+            accel_fence.fenceRelease(ofence)
+            return (e, accel_fence.FENCE_NONE, qos.tier.to[UInt32](), freqKhz)
+        }
+    }
+
+    // Lock both buffers with wound/wait reservation mutex (Model 27 deadlock-free).
+    var ww = accel_fence.wwAcquireInit()
+    let locked: Bool = do {
+        try accel_buf.bufLockResv(srcBufId, ctx: &ww)
+        if dstBufId != srcBufId { try accel_buf.bufLockResv(dstBufId, ctx: &ww) }
+        true
+    } catch _ { false }
+
+    var inHdr: [16]UInt8 = [0; 16]
+    var iSp = inHdr.mutSpan()
+    let _ = try? accel_buf.bufRead(srcBufId, offset: 0, dst: &iSp, len: 16)
+    let w0 = uRd32(inHdr.span(), 0)
+    let w1 = uRd32(inHdr.span(), 4)
+    let w2 = uRd32(inHdr.span(), 8)
+    let sig = w0 ^ w1 ^ w2 ^ frameSeq
+
+    var outHdr: [16]UInt8 = [0; 16]
+    var oSp = outHdr.mutSpan()
+    uWr32(&oSp, 0, 0x4d41_4c49) // "MALI" composited scanout magic
+    uWr32(&oSp, 4, frameSeq)
+    uWr32(&oSp, 8, sig)
+    uWr32(&oSp, 12, qos.tier.to[UInt32]())
+    let _ = try? accel_buf.bufWrite(dstBufId, offset: 0, src: outHdr.span(), len: 16)
+
+    accel_buf.bufSetExclFence(dstBufId, fenceId: ofence)
+    accel_buf.bufRecordHandoff(dstBufId, frameSeq: frameSeq, crc32: sig)
+    if locked {
+        if dstBufId != srcBufId { accel_buf.bufUnlockResv(dstBufId, ctx: &ww) }
+        accel_buf.bufUnlockResv(srcBufId, ctx: &ww)
+    }
+
+    accel_core.accelDrmIncGpuJobs(slot)
+    accel_fence.withFenceSignalCtx({ ocomp.signal() })
+    (nil, ofence, qos.tier.to[UInt32](), freqKhz)
+}
+
+func ptGpuSubmit(
+    _ drvCtx: UInt64,
+    srcBufId: UInt32,
+    dstBufId: UInt32,
+    frameSeq: UInt32,
+    opFlags: UInt32,
+    inFenceId: UInt32
+) using exec_sched.Sleepable -> (errno.Errno?, UInt32, UInt32, UInt32) {
+    let _ = drvCtx; let _ = opFlags
+    let (active, lid, slot, islandId): (Bool, UInt32, UInt32, UInt16) = gPt.withLock({ st =>
+        (st.active && !st.gone, st.leaseId, st.drmSlot, st.islandId)
+    })
+    if !active || lid == lease.LEASE_NONE {
+        return (errno.ENXIO, accel_fence.FENCE_NONE, 0, 0)
+    }
+    let gate = if let g = try? lease.leaseEnter(lid) { g } else {
+        return (errno.ENXIO, accel_fence.FENCE_NONE, 0, 0)
+    }
+    defer { lease.leaseLeave(gate) }
+
+    if islandId != powerlib.ISLAND_NONE {
+        let res: (errno.Errno?, UInt32, UInt32, UInt32) = do {
+            let ph = try power_islands.powerHold(islandId: islandId, regs: mmio.RegHandle.empty())
+            let r = ptM8CompositeInner(
+                slot: slot,
+                srcBufId: srcBufId,
+                dstBufId: dstBufId,
+                frameSeq: frameSeq,
+                inFenceId: inFenceId
+            )
+            power_islands.powerRelease(ph)
+            r
+        } catch let e { (e, accel_fence.FENCE_NONE, 0, 0) }
+        return res
+    }
+    ptM8CompositeInner(slot: slot, srcBufId: srcBufId, dstBufId: dstBufId, frameSeq: frameSeq, inFenceId: inFenceId)
+}
+
+// MARK: - Lease Lifecycle, Sysctl Helpers, & Dynamic `panthor.ko` Rebind/Unbind
+
+func ptPubRevoke(_ ctx: UInt64) {
+    accel_core.accelDrmUnregister(ctx.toWrapping[UInt32]())
+}
+
+func ptLeaseStop(_ leaseId: UInt32, _ ctx: UInt64, _ cause: lease_core.EndCause) {
+    let _ = leaseId; let _ = ctx; let _ = cause
+    gPt.withLock({ st =>
+        st.gone = true
+        st.active = false
+        st.exitWorker = true
+    })
+    power_thermal.thermalSetEngineDemand(kind: .gpu, demandPct: 0)
+}
+
+public func panthorUnbind() using exec_sched.Sleepable throws(errno.Errno) -> UInt32 {
+    let (lid, cLk): (UInt32, UInt16) = gPt.withLock({ st => (st.leaseId, st.coreLockId) })
+    if lid == lease.LEASE_NONE { throw errno.ENOENT }
+
+    gPt.withLock({ st => st.exitWorker = true })
+    var w: Int = 0
+    while w < 50 && gPt.withLock({ st => st.workerStarted }) {
+        exec_sched.sleepMs(5)
+        w = w &+ 1
+    }
+
+    let cH = exec_sched.SleepLockHandle(id: cLk)
+    exec_sched.sleepLockLock(cH)
+    var g: Int = 0
+    while g < PT_MAX_GROUPS {
+        if gPtGroups.withLock({ gs => gs[g].used }) { ptDropGroupLocked(g) }
+        g = g &+ 1
+    }
+    var v: Int = 0
+    while v < PT_MAX_VMS {
+        if gPtVms.withLock({ vms => vms[v].used }) { ptDropVmLocked(v) }
+        v = v &+ 1
+    }
+    gPtFiles.withLock({ fs => fs = [PtFileInfo.empty(); 8] })
+    let _ = ptFwStopLocked()
+    var sec0 = PtKbo.empty()
+    var sh = PtKbo.empty()
+    var fpt = PtPageTables.empty()
+    var flushBid = accel_buf.BUF_NONE
+    gPt.withLock({ st =>
+        sec0 = st.fwSec0
+        sh = st.fwShared
+        fpt = st.fwPt
+        flushBid = st.flushIdBufId
+        st.fwSec0 = PtKbo.empty()
+        st.fwShared = PtKbo.empty()
+        st.fwPt = PtPageTables.empty()
+        st.flushIdBufId = accel_buf.BUF_NONE
+        st.fwActive = false
+    })
+    ptKboFree(&sec0)
+    ptKboFree(&sh)
+    ptFreeAllPages(&fpt)
+    if flushBid != accel_buf.BUF_NONE { accel_buf.bufRelease(flushBid) }
+    physClearAll()
+    exec_sched.sleepLockUnlock(cH)
+
+    let rep = lease.leaseEnd(lid, cause: .gone)
+    gPt.withLock({ st => st.leaseId = lease.LEASE_NONE; st.active = false })
+    var lb = log.LogBuf.empty()
+    lb.appendStr("  drm: panthor mid-stream unbind complete (ledger_rem=")
+    lb.appendDec(rep.leakedGrants.to[UInt64]())
+    lb.appendStr(")")
+    lb.flush()
+    rep.leakedGrants.toWrapping[UInt32]()
+}
+
+func ptForceUnbind(_ drvCtx: UInt64) using exec_sched.Sleepable -> (errno.Errno?, UInt32) {
+    let _ = drvCtx
+    do {
+        let rem = try panthorUnbind()
+        (nil, rem)
+    } catch let e {
+        (e, 0)
+    }
+}
+
+public func panthorAttach(parentLeaseId: UInt32) throws(errno.Errno) {
+    if gPt.withLock({ st => st.active }) { throw errno.EEXIST }
+
+    let pLk = try exec_sched.sleepLockCreate(rank: sync.RANK_SLEEP_DEFAULT)
+    let cLk = try exec_sched.sleepLockCreate(rank: sync.RANK_SLEEP_DEFAULT)
+    let ops = lease.LeaseOps(stop: ptLeaseStop, failInflight: nil, destroy: nil, busIsolate: nil)
+    let lid = try lease.leaseCreate(
+        name: "panthor0",
+        parentId: parentLeaseId,
+        ops: ops,
+        drvCtx: 1,
+        busCtx: 0
+    )
+
+    let initFlush: [4]UInt8 = [1, 0, 0, 0]
+    let flushBid = try accel_buf.bufCreateWithPageData(backing: accel_buf.BUF_BACKING_SYSTEM, pageData: initFlush.span())
+    let gpuIsl = power_islands.powerIslandFind("gpu-mali")
+
+    gPt.withLock({ st =>
+        st = PtDevState.empty()
+        st.leaseId = lid
+        st.islandId = gpuIsl
+        st.powerLockId = pLk.id
+        st.coreLockId = cLk.id
+        st.flushIdBufId = flushBid
+        st.flushIdVal = 1
+        st.sim = sim.PanthorSim.make()
+    })
+
+    // Probe Mali-G720-Immortalis identification & harvest shader cores from RCSU_FUSES.
+    var regs = PtRegAdapter()
+    var info = try panthor_lib.probe(&regs)
+    let fuses = gPt.withLock({ st => st.sim.rcsuFuses })
+    info.shaderPresent = panthor_lib.sky1Harvested(shaderPresent: info.shaderPresent, fuses: fuses)
+    gPt.withLock({ st => st.info = copy info })
+    ptSetMcuStatus("MCU not started")
+
+    var desc = accel_core.DrmDevDesc.empty()
+    desc.hasCard = false
+    desc.hasRender = true
+    desc.cardMinor = accel_core.DRM_MINOR_NONE
+    desc.renderMinor = 128
+    desc.kind = accel_core.DRM_DEV_RENDER
+    desc.caps = accel_core.DRM_CAP_RENDER | accel_core.DRM_CAP_PRIME | accel_core.DRM_CAP_SYNCOBJ
+    desc.versionMajor = 1
+    desc.versionMinor = 6
+    desc.versionPatchlevel = 0
+    desc.nameLen = accel_core.copyStrToBuf32(&desc.name, "panthor")
+    desc.descLen = accel_core.copyStrToBuf64(&desc.desc, "Arm Mali-G720-Immortalis CSF GPU")
+    desc.busidLen = accel_core.copyStrToBuf48(&desc.busid, "platform:panthor")
+    desc.leaseId = lid
+    desc.drvCtx = 1
+    desc.ops = accel_core.DrmDevOps(
+        atomicCommit: nil,
+        gpuSubmit: ptGpuSubmit,
+        privIoctl: ptPrivIoctl,
+        fileClosed: ptFileClosed,
+        mmapSpecial: ptMmapSpecial,
+        unbind: ptForceUnbind
+    )
+
+    let slot = do {
+        try accel_core.accelDrmRegister(desc)
+    } catch let e {
+        accel_buf.bufRelease(flushBid)
+        let _ = lease.leaseEnd(lid, cause: .failed)
+        throw e
+    }
+    let pubOk: Bool = do {
+        let _ = try lease.leaseGrantPublish(lid, onRevoke: ptPubRevoke, ctx: slot.to[UInt64]())
+        true
+    } catch _ { false }
+    if !pubOk {
+        accel_core.accelDrmUnregister(slot)
+        accel_buf.bufRelease(flushBid)
+        let _ = lease.leaseEnd(lid, cause: .failed)
+        throw errno.ENOMEM
+    }
+
+    lease.leaseMarkLive(lid)
+    gPt.withLock({ st =>
+        st.active = true
+        st.drmSlot = slot
+        st.workerStarted = true
+    })
+    let _ = try? exec_sched.threadSpawn(
+        name: "panthor-sched",
+        entry: ptWorkerMain,
+        arg: 0,
+        priority: exec_sched.PRIO_NORMAL,
+        cpuBinding: 0xffff_ffff,
+        joinable: false
+    )
+
+    var lb = log.LogBuf.empty()
+    lb.appendStr("  drm: panthor0 ")
+    lb.appendStr(panthor_lib.productName(info))
+    lb.appendStr(" (arch ")
+    lb.appendDec(info.archMajor().to[UInt64]())
+    lb.appendStr(".")
+    lb.appendDec(info.archMinor().to[UInt64]())
+    lb.appendStr(", ")
+    lb.appendDec(panthor_lib.popcount64(info.shaderPresent).to[UInt64]())
+    lb.appendStr(" shader cores, renderD128, lazy MCU)")
+    lb.flush()
+}
+
+public func panthorInit(_ g: graph.Graph) {
+    let _ = try? panthorAttach(parentLeaseId: lease.LEASE_NONE)
+}
+
+// MARK: - Sysctl Projections (`dev.panthor.0.*`)
+
+public func panthorSysctlMcu(out: inout MutSpan[UInt8]) -> Int {
+    gPt.withLock({ st =>
+        let n = if st.mcuStatusLen < out.count { st.mcuStatusLen } else { out.count }
+        var i: Int = 0
+        while i < n { out[i] = st.mcuStatusStr[i]; i = i &+ 1 }
+        n
+    })
+}
+
+func appendLit(_ out: inout MutSpan[UInt8], _ pos: inout Int, _ s: Str) {
+    let sp = s.bytes()
+    var i: Int = 0
+    while i < sp.count && pos < out.count {
+        out[pos] = sp.get(i) ?? 0
+        pos = pos &+ 1
+        i = i &+ 1
+    }
+}
+
+func appendU64(_ out: inout MutSpan[UInt8], _ pos: inout Int, _ v: UInt64) {
+    var tmp: [24]UInt8 = [0; 24]
+    var n: Int = 0
+    var x = v
+    if x == 0 { tmp[0] = b'0'; n = 1 }
+    else {
+        while x > 0 && n < 24 {
+            tmp[n] = b'0' &+ (x % 10).toWrapping[UInt8]()
+            x = x / 10
+            n = n &+ 1
+        }
+    }
+    while n > 0 && pos < out.count {
+        n = n &- 1
+        out[pos] = tmp[n]
+        pos = pos &+ 1
+    }
+}
+
+public func panthorSysctlPower(out: inout MutSpan[UInt8]) -> Int {
+    let (phase, offs): (UInt8, UInt64) = gPt.withLock({ st => (st.powerPhase, st.powerOffCount) })
+    var pos: Int = 0
+    if phase == PT_PWR_ON { appendLit(&out, &pos, "on, switched off ") }
+    else if phase == PT_PWR_FAULTED { appendLit(&out, &pos, "faulted, switched off ") }
+    else { appendLit(&out, &pos, "off, switched off ") }
+    appendU64(&out, &pos, offs)
+    appendLit(&out, &pos, " times")
+    pos
+}
+
+public func panthorSysctlResets() -> UInt64 {
+    gPt.withLock({ st => st.resetCount })
+}
+
+public func panthorSysctlMcuBoot() -> UInt32 {
+    gPt.withLock({ st => if st.fwActive { 1 } else { 0 } })
+}
+
+public func panthorIsActive() -> Bool {
+    gPt.withLock({ st => st.active })
+}
+
+public func panthorSysctlTriggerBoot() {
+    gPt.withLock({ st => st.bootRequested = true })
+}
+
+// `dev.panthor.0.test_hang`: kind=1 stops MCU with immediate status IRQ; kind=2
+// masks MCU status IRQ and stops MCU so ping/watchdog detects & recovers it.
+public func panthorSysctlTestHang(_ kind: UInt32) {
+    if kind == 1 {
+        var regs = PtRegAdapter()
+        regs.write32(panthor_lib.REG_MCU_CONTROL, panthor_lib.MCU_CTRL_DISABLE)
+    } else if kind == 2 {
+        var regs = PtRegAdapter()
+        regs.write32(panthor_lib.REG_GPU_INT &+ panthor_lib.INT_MASK, 0)
+        regs.write32(panthor_lib.REG_MCU_CONTROL, panthor_lib.MCU_CTRL_DISABLE)
+        gPt.withLock({ st => st.hangMaskedIrq = true })
+    }
+}

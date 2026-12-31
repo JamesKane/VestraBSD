@@ -1,0 +1,423 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Native Vestra host unit tests & 50,000-iteration fuzz campaign for:
+//   - Track G3: Linlon-D6 1PPC timing validation & 5-component CompAgg
+//   - Track G4: Arm Mali-G720-Immortalis CSF `panthor_lib` + `panthor_lib.sim`
+//   - Milestone M8: Linlon VPU / Zhouyi NPU validators & unified thermal QoS
+
+module host_g4
+
+import accel_lib
+import foundation.errno
+import panthor_lib
+import panthor_lib.sim
+import std.io
+
+@extern("C") @symbol("vb_platform_irq_save") public func hostIrqSave() -> UInt64 { 0x200 }
+@extern("C") @symbol("vb_platform_irq_restore") public func hostIrqRestore(_ s: UInt64) { let _ = s }
+@extern("C") @symbol("vb_platform_cpu_relax") public func hostCpuRelax() {}
+@extern("C") @symbol("vb_platform_lock_check_acquire") public func hostLockAcq(_ r: UInt8) { let _ = r }
+@extern("C") @symbol("vb_platform_lock_check_release") public func hostLockRel(_ r: UInt8) { let _ = r }
+@extern("C") @symbol("vb_platform_post_irq_enable") public func hostPostIrq() {}
+@extern("C") @symbol("vb_platform_log_write") public func hostLogWrite(_ buf: Ptr[UInt8], _ len: UInt) {
+    let _ = buf; let _ = len
+}
+
+func fail(_ msg: Str) -> Int32 {
+    io.print(msg)
+    1
+}
+
+// MARK: - Host RAM & Simulator Adapters
+
+struct HostRam {
+    var pages: [64][4096]UInt8
+    var used: [64]Bool
+
+    static func empty() -> HostRam {
+        HostRam(pages: [[0; 4096]; 64], used: [false; 64])
+    }
+
+    inout func allocPage() -> UInt64? {
+        var i: Int = 0
+        while i < 64 {
+            if !self.used[i] {
+                self.used[i] = true
+                var j: Int = 0
+                while j < 4096 { self.pages[i][j] = 0; j = j &+ 1 }
+                return 0x1000_0000 &+ (i.to[UInt64]() << 12)
+            }
+            i = i &+ 1
+        }
+        nil
+    }
+
+    func paToIdx(_ pa: UInt64) -> Int {
+        if pa < 0x1000_0000 { return -1 }
+        let idx = ((pa &- 0x1000_0000) >> 12).to[Int]()
+        if idx < 0 || idx >= 64 || !self.used[idx] { return -1 }
+        idx
+    }
+}
+
+extension HostRam: panthor_lib.PanthorTables {
+    public inout func allocTable() -> UInt64? { self.allocPage() }
+    public func readDesc(_ tablePa: UInt64, _ idx: Int) -> UInt64 {
+        let p = self.paToIdx(tablePa)
+        if p < 0 || idx < 0 || idx >= 512 { return 0 }
+        let off = idx * 8
+        var v: UInt64 = 0
+        var b: Int = 0
+        while b < 8 {
+            v = v | (self.pages[p][off &+ b].to[UInt64]() << (b * 8).to[UInt64]())
+            b = b &+ 1
+        }
+        v
+    }
+    public inout func writeDesc(_ tablePa: UInt64, _ idx: Int, _ desc: UInt64) {
+        let p = self.paToIdx(tablePa)
+        if p < 0 || idx < 0 || idx >= 512 { return }
+        let off = idx * 8
+        var b: Int = 0
+        while b < 8 {
+            self.pages[p][off &+ b] = ((desc >> (b * 8).to[UInt64]()) & 0xff).toWrapping[UInt8]()
+            b = b &+ 1
+        }
+    }
+}
+
+extension HostRam: sim.PanthorPhys {
+    public func readPhys(_ pa: UInt64, _ dst: inout MutSpan[UInt8], _ len: Int) -> Bool {
+        let idx = self.paToIdx(pa)
+        if idx < 0 || len <= 0 || len > dst.count { return false }
+        let off = (pa & 4095).to[Int]()
+        if off &+ len > 4096 { return false }
+        var i: Int = 0
+        while i < len { dst[i] = self.pages[idx][off &+ i]; i = i &+ 1 }
+        true
+    }
+    public inout func writePhys(_ pa: UInt64, _ src: Span[UInt8], _ len: Int) -> Bool {
+        let idx = self.paToIdx(pa)
+        if idx < 0 || len <= 0 || len > src.count { return false }
+        let off = (pa & 4095).to[Int]()
+        if off &+ len > 4096 { return false }
+        var i: Int = 0
+        while i < len { self.pages[idx][off &+ i] = src.get(i) ?? 0; i = i &+ 1 }
+        true
+    }
+}
+
+struct SimHostRegs {
+    var s: sim.PanthorSim
+    var ram: HostRam
+
+    static func make() -> SimHostRegs {
+        SimHostRegs(s: sim.PanthorSim.make(), ram: HostRam.empty())
+    }
+}
+
+extension SimHostRegs: panthor_lib.PanthorRegs {
+    public inout func read32(_ off: UInt32) -> UInt32 { sim.simRead32(&self.s, off) }
+    public inout func write32(_ off: UInt32, _ v: UInt32) { sim.simWrite32(&self.s, &self.ram, off, v) }
+}
+
+struct NoopDelay {}
+extension NoopDelay: panthor_lib.PanthorDelay {
+    public inout func delayUs(_ us: UInt32) { let _ = us }
+}
+
+// MARK: - Track G3 Tests (Linlon-D6 1PPC Timing & CompAgg)
+
+func testG3DisplayChain() -> Int32 {
+    let m1080 = accel_lib.LinlonMode.mode1080p60()
+    let r = do { try accel_lib.linlonBsRegs(m1080) } catch _ { return fail("1080p linlonBsRegs failed") }
+    if r.active != ((1080 << 16) | 1920) { return fail("1080p active mismatch") }
+    if r.hintervals != ((148 << 16) | 88) { return fail("1080p hintervals mismatch") }
+    if r.vintervals != ((36 << 16) | 4) { return fail("1080p vintervals mismatch") }
+
+    // Exceeding 1PPC max pixel clock must be rejected
+    var tooFast = accel_lib.LinlonMode.mode1080p60()
+    tooFast.clockKhz = 900_000
+    let fastRejected: Bool = do { let _ = try accel_lib.linlonBsRegs(tooFast); false } catch _ { true }
+    if !fastRejected { return fail("over-clock Linlon mode not rejected") }
+
+    // Downscale clock limit check (AbyssBSD timing.rs)
+    if !accel_lib.linlonDownscaleFits(m1080, aclkKhz: 400_000, hIn: 1920, vIn: 1080, vOut: 1080) {
+        return fail("1:1 1080p downscale should fit")
+    }
+    if accel_lib.linlonDownscaleFits(m1080, aclkKhz: 100_000, hIn: 3840, vIn: 4320, vOut: 1080) {
+        return fail("4x downscale at low aclk should fail")
+    }
+
+    // 5-component aggregate bind/unbind lifecycle
+    var agg = accel_lib.CompAgg.empty()
+    let c0 = do { try accel_lib.compAggRequire(&agg, name: "sky1-dpu") } catch _ { return fail("req 0") }
+    let c1 = do { try accel_lib.compAggRequire(&agg, name: "sky1-dptx") } catch _ { return fail("req 1") }
+    let c2 = do { try accel_lib.compAggRequire(&agg, name: "sky1-phy") } catch _ { return fail("req 2") }
+    let c3 = do { try accel_lib.compAggRequire(&agg, name: "sky1-panel") } catch _ { return fail("req 3") }
+    let c4 = do { try accel_lib.compAggRequire(&agg, name: "sky1-backlight") } catch _ { return fail("req 4") }
+    if accel_lib.compAggIsBound(agg) { return fail("bound before attach") }
+    if accel_lib.compAggAttach(&agg, idx: c0) { return fail("bound early 0") }
+    if accel_lib.compAggAttach(&agg, idx: c1) { return fail("bound early 1") }
+    if accel_lib.compAggAttach(&agg, idx: c2) { return fail("bound early 2") }
+    if accel_lib.compAggAttach(&agg, idx: c3) { return fail("bound early 3") }
+    if !accel_lib.compAggAttach(&agg, idx: c4) { return fail("did not bind at 5/5") }
+    if !accel_lib.compAggIsBound(agg) { return fail("expected bound") }
+    if !accel_lib.compAggBeginDetach(&agg, idx: c2) { return fail("detach should trigger unbind") }
+    if accel_lib.compAggIsBound(agg) { return fail("still bound after detach") }
+    accel_lib.compAggFinishDetach(&agg)
+    0
+}
+
+// MARK: - Track G4 Tests (Mali-G720 CSF Hardware Engine & Simulator)
+
+func testG4PanthorCore() -> Int32 {
+    var hw = SimHostRegs.make()
+    var dly = NoopDelay()
+
+    // 1. Probe & Sky1 core harvesting (10 full MC10 cores; fuse bit harvest -> 8 cores)
+    let info = do { try panthor_lib.probe(&hw) } catch _ { return fail("panthor probe failed") }
+    if info.archMajor() != 12 || info.archMinor() != 8 { return fail("expected Mali-G720 arch 12.8") }
+    if panthor_lib.popcount64(info.shaderPresent) != 10 { return fail("expected 10 MC10 cores") }
+    let fullCores = panthor_lib.sky1Harvested(shaderPresent: info.shaderPresent, fuses: hw.s.rcsuFuses)
+    if panthor_lib.popcount64(fullCores) != 10 { return fail("expected 10 unharvested Sky1 cores") }
+    let harv8 = panthor_lib.sky1Harvested(shaderPresent: info.shaderPresent, fuses: 0x50)
+    if panthor_lib.popcount64(harv8) != 8 { return fail("expected fuse harvest 0x50 -> 8 cores") }
+    if panthor_lib.sky1S5ResetBit(panthor_lib.SKY1_RST_GPU_RCSU) != nil {
+        return fail("gpu_rcsu_reset (119) must be refused")
+    }
+
+    // 2. Soft reset, Sky1 SYSC, L2 power-up, cache flush
+    if (do { try panthor_lib.softReset(&hw, &dly); true } catch _ { false }) == false {
+        return fail("softReset failed")
+    }
+    panthor_lib.sky1ProgramSysc(&hw)
+    if (do { try panthor_lib.l2PowerUp(&hw, &dly, coherency: panthor_lib.sky1Coherency(info)); true } catch _ { false }) == false {
+        return fail("l2PowerUp failed")
+    }
+    if (do { try panthor_lib.flushCaches(&hw, &dly, panthor_lib.FLUSH_PAGE_TABLES); true } catch _ { false }) == false {
+        return fail("flushCaches failed")
+    }
+
+    // 3. 4-level LPAE page tables: map, walk, unmap, lockaddr
+    let rootPa = if let r = hw.ram.allocPage() { r } else { return fail("alloc root failed") }
+    let dataPa = if let d = hw.ram.allocPage() { d } else { return fail("alloc data failed") }
+    let testVa: UInt64 = 0x0000_0001_0000_0000
+    let attrs = panthor_lib.MmuMapAttrs(readOnly: false, noExec: true, cacheable: true)
+    if (do { try panthor_lib.mmuMap(&hw.ram, root: rootPa, vaBits: 48, va: testVa, pa: dataPa, len: 4096, attrs: attrs); true } catch _ { false }) == false {
+        return fail("mmuMap failed")
+    }
+    let desc = panthor_lib.mmuWalk(hw.ram, root: rootPa, vaBits: 48, va: testVa)
+    if (desc & 3) != panthor_lib.LPAE_PAGE_DESC || (desc & panthor_lib.LPAE_OA_MASK) != dataPa {
+        return fail("mmuWalk PA mismatch")
+    }
+    if panthor_lib.mmuLockaddr(start: testVa, end: testVa &+ 4096) == 0 { return fail("mmuLockaddr zero") }
+    if (do { try panthor_lib.mmuUnmap(&hw.ram, root: rootPa, vaBits: 48, va: testVa, len: 4096); true } catch _ { false }) == false {
+        return fail("mmuUnmap failed")
+    }
+    if (panthor_lib.mmuWalk(hw.ram, root: rootPa, vaBits: 48, va: testVa) & 3) != 0 {
+        return fail("mmuUnmap did not clear PTE")
+    }
+
+    // 4. Synthetic mali_csffw.bin build + parse round-trip
+    var fwBuf: [4096]UInt8 = [0; 4096]
+    var fwSp = fwBuf.mutSpan()
+    let fwLen = panthor_lib.fwBuildSynth(&fwSp)
+    if fwLen < 128 { return fail("fwBuildSynth too short") }
+    let fwSlice = fwBuf.span().slice(from: 0, to: fwLen) ?? fwBuf.span()
+    let fwImg = do { try panthor_lib.fwParse(fwSlice) } catch _ { return fail("fwParse failed") }
+    if fwImg.count < 2 || fwImg.sharedIdx < 0 || !fwImg.hasGitSha { return fail("fwParse header mismatch") }
+
+    // 5. 64-bit CSF 16-word ring builder
+    let words = panthor_lib.ringBuildJob(
+        workRegs: 96,
+        scoreboards: 8,
+        streamVa: 0x0100_0000,
+        streamSize: 24,
+        syncVa: 0x0200_0000,
+        flushId: 7
+    )
+    if ((words[5] >> 56) & 0xff) != 0x20 || ((words[9] >> 56) & 0xff) != 0x33 {
+        return fail("ringBuildJob opcodes mismatch")
+    }
+
+    // 6. Scheduler 10 ms turn plan + 100 ms starvation boost
+    var entries: [3]panthor_lib.PlanEntry = [
+        panthor_lib.PlanEntry(user: 1, hasCsg: true, csg: 7, spaceFile: 1, spaceVm: 1, busy: true, ran: 100_000_000),
+        panthor_lib.PlanEntry(user: 1, hasCsg: false, csg: 0, spaceFile: 1, spaceVm: 1, busy: true, ran: 90_000_000),
+        panthor_lib.PlanEntry(user: 0, hasCsg: false, csg: 0, spaceFile: 1, spaceVm: 1, busy: true, ran: 0)
+    ]
+    let room = panthor_lib.PlanRoom(slots: 1, spaces: 2)
+    let pOut = panthor_lib.plan(entries: entries.span(), count: 3, room: room, nowNs: 200_000_000, fullTick: true, due: true)
+    if pOut.count != 1 || pOut.order[0] != 2 || !pOut.ahead {
+        return fail("starved low-priority group should be boosted after 100ms")
+    }
+
+    // 7. Watchdog 5 s timeout + AT_ONCE = 4 cap
+    var ranks: [5]panthor_lib.WatchRank = [
+        panthor_lib.WatchRank(user: 1, csg: 15),
+        panthor_lib.WatchRank(user: 1, csg: 14),
+        panthor_lib.WatchRank(user: 1, csg: 13),
+        panthor_lib.WatchRank(user: 1, csg: 12),
+        panthor_lib.WatchRank(user: 1, csg: 11)
+    ]
+    if panthor_lib.heldBack(me: ranks[0], all: ranks.span(), count: 5) { return fail("top group should not be heldBack") }
+    if !panthor_lib.heldBack(me: ranks[4], all: ranks.span(), count: 5) { return fail("5th group should be heldBack by AT_ONCE=4") }
+
+    var wc = panthor_lib.WatchClock.empty()
+    let (s0, _) = panthor_lib.watchLook(&wc, done: 0, issued: 1, couldRun: true, nowNs: 1_000_000_000)
+    let (s1, _) = panthor_lib.watchLook(&wc, done: 0, issued: 1, couldRun: true, nowNs: 6_500_000_000)
+    if s0 != panthor_lib.WATCH_LOOK_UNTIL || s1 != panthor_lib.WATCH_LOOK_OVERDUE {
+        return fail("watchLook 5s timeout transition mismatch")
+    }
+    0
+}
+
+// MARK: - M8 Tests (Media VPU, NPU Validators, & Unified Thermal QoS)
+
+func testM8ValidatorsAndQos() -> Int32 {
+    if (do {
+        try accel_lib.mediaValidateDecode(
+            codec: accel_lib.CODEC_H264,
+            width: 1920,
+            height: 1080,
+            fourcc: accel_lib.FMT_NV12,
+            bitstreamBytes: 4096,
+            srcBufSize: 65536,
+            dstBufSize: 1920 * 1080 * 3 / 2
+        )
+        true
+    } catch _ { false }) == false { return fail("valid H264 decode rejected") }
+
+    if (do {
+        try accel_lib.mediaValidateDecode(
+            codec: 99,
+            width: 1920,
+            height: 1080,
+            fourcc: accel_lib.FMT_NV12,
+            bitstreamBytes: 4096,
+            srcBufSize: 65536,
+            dstBufSize: 1920 * 1080 * 3 / 2
+        )
+        true
+    } catch _ { false }) { return fail("invalid codec accepted") }
+
+    if (do {
+        try accel_lib.npuValidateJob(opCode: 1, tensorBytes: 4096, inBufSize: 4096, outBufSize: 4096)
+        true
+    } catch _ { false }) == false { return fail("valid NPU job rejected") }
+
+    let qNom = accel_lib.heteroEvalQos(groupBudgetMw: 15_000, sustainableMw: 15_000, peakTempMc: 55_000, emergency: false)
+    let qThr = accel_lib.heteroEvalQos(groupBudgetMw: 5_000, sustainableMw: 15_000, peakTempMc: 83_000, emergency: false)
+    let qEmg = accel_lib.heteroEvalQos(groupBudgetMw: 5_000, sustainableMw: 15_000, peakTempMc: 100_000, emergency: true)
+    if qNom.tier != accel_lib.QOS_NOMINAL { return fail("expected QOS_NOMINAL") }
+    if qThr.tier <= qNom.tier || qThr.gpuDemandPct >= qNom.gpuDemandPct {
+        return fail("expected degraded QoS under 5000mW @ 83C")
+    }
+    if qEmg.tier != accel_lib.QOS_EMERGENCY_CLAMP { return fail("expected QOS_EMERGENCY_CLAMP") }
+    0
+}
+
+// MARK: - 50,000-Iteration Deterministic Fuzz Campaign
+
+func fuzzNext(_ s: inout UInt64) -> UInt64 {
+    var x = s
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    s = x
+    x
+}
+
+func testFuzz50k() -> Int32 {
+    var seed: UInt64 = 0x5041_4e54_484f_5234
+    var fwRaw: [256]UInt8 = [0; 256]
+    var iter: Int = 0
+    while iter < 50_000 {
+        let r0 = fuzzNext(&seed)
+        let r1 = fuzzNext(&seed)
+        let r2 = fuzzNext(&seed)
+
+        // 1. Fuzz untrusted mali_csffw.bin parser (must never panic or OOB)
+        let flen = (r0 % 256).to[Int]()
+        var k: Int = 0
+        while k < 32 && k < flen {
+            fwRaw[k] = ((r1 >> ((k & 7) * 8).to[UInt64]()) ^ r2).toWrapping[UInt8]()
+            k = k &+ 1
+        }
+        let _ = try? panthor_lib.fwParse(fwRaw.span().slice(from: 0, to: flen) ?? fwRaw.span())
+
+        // 2. Fuzz Linlon-D6 timing & downscale math
+        let hdisp = (r0 & 0x1fff).toWrapping[UInt16]()
+        let hss = hdisp &+ ((r0 >> 16) & 0xff).toWrapping[UInt16]()
+        let hse = hss &+ ((r0 >> 24) & 0xff).toWrapping[UInt16]()
+        let htot = hse &+ ((r0 >> 32) & 0xff).toWrapping[UInt16]()
+        let vdisp = (r1 & 0x1fff).toWrapping[UInt16]()
+        let vss = vdisp &+ ((r1 >> 16) & 0xff).toWrapping[UInt16]()
+        let vse = vss &+ ((r1 >> 24) & 0xff).toWrapping[UInt16]()
+        let vtot = vse &+ ((r1 >> 32) & 0xff).toWrapping[UInt16]()
+        let mode = accel_lib.LinlonMode(
+            clockKhz: (r2 & 0x000f_ffff).toWrapping[UInt32](),
+            hdisplay: hdisp,
+            hsyncStart: hss,
+            hsyncEnd: hse,
+            htotal: htot,
+            vdisplay: vdisp,
+            vsyncStart: vss,
+            vsyncEnd: vse,
+            vtotal: vtot,
+            flags: ((r2 >> 48) & 0x3f).toWrapping[UInt32]()
+        )
+        let _ = try? accel_lib.linlonBsRegs(mode)
+        let _ = accel_lib.linlonDownscaleFits(
+            mode,
+            aclkKhz: (r2 >> 16) & 0x000f_ffff,
+            hIn: (r0 & 0x1fff).toWrapping[UInt32](),
+            vIn: (r1 & 0x1fff).toWrapping[UInt32](),
+            vOut: ((r1 >> 32) & 0x1fff).toWrapping[UInt32]()
+        )
+
+        // 3. Fuzz M8 Media/NPU validators & thermal QoS
+        let _ = try? accel_lib.mediaValidateDecode(
+            codec: (r0 & 7).toWrapping[UInt32](),
+            width: (r0 & 0x3fff).toWrapping[UInt32](),
+            height: ((r0 >> 16) & 0x3fff).toWrapping[UInt32](),
+            fourcc: accel_lib.FMT_NV12,
+            bitstreamBytes: (r1 & 0xffff).toWrapping[UInt32](),
+            srcBufSize: r1 & 0x00ff_ffff,
+            dstBufSize: r2 & 0x03ff_ffff
+        )
+        let _ = try? accel_lib.npuValidateJob(
+            opCode: (r0 & 15).toWrapping[UInt32](),
+            tensorBytes: (r1 & 0xffff_ffff).toWrapping[UInt32](),
+            inBufSize: r2 & 0x00ff_ffff,
+            outBufSize: (r2 >> 16) & 0x00ff_ffff
+        )
+        let q = accel_lib.heteroEvalQos(
+            groupBudgetMw: (r0 & 0xffff).toWrapping[UInt32](),
+            sustainableMw: 15_000,
+            peakTempMc: (r1 & 0x1_ffff).toWrapping[Int32](),
+            emergency: (r2 & 1) != 0
+        )
+        if q.gpuDemandPct > 100 || q.vpuDemandPct > 100 || q.npuDemandPct > 100 {
+            return fail("QoS demandPct > 100")
+        }
+
+        // 4. Fuzz mmuLockaddr & sky1Harvested
+        let _ = panthor_lib.mmuLockaddr(start: r0 & ~4095, end: (r0 & ~4095) &+ ((r1 & 0xff) << 12))
+        let _ = panthor_lib.sky1Harvested(shaderPresent: r0, fuses: r1.toWrapping[UInt32]())
+
+        iter = iter &+ 1
+    }
+    0
+}
+
+public func main() -> Int32 {
+    if testG3DisplayChain() != 0 { return 1 }
+    if testG4PanthorCore() != 0 { return 2 }
+    if testM8ValidatorsAndQos() != 0 { return 3 }
+    if testFuzz50k() != 0 { return 4 }
+    io.print("VB_HOST_G4_OK (G3 Linlon-D6 + CompAgg, G4 Panthor CSF/LPAE/Plan/Watch, M8 Media/NPU/QoS + 50,000-iter fuzz passed)")
+    0
+}

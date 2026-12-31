@@ -38,6 +38,9 @@ public const BLK_IOMMU: UInt8 = 9
 public const BLK_GPIO: UInt8 = 10
 public const BLK_I2C: UInt8 = 11
 public const BLK_SDHCI: UInt8 = 12
+public const BLK_GPU: UInt8 = 13
+public const BLK_RESET: UInt8 = 14
+public const BLK_POWER: UInt8 = 15
 
 // IOMMU sub-models
 public const IOMMU_NONE: UInt8 = 0

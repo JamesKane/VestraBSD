@@ -161,6 +161,22 @@ public func main() -> Int32 {
     if !checkClean("thermal-emergency-latch", models.ThermalEmergencyLatchModel(bugOverwriteCriticalOpp: false), weak: false) { return 68 }
     if !checkBug("thermal-emergency-latch/overwrite-critical-opp", models.ThermalEmergencyLatchModel(bugOverwriteCriticalOpp: true), weak: false) { return 69 }
 
-    io.print("VB_CHECK_OK (30/30 clean models passed, 39/39 planted bugs caught)")
+    // Model 31 (Track G3): display 5-component aggregate teardown vs atomic commit (clean + 1 planted bug)
+    if !checkClean("display-comp-teardown", models.DisplayCompTeardownModel(bugCommitWithoutGate: false), weak: true) { return 70 }
+    if !checkBug("display-comp-teardown/commit-without-gate", models.DisplayCompTeardownModel(bugCommitWithoutGate: true), weak: true) { return 71 }
+
+    // Model 32 (M8): mid-stream single-engine unbind without fence leak or consumer freeze (clean + 1 planted bug)
+    if !checkClean("hetero-midstream-unbind", models.HeteroMidstreamUnbindModel(bugSkipFailPendingFence: false), weak: true) { return 72 }
+    if !checkBug("hetero-midstream-unbind/skip-fail-pending-fence", models.HeteroMidstreamUnbindModel(bugSkipFailPendingFence: true), weak: true) { return 73 }
+
+    // Model 33 (Track G4): panthor MMU fault AS-disable before coreLock ordering (clean + 1 planted bug)
+    if !checkClean("panthor-fault-lock-order", models.PanthorFaultLockOrderModel(bugLockCoreBeforeAsDisable: false), weak: false) { return 74 }
+    if !checkBug("panthor-fault-lock-order/lock-core-before-as-disable", models.PanthorFaultLockOrderModel(bugLockCoreBeforeAsDisable: true), weak: false) { return 75 }
+
+    // Model 34 (Track G4): panthor hang recovery reset-before-failing-jobs & DMA release (clean + 1 planted bug)
+    if !checkClean("panthor-hang-recovery", models.PanthorHangRecoveryModel(bugFreeBeforeReset: false), weak: true) { return 76 }
+    if !checkBug("panthor-hang-recovery/free-before-reset", models.PanthorHangRecoveryModel(bugFreeBeforeReset: true), weak: true) { return 77 }
+
+    io.print("VB_CHECK_OK (34/34 clean models passed, 43/43 planted bugs caught)")
     0
 }

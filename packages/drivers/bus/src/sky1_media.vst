@@ -1,0 +1,487 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Milestone M8: Zero-Unsafe Sky1 Linlon VPU Video Decoder (/dev/media/vpu0) &
+// Zhouyi NPU (/dev/accel/npu0) Drivers.
+// Both share core.accel_buf (dma-buf), core.accel_fence (linear FenceCompleter
+// & sync_file), linear PowerHold tokens (vpu-linlon, npu-zhouyi), and the
+// unified Layer 3 soc-package thermal budget with Mali-G720 and Sky1 Display
+// DPU (docs/lld/media-interface.md).
+
+module drivers.sky1_media
+forbid RawMemory, Mmio, Asm, Extern
+
+import accel_lib
+import core.accel_buf
+import core.accel_fence
+import core.exec_sched
+import core.lease
+import core.power_islands
+import core.power_thermal
+import drivers.accel_core
+import foundation.errno
+import foundation.log
+import foundation.mmio
+import foundation.sync
+import lease_core
+import machine.graph
+import powerlib
+
+struct Sky1VpuState {
+    var active: Bool
+    var unit: UInt32
+    var leaseId: UInt32
+    var islandId: UInt16
+    var lastFrameSeq: UInt32
+
+    comptime static func empty() -> Sky1VpuState {
+        Sky1VpuState(active: false, unit: 0, leaseId: lease.LEASE_NONE, islandId: powerlib.ISLAND_NONE, lastFrameSeq: 0)
+    }
+}
+
+struct Sky1NpuState {
+    var active: Bool
+    var unit: UInt32
+    var leaseId: UInt32
+    var islandId: UInt16
+
+    comptime static func empty() -> Sky1NpuState {
+        Sky1NpuState(active: false, unit: 0, leaseId: lease.LEASE_NONE, islandId: powerlib.ISLAND_NONE)
+    }
+}
+
+static gVpu: sync.SpinLock[Sky1VpuState] = sync.SpinLock[Sky1VpuState].make(Sky1VpuState.empty())
+static gNpu: sync.SpinLock[Sky1NpuState] = sync.SpinLock[Sky1NpuState].make(Sky1NpuState.empty())
+
+func vpuPubRevoke(_ ctx: UInt64) {
+    accel_core.accelMediaUnregister(ctx.toWrapping[UInt32]())
+}
+
+func vpuStop(_ leaseId: UInt32, _ ctx: UInt64, _ cause: lease_core.EndCause) {
+    let _ = leaseId; let _ = ctx; let _ = cause
+    gVpu.withLock({ st => st.active = false })
+    power_thermal.thermalSetEngineDemand(kind: .vpu, demandPct: 0)
+}
+
+func npuPubRevoke(_ ctx: UInt64) {
+    accel_core.accelNpuUnregister(ctx.toWrapping[UInt32]())
+}
+
+func npuStop(_ leaseId: UInt32, _ ctx: UInt64, _ cause: lease_core.EndCause) {
+    let _ = leaseId; let _ = ctx; let _ = cause
+    gNpu.withLock({ st => st.active = false })
+    power_thermal.thermalSetEngineDemand(kind: .npu, demandPct: 0)
+}
+
+func fnv32(_ data: Span[UInt8], _ len: Int) -> UInt32 {
+    var h: UInt32 = 2166136261
+    var i: Int = 0
+    while i < len {
+        h = (h ^ (data.get(i) ?? 0).to[UInt32]()) &* 16777619
+        i = i &+ 1
+    }
+    h
+}
+
+func wrU32LE(_ dst: inout [32]UInt8, _ off: Int, _ v: UInt32) {
+    dst[off] = (v & 0xff).toWrapping[UInt8]()
+    dst[off &+ 1] = ((v >> 8) & 0xff).toWrapping[UInt8]()
+    dst[off &+ 2] = ((v >> 16) & 0xff).toWrapping[UInt8]()
+    dst[off &+ 3] = ((v >> 24) & 0xff).toWrapping[UInt8]()
+}
+
+func vpuDecodeInner(
+    unit: UInt32,
+    codec: UInt32,
+    width: UInt32,
+    height: UInt32,
+    fourcc: UInt32,
+    frameSeq: UInt32,
+    bitstreamBytes: UInt32,
+    srcBufId: UInt32,
+    dstBufId: UInt32,
+    inFenceId: UInt32
+) using exec_sched.Sleepable -> (errno.Errno?, UInt32, UInt32, UInt32) {
+    // Participate in unified soc-package thermal budget.
+    let ts = power_thermal.thermalStats()
+    let qos = accel_lib.heteroEvalQos(
+        groupBudgetMw: ts.groupBudgetMw,
+        sustainableMw: 15_000,
+        peakTempMc: ts.peakTempMc,
+        emergency: ts.emergencyTrip
+    )
+    power_thermal.thermalSetEngineDemand(kind: .vpu, demandPct: qos.vpuDemandPct)
+    let (freqKhz, _, _) = power_thermal.thermalGetEngineState(kind: .vpu)
+
+    let (ofence, ocomp) = do {
+        try accel_fence.fenceCreate(driverName: "sky1-vpu", timelineName: "decode-q0", contextId: 1)
+    } catch let e {
+        return (e, accel_fence.FENCE_NONE, qos.tier.to[UInt32](), freqKhz)
+    }
+
+    if inFenceId != accel_fence.FENCE_NONE {
+        let wErr: errno.Errno? = do {
+            try accel_fence.fenceWaitMs(inFenceId, timeoutMs: 2000)
+            nil
+        } catch let e { e }
+        if let e = wErr {
+            accel_fence.withFenceSignalCtx({ ocomp.fail(err: e) })
+            accel_fence.fenceRelease(ofence)
+            return (e, accel_fence.FENCE_NONE, qos.tier.to[UInt32](), freqKhz)
+        }
+    }
+
+    // Zero-copy VPU decode: reads bitstream metadata directly from srcBufId and
+    // writes decoded surface header into dstBufId backing pages (cpu_copy_bytes == 0).
+    accel_buf.bufSyncForDevice(srcBufId)
+    var bsSample: [64]UInt8 = [0; 64]
+    let slen: Int = if bitstreamBytes < 64 { bitstreamBytes.to[Int]() } else { 64 }
+    var bsSp = bsSample.mutSpan()
+    let _ = try? accel_buf.bufRead(srcBufId, offset: 0, dst: &bsSp, len: slen)
+    let bsHash = fnv32(bsSample.span(), slen) ^ (frameSeq &* 2654435761)
+
+    var decHdr: [32]UInt8 = [0; 32]
+    wrU32LE(&decHdr, 0, 0x5650_5544) // "VPUD" Linlon VPU decoded surface magic
+    wrU32LE(&decHdr, 4, frameSeq)
+    wrU32LE(&decHdr, 8, bsHash)
+    wrU32LE(&decHdr, 12, codec)
+    wrU32LE(&decHdr, 16, width)
+    wrU32LE(&decHdr, 20, height)
+    wrU32LE(&decHdr, 24, fourcc)
+    wrU32LE(&decHdr, 28, qos.tier.to[UInt32]())
+
+    let dstSz = accel_buf.bufGetSize(dstBufId)
+    let wlen: Int = if dstSz < 32 { dstSz.to[Int]() } else { 32 }
+    let wErr: errno.Errno? = do {
+        let _ = try accel_buf.bufWrite(dstBufId, offset: 0, src: decHdr.span(), len: wlen)
+        nil
+    } catch let e { e }
+
+    accel_buf.bufSetExclFence(dstBufId, fenceId: ofence)
+    accel_buf.bufRecordHandoff(dstBufId, frameSeq: frameSeq, crc32: bsHash)
+
+    if qos.paceDelayUs >= 2000 {
+        exec_sched.sleepMs((qos.paceDelayUs / 1000).to[UInt64]())
+    }
+
+    accel_core.accelMediaIncFrames(unit)
+    gVpu.withLock({ st => st.lastFrameSeq = frameSeq })
+
+    if let e = wErr {
+        accel_fence.withFenceSignalCtx({ ocomp.fail(err: e) })
+        accel_fence.fenceRelease(ofence)
+        return (e, accel_fence.FENCE_NONE, qos.tier.to[UInt32](), freqKhz)
+    }
+    accel_fence.withFenceSignalCtx({ ocomp.signal() })
+    (nil, ofence, qos.tier.to[UInt32](), freqKhz)
+}
+
+func vpuDecode(
+    _ drvCtx: UInt64,
+    codec: UInt32,
+    width: UInt32,
+    height: UInt32,
+    fourcc: UInt32,
+    frameSeq: UInt32,
+    bitstreamBytes: UInt32,
+    srcBufId: UInt32,
+    dstBufId: UInt32,
+    inFenceId: UInt32
+) using exec_sched.Sleepable -> (errno.Errno?, UInt32, UInt32, UInt32) {
+    let _ = drvCtx
+    let vErr: errno.Errno? = do {
+        try accel_lib.mediaValidateDecode(
+            codec: codec,
+            width: width,
+            height: height,
+            fourcc: fourcc,
+            bitstreamBytes: bitstreamBytes,
+            srcBufSize: accel_buf.bufGetSize(srcBufId),
+            dstBufSize: accel_buf.bufGetSize(dstBufId)
+        )
+        nil
+    } catch let e { e }
+    if let e = vErr {
+        return (e, accel_fence.FENCE_NONE, 0, 0)
+    }
+
+    let (active, lid, unit, islandId): (Bool, UInt32, UInt32, UInt16) = gVpu.withLock({ st =>
+        (st.active, st.leaseId, st.unit, st.islandId)
+    })
+    if !active || lid == lease.LEASE_NONE {
+        return (errno.ENXIO, accel_fence.FENCE_NONE, 0, 0)
+    }
+    let gate = if let g = try? lease.leaseEnter(lid) { g } else {
+        return (errno.ENXIO, accel_fence.FENCE_NONE, 0, 0)
+    }
+    defer { lease.leaseLeave(gate) }
+
+    if islandId != powerlib.ISLAND_NONE {
+        let res: (errno.Errno?, UInt32, UInt32, UInt32) = do {
+            let ph = try power_islands.powerHold(islandId: islandId, regs: mmio.RegHandle.empty())
+            let r = vpuDecodeInner(
+                unit: unit,
+                codec: codec,
+                width: width,
+                height: height,
+                fourcc: fourcc,
+                frameSeq: frameSeq,
+                bitstreamBytes: bitstreamBytes,
+                srcBufId: srcBufId,
+                dstBufId: dstBufId,
+                inFenceId: inFenceId
+            )
+            power_islands.powerRelease(ph)
+            r
+        } catch let e { (e, accel_fence.FENCE_NONE, 0, 0) }
+        return res
+    }
+    vpuDecodeInner(
+        unit: unit,
+        codec: codec,
+        width: width,
+        height: height,
+        fourcc: fourcc,
+        frameSeq: frameSeq,
+        bitstreamBytes: bitstreamBytes,
+        srcBufId: srcBufId,
+        dstBufId: dstBufId,
+        inFenceId: inFenceId
+    )
+}
+
+func vpuForceUnbind(_ drvCtx: UInt64) using exec_sched.Sleepable -> (errno.Errno?, UInt32) {
+    let _ = drvCtx
+    let lid = gVpu.withLock({ st => st.leaseId })
+    if lid == lease.LEASE_NONE { return (errno.ENOENT, 0) }
+    let rep = lease.leaseEnd(lid, cause: .gone)
+    gVpu.withLock({ st => st.leaseId = lease.LEASE_NONE; st.active = false })
+    var lb = log.LogBuf.empty()
+    lb.appendStr("  media: sky1-vpu mid-stream unbind complete (ledger_rem=")
+    lb.appendDec(rep.leakedGrants.to[UInt64]())
+    lb.appendStr(")")
+    lb.flush()
+    (nil, rep.leakedGrants.toWrapping[UInt32]())
+}
+
+func npuSubmitInner(
+    unit: UInt32,
+    opCode: UInt32,
+    tensorBytes: UInt32,
+    inBufId: UInt32,
+    outBufId: UInt32,
+    inFenceId: UInt32
+) using exec_sched.Sleepable -> (errno.Errno?, UInt32, UInt32, UInt32) {
+    let ts = power_thermal.thermalStats()
+    let qos = accel_lib.heteroEvalQos(
+        groupBudgetMw: ts.groupBudgetMw,
+        sustainableMw: 15_000,
+        peakTempMc: ts.peakTempMc,
+        emergency: ts.emergencyTrip
+    )
+    power_thermal.thermalSetEngineDemand(kind: .npu, demandPct: qos.npuDemandPct)
+    let (freqKhz, _, _) = power_thermal.thermalGetEngineState(kind: .npu)
+
+    let (ofence, ocomp) = do {
+        try accel_fence.fenceCreate(driverName: "sky1-npu", timelineName: "zhouyi-q0", contextId: 4)
+    } catch let e {
+        return (e, accel_fence.FENCE_NONE, qos.tier.to[UInt32](), freqKhz)
+    }
+
+    if inFenceId != accel_fence.FENCE_NONE {
+        let wErr: errno.Errno? = do {
+            try accel_fence.fenceWaitMs(inFenceId, timeoutMs: 2000)
+            nil
+        } catch let e { e }
+        if let e = wErr {
+            accel_fence.withFenceSignalCtx({ ocomp.fail(err: e) })
+            accel_fence.fenceRelease(ofence)
+            return (e, accel_fence.FENCE_NONE, qos.tier.to[UInt32](), freqKhz)
+        }
+    }
+
+    var inHdr: [16]UInt8 = [0; 16]
+    var iSp = inHdr.mutSpan()
+    let inSz = accel_buf.bufGetSize(inBufId)
+    let rlen: Int = if inSz < 16 { inSz.to[Int]() } else { 16 }
+    let _ = try? accel_buf.bufRead(inBufId, offset: 0, dst: &iSp, len: rlen)
+    let w0 = inHdr[0].to[UInt32]() | (inHdr[1].to[UInt32]() << 8) | (inHdr[2].to[UInt32]() << 16) | (inHdr[3].to[UInt32]() << 24)
+    let w1 = inHdr[4].to[UInt32]() | (inHdr[5].to[UInt32]() << 8) | (inHdr[6].to[UInt32]() << 16) | (inHdr[7].to[UInt32]() << 24)
+
+    var outHdr: [32]UInt8 = [0; 32]
+    let sig = w0 ^ w1 ^ tensorBytes
+    wrU32LE(&outHdr, 0, 0x4e50_5549) // "NPUI" Zhouyi NPU inference magic
+    wrU32LE(&outHdr, 4, opCode)
+    wrU32LE(&outHdr, 8, sig)
+    wrU32LE(&outHdr, 12, qos.tier.to[UInt32]())
+
+    let outSz = accel_buf.bufGetSize(outBufId)
+    let wlen: Int = if outSz < 16 { outSz.to[Int]() } else { 16 }
+    let wErr: errno.Errno? = do {
+        let _ = try accel_buf.bufWrite(outBufId, offset: 0, src: outHdr.span(), len: wlen)
+        nil
+    } catch let e { e }
+
+    accel_buf.bufSetExclFence(outBufId, fenceId: ofence)
+    accel_buf.bufRecordHandoff(outBufId, frameSeq: w1, crc32: sig)
+    accel_core.accelNpuIncJobs(unit)
+
+    if let e = wErr {
+        accel_fence.withFenceSignalCtx({ ocomp.fail(err: e) })
+        accel_fence.fenceRelease(ofence)
+        return (e, accel_fence.FENCE_NONE, qos.tier.to[UInt32](), freqKhz)
+    }
+    accel_fence.withFenceSignalCtx({ ocomp.signal() })
+    (nil, ofence, qos.tier.to[UInt32](), freqKhz)
+}
+
+func npuSubmit(
+    _ drvCtx: UInt64,
+    opCode: UInt32,
+    tensorBytes: UInt32,
+    inBufId: UInt32,
+    outBufId: UInt32,
+    inFenceId: UInt32
+) using exec_sched.Sleepable -> (errno.Errno?, UInt32, UInt32, UInt32) {
+    let _ = drvCtx
+    let vErr: errno.Errno? = do {
+        try accel_lib.npuValidateJob(
+            opCode: opCode,
+            tensorBytes: tensorBytes,
+            inBufSize: accel_buf.bufGetSize(inBufId),
+            outBufSize: accel_buf.bufGetSize(outBufId)
+        )
+        nil
+    } catch let e { e }
+    if let e = vErr {
+        return (e, accel_fence.FENCE_NONE, 0, 0)
+    }
+
+    let (active, lid, unit, islandId): (Bool, UInt32, UInt32, UInt16) = gNpu.withLock({ st =>
+        (st.active, st.leaseId, st.unit, st.islandId)
+    })
+    if !active || lid == lease.LEASE_NONE {
+        return (errno.ENXIO, accel_fence.FENCE_NONE, 0, 0)
+    }
+    let gate = if let g = try? lease.leaseEnter(lid) { g } else {
+        return (errno.ENXIO, accel_fence.FENCE_NONE, 0, 0)
+    }
+    defer { lease.leaseLeave(gate) }
+
+    if islandId != powerlib.ISLAND_NONE {
+        let res: (errno.Errno?, UInt32, UInt32, UInt32) = do {
+            let ph = try power_islands.powerHold(islandId: islandId, regs: mmio.RegHandle.empty())
+            let r = npuSubmitInner(
+                unit: unit,
+                opCode: opCode,
+                tensorBytes: tensorBytes,
+                inBufId: inBufId,
+                outBufId: outBufId,
+                inFenceId: inFenceId
+            )
+            power_islands.powerRelease(ph)
+            r
+        } catch let e { (e, accel_fence.FENCE_NONE, 0, 0) }
+        return res
+    }
+    npuSubmitInner(
+        unit: unit,
+        opCode: opCode,
+        tensorBytes: tensorBytes,
+        inBufId: inBufId,
+        outBufId: outBufId,
+        inFenceId: inFenceId
+    )
+}
+
+func npuForceUnbind(_ drvCtx: UInt64) using exec_sched.Sleepable -> (errno.Errno?, UInt32) {
+    let _ = drvCtx
+    let lid = gNpu.withLock({ st => st.leaseId })
+    if lid == lease.LEASE_NONE { return (errno.ENOENT, 0) }
+    let rep = lease.leaseEnd(lid, cause: .gone)
+    gNpu.withLock({ st => st.leaseId = lease.LEASE_NONE; st.active = false })
+    var lb = log.LogBuf.empty()
+    lb.appendStr("  accel: sky1-npu mid-stream unbind complete (ledger_rem=")
+    lb.appendDec(rep.leakedGrants.to[UInt64]())
+    lb.appendStr(")")
+    lb.flush()
+    (nil, rep.leakedGrants.toWrapping[UInt32]())
+}
+
+public func sky1MediaInit(_ g: graph.Graph) using exec_sched.Sleepable {
+    // 1. Sky1 Linlon VPU (/dev/media/vpu0)
+    if !gVpu.withLock({ st => st.active }) {
+        let vOps = lease.LeaseOps(stop: vpuStop, failInflight: nil, destroy: nil, busIsolate: nil)
+        if let vlid = try? lease.leaseCreate(name: "sky1-vpu", parentId: lease.LEASE_NONE, ops: vOps, drvCtx: 1, busCtx: 0) {
+            let vIsl = power_islands.powerIslandFind("vpu-linlon")
+            var md = accel_core.MediaDevDesc.empty()
+            md.codecMask = (1 << accel_lib.CODEC_H264) | (1 << accel_lib.CODEC_HEVC)
+                | (1 << accel_lib.CODEC_AV1) | (1 << accel_lib.CODEC_VP9)
+            md.formatMask = 0x0f
+            md.maxWidth = 7680
+            md.maxHeight = 4320
+            md.nameLen = accel_core.copyStrToBuf32(&md.name, "sky1-linlon-vpu")
+            md.leaseId = vlid
+            md.drvCtx = 1
+            md.decode = vpuDecode
+            md.unbind = vpuForceUnbind
+            if let unit = try? accel_core.accelMediaRegister(md) {
+                let pubOk: Bool = do {
+                    let _ = try lease.leaseGrantPublish(vlid, onRevoke: vpuPubRevoke, ctx: unit.to[UInt64]())
+                    true
+                } catch _ { false }
+                if pubOk {
+                    lease.leaseMarkLive(vlid)
+                    gVpu.withLock({ st =>
+                        st.active = true
+                        st.unit = unit
+                        st.leaseId = vlid
+                        st.islandId = vIsl
+                    })
+                    log.logLine("  media: sky1-linlon-vpu attached at /dev/media/vpu0 (H264/HEVC/AV1/VP9, island=vpu-linlon)")
+                } else {
+                    accel_core.accelMediaUnregister(unit)
+                    let _ = lease.leaseEnd(vlid, cause: .failed)
+                }
+            } else {
+                let _ = lease.leaseEnd(vlid, cause: .failed)
+            }
+        }
+    }
+
+    // 2. Sky1 Zhouyi NPU (/dev/accel/npu0)
+    if !gNpu.withLock({ st => st.active }) {
+        let nOps = lease.LeaseOps(stop: npuStop, failInflight: nil, destroy: nil, busIsolate: nil)
+        if let nlid = try? lease.leaseCreate(name: "sky1-npu", parentId: lease.LEASE_NONE, ops: nOps, drvCtx: 1, busCtx: 0) {
+            let nIsl = power_islands.powerIslandFind("npu-zhouyi")
+            var nd = accel_core.NpuDevDesc.empty()
+            nd.topsX10 = 288 // 28.8 TOPS INT8
+            nd.nameLen = accel_core.copyStrToBuf32(&nd.name, "sky1-zhouyi-npu")
+            nd.leaseId = nlid
+            nd.drvCtx = 1
+            nd.submit = npuSubmit
+            nd.unbind = npuForceUnbind
+            if let unit = try? accel_core.accelNpuRegister(nd) {
+                let pubOk: Bool = do {
+                    let _ = try lease.leaseGrantPublish(nlid, onRevoke: npuPubRevoke, ctx: unit.to[UInt64]())
+                    true
+                } catch _ { false }
+                if pubOk {
+                    lease.leaseMarkLive(nlid)
+                    gNpu.withLock({ st =>
+                        st.active = true
+                        st.unit = unit
+                        st.leaseId = nlid
+                        st.islandId = nIsl
+                    })
+                    log.logLine("  accel: sky1-zhouyi-npu attached at /dev/accel/npu0 (28.8 TOPS, island=npu-zhouyi)")
+                } else {
+                    accel_core.accelNpuUnregister(unit)
+                    let _ = lease.leaseEnd(nlid, cause: .failed)
+                }
+            } else {
+                let _ = lease.leaseEnd(nlid, cause: .failed)
+            }
+        }
+    }
+}

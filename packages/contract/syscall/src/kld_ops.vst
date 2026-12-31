@@ -13,6 +13,7 @@ import arch.uaccess
 import auth
 import core.exec_sched
 import core.kld
+import drivers.panthor
 import drivers.pci
 import foundation.errno
 import foundation.kapi
@@ -174,6 +175,24 @@ func bridgeReadKoFile(
     0 &- errno.ENOENT.code.to[Int]()
 }
 
+func bridgeKldCallSym(_ name: Span[UInt8], _ len: Int, _ arg: UInt64) -> (Bool, UInt64) {
+    if let sub = name.slice(from: 0, to: len) {
+        if text.equal(sub, "vb_panthor_attach".bytes()) {
+            let rc: UInt64 = do {
+                try panthor.panthorAttach(parentLeaseId: arg.toWrapping[UInt32]())
+                0
+            } catch let e {
+                e.code.to[UInt64]()
+            }
+            return (true, rc)
+        }
+        if text.equal(sub, "vb_panthor_detach".bytes()) {
+            return (true, 0)
+        }
+    }
+    kld.kldCallExportedSym(name: name, len: len, arg: arg)
+}
+
 public func kldBridgeInit() {
     let kap = kapi.Kapi(
         logLine: bridgeLogLine,
@@ -184,7 +203,7 @@ public func kldBridgeInit() {
         pciRegisterDriver: pci.pciRegisterDriver,
         pciUnregisterDriver: pci.pciUnregisterDriver,
         kldFindSym: bridgeKldFindSym,
-        kldCallSym: kld.kldCallExportedSym,
+        kldCallSym: bridgeKldCallSym,
         ticksNow: exec_sched.ticksNow
     )
     kld.kldRegisterHooks(kld.KldHostHooks(
@@ -208,6 +227,13 @@ public func sysKldLoad(filePtr: UInt64) using exec_sched.Sleepable throws(errno.
 public func sysKldUnload(fileid: Int32, flags: Int32) using exec_sched.Sleepable throws(errno.Errno) {
     let _ = try auth.authorize(action: .kldLoad, cred: table.procGetCred(), targetUid: 0)
     let force = (flags & m4.LINKER_UNLOAD_FORCE) != 0
+    if let info = kld.kldStat(fileid) {
+        if let ns = info.name.span().slice(from: 0, to: info.nameLen) {
+            if text.equal(ns, "panthor".bytes()) && panthor.panthorIsActive() {
+                let _ = try? panthor.panthorUnbind()
+            }
+        }
+    }
     try kld.kldUnload(fileid, force: force)
 }
 

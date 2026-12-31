@@ -14,6 +14,7 @@ import arch.uaccess
 import core.accel_buf
 import core.accel_fence
 import core.exec_sched
+import core.power_thermal
 import drivers.accel_core
 import foundation.errno
 import proc.table
@@ -147,6 +148,14 @@ func lookupSyncFileFd(_ fdNum: Int32) throws(errno.Errno) -> UInt32 {
     }
     accel_fence.fenceRetain(f.auxId)
     f.auxId
+}
+
+func uCopyInCb(_ ua: UInt64, _ dst: inout MutSpan[UInt8], _ len: Int) -> Bool {
+    uaccess.archCopyIn(ua, dst: &dst, len: len)
+}
+
+func uCopyOutCb(_ ua: UInt64, _ src: Span[UInt8], _ len: Int) -> Bool {
+    uaccess.archCopyOut(ua, src: src, len: len)
 }
 
 // MARK: - DRM ('d') Ioctl Dispatch with Struct Versioning
@@ -460,9 +469,6 @@ public func handleDrmIoctl(
         let srcPt = getLE64(buf.span(), off: 8)
         let dstPt = getLE64(buf.span(), off: 16)
         try accel_svc.drmSyncobjTransfer(clientId, srcHandle: srcH, dstHandle: dstH, srcPoint: srcPt, dstPoint: dstPt)
-    } else if nr == drm.DRM_NR_VIRTGPU_GETPARAM {
-        let hasVenus = (dev.caps & accel_core.DRM_CAP_VIRGL_VENUS) != 0
-        putBuf64(&buf, off: 8, v: if hasVenus { 1 } else { 0 })
     } else if nr == drm.DRM_NR_GPU_SUBMIT {
         let srcH = getLE32(buf.span(), off: 4)
         let dstH = getLE32(buf.span(), off: 8)
@@ -471,8 +477,8 @@ public func handleDrmIoctl(
         let inSyncFd = getLE32(buf.span(), off: 20).toWrapping[Int32]()
 
         let inFenceId = try lookupSyncFileFd(inSyncFd)
-        let subRes: (errno.Errno?, UInt32) = do {
-            let f = try accel_svc.drmClientGpuSubmit(
+        let subRes: (errno.Errno?, UInt32, UInt32, UInt32) = do {
+            let (f, qt, fk) = try accel_svc.drmClientGpuSubmit(
                 clientId,
                 srcHandle: srcH,
                 dstHandle: dstH,
@@ -480,10 +486,10 @@ public func handleDrmIoctl(
                 opFlags: opFlags,
                 inFenceId: inFenceId
             )
-            (nil, f)
-        } catch let e { (e, accel_fence.FENCE_NONE) }
+            (nil, f, qt, fk)
+        } catch let e { (e, accel_fence.FENCE_NONE, 0, 0) }
         if inFenceId != accel_fence.FENCE_NONE { accel_fence.fenceRelease(inFenceId) }
-        let (errOpt, outFenceId) = subRes
+        let (errOpt, outFenceId, qosTier, freqKhz) = subRes
         if let e = errOpt { throw e }
 
         var outFd: Int32 = -1
@@ -498,8 +504,31 @@ public func handleDrmIoctl(
             outFd = nfd
         }
         putBuf32(&buf, off: 24, v: outFd.toWrapping[UInt32]())
-        putBuf32(&buf, off: 28, v: 0)       // QoS nominal
-        putBuf32(&buf, off: 32, v: 1000000) // 1000 MHz
+        putBuf32(&buf, off: 28, v: qosTier)
+        putBuf32(&buf, off: 32, v: if freqKhz > 0 { freqKhz } else { 1000000 })
+    } else if nr >= 0x40 && nr < 0xa0 {
+        if let privFn = dev.ops.privIoctl {
+            let icx = accel_core.DrmIoctlCtx(
+                fileId: accel_svc.drmClientFileId(clientId),
+                clientId: clientId,
+                isPriv: table.procGetEuid() == 0,
+                copyIn: uCopyInCb,
+                copyOut: uCopyOutCb,
+                gemInsert: accel_svc.drmClientInsertGemCb,
+                gemLookup: accel_svc.drmClientLookupGemCb,
+                syncobjGetFence: accel_svc.drmSyncobjGetFenceCb,
+                syncobjSetFence: accel_svc.drmSyncobjSetFenceCb
+            )
+            var argSp = buf.mutSpan()
+            if let err = privFn(dev.drvCtx, icx, nr, &argSp, copyLen) {
+                throw err
+            }
+        } else if nr == drm.DRM_NR_VIRTGPU_GETPARAM {
+            let hasVenus = (dev.caps & accel_core.DRM_CAP_VIRGL_VENUS) != 0
+            putBuf64(&buf, off: 8, v: if hasVenus { 1 } else { 0 })
+        } else {
+            throw errno.ENOTTY
+        }
     } else {
         throw errno.ENOTTY
     }
@@ -623,6 +652,185 @@ public func handleSyncFileIoctl(
             }
         }
         if !uaccess.archCopyOut(dataPtr, src: out.span(), len: 56) { throw errno.EFAULT }
+        return 0
+    }
+
+    throw errno.ENOTTY
+}
+
+// MARK: - Media VPU ('M') & NPU ('N') Ioctl Dispatch (M8)
+
+public func handleMediaIoctl(
+    unit: UInt32,
+    com: UInt64,
+    dataPtr: UInt64
+) using exec_sched.Sleepable throws(errno.Errno) -> UInt64 {
+    let grp = ((com >> 8) & 0xff).toWrapping[UInt8]()
+    let nr = (com & 0xff).toWrapping[UInt8]()
+    if grp != drm.MEDIA_IOCTL_BASE { throw errno.ENOTTY }
+    let dev = if let d = accel_core.accelMediaFind(unit) { d } else { throw errno.ENXIO }
+
+    if nr == drm.MEDIA_NR_QUERY_CAPS {
+        let (freqKhz, budgetMw, qosTier) = power_thermal.thermalGetEngineState(kind: .vpu)
+        var buf: [256]UInt8 = [0; 256]
+        putBuf32(&buf, off: 0, v: 1)
+        putBuf32(&buf, off: 4, v: dev.codecMask)
+        putBuf32(&buf, off: 8, v: dev.formatMask)
+        putBuf32(&buf, off: 12, v: dev.maxWidth)
+        putBuf32(&buf, off: 16, v: dev.maxHeight)
+        putBuf32(&buf, off: 20, v: freqKhz)
+        putBuf32(&buf, off: 24, v: budgetMw)
+        buf[28] = qosTier
+        var i: Int = 0
+        while i < 32 {
+            buf[32 &+ i] = dev.name[i]
+            i = i &+ 1
+        }
+        if !uaccess.archCopyOut(dataPtr, src: buf.span(), len: 64) {
+            throw errno.EFAULT
+        }
+        return 0
+    }
+
+    if nr == drm.MEDIA_NR_SUBMIT_DECODE {
+        let decFn = if let f = dev.decode { f } else { throw errno.ENXIO }
+        var buf: [256]UInt8 = [0; 256]
+        var bSp = buf.mutSpan()
+        if !uaccess.archCopyIn(dataPtr, dst: &bSp, len: 56) {
+            throw errno.EFAULT
+        }
+        let codec = getLE32(buf.span(), off: 0)
+        let w = getLE32(buf.span(), off: 4)
+        let h = getLE32(buf.span(), off: 8)
+        let fourcc = getLE32(buf.span(), off: 12)
+        let frameSeq = getLE32(buf.span(), off: 16)
+        let bsBytes = getLE32(buf.span(), off: 20)
+        let srcFd = getLE32(buf.span(), off: 24).toWrapping[Int32]()
+        let dstFd = getLE32(buf.span(), off: 28).toWrapping[Int32]()
+        let inSyncFd = getLE32(buf.span(), off: 32).toWrapping[Int32]()
+
+        let srcBid = try lookupDmabufFd(srcFd)
+        defer { accel_buf.bufRelease(srcBid) }
+        let dstBid = try lookupDmabufFd(dstFd)
+        defer { accel_buf.bufRelease(dstBid) }
+        let inFenceId = try lookupSyncFileFd(inSyncFd)
+        let (errOpt, outFenceId, qosTier, freqKhz) = decFn(
+            dev.drvCtx,
+            codec,
+            w,
+            h,
+            fourcc,
+            frameSeq,
+            bsBytes,
+            srcBid,
+            dstBid,
+            inFenceId
+        )
+        if inFenceId != accel_fence.FENCE_NONE { accel_fence.fenceRelease(inFenceId) }
+        if let e = errOpt {
+            if outFenceId != accel_fence.FENCE_NONE { accel_fence.fenceRelease(outFenceId) }
+            throw e
+        }
+        var outFd: Int32 = -1
+        if outFenceId != accel_fence.FENCE_NONE {
+            let fdRes: (errno.Errno?, Int32) = do {
+                let nfd = try installSyncFileFd(fenceId: outFenceId)
+                (nil, nfd)
+            } catch let e { (e, -1) }
+            accel_fence.fenceRelease(outFenceId)
+            let (fe, nfd) = fdRes
+            if let e = fe { throw e }
+            outFd = nfd
+        }
+        putBuf32(&buf, off: 36, v: outFd.toWrapping[UInt32]())
+        putBuf32(&buf, off: 44, v: qosTier)
+        putBuf32(&buf, off: 48, v: freqKhz)
+        if !uaccess.archCopyOut(dataPtr, src: buf.span(), len: 56) {
+            throw errno.EFAULT
+        }
+        return 0
+    }
+
+    throw errno.ENOTTY
+}
+
+public func handleNpuIoctl(
+    unit: UInt32,
+    com: UInt64,
+    dataPtr: UInt64
+) using exec_sched.Sleepable throws(errno.Errno) -> UInt64 {
+    let grp = ((com >> 8) & 0xff).toWrapping[UInt8]()
+    let nr = (com & 0xff).toWrapping[UInt8]()
+    if grp != drm.NPU_IOCTL_BASE { throw errno.ENOTTY }
+    let dev = if let d = accel_core.accelNpuFind(unit) { d } else { throw errno.ENXIO }
+
+    if nr == drm.NPU_NR_QUERY_CAPS {
+        let (freqKhz, budgetMw, qosTier) = power_thermal.thermalGetEngineState(kind: .npu)
+        var buf: [256]UInt8 = [0; 256]
+        putBuf32(&buf, off: 0, v: 1)
+        putBuf32(&buf, off: 4, v: dev.topsX10)
+        putBuf32(&buf, off: 8, v: freqKhz)
+        putBuf32(&buf, off: 12, v: budgetMw)
+        buf[16] = qosTier
+        var i: Int = 0
+        while i < 32 {
+            buf[20 &+ i] = dev.name[i]
+            i = i &+ 1
+        }
+        if !uaccess.archCopyOut(dataPtr, src: buf.span(), len: 52) {
+            throw errno.EFAULT
+        }
+        return 0
+    }
+
+    if nr == drm.NPU_NR_SUBMIT_JOB {
+        let subFn = if let f = dev.submit { f } else { throw errno.ENXIO }
+        var buf: [256]UInt8 = [0; 256]
+        var bSp = buf.mutSpan()
+        if !uaccess.archCopyIn(dataPtr, dst: &bSp, len: 32) {
+            throw errno.EFAULT
+        }
+        let opCode = getLE32(buf.span(), off: 0)
+        let tensorBytes = getLE32(buf.span(), off: 4)
+        let inFd = getLE32(buf.span(), off: 8).toWrapping[Int32]()
+        let outFdIn = getLE32(buf.span(), off: 12).toWrapping[Int32]()
+        let inSyncFd = getLE32(buf.span(), off: 16).toWrapping[Int32]()
+
+        let inBid = try lookupDmabufFd(inFd)
+        defer { accel_buf.bufRelease(inBid) }
+        let outBid = try lookupDmabufFd(outFdIn)
+        defer { accel_buf.bufRelease(outBid) }
+        let inFenceId = try lookupSyncFileFd(inSyncFd)
+        let (errOpt, outFenceId, qosTier, freqKhz) = subFn(
+            dev.drvCtx,
+            opCode,
+            tensorBytes,
+            inBid,
+            outBid,
+            inFenceId
+        )
+        if inFenceId != accel_fence.FENCE_NONE { accel_fence.fenceRelease(inFenceId) }
+        if let e = errOpt {
+            if outFenceId != accel_fence.FENCE_NONE { accel_fence.fenceRelease(outFenceId) }
+            throw e
+        }
+        var outSyncFd: Int32 = -1
+        if outFenceId != accel_fence.FENCE_NONE {
+            let fdRes: (errno.Errno?, Int32) = do {
+                let nfd = try installSyncFileFd(fenceId: outFenceId)
+                (nil, nfd)
+            } catch let e { (e, -1) }
+            accel_fence.fenceRelease(outFenceId)
+            let (fe, nfd) = fdRes
+            if let e = fe { throw e }
+            outSyncFd = nfd
+        }
+        putBuf32(&buf, off: 20, v: outSyncFd.toWrapping[UInt32]())
+        putBuf32(&buf, off: 24, v: qosTier)
+        putBuf32(&buf, off: 28, v: freqKhz)
+        if !uaccess.archCopyOut(dataPtr, src: buf.span(), len: 32) {
+            throw errno.EFAULT
+        }
         return 0
     }
 

@@ -351,6 +351,41 @@ public func thermalSetSynthLoad(_ pct: UInt8) {
     thermalStepNow()
 }
 
+// Updates a single engine's demand percentage in the unified soc-package thermal group.
+public func thermalSetEngineDemand(kind: powerlib.EngineKind, demandPct: UInt8) {
+    let clamped: UInt8 = if demandPct > 100 { 100 } else { demandPct }
+    gThermal.withLock({ rt =>
+        if !rt.inited { return }
+        var i: Int = 0
+        while i < rt.grp.domainCount.to[Int]() {
+            if rt.grp.domains[i].kind == kind {
+                powerlib.thermalGroupSetDemand(&rt.grp, domIdx: i.toWrapping[UInt8](), demandPct: clamped)
+            }
+            i = i &+ 1
+        }
+    })
+    thermalStepNow()
+}
+
+// Returns (curFreqKhz, curPowerMw, demandPct) for the matching engine domain.
+public func thermalGetEngineState(kind: powerlib.EngineKind) -> (UInt32, UInt32, UInt8) {
+    gThermal.withLock({ rt =>
+        if !rt.inited { return (600_000, 1000, 0) }
+        var i: Int = 0
+        while i < rt.grp.domainCount.to[Int]() {
+            if rt.grp.domains[i].kind == kind {
+                return (
+                    rt.grp.domains[i].curFreqKhz,
+                    rt.grp.domains[i].curPowerMw,
+                    rt.grp.domains[i].demandPct
+                )
+            }
+            i = i &+ 1
+        }
+        (600_000, 1000, 0)
+    })
+}
+
 public func thermalSetBudgetCap(_ capMw: UInt32) {
     gThermal.withLock({ rt =>
         if !rt.inited { return }

@@ -31,8 +31,11 @@ import core.power_thermal
 import drivers.accel_core
 import drivers.fwfb
 import drivers.input_core
+import drivers.panthor
 import drivers.pci
 import drivers.platform_bus
+import drivers.sky1_display
+import drivers.sky1_media
 import drivers.sound_core
 import drivers.xhci
 import foundation.errno
@@ -1004,6 +1007,12 @@ public func bootstrapSystem(_ info: boot_info.BootInfo, _ mg: machine.graph.Grap
     sound_svc.soundSvcInit(onWake: event.eventWakeAll)
     accel_svc.accelSvcInit(onWake: event.eventWakeAll)
     accel_core.accelRegisterVfsHooks(onPublish: vnode.vfsPublishDrmDev, onUnpublish: vnode.vfsUnpublishDrmDev)
+    accel_core.accelRegisterMediaVfsHooks(
+        onPublishMedia: vnode.vfsPublishMediaDev,
+        onUnpublishMedia: vnode.vfsUnpublishMediaDev,
+        onPublishNpu: vnode.vfsPublishNpuDev,
+        onUnpublishNpu: vnode.vfsUnpublishNpuDev
+    )
     fwfb.fwfbInit(
         hasGop: info.hasEfiFb,
         fbPa: info.fbAddr,
@@ -1015,6 +1024,18 @@ public func bootstrapSystem(_ info: boot_info.BootInfo, _ mg: machine.graph.Grap
     xhci.usbSetKbdCallback(tty.ttyPushInputByte)
     let _ = do { try pci.pciProbeAll(); true } catch _ { false }
     platform_bus.platformBusInit(mg)
+    var sbuf: [32]UInt8 = [0; 32]
+    var sSpan = sbuf.mutSpan()
+    let drmSimpleOnly: Bool = if let sn = boot_info.bootEnvGet(info.envp, key: "vestrabsd.drm_simple_only", out: &sSpan) {
+        sn > 0 && sbuf[0] == b'1'
+    } else {
+        false
+    }
+    if !drmSimpleOnly {
+        sky1_display.sky1DisplayInit(mg)
+        panthor.panthorInit(mg)
+        sky1_media.sky1MediaInit(mg)
+    }
     power_islands.powerStartWorker()
     var avUnit: UInt32 = 0
     while avUnit.to[Int]() < input_core.INPUT_MAX_DEVS {

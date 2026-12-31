@@ -19,6 +19,7 @@ from av_harness import avtest_one_isa
 from build_kernel import MODULE_NAMES, build_kernel_isa, build_modules_isa, generate_kld_abi_hash
 from drm_harness import drmtest_one_isa
 from dump import run_dump
+from hetero_harness import heterotest_one_isa
 from env import (
     ALL_ISAS,
     ToolInfo,
@@ -33,6 +34,7 @@ from env import (
 from metal_harness import metalimg_one_isa, metaltest_one_isa, run_bench
 from mod_harness import modtest_one_isa
 from net_harness import nettest_one_isa
+from panthor_harness import panthtest_one_isa
 from power_harness import powertest_one_isa
 from qemu_harness import (
     boot_one_isa,
@@ -937,6 +939,48 @@ def cmd_drmtest(ws: WorkspaceEnv, args: Sequence[str]) -> int:
     return 0
 
 
+def cmd_panthtest(ws: WorkspaceEnv, args: Sequence[str]) -> int:
+    isas = _parse_isas(args)
+    if isas is None:
+        return 1
+    if cmd_check(ws, []) != 0:
+        return 1
+    env = child_env(ws)
+    host_g4 = ws.root / "tests" / "host_g4"
+    if host_g4.is_dir() and ws.vestrac.found:
+        print("==> running Track G3/G4/M8 native host unit + 50,000-iteration fuzz campaign (tests/host_g4)")
+        rc = _run_stream([str(ws.vestrac.path), "run", "--package", str(host_g4)], cwd=ws.root, env=env)
+        if rc != 0:
+            return rc
+    for isa in isas:
+        rc = panthtest_one_isa(ws, isa)
+        if rc != 0:
+            return rc
+    print("==> panthtest passed")
+    return 0
+
+
+def cmd_heterotest(ws: WorkspaceEnv, args: Sequence[str]) -> int:
+    isas = _parse_isas(args)
+    if isas is None:
+        return 1
+    if cmd_check(ws, []) != 0:
+        return 1
+    env = child_env(ws)
+    host_g4 = ws.root / "tests" / "host_g4"
+    if host_g4.is_dir() and ws.vestrac.found:
+        print("==> running Track G3/G4/M8 native host unit + 50,000-iteration fuzz campaign (tests/host_g4)")
+        rc = _run_stream([str(ws.vestrac.path), "run", "--package", str(host_g4)], cwd=ws.root, env=env)
+        if rc != 0:
+            return rc
+    for isa in isas:
+        rc = heterotest_one_isa(ws, isa)
+        if rc != 0:
+            return rc
+    print("==> heterotest passed")
+    return 0
+
+
 def cmd_powertest(ws: WorkspaceEnv, args: Sequence[str]) -> int:
     isas = _parse_isas(args)
     if isas is None:
@@ -1036,6 +1080,7 @@ def cmd_test(ws: WorkspaceEnv, _args: Sequence[str]) -> int:
         ("native Vestra Track K ELF64/50k-fuzz (tests/host_k)", Path("tests/host_k")),
         ("native Vestra Track H input/sound + 50k fuzz (tests/host_h)", Path("tests/host_h")),
         ("native Vestra Track G1-G2 DRM/fences + 50k fuzz (tests/host_g)", Path("tests/host_g")),
+        ("native Vestra Track G3/G4/M8 Panthor/Linlon/QoS + 50k fuzz (tests/host_g4)", Path("tests/host_g4")),
         ("native Vestra M7 power/thermal + 50k fuzz (tests/host_m7)", Path("tests/host_m7")),
         ("zero-unsafe stateless model checker (check/)", Path("check")),
     ):

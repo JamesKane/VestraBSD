@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: BSD-2-Clause
+# Copyright (c) 2026, James R Kane
+#
+# Native host unit tests & 50,000-iteration fuzzer for Track G3, Track G4
+# (`panthor_lib` + `panthor_lib.sim`), and M8 (`accel_lib` Linlon-D6, CompAgg,
+# Media/NPU validators, and HeteroQos).
+
+[package]
+name = "host_g4"
+targets = ["x86_64-linux", "aarch64-macos"]
+
+[dependencies]
+foundation  = { path = "../../packages/foundation" }
+accel_lib   = { path = "../../packages/lib/accel" }
+panthor_lib = { path = "../../packages/lib/panthor" }
+std         = { toolchain = true }
+
+[modules]
+"host_g4" = ["src/main.vst"]
+
+[[image]]
+name = "test_g4"
+kind = "program"
+main = "host_g4.main"
+panic = "abort"

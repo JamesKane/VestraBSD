@@ -11,7 +11,7 @@ forbid RawMemory, Mmio, Asm, Extern
 import foundation.errno
 
 public const GATE_MAX_CPUS: Int = 64
-public const LEASE_MAX_GRANTS: Int = 64
+public const LEASE_MAX_GRANTS: Int = 256
 public const GRANT_NONE: UInt32 = 0
 
 public enum LeaseState: UInt8 {
@@ -185,12 +185,12 @@ public struct GrantEntry {
 }
 
 public struct Ledger {
-    public var entries: [64]GrantEntry
+    public var entries: [256]GrantEntry
     public var activeCount: Int
     public var nextId: UInt32
 
     public comptime static func empty() -> Ledger {
-        Ledger(entries: [GrantEntry.empty(); 64], activeCount: 0, nextId: 1)
+        Ledger(entries: [GrantEntry.empty(); 256], activeCount: 0, nextId: 1)
     }
 
     public inout func reset() {

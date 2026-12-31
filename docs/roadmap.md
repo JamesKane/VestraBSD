@@ -2,7 +2,7 @@
 
 *Draft of 2026-12-30.* What is built, in what order, which low-level designs (LLDs) are written just-in-time before coding, and when each **Milestone Retrospective** is delivered to the Vestra language team. This is the single source of truth for milestone state.
 
-**Now: M8 (Heterogeneous proof) / Track G3–G4 (Sky1 display & Mali). M7 (Power proof) completed on 2026-12-31:** 100% pure-Vestra Unix kernel (86,154 LOC across 40 kernel packages + `check/`, zero `.S` assembly files, **68,193 LOC [79.2%] zero-unsafe**, **0 new unsafe discharges in `unsafe-audit.tsv`**) delivers zero-unsafe Layer 2 `packages/lib/power` + Layer 3 `power_islands` (`linear struct PowerHold`, `nonescaping struct LiveRegs`, 8-island topology, break-even timers, reverse rollback, shutdown quiesce), `power_thermal` (multi-engine integer PID thermal budget, `@nopanic @without(Alloc)` critical emergency trip, immediate `schedSetThermalCeiling`), `power_cpu` (C1/C2/C3 residency, P-states, live `kern.cp_time`/`kern.cp_times`, `dev.cpu.*`, `hw.acpi.*`, `/dev/acpi`, unmodified stock FreeBSD `powerd(8)`), and L4 SCMI v2.0 reply validation — passing `./vb powertest` on `amd64`, `arm64`, and `riscv64`, **21/21 Charter D12 `./vb bench --enforce` checks** across all 3 ISAs ([`docs/benchmarks/m7-d12.md`](benchmarks/m7-d12.md)), 16/16 compiler probes, `tests/host_m7` (+ 50k fuzz), `check/` 30/30 clean & 39/39 planted bugs caught, 3-ISA UFS2 power-cut survival (`./vb disktest`), [bring-up report](bringup/m7-power-proof.md), and [M7 Retrospective](retrospectives/m7-power-proof.md) published (Charter D17). VestraBSD mirrors [ModernBSD's](../../ModernBSD/docs/roadmap.md) milestone sequence (M0–M11 and Tracks C, G, H, K, Z).
+**Now: Track C (Contract breadth) / Track Z (ZFS) / M9 (RISC-V metal). Track G3–G4 & M8 (Heterogeneous proof) completed on 2026-12-31:** 100% pure-Vestra Unix kernel (94,976 LOC across 42 kernel packages + `check/` plus 6 loadable `.ko` modules, zero `.S` assembly files, **75,743 LOC [79.7%] zero-unsafe**, **0 new unsafe discharges in `unsafe-audit.tsv`**) delivers zero-unsafe Track G3 Sky1 Display Chain (`sky1_display`, 5/5 components, AbyssBSD-verified Linlon-D6 1PPC timing, seamless UEFI GOP hand-over `simpledrm -> sky1_dpu`), Track G4 Arm Mali-G720-Immortalis CSF GPU (`packages/lib/panthor` + `drivers.panthor` + `modules/panthor/panthor.ko`, Panthor 1.6 UAPI `0x40..0x4e`, 4-level LPAE MMU, lazy MCU boot, 50 ms idle autosuspend/resume preserving 128 work registers, hang recovery, 5 s watchdog, 10 ms turn scheduler + 100 ms starvation boost), and M8 Sky1 Linlon VPU (`/dev/media/vpu0`) + Zhouyi NPU (`/dev/accel/npu0`) executing a 12-frame zero-copy VPU → Mali GPU → Sky1 Display pipeline (`cpu_copy_bytes == 0`) under one unified `soc-package` thermal budget — passing `./vb panthtest` and `./vb heterotest` on `amd64`, `arm64`, and `riscv64`, `./vb test` (`tests/host_g4` 50k fuzz, `check/` 34/34 clean & 43/43 planted bugs caught), regressions (`./vb drmtest`, `./vb modtest`, `./vb powertest`), [Track G4 bring-up report](bringup/track-g4-panthor.md), [M8 bring-up report](bringup/m8-heterogeneous-proof.md), and [M8 Retrospective](retrospectives/m8-heterogeneous-proof.md) published (Charter D17). VestraBSD mirrors [ModernBSD's](../../ModernBSD/docs/roadmap.md) milestone sequence (M0–M11 and Tracks C, G, H, K, Z).
 
 ## How to read this
 
@@ -212,17 +212,17 @@ D1–D5, D6 (first half: UFS2 first), D7 (native Vestra AML), D8–D12, D16 (out
 
 **Exit test.** *Passed on 2026-12-31:* `./vb check` (40 packages, **0 new unsafe discharges**, **79.2%** zero-unsafe across 86,154 LOC, 0 `.S` files), `./vb test` (ABI, 16/16 probes including `neg_dropped_power_hold` & `neg_alloc_in_thermal_emergency`, all host+fuzz suites including `tests/host_m7` 50k fuzz, `check/` 30/30 clean & 39/39 planted bugs caught, 9/9 negative build gates), `./vb powertest` on `amd64`, `arm64`, and `riscv64` (7/8 idle islands OFF, demand wake & break-even power-down, step-2 rollback & recovery, multi-engine thermal throttling, 97 °C CRITICAL emergency trip, real C1/C2/C3 residency, live unmodified `/usr/sbin/powerd`, clean `halt -p` quiesce), `./vb bench --enforce` (**21/21 Charter D12 checks PASS** across all 3 ISAs in [`docs/benchmarks/m7-d12.md`](benchmarks/m7-d12.md)), `./vb disktest` (3-ISA UFS2 3× random `SIGKILL` + stock `fsck_ffs -p` & `-f -n` clean), and [`docs/retrospectives/m7-power-proof.md`](retrospectives/m7-power-proof.md) published.
 
-## M8: Heterogeneous proof
+## M8: Heterogeneous proof *(Complete — 2026-12-31)*
 
-**Goal.** Zero-copy multi-engine pipeline under one thermal budget (requires G4).
+**Goal.** Zero-copy multi-engine pipeline under one thermal budget (requires G3–G4).
 
-| Work | LLD first? |
-|---|---|
-| Userspace interface for hardware video codecs and NPUs | ✎ **`media-interface`** (I) |
-| Sky1 video decoder + GPU + display zero-copy fence pipeline under one thermal group | — |
-| M8 Retrospective (`docs/retrospectives/m8-heterogeneous-proof.md`) | — |
+| Work | LLD first? | Status |
+|---|---|---|
+| Userspace interface for hardware video codecs (`/dev/media/vpu0`, `'M'`) and NPUs (`/dev/accel/npu0`, `'N'`) + unified `soc-package` thermal QoS coupling | ✎ [**`media-interface`**](lld/media-interface.md) (I) | **Done (2026-12-31)** |
+| Sky1 Linlon VPU + Arm Mali-G720 CSF GPU + Sky1 Linlon-D6 Display 12-frame zero-copy fence pipeline + Zhouyi NPU + `tests/host_g4` (50k fuzz) + `check/` 34/34 & 43/43 + 3-ISA `./vb heterotest` | — | **Done (2026-12-31)** |
+| M8 Bring-Up Report ([`docs/bringup/m8-heterogeneous-proof.md`](bringup/m8-heterogeneous-proof.md)) & M8 Retrospective ([`docs/retrospectives/m8-heterogeneous-proof.md`](retrospectives/m8-heterogeneous-proof.md)) | — [Retrospectives](retrospectives/README.md) | **Done (2026-12-31)** |
 
-**Exit test.** Video decode → GPU composite → display on Sky1 with zero CPU copy; graceful degradation under reduced thermal limit; clean mid-stream unbind of any single engine; M8 retrospective published.
+**Exit test.** *Passed on 2026-12-31:* `./vb check` (42 kernel+`check/` packages + 6 `.ko` modules, **0 new unsafe discharges**, **79.7%** zero-unsafe across 94,976 LOC, 0 `.S` files), `./vb test` (`tests/host_g4` + 50k fuzz, `check/` 34/34 clean & 43/43 planted bugs caught), `./vb heterotest` on `amd64`, `arm64`, and `riscv64` (12/12 zero-copy frames `cpu_copy_bytes=0`, seamless GOP handover `fwfb_handed_over=1`, Zhouyi NPU job, tight `5000 mW @ 83 °C` thermal degradation `allocated_mw <= group_budget_mw`, idle island power-down, live mid-stream open-FD unbind of `vpu`/`gpu`/`disp` returning `ENXIO` with `ledger_rem=0`, `active_dmabufs=0`, `active_fences=0`), cross-subsystem regressions (`./vb drmtest`, `./vb modtest`, `./vb powertest`) green, and [`docs/retrospectives/m8-heterogeneous-proof.md`](retrospectives/m8-heterogeneous-proof.md) published.
 
 ## M9–M11: RISC-V metal, remaining boards, development machine
 
@@ -242,12 +242,12 @@ Each parallel track publishes a retrospective upon completion of its major phase
 - **C5:** Remaining `GENERIC` items (NFS, FUSE, extra GEOM classes, SCTP) — built or finalized on omission list.
 - **C6:** **The guarantee:** full `/usr/tests` matches oracle baseline minus omissions; FreeBSD builds itself on VestraBSD.
 
-### Track G: Graphics (G1–G2 Complete — 2026-12-31; G3 after M6; G4 after M7)
+### Track G: Graphics (G1–G4 Complete — 2026-12-31)
 - **G1:** Native DRM display core + UEFI firmware framebuffer (`simpledrm`) + `vt(4)` hand-over — ✎ [**`drm-core`**](lld/drm-core.md) (I). **Done (2026-12-31).**
 - **G2:** Buffers (`EngineBuffer`), `linear struct FenceCompleter`, `FenceSignalCtx`, `WwMutex`, binary & timeline syncobjs, `dma-buf` (`mmap` + `SCM_RIGHTS`), `sync_file` (`SYNC_IOC_MERGE` + `kqueue`), PCI `virtio-gpu` (2D + 3D/Venus, real `controlq` + IOMMU) — ✎ [**`drm-buffers`**](lld/drm-buffers.md) (I, C). **Done (2026-12-31).**
   - **Exit test.** *Passed on 2026-12-31:* `./vb check` (39 packages, **0 new unsafe discharges**, 77.0% kernel zero-unsafe across 81,841 LOC), `./vb probe` (14/14 including `neg_sleep_in_fence` & `neg_dropped_fence_completer`), `./vb test` (`tests/host_g` + 50k fuzz, `check/` 27/27 clean & 36/36 planted bugs caught), `./vb drmtest` on `amd64` (VT-d), `arm64` (SMMUv3), and `riscv64` (`ctrlq=ok`, `ledger_rem=0`, `active_dmabufs=0`, `active_fences=0`, `cpu_copy_bytes=0`, [bring-up report](bringup/track-g1-g2-drm.md)), and [Track G1–G2 Retrospective](retrospectives/track-g1-g2-drm.md) published (Charter D17).
-- **G3:** Sky1 display chain (DPU + DP TX + PHY + panel + backlight) — ✎ **`display-chain`** (I, C).
-- **G4:** Mali-G720 (`panthor`) — ✎ **`panthor`** (C, D).
+- **G3:** Sky1 display chain (DPU + DP TX + PHY + panel + backlight, AbyssBSD-verified Linlon-D6 1PPC timing, seamless GOP hand-over `simpledrm -> sky1_dpu`, `disp-dpu` power hold, mid-stream component detach) — ✎ [**`display-chain`**](lld/display-chain.md) (I, C). **Done (2026-12-31).**
+- **G4:** Arm Mali-G720-Immortalis CSF GPU (`panthor_lib` + `drivers.panthor` + `panthor.ko`, Panthor 1.6 UAPI `0x40..0x4e`, 4-level LPAE MMU, lazy MCU boot, 50 ms idle autosuspend/resume, hang recovery, 5 s watchdog, 10 ms turns + 100 ms starvation boost) — ✎ [**`panthor`**](lld/panthor.md) (C, D). **Done (2026-12-31):** `./vb panthtest` passed on `amd64`, `arm64`, and `riscv64` ([bring-up report](bringup/track-g4-panthor.md), [G3–G4 & M8 Retrospective](retrospectives/m8-heterogeneous-proof.md)).
 - **G5:** Radeon RDNA2 & Southern Islands — ✎ **`radeon`** (D).
 - **G6:** Adreno 690 (`msm`) & SC8280XP display — ✎ **`adreno`** (C).
 - **G7:** NVIDIA Ada (RTX 4070) via `nvidia-nova` spec only (D15) — ✎ **`nvidia`** (D).

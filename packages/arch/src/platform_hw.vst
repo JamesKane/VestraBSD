@@ -813,6 +813,37 @@ public func archIpiSend(targetCpu: UInt32, targetHwId: UInt32, kind: UInt8) {
     }
 }
 
+@nopanic public func archDelayUs(_ us: UInt32) {
+    if us == 0 { return }
+    let freq = archTicksFreq()
+    let delta: UInt64 = if freq > 0 {
+        let d = (us.to[UInt64]() &* freq) / 1_000_000
+        if d == 0 { 1 } else { d }
+    } else {
+        us.to[UInt64]() &* 10
+    }
+    let t0 = archTicksNow()
+    while (archTicksNow() &- t0) < delta {
+        console.platformCpuRelax()
+    }
+}
+
+public func archSmcCall(_ fid: UInt64, _ a1: UInt64, _ a2: UInt64, _ a3: UInt64) -> UInt64 {
+    comptime if cfg.arch == .aarch64 {
+        var x0: UInt64 = fid
+        // Safety: ARM64 SMCCC SMC conduit (PSCI / CIX Sky1 TF-A SCMI power domains).
+        with Asm {
+            asm(inout: ["x0": &x0], in: ["x1": a1, "x2": a2, "x3": a3]) {
+                "smc #0"
+            }
+        }
+        x0
+    } else {
+        let _ = fid; let _ = a1; let _ = a2; let _ = a3
+        0xffff_ffff_ffff_ffff
+    }
+}
+
 public func archTimerInitAp() {
     comptime if cfg.arch == .x86_64 {
         if gLapicVa.load(order: .acquire) != 0 {
@@ -1073,12 +1104,7 @@ public func archSmpStartCpu(
         let mboxPa = imgVaToPa(mboxVa)
         var x0: UInt64 = 0xc400_0003 // PSCI_CPU_ON_64
         if peerModel == 2 {
-            // Safety: PSCI SMC conduit.
-            with Asm {
-                asm(inout: ["x0": &x0], in: ["x1": hwId, "x2": apEntryPa, "x3": mboxPa]) {
-                    "smc #0"
-                }
-            }
+            x0 = archSmcCall(0xc400_0003, hwId, apEntryPa, mboxPa)
         } else {
             // Safety: PSCI HVC conduit (QEMU virt EL1).
             with Asm {

@@ -170,6 +170,40 @@ public func drmClientOpen(isRender: Bool, minor: UInt32) throws(errno.Errno) -> 
     cid
 }
 
+public func drmClientFileId(_ cid: UInt32) -> UInt64 {
+    if !validClient(cid) { return 0 }
+    gAccelSvc.withLock({ st =>
+        let idx = (cid &- 1).to[Int]()
+        if st.clients[idx].inUse { st.clients[idx].fileId } else { 0 }
+    })
+}
+
+public func drmClientInsertGemCb(_ cid: UInt32, _ bufId: UInt32) -> (errno.Errno?, UInt32) {
+    do {
+        let h = try drmClientInsertGem(cid, bufId: bufId)
+        (nil, h)
+    } catch let e {
+        (e, 0)
+    }
+}
+
+public func drmClientLookupGemCb(_ cid: UInt32, _ handle: UInt32) -> (UInt32, UInt64) {
+    drmClientLookupGem(cid, handle: handle)
+}
+
+public func drmSyncobjGetFenceCb(_ cid: UInt32, _ handle: UInt32, _ timeline: Bool, _ point: UInt64) -> (Bool, UInt32) {
+    syncobjGetFence(cid, handle: handle, timeline: timeline, point: point)
+}
+
+public func drmSyncobjSetFenceCb(_ cid: UInt32, _ handle: UInt32, _ timeline: Bool, _ point: UInt64, _ fid: UInt32) -> errno.Errno? {
+    do {
+        try syncobjSetFence(cid, handle: handle, timeline: timeline, point: point, newFenceId: fid)
+        nil
+    } catch let e {
+        e
+    }
+}
+
 public func drmClientClose(_ cid: UInt32) {
     if !validClient(cid) { return }
     var dropBufs: [48]UInt32 = [0; 48]
@@ -180,11 +214,17 @@ public func drmClientClose(_ cid: UInt32) {
     var nc: Int = 0
     var anyOtherMaster = false
     var wasCard = false
+    var closedFileId: UInt64 = 0
+    var closedIsRender = false
+    var closedMinor: UInt32 = 0
 
     gAccelSvc.withLock({ st =>
         let idx = (cid &- 1).to[Int]()
         if !st.clients[idx].inUse { return }
         wasCard = !st.clients[idx].isRender
+        closedFileId = st.clients[idx].fileId
+        closedIsRender = st.clients[idx].isRender
+        closedMinor = st.clients[idx].minor
         var i: Int = 0
         while i < DRM_MAX_HANDLES {
             if st.clients[idx].gems[i].used && st.clients[idx].gems[i].bufId != accel_buf.BUF_NONE {
@@ -262,6 +302,18 @@ public func drmClientClose(_ cid: UInt32) {
     }
     if wasCard && !anyOtherMaster {
         accel_core.accelSetVtMaster(true)
+    }
+    if closedFileId != 0 {
+        let devOpt = if closedIsRender {
+            accel_core.accelDrmFindRender(closedMinor)
+        } else {
+            accel_core.accelDrmFindCard(closedMinor)
+        }
+        if let dev = devOpt {
+            if let onClose = dev.ops.fileClosed {
+                onClose(dev.drvCtx, closedFileId)
+            }
+        }
     }
 }
 
@@ -407,7 +459,6 @@ public func drmClientDestroyDumb(_ cid: UInt32, handle: UInt32) throws(errno.Err
 }
 
 public func drmClientMmapVmObj(_ cid: UInt32, mapOffset: UInt64, mapLen: UInt64) -> UInt32 {
-    let _ = mapLen
     if !validClient(cid) { return mem_vmobj.VM_OBJ_NONE }
     let bid: UInt32 = gAccelSvc.withLock({ st =>
         let idx = (cid &- 1).to[Int]()
@@ -421,8 +472,15 @@ public func drmClientMmapVmObj(_ cid: UInt32, mapOffset: UInt64, mapLen: UInt64)
         }
         accel_buf.BUF_NONE
     })
-    if bid == accel_buf.BUF_NONE { return mem_vmobj.VM_OBJ_NONE }
-    accel_buf.bufGetVmObj(bid)
+    if bid != accel_buf.BUF_NONE {
+        return accel_buf.bufGetVmObj(bid)
+    }
+    if let dev = drmClientResolveDev(cid) {
+        if let ms = dev.ops.mmapSpecial {
+            return ms(dev.drvCtx, drmClientFileId(cid), mapOffset, mapLen)
+        }
+    }
+    mem_vmobj.VM_OBJ_NONE
 }
 
 // MARK: - Framebuffer Registry & KMS Atomic Commit
@@ -584,7 +642,7 @@ public func drmClientGpuSubmit(
     frameSeq: UInt32,
     opFlags: UInt32,
     inFenceId: UInt32
-) using exec_sched.Sleepable throws(errno.Errno) -> UInt32 {
+) using exec_sched.Sleepable throws(errno.Errno) -> (UInt32, UInt32, UInt32) {
     let dev = if let d = drmClientResolveDev(cid) { d } else { throw errno.ENXIO }
     let subFn = if let f = dev.ops.gpuSubmit { f } else { throw errno.EOPNOTSUPP }
 
@@ -596,14 +654,14 @@ public func drmClientGpuSubmit(
     if dstBid == accel_buf.BUF_NONE { throw errno.ENOENT }
     defer { accel_buf.bufRelease(dstBid) }
 
-    let (errOpt, outFenceId) = subFn(dev.drvCtx, srcBid, dstBid, frameSeq, opFlags, inFenceId)
+    let (errOpt, outFenceId, qosTier, freqKhz) = subFn(dev.drvCtx, srcBid, dstBid, frameSeq, opFlags, inFenceId)
     if let e = errOpt {
         if outFenceId != accel_fence.FENCE_NONE {
             accel_fence.fenceRelease(outFenceId)
         }
         throw e
     }
-    outFenceId
+    (outFenceId, qosTier, freqKhz)
 }
 
 // MARK: - Binary & Timeline Syncobjs

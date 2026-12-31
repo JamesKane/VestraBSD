@@ -130,7 +130,7 @@ def drmtest_one_isa(ws: WorkspaceEnv, isa: str) -> int:
         + f"./vb/g_drm_test type=file uname=root gname=wheel mode=0755 contents={drm_bin}\n"
         + f"./vb/g_drm_inspect.sh type=file uname=root gname=wheel mode=0755 contents={inspect_sh}\n"
     )
-    loader_extra = 'vestrabsd.mode="multiuser"\n'
+    loader_extra = 'vestrabsd.mode="multiuser"\nvestrabsd.drm_simple_only="1"\n'
     print(f"==> drmtest ({isa}): building FreeBSD UFS2 root disk")
     disk_img = _build_stock_multiuser_disk(ws, isa, fb, work, extra_manifest, loader_extra=loader_extra)
     if disk_img is None:

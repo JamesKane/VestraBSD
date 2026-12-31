@@ -33,16 +33,158 @@ public const DRM_CAP_SYNCOBJ: UInt32     = 1 << 3
 public const DRM_CAP_ATOMIC: UInt32      = 1 << 4
 public const DRM_CAP_VIRGL_VENUS: UInt32 = 1 << 5
 
+public struct DrmIoctlCtx {
+    public var fileId: UInt64
+    public var clientId: UInt32
+    public var isPriv: Bool
+    public var copyIn: (fn(UInt64, inout MutSpan[UInt8], Int) -> Bool)?
+    public var copyOut: (fn(UInt64, Span[UInt8], Int) -> Bool)?
+    // gemInsert(clientId, bufId) -> (errOpt, handle)
+    public var gemInsert: (fn(UInt32, UInt32) -> (errno.Errno?, UInt32))?
+    // gemLookup(clientId, handle) -> (retainedBufId, mmapOffset)
+    public var gemLookup: (fn(UInt32, UInt32) -> (UInt32, UInt64))?
+    // syncobjGetFence(clientId, handle, timeline, point) -> (exists, retainedFenceId)
+    public var syncobjGetFence: (fn(UInt32, UInt32, Bool, UInt64) -> (Bool, UInt32))?
+    // syncobjSetFence(clientId, handle, timeline, point, fenceId) -> errOpt
+    public var syncobjSetFence: (fn(UInt32, UInt32, Bool, UInt64, UInt32) -> errno.Errno?)?
+
+    public comptime static func empty() -> DrmIoctlCtx {
+        DrmIoctlCtx(
+            fileId: 0,
+            clientId: 0,
+            isPriv: true,
+            copyIn: nil,
+            copyOut: nil,
+            gemInsert: nil,
+            gemLookup: nil,
+            syncobjGetFence: nil,
+            syncobjSetFence: nil
+        )
+    }
+}
+
 public struct DrmDevOps {
     // atomicCommit(drvCtx, req, scanoutBufId, inFenceId) -> (errOpt, outFenceId)
     public var atomicCommit: (fn(UInt64, accel_lib.KmsAtomicReq, UInt32, UInt32) using exec_sched.Sleepable -> (errno.Errno?, UInt32))?
-    // gpuSubmit(drvCtx, srcBufId, dstBufId, frameSeq, opFlags, inFenceId) -> (errOpt, outFenceId)
-    public var gpuSubmit: (fn(UInt64, UInt32, UInt32, UInt32, UInt32, UInt32) using exec_sched.Sleepable -> (errno.Errno?, UInt32))?
+    // gpuSubmit(drvCtx, srcBufId, dstBufId, frameSeq, opFlags, inFenceId) -> (errOpt, outFenceId, qosTier, freqKhz)
+    public var gpuSubmit: (fn(UInt64, UInt32, UInt32, UInt32, UInt32, UInt32) using exec_sched.Sleepable -> (errno.Errno?, UInt32, UInt32, UInt32))?
+    // privIoctl(drvCtx, ctx, nr, argBuf, argLen) -> errOpt
+    public var privIoctl: (fn(UInt64, DrmIoctlCtx, UInt8, inout MutSpan[UInt8], Int) using exec_sched.Sleepable -> errno.Errno?)?
+    // fileClosed(drvCtx, fileId)
+    public var fileClosed: (fn(UInt64, UInt64) -> Unit)?
+    // mmapSpecial(drvCtx, fileId, offset, len) -> vmObjId (VM_OBJ_NONE if none)
+    public var mmapSpecial: (fn(UInt64, UInt64, UInt64, UInt64) -> UInt32)?
     // unbind(drvCtx) -> (errOpt, ledgerRem)
     public var unbind: (fn(UInt64) using exec_sched.Sleepable -> (errno.Errno?, UInt32))?
 
     public comptime static func empty() -> DrmDevOps {
-        DrmDevOps(atomicCommit: nil, gpuSubmit: nil, unbind: nil)
+        DrmDevOps(
+            atomicCommit: nil,
+            gpuSubmit: nil,
+            privIoctl: nil,
+            fileClosed: nil,
+            mmapSpecial: nil,
+            unbind: nil
+        )
+    }
+}
+
+// MARK: - Media (VPU) & NPU Registries (M8, docs/lld/media-interface.md)
+
+public struct MediaDevDesc {
+    public var active: Bool
+    public var unit: UInt32
+    public var codecMask: UInt32
+    public var formatMask: UInt32
+    public var maxWidth: UInt32
+    public var maxHeight: UInt32
+    public var name: [32]UInt8
+    public var nameLen: Int
+    public var leaseId: UInt32
+    public var drvCtx: UInt64
+    public var decodedFrames: UInt64
+    // decode(drvCtx, codec, w, h, fourcc, frameSeq, bsBytes, srcBufId, dstBufId, inFenceId) -> (errOpt, outFenceId, qosTier, freqKhz)
+    public var decode: (fn(UInt64, UInt32, UInt32, UInt32, UInt32, UInt32, UInt32, UInt32, UInt32, UInt32) using exec_sched.Sleepable -> (errno.Errno?, UInt32, UInt32, UInt32))?
+    public var unbind: (fn(UInt64) using exec_sched.Sleepable -> (errno.Errno?, UInt32))?
+
+    public comptime static func empty() -> MediaDevDesc {
+        MediaDevDesc(
+            active: false,
+            unit: 0,
+            codecMask: 0,
+            formatMask: 0,
+            maxWidth: 7680,
+            maxHeight: 4320,
+            name: [0; 32],
+            nameLen: 0,
+            leaseId: lease.LEASE_NONE,
+            drvCtx: 0,
+            decodedFrames: 0,
+            decode: nil,
+            unbind: nil
+        )
+    }
+
+    public func clone() -> MediaDevDesc {
+        MediaDevDesc(
+            active: self.active,
+            unit: self.unit,
+            codecMask: self.codecMask,
+            formatMask: self.formatMask,
+            maxWidth: self.maxWidth,
+            maxHeight: self.maxHeight,
+            name: copy self.name,
+            nameLen: self.nameLen,
+            leaseId: self.leaseId,
+            drvCtx: self.drvCtx,
+            decodedFrames: self.decodedFrames,
+            decode: self.decode,
+            unbind: self.unbind
+        )
+    }
+}
+
+public struct NpuDevDesc {
+    public var active: Bool
+    public var unit: UInt32
+    public var topsX10: UInt32
+    public var name: [32]UInt8
+    public var nameLen: Int
+    public var leaseId: UInt32
+    public var drvCtx: UInt64
+    public var completedJobs: UInt64
+    // submit(drvCtx, opCode, tensorBytes, inBufId, outBufId, inFenceId) -> (errOpt, outFenceId, qosTier, freqKhz)
+    public var submit: (fn(UInt64, UInt32, UInt32, UInt32, UInt32, UInt32) using exec_sched.Sleepable -> (errno.Errno?, UInt32, UInt32, UInt32))?
+    public var unbind: (fn(UInt64) using exec_sched.Sleepable -> (errno.Errno?, UInt32))?
+
+    public comptime static func empty() -> NpuDevDesc {
+        NpuDevDesc(
+            active: false,
+            unit: 0,
+            topsX10: 0,
+            name: [0; 32],
+            nameLen: 0,
+            leaseId: lease.LEASE_NONE,
+            drvCtx: 0,
+            completedJobs: 0,
+            submit: nil,
+            unbind: nil
+        )
+    }
+
+    public func clone() -> NpuDevDesc {
+        NpuDevDesc(
+            active: self.active,
+            unit: self.unit,
+            topsX10: self.topsX10,
+            name: copy self.name,
+            nameLen: self.nameLen,
+            leaseId: self.leaseId,
+            drvCtx: self.drvCtx,
+            completedJobs: self.completedJobs,
+            submit: self.submit,
+            unbind: self.unbind
+        )
     }
 }
 
@@ -142,6 +284,8 @@ public struct AccelTelemetry {
     public var cpuCopyBytes: UInt64
     public var dispFlips: UInt64
     public var gpuFrames: UInt64
+    public var vpuFrames: UInt64
+    public var npuJobs: UInt64
     public var lastUnbindLedgerRem: UInt32
     public var fwfbHandedOver: Bool
     public var vtMasterActive: Bool
@@ -155,6 +299,8 @@ public struct AccelTelemetry {
             cpuCopyBytes: 0,
             dispFlips: 0,
             gpuFrames: 0,
+            vpuFrames: 0,
+            npuJobs: 0,
             lastUnbindLedgerRem: 0,
             fwfbHandedOver: false,
             vtMasterActive: true
@@ -164,26 +310,46 @@ public struct AccelTelemetry {
 
 struct AccelRegState {
     var devs: [8]DrmDevDesc
+    var mediaDevs: [4]MediaDevDesc
+    var npuDevs: [4]NpuDevDesc
     var nextCardMinor: UInt32
     var nextRenderMinor: UInt32
     var fwfbHandedOver: Bool
     var vtMasterActive: Bool
     var lastUnbindLedgerRem: UInt32
+    var totalDispFlips: UInt64
+    var totalGpuFrames: UInt64
+    var totalVpuFrames: UInt64
+    var totalNpuJobs: UInt64
     var fwfbRetireFn: (fn() using exec_sched.Sleepable -> Unit)?
     var onPublish: (fn(Bool, UInt32, Bool, UInt32) -> Unit)?
     var onUnpublish: (fn(Bool, UInt32, Bool, UInt32) -> Unit)?
+    var onPublishMedia: (fn(UInt32) -> Unit)?
+    var onUnpublishMedia: (fn(UInt32) -> Unit)?
+    var onPublishNpu: (fn(UInt32) -> Unit)?
+    var onUnpublishNpu: (fn(UInt32) -> Unit)?
 
     comptime static func empty() -> AccelRegState {
         AccelRegState(
             devs: [DrmDevDesc.empty(); 8],
+            mediaDevs: [MediaDevDesc.empty(); 4],
+            npuDevs: [NpuDevDesc.empty(); 4],
             nextCardMinor: 0,
             nextRenderMinor: 128,
             fwfbHandedOver: false,
             vtMasterActive: true,
             lastUnbindLedgerRem: 0,
+            totalDispFlips: 0,
+            totalGpuFrames: 0,
+            totalVpuFrames: 0,
+            totalNpuJobs: 0,
             fwfbRetireFn: nil,
             onPublish: nil,
-            onUnpublish: nil
+            onUnpublish: nil,
+            onPublishMedia: nil,
+            onUnpublishMedia: nil,
+            onPublishNpu: nil,
+            onUnpublishNpu: nil
         )
     }
 }
@@ -230,6 +396,120 @@ public func accelRegisterVfsHooks(
     gAccel.withLock({ st =>
         st.onPublish = onPublish
         st.onUnpublish = onUnpublish
+    })
+}
+
+public func accelRegisterMediaVfsHooks(
+    onPublishMedia: fn(UInt32) -> Unit,
+    onUnpublishMedia: fn(UInt32) -> Unit,
+    onPublishNpu: fn(UInt32) -> Unit,
+    onUnpublishNpu: fn(UInt32) -> Unit
+) {
+    gAccel.withLock({ st =>
+        st.onPublishMedia = onPublishMedia
+        st.onUnpublishMedia = onUnpublishMedia
+        st.onPublishNpu = onPublishNpu
+        st.onUnpublishNpu = onUnpublishNpu
+    })
+}
+
+public func accelMediaRegister(_ devIn: MediaDevDesc) throws(errno.Errno) -> UInt32 {
+    let (unit, hook): (Int, (fn(UInt32) -> Unit)?) = gAccel.withLock({ st =>
+        var i: Int = 0
+        while i < 4 {
+            if !st.mediaDevs[i].active {
+                var d = devIn.clone()
+                d.active = true
+                d.unit = i.toWrapping[UInt32]()
+                st.mediaDevs[i] = d
+                return (i, st.onPublishMedia)
+            }
+            i = i &+ 1
+        }
+        (-1, nil)
+    })
+    if unit < 0 { throw errno.ENOSPC }
+    if let h = hook { h(unit.toWrapping[UInt32]()) }
+    unit.toWrapping[UInt32]()
+}
+
+public func accelMediaUnregister(_ unit: UInt32) {
+    if unit >= 4 { return }
+    let (had, hook): (Bool, (fn(UInt32) -> Unit)?) = gAccel.withLock({ st =>
+        let idx = unit.to[Int]()
+        if !st.mediaDevs[idx].active { return (false, nil) }
+        st.mediaDevs[idx] = MediaDevDesc.empty()
+        (true, st.onUnpublishMedia)
+    })
+    if had {
+        if let h = hook { h(unit) }
+    }
+}
+
+public func accelMediaFind(_ unit: UInt32) -> MediaDevDesc? {
+    if unit >= 4 { return nil }
+    gAccel.withLock({ st =>
+        let idx = unit.to[Int]()
+        if st.mediaDevs[idx].active { st.mediaDevs[idx].clone() } else { nil }
+    })
+}
+
+public func accelMediaIncFrames(_ unit: UInt32) {
+    if unit >= 4 { return }
+    gAccel.withLock({ st =>
+        let idx = unit.to[Int]()
+        if st.mediaDevs[idx].active { st.mediaDevs[idx].decodedFrames = st.mediaDevs[idx].decodedFrames &+ 1 }
+        st.totalVpuFrames = st.totalVpuFrames &+ 1
+    })
+}
+
+public func accelNpuRegister(_ devIn: NpuDevDesc) throws(errno.Errno) -> UInt32 {
+    let (unit, hook): (Int, (fn(UInt32) -> Unit)?) = gAccel.withLock({ st =>
+        var i: Int = 0
+        while i < 4 {
+            if !st.npuDevs[i].active {
+                var d = devIn.clone()
+                d.active = true
+                d.unit = i.toWrapping[UInt32]()
+                st.npuDevs[i] = d
+                return (i, st.onPublishNpu)
+            }
+            i = i &+ 1
+        }
+        (-1, nil)
+    })
+    if unit < 0 { throw errno.ENOSPC }
+    if let h = hook { h(unit.toWrapping[UInt32]()) }
+    unit.toWrapping[UInt32]()
+}
+
+public func accelNpuUnregister(_ unit: UInt32) {
+    if unit >= 4 { return }
+    let (had, hook): (Bool, (fn(UInt32) -> Unit)?) = gAccel.withLock({ st =>
+        let idx = unit.to[Int]()
+        if !st.npuDevs[idx].active { return (false, nil) }
+        st.npuDevs[idx] = NpuDevDesc.empty()
+        (true, st.onUnpublishNpu)
+    })
+    if had {
+        if let h = hook { h(unit) }
+    }
+}
+
+public func accelNpuFind(_ unit: UInt32) -> NpuDevDesc? {
+    if unit >= 4 { return nil }
+    gAccel.withLock({ st =>
+        let idx = unit.to[Int]()
+        if st.npuDevs[idx].active { st.npuDevs[idx].clone() } else { nil }
+    })
+}
+
+public func accelNpuIncJobs(_ unit: UInt32) {
+    if unit >= 4 { return }
+    gAccel.withLock({ st =>
+        let idx = unit.to[Int]()
+        if st.npuDevs[idx].active { st.npuDevs[idx].completedJobs = st.npuDevs[idx].completedJobs &+ 1 }
+        st.totalNpuJobs = st.totalNpuJobs &+ 1
     })
 }
 
@@ -416,6 +696,7 @@ public func accelDrmIncCommits(_ slotIdx: UInt32) {
         if st.devs[idx].active {
             st.devs[idx].commits = st.devs[idx].commits &+ 1
         }
+        st.totalDispFlips = st.totalDispFlips &+ 1
     })
 }
 
@@ -426,6 +707,7 @@ public func accelDrmIncGpuJobs(_ slotIdx: UInt32) {
         if st.devs[idx].active {
             st.devs[idx].gpuJobs = st.devs[idx].gpuJobs &+ 1
         }
+        st.totalGpuFrames = st.totalGpuFrames &+ 1
     })
 }
 
@@ -467,15 +749,50 @@ func nameMatchesBytes(_ arr: [32]UInt8, _ len: Int, _ s: Span[UInt8], _ slen: In
     true
 }
 
+func bytesEqLit(_ s: Span[UInt8], _ slen: Int, _ lit: Str) -> Bool {
+    let b = lit.bytes()
+    if slen != b.count { return false }
+    var i: Int = 0
+    while i < slen {
+        if (s.get(i) ?? 0) != (b.get(i) ?? 0) { return false }
+        i = i &+ 1
+    }
+    true
+}
+
 public func accelForceUnbind(
     engineName: Span[UInt8],
     nameLen: Int
 ) using exec_sched.Sleepable throws(errno.Errno) -> UInt32 {
+    let wantDisp = bytesEqLit(engineName, nameLen, "disp") || bytesEqLit(engineName, nameLen, "sky1_dpu")
+    let wantGpu = bytesEqLit(engineName, nameLen, "gpu") || bytesEqLit(engineName, nameLen, "panthor")
+    let wantVpu = bytesEqLit(engineName, nameLen, "vpu") || bytesEqLit(engineName, nameLen, "sky1-vpu") || bytesEqLit(engineName, nameLen, "sky1-linlon-vpu")
+    let wantNpu = bytesEqLit(engineName, nameLen, "npu") || bytesEqLit(engineName, nameLen, "sky1-npu") || bytesEqLit(engineName, nameLen, "sky1-zhouyi-npu")
+
     let (found, unbindFn, ctx): (Bool, (fn(UInt64) using exec_sched.Sleepable -> (errno.Errno?, UInt32))?, UInt64) = gAccel.withLock({ st =>
         var i: Int = 0
         while i < ACCEL_MAX_DRM {
-            if st.devs[i].active && nameMatchesBytes(st.devs[i].name, st.devs[i].nameLen, engineName, nameLen) {
-                return (true, st.devs[i].ops.unbind, st.devs[i].drvCtx)
+            if st.devs[i].active {
+                let exact = nameMatchesBytes(st.devs[i].name, st.devs[i].nameLen, engineName, nameLen)
+                let alias = (wantDisp && st.devs[i].kind == DRM_DEV_DISPLAY)
+                    || (wantGpu && st.devs[i].kind == DRM_DEV_RENDER)
+                if exact || alias {
+                    return (true, st.devs[i].ops.unbind, st.devs[i].drvCtx)
+                }
+            }
+            i = i &+ 1
+        }
+        i = 0
+        while i < 4 {
+            if st.mediaDevs[i].active && (wantVpu || nameMatchesBytes(st.mediaDevs[i].name, st.mediaDevs[i].nameLen, engineName, nameLen)) {
+                return (true, st.mediaDevs[i].unbind, st.mediaDevs[i].drvCtx)
+            }
+            i = i &+ 1
+        }
+        i = 0
+        while i < 4 {
+            if st.npuDevs[i].active && (wantNpu || nameMatchesBytes(st.npuDevs[i].name, st.npuDevs[i].nameLen, engineName, nameLen)) {
+                return (true, st.npuDevs[i].unbind, st.npuDevs[i].drvCtx)
             }
             i = i &+ 1
         }
@@ -503,12 +820,14 @@ public func accelGetTelemetry() -> AccelTelemetry {
         out.lastUnbindLedgerRem = st.lastUnbindLedgerRem
         out.fwfbHandedOver = st.fwfbHandedOver
         out.vtMasterActive = st.vtMasterActive
+        out.dispFlips = st.totalDispFlips
+        out.gpuFrames = st.totalGpuFrames
+        out.vpuFrames = st.totalVpuFrames
+        out.npuJobs = st.totalNpuJobs
         var i: Int = 0
         while i < ACCEL_MAX_DRM {
             if st.devs[i].active {
                 out.drmCount = out.drmCount &+ 1
-                out.dispFlips = out.dispFlips &+ st.devs[i].commits
-                out.gpuFrames = out.gpuFrames &+ st.devs[i].gpuJobs
             }
             i = i &+ 1
         }

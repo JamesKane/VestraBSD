@@ -12,6 +12,8 @@ forbid RawMemory, Mmio, Asm, Extern
 public const DRM_IOCTL_BASE: UInt8    = 0x64 // 'd'
 public const DMABUF_IOCTL_BASE: UInt8 = 0x62 // 'b'
 public const SYNC_IOCTL_BASE: UInt8   = 0x3e // '>'
+public const MEDIA_IOCTL_BASE: UInt8  = 0x4d // 'M'
+public const NPU_IOCTL_BASE: UInt8    = 0x4e // 'N'
 
 // Standard DRM ioctl command numbers (nr = cmd & 0xff)
 public const DRM_NR_VERSION: UInt8             = 0x00
@@ -46,6 +48,59 @@ public const DRM_COMMAND_BASE: UInt8           = 0x40
 public const DRM_COMMAND_END: UInt8            = 0xa0
 public const DRM_NR_VIRTGPU_GETPARAM: UInt8    = 0x43
 public const DRM_NR_GPU_SUBMIT: UInt8          = 0x5f
+
+// Panthor 1.6 UAPI command numbers (Collabora MIT panthor_drm.h / AbyssBSD-v2 uapi.rs)
+public const DRM_NR_PANTHOR_DEV_QUERY: UInt8            = 0x40
+public const DRM_NR_PANTHOR_VM_CREATE: UInt8            = 0x41
+public const DRM_NR_PANTHOR_VM_DESTROY: UInt8           = 0x42
+public const DRM_NR_PANTHOR_VM_BIND: UInt8              = 0x43
+public const DRM_NR_PANTHOR_VM_GET_STATE: UInt8         = 0x44
+public const DRM_NR_PANTHOR_BO_CREATE: UInt8            = 0x45
+public const DRM_NR_PANTHOR_BO_MMAP_OFFSET: UInt8       = 0x46
+public const DRM_NR_PANTHOR_GROUP_CREATE: UInt8         = 0x47
+public const DRM_NR_PANTHOR_GROUP_DESTROY: UInt8        = 0x48
+public const DRM_NR_PANTHOR_GROUP_SUBMIT: UInt8         = 0x49
+public const DRM_NR_PANTHOR_GROUP_GET_STATE: UInt8      = 0x4a
+public const DRM_NR_PANTHOR_TILER_HEAP_CREATE: UInt8    = 0x4b
+public const DRM_NR_PANTHOR_TILER_HEAP_DESTROY: UInt8   = 0x4c
+public const DRM_NR_PANTHOR_BO_SET_LABEL: UInt8         = 0x4d
+public const DRM_NR_PANTHOR_SET_USER_MMIO_OFFSET: UInt8 = 0x4e
+
+public const PANTHOR_QUERY_GPU_INFO: UInt32              = 0
+public const PANTHOR_QUERY_CSIF_INFO: UInt32             = 1
+public const PANTHOR_QUERY_TIMESTAMP_INFO: UInt32        = 2
+public const PANTHOR_QUERY_GROUP_PRIORITIES_INFO: UInt32 = 3
+
+public const PANTHOR_USER_MMIO_64: UInt64                = 1 << 56
+public const PANTHOR_USER_MMIO_32: UInt64                = 1 << 43
+
+public const PANTHOR_SYNC_TYPE_MASK: UInt32              = 0xff
+public const PANTHOR_SYNC_BINARY: UInt32                 = 0
+public const PANTHOR_SYNC_TIMELINE: UInt32               = 1
+public const PANTHOR_SYNC_SIGNAL: UInt32                 = 1 << 31
+
+public const PANTHOR_VM_BIND_ASYNC: UInt32               = 1 << 0
+public const PANTHOR_VM_BIND_OP_MAP_READONLY: UInt32     = 1 << 0
+public const PANTHOR_VM_BIND_OP_MAP_NOEXEC: UInt32       = 1 << 1
+public const PANTHOR_VM_BIND_OP_MAP_UNCACHED: UInt32     = 1 << 2
+public const PANTHOR_VM_BIND_OP_TYPE_MASK: UInt32        = 0xf << 28
+public const PANTHOR_VM_BIND_OP_MAP: UInt32              = 0
+public const PANTHOR_VM_BIND_OP_UNMAP: UInt32            = 1 << 28
+public const PANTHOR_VM_BIND_OP_SYNC_ONLY: UInt32        = 2 << 28
+
+public const PANTHOR_BO_NO_MMAP: UInt32                  = 1 << 0
+public const PANTHOR_BO_WB_MMAP: UInt32                  = 1 << 1
+
+public const PANTHOR_GROUP_STATE_TIMEDOUT: UInt32        = 1 << 0
+public const PANTHOR_GROUP_STATE_FATAL_FAULT: UInt32     = 1 << 1
+public const PANTHOR_GROUP_STATE_INNOCENT: UInt32        = 1 << 2
+
+// Media ('M') and NPU ('N') ioctl command numbers (docs/lld/media-interface.md)
+public const MEDIA_NR_QUERY_CAPS: UInt8        = 1
+public const MEDIA_NR_SUBMIT_DECODE: UInt8     = 2
+public const NPU_NR_QUERY_CAPS: UInt8          = 1
+public const NPU_NR_SUBMIT_JOB: UInt8          = 2
+public const MEDIA_ABI_VERSION: UInt32         = 1
 
 // dma-buf ('b') and sync_file ('>') ioctl command numbers
 public const DMABUF_NR_SYNC: UInt8             = 0x00
@@ -288,6 +343,61 @@ public struct SyncFenceInfo {
     public var timestampNs: UInt64
 }
 
+@repr(C)
+public struct MediaCaps {
+    public var version: UInt32
+    public var codecMask: UInt32
+    public var formatMask: UInt32
+    public var maxWidth: UInt32
+    public var maxHeight: UInt32
+    public var currentOppKhz: UInt32
+    public var currentBudgetMw: UInt32
+    public var qosTier: UInt8
+    public var pad: [3]UInt8
+    public var name: [32]UInt8
+}
+
+@repr(C)
+public struct MediaDecodeReq {
+    public var codec: UInt32
+    public var width: UInt32
+    public var height: UInt32
+    public var fourcc: UInt32
+    public var frameSeq: UInt32
+    public var bitstreamBytes: UInt32
+    public var srcDmabufFd: Int32
+    public var dstDmabufFd: Int32
+    public var inSyncFd: Int32
+    public var outSyncFd: Int32
+    public var flags: UInt32
+    public var appliedQosTier: UInt32
+    public var appliedFreqKhz: UInt32
+    public var reserved: UInt32
+}
+
+@repr(C)
+public struct NpuCaps {
+    public var version: UInt32
+    public var topsX10: UInt32
+    public var currentOppKhz: UInt32
+    public var currentBudgetMw: UInt32
+    public var qosTier: UInt8
+    public var pad: [3]UInt8
+    public var name: [32]UInt8
+}
+
+@repr(C)
+public struct NpuJobReq {
+    public var opCode: UInt32
+    public var tensorBytes: UInt32
+    public var inDmabufFd: Int32
+    public var outDmabufFd: Int32
+    public var inSyncFd: Int32
+    public var outSyncFd: Int32
+    public var appliedQosTier: UInt32
+    public var appliedFreqKhz: UInt32
+}
+
 comptime {
     assert(Type.of(DrmVersion).size == 64, "DrmVersion size mismatch")
     assert(Type.of(DrmGetCap).size == 16, "DrmGetCap size mismatch")
@@ -309,4 +419,8 @@ comptime {
     assert(Type.of(SyncMergeData).size == 48, "SyncMergeData size mismatch")
     assert(Type.of(SyncFileInfo).size == 56, "SyncFileInfo size mismatch")
     assert(Type.of(SyncFenceInfo).size == 80, "SyncFenceInfo size mismatch")
+    assert(Type.of(MediaCaps).size == 64, "MediaCaps size mismatch")
+    assert(Type.of(MediaDecodeReq).size == 56, "MediaDecodeReq size mismatch")
+    assert(Type.of(NpuCaps).size == 52, "NpuCaps size mismatch")
+    assert(Type.of(NpuJobReq).size == 32, "NpuJobReq size mismatch")
 }

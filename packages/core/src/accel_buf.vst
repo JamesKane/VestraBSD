@@ -381,3 +381,40 @@ public func bufTotalHandoffs() -> UInt64 {
 public func bufTotalCpuCopyBytes() -> UInt64 {
     gBuffers.withLock({ tbl => tbl.totalCpuCopyBytes })
 }
+
+public func bufGetLastFrameSeq(_ id: UInt32) -> UInt32 {
+    if !validBuf(id) { return 0 }
+    gBuffers.withLock({ tbl =>
+        let idx = (id &- 1).to[Int]()
+        if tbl.slots[idx].inUse { tbl.slots[idx].lastFrameSeq } else { 0 }
+    })
+}
+
+// Ensures page `pageIdx` is backed by a physical frame and returns its PA (0 on error).
+public func bufResolvePhysPage(_ id: UInt32, pageIdx: UInt64) -> UInt64 {
+    if !validBuf(id) { return 0 }
+    let (vmo, sz): (UInt32, UInt64) = gBuffers.withLock({ tbl =>
+        let idx = (id &- 1).to[Int]()
+        if tbl.slots[idx].inUse { (tbl.slots[idx].vmObjId, tbl.slots[idx].size) } else { (mem_vmobj.VM_OBJ_NONE, 0) }
+    })
+    if vmo == mem_vmobj.VM_OBJ_NONE || pageIdx &* 4096 >= sz {
+        return 0
+    }
+    mem_vmobj.vmObjResolveForWrite(vmo, pageIdx: pageIdx)
+}
+
+public func bufCreateWithPageData(backing: UInt8, pageData: Span[UInt8]) throws(errno.Errno) -> UInt32 {
+    let bid = try bufCreate(
+        backing: backing,
+        size: 4096,
+        width: 4096,
+        height: 1,
+        pitch: 4096,
+        fourcc: 0
+    )
+    let n = if pageData.count < 4096 { pageData.count } else { 4096 }
+    if n > 0 {
+        let _ = try? bufWrite(bid, offset: 0, src: pageData, len: n)
+    }
+    bid
+}

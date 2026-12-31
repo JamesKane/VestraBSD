@@ -15,7 +15,9 @@ import contract_syscall.sysctl
 import core.accel_buf
 import core.exec_sched
 import core.mem_vmobj
+import drivers.accel_core
 import drivers.pci
+import drivers.accel_core
 import drivers.pci_types
 import drivers.xhci
 import foundation.errno
@@ -248,6 +250,16 @@ public func sysOpenAt(dirfd: Int32, pathPtr: UInt64, flags: UInt32, mode: UInt32
             let minor = vnode.vfsDevUnitOf(vid)
             auxId = try accel_svc.drmClientOpen(isRender: true, minor: minor)
             fkind = fd.FILE_DRM
+        } else if st2.devKind == vnode.DEV_MEDIA_VPU {
+            let unit = vnode.vfsDevUnitOf(vid)
+            if accel_core.accelMediaFind(unit) == nil { throw errno.ENXIO }
+            auxId = unit
+            fkind = fd.FILE_MEDIA
+        } else if st2.devKind == vnode.DEV_ACCEL_NPU {
+            let unit = vnode.vfsDevUnitOf(vid)
+            if accel_core.accelNpuFind(unit) == nil { throw errno.ENXIO }
+            auxId = unit
+            fkind = fd.FILE_NPU
         } else if st2.devKind == vnode.DEV_FD {
             let targetFd = vnode.vfsDevUnitOf(vid).to[Int]()
             let dupd = try table.procFdDupMin(oldFd: targetFd, minFd: 0, cloexec: (flags & fd.O_CLOEXEC) != 0)
@@ -1398,6 +1410,14 @@ public func sysIoctl(fdNum: Int, com: UInt64, dataPtr: UInt64) using exec_sched.
 
     if f.kind == fd.FILE_SYNC_FILE {
         return try drm_ops.handleSyncFileIoctl(fenceId: f.auxId, com: com, dataPtr: dataPtr)
+    }
+
+    if f.kind == fd.FILE_MEDIA {
+        return try drm_ops.handleMediaIoctl(unit: f.auxId, com: com, dataPtr: dataPtr)
+    }
+
+    if f.kind == fd.FILE_NPU {
+        return try drm_ops.handleNpuIoctl(unit: f.auxId, com: com, dataPtr: dataPtr)
     }
 
     if f.kind == fd.FILE_PCI {

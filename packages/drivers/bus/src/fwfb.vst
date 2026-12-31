@@ -182,6 +182,9 @@ public func fwfbInit(
     d.ops = accel_core.DrmDevOps(
         atomicCommit: fwfbAtomicCommit,
         gpuSubmit: nil,
+        privIoctl: nil,
+        fileClosed: nil,
+        mmapSpecial: nil,
         unbind: fwfbForceUnbind
     )
 

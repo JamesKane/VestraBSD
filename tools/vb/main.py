@@ -27,6 +27,7 @@ from commands import (
     cmd_drmtest,
     cmd_dump,
     cmd_fmt,
+    cmd_heterotest,
     cmd_interactive,
     cmd_measure,
     cmd_metalimg,
@@ -35,6 +36,7 @@ from commands import (
     cmd_multiuser,
     cmd_nettest,
     cmd_oracle,
+    cmd_panthtest,
     cmd_powertest,
     cmd_probe,
     cmd_retro,
@@ -70,6 +72,8 @@ def print_help() -> None:
         "  ./vb modtest [isa...]            Run Track K1 native .ko module preload, ABI, dep & 4-thread unload suite\n"
         "  ./vb avtest [isa...]             Run Track H input/evdev, USB HID, virtio-sound, HDA & USB audio suite\n"
         "  ./vb drmtest [isa...]            Run Track G1-G2 DRM core, simpledrm, dma-buf, sync_file & virtio-gpu suite\n"
+        "  ./vb panthtest [isa...]          Run Track G4 Arm Mali-G720 CSF GPU UAPI, hang/watchdog, sched & panthor.ko suite\n"
+        "  ./vb heterotest [isa...]         Run M8 Sky1 DPU + Mali-G720 + VPU + NPU 12-frame 0-copy & thermal/unbind suite\n"
         "  ./vb powertest [isa...]          Run M7 power islands, thermal budget, C-states, powerd(8) & quiesce suite\n"
         "  ./vb bench [--enforce] [isa...]  Run interleaved VestraBSD vs Stock FreeBSD NVMe benchmarks (Charter D12)\n"
         "  ./vb metalimg [isa...]           Build flashable UEFI GPT metal images (amd64, arm64, riscv64)\n"
@@ -102,6 +106,8 @@ COMMANDS: Dict[str, Callable[[WorkspaceEnv, Sequence[str]], int]] = {
     "modtest": cmd_modtest,
     "avtest": cmd_avtest,
     "drmtest": cmd_drmtest,
+    "panthtest": cmd_panthtest,
+    "heterotest": cmd_heterotest,
     "powertest": cmd_powertest,
     "bench": cmd_bench,
     "metalimg": cmd_metalimg,

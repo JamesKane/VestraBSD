@@ -1,0 +1,330 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Track G3: Zero-Unsafe Sky1 Display Chain (Linlon-D6 DPU + DP TX + USB-C PHY +
+// Panel + Backlight) with machine-graph component aggregation, AbyssBSD-verified
+// Linlon-D6 1PPC timing validation, seamless UEFI GOP hand-over, linear
+// PowerHold on `display-dpu`, linear FenceCompleter atomic scan-out, and clean
+// mid-stream component detach (`ledger_rem == 0`) (docs/lld/display-chain.md).
+
+module drivers.sky1_display
+forbid RawMemory, Mmio, Asm, Extern
+
+import accel_lib
+import core.accel_buf
+import core.accel_fence
+import core.exec_sched
+import core.lease
+import core.power_islands
+import drivers.accel_core
+import foundation.errno
+import foundation.log
+import foundation.mmio
+import foundation.sync
+import lease_core
+import machine.graph
+import powerlib
+
+struct Sky1DispState {
+    var active: Bool
+    var drmSlot: UInt32
+    var leaseId: UInt32
+    var islandId: UInt16
+    var agg: accel_lib.CompAgg
+    var idxDpu: UInt8
+    var idxDptx: UInt8
+    var idxPhy: UInt8
+    var idxPanel: UInt8
+    var idxBacklight: UInt8
+    var dpLink: accel_lib.DpLinkCfg
+    var bsRegs: accel_lib.LinlonBsRegs
+    var activeScanoutBuf: UInt32
+    var lastFrameSeq: UInt32
+    var lastCrc32: UInt32
+
+    comptime static func empty() -> Sky1DispState {
+        Sky1DispState(
+            active: false,
+            drmSlot: 0,
+            leaseId: lease.LEASE_NONE,
+            islandId: powerlib.ISLAND_NONE,
+            agg: accel_lib.CompAgg.empty(),
+            idxDpu: 0,
+            idxDptx: 0,
+            idxPhy: 0,
+            idxPanel: 0,
+            idxBacklight: 0,
+            dpLink: accel_lib.DpLinkCfg.empty(),
+            bsRegs: accel_lib.LinlonBsRegs.empty(),
+            activeScanoutBuf: accel_buf.BUF_NONE,
+            lastFrameSeq: 0,
+            lastCrc32: 0
+        )
+    }
+}
+
+static gSky1Disp: sync.SpinLock[Sky1DispState] = sync.SpinLock[Sky1DispState].make(Sky1DispState.empty())
+
+func sky1DispPubRevoke(_ ctx: UInt64) {
+    accel_core.accelDrmUnregister(ctx.toWrapping[UInt32]())
+}
+
+func sky1DispStop(_ leaseId: UInt32, _ ctx: UInt64, _ cause: lease_core.EndCause) {
+    let _ = leaseId; let _ = ctx; let _ = cause
+    let oldBuf: UInt32 = gSky1Disp.withLock({ st =>
+        st.active = false
+        let prev = st.activeScanoutBuf
+        st.activeScanoutBuf = accel_buf.BUF_NONE
+        let _ = accel_lib.compAggBeginDetach(&st.agg, idx: st.idxDptx)
+        accel_lib.compAggFinishDetach(&st.agg)
+        prev
+    })
+    if oldBuf != accel_buf.BUF_NONE {
+        accel_buf.bufRelease(oldBuf)
+    }
+}
+
+func readScanoutSig(_ bufId: UInt32) -> UInt32 {
+    var hdr: [16]UInt8 = [0; 16]
+    var sp = hdr.mutSpan()
+    if let n = try? accel_buf.bufRead(bufId, offset: 0, dst: &sp, len: 16) {
+        if n >= 16 {
+            let w0 = hdr[0].to[UInt32]() | (hdr[1].to[UInt32]() << 8) | (hdr[2].to[UInt32]() << 16) | (hdr[3].to[UInt32]() << 24)
+            let w1 = hdr[4].to[UInt32]() | (hdr[5].to[UInt32]() << 8) | (hdr[6].to[UInt32]() << 16) | (hdr[7].to[UInt32]() << 24)
+            let w2 = hdr[8].to[UInt32]() | (hdr[9].to[UInt32]() << 8) | (hdr[10].to[UInt32]() << 16) | (hdr[11].to[UInt32]() << 24)
+            let w3 = hdr[12].to[UInt32]() | (hdr[13].to[UInt32]() << 8) | (hdr[14].to[UInt32]() << 16) | (hdr[15].to[UInt32]() << 24)
+            return w0 ^ w1 ^ w2 ^ w3
+        }
+    }
+    0
+}
+
+func sky1DispAtomicCommit(
+    _ drvCtx: UInt64,
+    req: accel_lib.KmsAtomicReq,
+    scanoutBufId: UInt32,
+    inFenceId: UInt32
+) using exec_sched.Sleepable -> (errno.Errno?, UInt32) {
+    let _ = drvCtx
+    let chkErr: errno.Errno? = do {
+        try accel_lib.kmsAtomicCheck(req)
+        nil
+    } catch let e { e }
+    if let e = chkErr {
+        return (e, accel_fence.FENCE_NONE)
+    }
+
+    let (ok, lid, slot, islandId): (Bool, UInt32, UInt32, UInt16) = gSky1Disp.withLock({ st =>
+        (st.active && accel_lib.compAggIsBound(st.agg), st.leaseId, st.drmSlot, st.islandId)
+    })
+    if !ok || lid == lease.LEASE_NONE {
+        return (errno.ENXIO, accel_fence.FENCE_NONE)
+    }
+
+    let gate = if let g = try? lease.leaseEnter(lid) { g } else {
+        return (errno.ENXIO, accel_fence.FENCE_NONE)
+    }
+    defer { lease.leaseLeave(gate) }
+
+    // Hold `display-dpu` power island across active atomic scan-out commit.
+    if islandId != powerlib.ISLAND_NONE {
+        let holdRes: (errno.Errno?, UInt32) = do {
+            let ph = try power_islands.powerHold(islandId: islandId, regs: mmio.RegHandle.empty())
+            let res = commitWithIsland(
+                slot: slot,
+                req: req,
+                scanoutBufId: scanoutBufId,
+                inFenceId: inFenceId
+            )
+            power_islands.powerRelease(ph)
+            res
+        } catch let e { (e, accel_fence.FENCE_NONE) }
+        return holdRes
+    }
+    commitWithIsland(slot: slot, req: req, scanoutBufId: scanoutBufId, inFenceId: inFenceId)
+}
+
+func commitWithIsland(
+    slot: UInt32,
+    req: accel_lib.KmsAtomicReq,
+    scanoutBufId: UInt32,
+    inFenceId: UInt32
+) using exec_sched.Sleepable -> (errno.Errno?, UInt32) {
+    let (vfence, vcomp) = do {
+        try accel_fence.fenceCreate(driverName: "sky1_dpu", timelineName: "vblank", contextId: 3)
+    } catch let e {
+        return (e, accel_fence.FENCE_NONE)
+    }
+
+    if inFenceId != accel_fence.FENCE_NONE {
+        let wErr: errno.Errno? = do {
+            try accel_fence.fenceWaitMs(inFenceId, timeoutMs: 2000)
+            nil
+        } catch let e { e }
+        if let e = wErr {
+            accel_fence.withFenceSignalCtx({
+                vcomp.fail(err: e)
+            })
+            accel_fence.fenceRelease(vfence)
+            return (e, accel_fence.FENCE_NONE)
+        }
+    }
+
+    if !req.testOnly && scanoutBufId != accel_buf.BUF_NONE {
+        accel_buf.bufSyncForDevice(scanoutBufId)
+        let sig = readScanoutSig(scanoutBufId)
+        let fseq = accel_buf.bufGetLastFrameSeq(scanoutBufId)
+        accel_buf.bufRetain(scanoutBufId)
+        let prev: UInt32 = gSky1Disp.withLock({ st =>
+            let p = st.activeScanoutBuf
+            st.activeScanoutBuf = scanoutBufId
+            st.lastFrameSeq = fseq
+            st.lastCrc32 = sig
+            p
+        })
+        if prev != accel_buf.BUF_NONE {
+            accel_buf.bufRelease(prev)
+        }
+        accel_buf.bufRecordHandoff(scanoutBufId, frameSeq: fseq, crc32: sig)
+    }
+
+    accel_core.accelDrmIncCommits(slot)
+
+    accel_fence.withFenceSignalCtx({
+        vcomp.signal()
+    })
+    (nil, vfence)
+}
+
+func sky1DispForceUnbind(_ drvCtx: UInt64) using exec_sched.Sleepable -> (errno.Errno?, UInt32) {
+    let _ = drvCtx
+    let lid = gSky1Disp.withLock({ st => st.leaseId })
+    if lid == lease.LEASE_NONE {
+        return (errno.ENOENT, 0)
+    }
+    let rep = lease.leaseEnd(lid, cause: .gone)
+    gSky1Disp.withLock({ st =>
+        st.leaseId = lease.LEASE_NONE
+        st.active = false
+    })
+    var lb = log.LogBuf.empty()
+    lb.appendStr("  drm: sky1_dpu mid-stream unbind complete (ledger_rem=")
+    lb.appendDec(rep.leakedGrants.to[UInt64]())
+    lb.appendStr(")")
+    lb.flush()
+    (nil, rep.leakedGrants.toWrapping[UInt32]())
+}
+
+public func sky1DisplayInit(_ g: graph.Graph) using exec_sched.Sleepable {
+    let already = gSky1Disp.withLock({ st => st.active })
+    if already { return }
+
+    let ops = lease.LeaseOps(
+        stop: sky1DispStop,
+        failInflight: nil,
+        destroy: nil,
+        busIsolate: nil
+    )
+    let lid = if let l = try? lease.leaseCreate(
+        name: "sky1-display",
+        parentId: lease.LEASE_NONE,
+        ops: ops,
+        drvCtx: 1,
+        busCtx: 0
+    ) { l } else { return }
+
+    let mode = accel_lib.LinlonMode.mode1080p60()
+    let bs = if let b = try? accel_lib.linlonBsRegs(mode) { b } else {
+        let _ = lease.leaseEnd(lid, cause: .failed)
+        return
+    }
+    let dp = if let d = try? accel_lib.dpCalcLink(pixelClockKhz: 148_500, bpp: 24, maxLanes: 4, maxRateMbps: 8100) {
+        d
+    } else {
+        let _ = lease.leaseEnd(lid, cause: .failed)
+        return
+    }
+
+    // Aggregate all 5 Sky1 display components before publishing /dev/dri/card0.
+    let allBound: Bool = gSky1Disp.withLock({ st =>
+        st = Sky1DispState.empty()
+        st.leaseId = lid
+        st.dpLink = dp
+        st.bsRegs = bs
+        st.idxDpu = if let x = try? accel_lib.compAggRequire(&st.agg, name: "sky1-dpu") { x } else { return false }
+        st.idxDptx = if let x = try? accel_lib.compAggRequire(&st.agg, name: "sky1-dptx") { x } else { return false }
+        st.idxPhy = if let x = try? accel_lib.compAggRequire(&st.agg, name: "sky1-phy") { x } else { return false }
+        st.idxPanel = if let x = try? accel_lib.compAggRequire(&st.agg, name: "sky1-panel") { x } else { return false }
+        st.idxBacklight = if let x = try? accel_lib.compAggRequire(&st.agg, name: "sky1-backlight") { x } else { return false }
+        let _ = accel_lib.compAggAttach(&st.agg, idx: st.idxDpu)
+        let _ = accel_lib.compAggAttach(&st.agg, idx: st.idxDptx)
+        let _ = accel_lib.compAggAttach(&st.agg, idx: st.idxPhy)
+        let _ = accel_lib.compAggAttach(&st.agg, idx: st.idxPanel)
+        accel_lib.compAggAttach(&st.agg, idx: st.idxBacklight)
+    })
+    if !allBound {
+        let _ = lease.leaseEnd(lid, cause: .failed)
+        return
+    }
+
+    // Seamlessly adopt UEFI GOP scan-out and retire simpledrm.
+    let _ = accel_core.accelDrmHandoverFwfb(newOwner: "sky1_dpu")
+
+    let dispIsl = power_islands.powerIslandFind("disp-dpu")
+
+    var desc = accel_core.DrmDevDesc.empty()
+    desc.hasCard = true
+    desc.hasRender = false
+    desc.cardMinor = 0
+    desc.renderMinor = accel_core.DRM_MINOR_NONE
+    desc.kind = accel_core.DRM_DEV_DISPLAY
+    desc.caps = accel_core.DRM_CAP_MODESET | accel_core.DRM_CAP_PRIME | accel_core.DRM_CAP_SYNCOBJ | accel_core.DRM_CAP_ATOMIC
+    desc.versionMajor = 1
+    desc.versionMinor = 0
+    desc.versionPatchlevel = 0
+    desc.nameLen = accel_core.copyStrToBuf32(&desc.name, "sky1_dpu")
+    desc.descLen = accel_core.copyStrToBuf64(&desc.desc, "CIX Sky1 Linlon-D6 DPU + DP TX Display Chain")
+    desc.busidLen = accel_core.copyStrToBuf48(&desc.busid, "platform:sky1-display.0")
+    desc.modeW = 1920
+    desc.modeH = 1080
+    desc.refreshMhz = 60000
+    desc.leaseId = lid
+    desc.drvCtx = 1
+    desc.ops = accel_core.DrmDevOps(
+        atomicCommit: sky1DispAtomicCommit,
+        gpuSubmit: nil,
+        privIoctl: nil,
+        fileClosed: nil,
+        mmapSpecial: nil,
+        unbind: sky1DispForceUnbind
+    )
+
+    let slot = if let s = try? accel_core.accelDrmRegister(desc) { s } else {
+        let _ = lease.leaseEnd(lid, cause: .failed)
+        return
+    }
+    let pubOk: Bool = do {
+        let _ = try lease.leaseGrantPublish(lid, onRevoke: sky1DispPubRevoke, ctx: slot.to[UInt64]())
+        true
+    } catch _ { false }
+    if !pubOk {
+        accel_core.accelDrmUnregister(slot)
+        let _ = lease.leaseEnd(lid, cause: .failed)
+        return
+    }
+
+    lease.leaseMarkLive(lid)
+    gSky1Disp.withLock({ st =>
+        st.active = true
+        st.drmSlot = slot
+        st.islandId = dispIsl
+    })
+
+    var lb = log.LogBuf.empty()
+    lb.appendStr("  drm: sky1_dpu display chain bound (5/5 components, DP ")
+    lb.appendDec(dp.lanes.to[UInt64]())
+    lb.appendStr("L@")
+    lb.appendDec(dp.linkRateMbps.to[UInt64]())
+    lb.appendStr("Mbps, card0)")
+    lb.flush()
+}

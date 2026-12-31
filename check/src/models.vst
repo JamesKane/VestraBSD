@@ -2538,3 +2538,308 @@ extension ThermalEmergencyLatchModel: engine.Model {
     }
 }
 
+// =========================================================================
+// Model 31 (Track G3): Display Chain 5-Component Aggregate Teardown vs Atomic Commit
+// =========================================================================
+// Actor 0 (atomic commit) enters lease Gate, reads component-bound flag, and scans out
+// through the DPU registers. Actor 1 (component member detach) marks unbound, closes Gate,
+// waits for in-flight commits to drain, and unmaps DPU registers.
+// Planted bug skips Gate entry on atomic commit -> UAF against unmapped DPU registers!
+
+public struct DisplayCompTeardownModel {
+    public let bugCommitWithoutGate: Bool
+}
+
+extension DisplayCompTeardownModel: engine.Model {
+    public func initWorld(_ w: inout engine.WorldState) {
+        w.actorCount = 2
+        w.actors[0].cpu = 0 // Atomic commit
+        w.actors[1].cpu = 1 // Component member detach
+        let _ = engine.wordAlloc(&w, initial: 1) // 0: aggBound
+        let _ = engine.wordAlloc(&w, initial: 0) // 1: gateClosing
+        let _ = engine.wordAlloc(&w, initial: 0) // 2: inFlightCommits
+        let _ = engine.wordAlloc(&w, initial: 1) // 3: dpuRegsMapped
+        let _ = engine.wordAlloc(&w, initial: 0) // 4: violation
+    }
+
+    public func stepActor(_ w: inout engine.WorldState, actorId: Int) -> UInt8 {
+        let pc = w.actors[actorId].pc
+        let cpu = w.actors[actorId].cpu
+        if actorId == 0 {
+            if pc == 0 {
+                if !self.bugCommitWithoutGate {
+                    let n = engine.wordLoad(&w, cpu: cpu, 2, mo: engine.MO_SEQ_CST)
+                    engine.wordStore(&w, cpu: cpu, 2, value: n &+ 1, mo: engine.MO_SEQ_CST)
+                }
+                w.actors[0].pc = 1
+                return engine.STEP_CONT
+            } else if pc == 1 {
+                if engine.wordLoad(&w, cpu: cpu, 1, mo: engine.MO_SEQ_CST) != 0
+                    || engine.wordLoad(&w, cpu: cpu, 0, mo: engine.MO_SEQ_CST) == 0
+                {
+                    if !self.bugCommitWithoutGate {
+                        let n = engine.wordLoad(&w, cpu: cpu, 2, mo: engine.MO_SEQ_CST)
+                        engine.wordStore(&w, cpu: cpu, 2, value: n &- 1, mo: engine.MO_SEQ_CST)
+                    }
+                    return engine.STEP_DONE
+                }
+                w.actors[0].pc = 2
+                return engine.STEP_CONT
+            } else if pc == 2 {
+                // Program DPU scanout registers: MUST still be mapped!
+                if engine.wordLoad(&w, cpu: cpu, 3, mo: engine.MO_SEQ_CST) == 0 {
+                    engine.wordStore(&w, cpu: cpu, 4, value: 1, mo: engine.MO_SEQ_CST)
+                }
+                w.actors[0].pc = 3
+                return engine.STEP_CONT
+            } else {
+                if !self.bugCommitWithoutGate {
+                    let n = engine.wordLoad(&w, cpu: cpu, 2, mo: engine.MO_SEQ_CST)
+                    engine.wordStore(&w, cpu: cpu, 2, value: n &- 1, mo: engine.MO_SEQ_CST)
+                }
+                return engine.STEP_DONE
+            }
+        } else {
+            if pc == 0 {
+                engine.wordStore(&w, cpu: cpu, 0, value: 0, mo: engine.MO_SEQ_CST)
+                engine.wordStore(&w, cpu: cpu, 1, value: 1, mo: engine.MO_SEQ_CST)
+                w.actors[1].pc = 1
+                return engine.STEP_CONT
+            } else {
+                if engine.wordLoad(&w, cpu: cpu, 2, mo: engine.MO_SEQ_CST) != 0 {
+                    return engine.STEP_CONT
+                }
+                engine.wordStore(&w, cpu: cpu, 3, value: 0, mo: engine.MO_SEQ_CST)
+                return engine.STEP_DONE
+            }
+        }
+    }
+
+    public func checkInvariant(_ w: engine.WorldState, atEnd: Bool) -> Bool {
+        if engine.wordPeek(w, 4) != 0 { return false }
+        if atEnd && (engine.wordPeek(w, 3) != 0 || engine.wordPeek(w, 2) != 0) { return false }
+        true
+    }
+}
+
+// =========================================================================
+// Model 32 (M8): Mid-Stream Single-Engine Unbind Without Fence Leak or Freeze
+// =========================================================================
+// Actor 0 (downstream GPU/Display consumer) waits on an in-flight VPU fence.
+// Actor 1 (mid-stream forced VPU unbind) detaches VPU and MUST fail pending fences with ECANCELED
+// so the downstream consumer wakes cleanly instead of deadlocking forever.
+// Planted bug skips failing the pending fence on unbind -> consumer remains blocked at end!
+
+public struct HeteroMidstreamUnbindModel {
+    public let bugSkipFailPendingFence: Bool
+}
+
+extension HeteroMidstreamUnbindModel: engine.Model {
+    public func initWorld(_ w: inout engine.WorldState) {
+        w.actorCount = 2
+        w.actors[0].cpu = 0 // Downstream consumer waiting on VPU fence
+        w.actors[1].cpu = 1 // Mid-stream VPU forced unbind
+        let _ = engine.wordAlloc(&w, initial: 0) // 0: fenceState (0=pending, 1=signalled, 2=failed)
+        let _ = engine.wordAlloc(&w, initial: 0) // 1: consumerDone
+        let _ = engine.wordAlloc(&w, initial: 1) // 2: vpuAlive
+    }
+
+    public func stepActor(_ w: inout engine.WorldState, actorId: Int) -> UInt8 {
+        let pc = w.actors[actorId].pc
+        let cpu = w.actors[actorId].cpu
+        if actorId == 0 {
+            let fs = engine.wordLoad(&w, cpu: cpu, 0, mo: engine.MO_SEQ_CST)
+            if fs != 0 {
+                engine.wordStore(&w, cpu: cpu, 1, value: 1, mo: engine.MO_SEQ_CST)
+                return engine.STEP_DONE
+            }
+            if engine.wordLoad(&w, cpu: cpu, 2, mo: engine.MO_SEQ_CST) == 0 && self.bugSkipFailPendingFence {
+                // Unbind finished without failing fence -> permanent wait freeze!
+                return engine.STEP_DONE
+            }
+            return engine.STEP_CONT
+        } else {
+            if pc == 0 {
+                engine.wordStore(&w, cpu: cpu, 2, value: 0, mo: engine.MO_SEQ_CST)
+                w.actors[1].pc = 1
+                return engine.STEP_CONT
+            } else {
+                if !self.bugSkipFailPendingFence {
+                    engine.wordStore(&w, cpu: cpu, 0, value: 2, mo: engine.MO_SEQ_CST)
+                }
+                return engine.STEP_DONE
+            }
+        }
+    }
+
+    public func checkInvariant(_ w: engine.WorldState, atEnd: Bool) -> Bool {
+        if atEnd {
+            if engine.wordPeek(w, 0) == 0 || engine.wordPeek(w, 1) == 0 {
+                return false
+            }
+        }
+        true
+    }
+}
+
+// =========================================================================
+// Model 33 (Track G4): Panthor MMU Fault AS-Disable Before coreLock Ordering
+// =========================================================================
+// Actor 0 (VM_BIND ioctl) holds `coreLock` while programming/waiting on AS slot.
+// Actor 1 (MMU fault handler) MUST disable the faulting AS BEFORE acquiring `coreLock`,
+// matching AbyssBSD `mmu.rs` and `docs/lld/panthor.md`.
+// Planted bug acquires `coreLock` BEFORE disabling AS -> deadlock when Actor 0 waits on AS!
+
+public struct PanthorFaultLockOrderModel {
+    public let bugLockCoreBeforeAsDisable: Bool
+}
+
+extension PanthorFaultLockOrderModel: engine.Model {
+    public func initWorld(_ w: inout engine.WorldState) {
+        w.actorCount = 2
+        w.actors[0].cpu = 0 // VM_BIND holding coreLock and waiting for AS fault quiesce
+        w.actors[1].cpu = 1 // MMU fault handler
+        let _ = engine.wordAlloc(&w, initial: 0) // 0: coreLock (0=free, 1=A0, 2=A1)
+        let _ = engine.wordAlloc(&w, initial: 1) // 1: asFaultActive (1=fault active, 0=disabled)
+        let _ = engine.wordAlloc(&w, initial: 0) // 2: a0Done
+        let _ = engine.wordAlloc(&w, initial: 0) // 3: a1Done
+        let _ = engine.wordAlloc(&w, initial: 0) // 4: deadlockDetected
+    }
+
+    public func stepActor(_ w: inout engine.WorldState, actorId: Int) -> UInt8 {
+        let pc = w.actors[actorId].pc
+        let cpu = w.actors[actorId].cpu
+        if actorId == 0 {
+            if pc == 0 {
+                if engine.wordLoad(&w, cpu: cpu, 0, mo: engine.MO_SEQ_CST) != 0 {
+                    return engine.STEP_CONT
+                }
+                engine.wordStore(&w, cpu: cpu, 0, value: 1, mo: engine.MO_SEQ_CST)
+                w.actors[0].pc = 1
+                return engine.STEP_CONT
+            } else if pc == 1 {
+                // Waiting for faulting AS to be disabled before completing flush/unlock
+                if engine.wordLoad(&w, cpu: cpu, 1, mo: engine.MO_SEQ_CST) != 0 {
+                    if self.bugLockCoreBeforeAsDisable {
+                        // A1 is stuck waiting for coreLock held by A0 -> classic AB-BA deadlock!
+                        engine.wordStore(&w, cpu: cpu, 4, value: 1, mo: engine.MO_SEQ_CST)
+                        return engine.STEP_DONE
+                    }
+                    return engine.STEP_CONT
+                }
+                engine.wordStore(&w, cpu: cpu, 0, value: 0, mo: engine.MO_SEQ_CST)
+                engine.wordStore(&w, cpu: cpu, 2, value: 1, mo: engine.MO_SEQ_CST)
+                return engine.STEP_DONE
+            }
+            return engine.STEP_DONE
+        } else {
+            if self.bugLockCoreBeforeAsDisable {
+                if pc == 0 {
+                    if engine.wordLoad(&w, cpu: cpu, 0, mo: engine.MO_SEQ_CST) != 0 {
+                        if engine.wordLoad(&w, cpu: cpu, 4, mo: engine.MO_SEQ_CST) != 0 {
+                            return engine.STEP_DONE
+                        }
+                        return engine.STEP_CONT
+                    }
+                    engine.wordStore(&w, cpu: cpu, 0, value: 2, mo: engine.MO_SEQ_CST)
+                    w.actors[1].pc = 1
+                    return engine.STEP_CONT
+                } else {
+                    engine.wordStore(&w, cpu: cpu, 1, value: 0, mo: engine.MO_SEQ_CST)
+                    engine.wordStore(&w, cpu: cpu, 0, value: 0, mo: engine.MO_SEQ_CST)
+                    engine.wordStore(&w, cpu: cpu, 3, value: 1, mo: engine.MO_SEQ_CST)
+                    return engine.STEP_DONE
+                }
+            } else {
+                // Correct protocol: disable AS FIRST, THEN acquire coreLock!
+                if pc == 0 {
+                    engine.wordStore(&w, cpu: cpu, 1, value: 0, mo: engine.MO_SEQ_CST)
+                    w.actors[1].pc = 1
+                    return engine.STEP_CONT
+                } else {
+                    if engine.wordLoad(&w, cpu: cpu, 0, mo: engine.MO_SEQ_CST) != 0 {
+                        return engine.STEP_CONT
+                    }
+                    engine.wordStore(&w, cpu: cpu, 0, value: 2, mo: engine.MO_SEQ_CST)
+                    engine.wordStore(&w, cpu: cpu, 0, value: 0, mo: engine.MO_SEQ_CST)
+                    engine.wordStore(&w, cpu: cpu, 3, value: 1, mo: engine.MO_SEQ_CST)
+                    return engine.STEP_DONE
+                }
+            }
+        }
+    }
+
+    public func checkInvariant(_ w: engine.WorldState, atEnd: Bool) -> Bool {
+        if engine.wordPeek(w, 4) != 0 { return false }
+        if atEnd && (engine.wordPeek(w, 2) == 0 || engine.wordPeek(w, 3) == 0) {
+            return false
+        }
+        true
+    }
+}
+
+// =========================================================================
+// Model 34 (Track G4): Panthor Hang Recovery — Reset Before Failing Jobs & Freeing DMA
+// =========================================================================
+// Actor 0 (stalled GPU hardware engine) still performs DMA writes until GPU soft-reset stops it.
+// Actor 1 (hang recovery thread) MUST reset GPU BEFORE marking jobs failed / releasing DMA pages.
+// Planted bug frees DMA pages before soft-reset -> GPU DMAs into freed page (UAF)!
+
+public struct PanthorHangRecoveryModel {
+    public let bugFreeBeforeReset: Bool
+}
+
+extension PanthorHangRecoveryModel: engine.Model {
+    public func initWorld(_ w: inout engine.WorldState) {
+        w.actorCount = 2
+        w.actors[0].cpu = 0 // Stalled GPU still capable of DMA until reset
+        w.actors[1].cpu = 1 // Hang recovery thread
+        let _ = engine.wordAlloc(&w, initial: 1) // 0: gpuRunning
+        let _ = engine.wordAlloc(&w, initial: 1) // 1: dmaPinned
+        let _ = engine.wordAlloc(&w, initial: 0) // 2: dmaUafViolation
+    }
+
+    public func stepActor(_ w: inout engine.WorldState, actorId: Int) -> UInt8 {
+        let pc = w.actors[actorId].pc
+        let cpu = w.actors[actorId].cpu
+        if actorId == 0 {
+            if engine.wordLoad(&w, cpu: cpu, 0, mo: engine.MO_SEQ_CST) != 0 {
+                // GPU performs DMA write; pages MUST still be pinned!
+                if engine.wordLoad(&w, cpu: cpu, 1, mo: engine.MO_SEQ_CST) == 0 {
+                    engine.wordStore(&w, cpu: cpu, 2, value: 1, mo: engine.MO_SEQ_CST)
+                }
+            }
+            return engine.STEP_DONE
+        } else {
+            if self.bugFreeBeforeReset {
+                if pc == 0 {
+                    engine.wordStore(&w, cpu: cpu, 1, value: 0, mo: engine.MO_SEQ_CST)
+                    w.actors[1].pc = 1
+                    return engine.STEP_CONT
+                } else {
+                    engine.wordStore(&w, cpu: cpu, 0, value: 0, mo: engine.MO_SEQ_CST)
+                    return engine.STEP_DONE
+                }
+            } else {
+                if pc == 0 {
+                    // Correct protocol: soft-reset GPU FIRST, then fail jobs & release DMA!
+                    engine.wordStore(&w, cpu: cpu, 0, value: 0, mo: engine.MO_SEQ_CST)
+                    w.actors[1].pc = 1
+                    return engine.STEP_CONT
+                } else {
+                    engine.wordStore(&w, cpu: cpu, 1, value: 0, mo: engine.MO_SEQ_CST)
+                    return engine.STEP_DONE
+                }
+            }
+        }
+    }
+
+    public func checkInvariant(_ w: engine.WorldState, atEnd: Bool) -> Bool {
+        if engine.wordPeek(w, 2) != 0 { return false }
+        if atEnd && (engine.wordPeek(w, 0) != 0 || engine.wordPeek(w, 1) != 0) {
+            return false
+        }
+        true
+    }
+}
+

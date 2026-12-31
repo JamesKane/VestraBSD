@@ -692,3 +692,336 @@ public func virtioGpuParseDisplayInfo(_ data: Span[UInt8]) throws(errno.Errno) -
     }
     throw errno.ENOENT
 }
+
+// MARK: - Track G3: Linlon-D6 Mode Timing & Display Component Aggregation
+
+// Verified directly against AbyssBSD-v2 `drivers/gpu/arm/linlondp/src/timing.rs`.
+public const LINLON_MAX_PIXEL_KHZ_1PPC: UInt32 = 600_000
+public const LINLON_PROG_LINE: UInt32          = 4
+public const LINLON_PREFETCH_LINE: UInt32      = 5
+public const LINLON_BS_CTRL_EN: UInt32         = 1 << 0
+public const LINLON_BS_CTRL_VM: UInt32         = 1 << 1
+public const LINLON_BS_SYNC_HSP: UInt32        = 1 << 12
+public const LINLON_BS_SYNC_VSP: UInt32        = 1 << 28
+
+public const DRM_MODE_FLAG_PHSYNC: UInt32    = 1 << 0
+public const DRM_MODE_FLAG_PVSYNC: UInt32    = 1 << 2
+public const DRM_MODE_FLAG_INTERLACE: UInt32 = 1 << 4
+public const DRM_MODE_FLAG_DBLSCAN: UInt32   = 1 << 5
+
+public struct LinlonMode {
+    public var clockKhz: UInt32
+    public var hdisplay: UInt16
+    public var hsyncStart: UInt16
+    public var hsyncEnd: UInt16
+    public var htotal: UInt16
+    public var vdisplay: UInt16
+    public var vsyncStart: UInt16
+    public var vsyncEnd: UInt16
+    public var vtotal: UInt16
+    public var flags: UInt32
+
+    public comptime static func mode1080p60() -> LinlonMode {
+        LinlonMode(
+            clockKhz: 148_500,
+            hdisplay: 1920,
+            hsyncStart: 2008,
+            hsyncEnd: 2052,
+            htotal: 2200,
+            vdisplay: 1080,
+            vsyncStart: 1084,
+            vsyncEnd: 1089,
+            vtotal: 1125,
+            flags: DRM_MODE_FLAG_PHSYNC | DRM_MODE_FLAG_PVSYNC
+        )
+    }
+}
+
+public struct LinlonBsRegs {
+    public var active: UInt32
+    public var hintervals: UInt32
+    public var vintervals: UInt32
+    public var sync: UInt32
+    public var progLine: UInt32
+    public var prefetchLine: UInt32
+    public var control: UInt32
+
+    public comptime static func empty() -> LinlonBsRegs {
+        LinlonBsRegs(active: 0, hintervals: 0, vintervals: 0, sync: 0, progLine: 0, prefetchLine: 0, control: 0)
+    }
+}
+
+public func linlonBsRegs(_ m: LinlonMode) throws(errno.Errno) -> LinlonBsRegs {
+    if (m.flags & (DRM_MODE_FLAG_INTERLACE | DRM_MODE_FLAG_DBLSCAN)) != 0 {
+        throw errno.EINVAL
+    }
+    if m.clockKhz == 0 || m.clockKhz > LINLON_MAX_PIXEL_KHZ_1PPC {
+        throw errno.ERANGE
+    }
+    let ha = m.hdisplay.to[UInt32]()
+    let hs = m.hsyncStart.to[UInt32]()
+    let he = m.hsyncEnd.to[UInt32]()
+    let ht = m.htotal.to[UInt32]()
+    let va = m.vdisplay.to[UInt32]()
+    let vs = m.vsyncStart.to[UInt32]()
+    let ve = m.vsyncEnd.to[UInt32]()
+    let vt = m.vtotal.to[UInt32]()
+    if ha == 0 || va == 0 || hs < ha || he < hs || ht < he || vs < va || ve < vs || vt < ve {
+        throw errno.EINVAL
+    }
+    let hfp = hs &- ha
+    let hsw = he &- hs
+    let hbp = ht &- he
+    let vfp = vs &- va
+    let vsw = ve &- vs
+    let vbp = vt &- ve
+    // Strict register field bounds (linlon-dpu 06 §6.4.2): refuse rather than truncate.
+    if ha > 8191 || va > 8191 || hfp > 4095 || hbp > 1023 || hsw > 1023
+        || vfp > 16383 || vbp > 255 || vsw > 255
+    {
+        throw errno.ERANGE
+    }
+    var syncReg = hsw | (vsw << 16)
+    if (m.flags & DRM_MODE_FLAG_PHSYNC) != 0 { syncReg = syncReg | LINLON_BS_SYNC_HSP }
+    if (m.flags & DRM_MODE_FLAG_PVSYNC) != 0 { syncReg = syncReg | LINLON_BS_SYNC_VSP }
+    LinlonBsRegs(
+        active: ha | (va << 16),
+        hintervals: hfp | (hbp << 16),
+        vintervals: vfp | (vbp << 16),
+        sync: syncReg,
+        progLine: LINLON_PROG_LINE,
+        prefetchLine: LINLON_PREFETCH_LINE,
+        control: LINLON_BS_CTRL_EN | LINLON_BS_CTRL_VM
+    )
+}
+
+public func linlonDownscaleFits(
+    _ m: LinlonMode,
+    aclkKhz: UInt64,
+    hIn: UInt32,
+    vIn: UInt32,
+    vOut: UInt32
+) -> Bool {
+    let px = m.clockKhz.to[UInt64]()
+    let hi = hIn.to[UInt64]()
+    let vi = vIn.to[UInt64]()
+    let vo = vOut.to[UInt64]()
+    if px == 0 || hi == 0 || vi == 0 || vo == 0 {
+        return false
+    }
+    if vi <= vo {
+        if m.hdisplay <= 3 { return false }
+        let den = (m.hdisplay &- 3).to[UInt64]()
+        let (lhs, ovf0) = aclkKhz.multiplyingChecked(den)
+        let (rhs, ovf1) = px.multiplyingChecked(hi)
+        if ovf0 || ovf1 { return false }
+        return lhs >= rhs
+    }
+    if m.htotal <= 1 { return false }
+    let (t, ovf0) = (m.htotal &- 1).to[UInt64]().multiplyingChecked(vo)
+    if ovf0 { return false }
+    let twoV = vi &* 2
+    if t <= twoV { return false }
+    let den = t &- twoV
+    let (lhs, ovf1) = aclkKhz.multiplyingChecked(den)
+    let (hv, ovf2) = hi.multiplyingChecked(vi)
+    if ovf1 || ovf2 { return false }
+    let (rhs, ovf3) = px.multiplyingChecked(hv)
+    if ovf3 { return false }
+    lhs >= rhs
+}
+
+// Component Aggregation State Machine (docs/lld/display-chain.md)
+public const COMP_MAX_MEMBERS: Int = 8
+public const COMP_WAITING: UInt8   = 0
+public const COMP_BOUND: UInt8     = 1
+public const COMP_TEARING: UInt8   = 2
+public const COMP_UNBOUND: UInt8   = 3
+
+public struct CompAgg {
+    public var state: UInt8
+    public var count: UInt8
+    public var requiredMask: UInt32
+    public var attachedMask: UInt32
+    public var names: [8][24]UInt8
+    public var nameLens: [8]UInt8
+
+    public comptime static func empty() -> CompAgg {
+        CompAgg(
+            state: COMP_WAITING,
+            count: 0,
+            requiredMask: 0,
+            attachedMask: 0,
+            names: [[0; 24]; 8],
+            nameLens: [0; 8]
+        )
+    }
+}
+
+public func compAggRequire(_ agg: inout CompAgg, name: Str) throws(errno.Errno) -> UInt8 {
+    let idx = agg.count.to[Int]()
+    if idx >= COMP_MAX_MEMBERS {
+        throw errno.ENOSPC
+    }
+    let sp = name.bytes()
+    var i: Int = 0
+    while i < 23 && i < sp.count {
+        agg.names[idx][i] = sp.get(i) ?? 0
+        i = i &+ 1
+    }
+    agg.names[idx][i] = 0
+    agg.nameLens[idx] = i.toWrapping[UInt8]()
+    agg.requiredMask = agg.requiredMask | (1 << idx.toWrapping[UInt32]())
+    agg.count = (idx &+ 1).toWrapping[UInt8]()
+    idx.toWrapping[UInt8]()
+}
+
+public func compAggAttach(_ agg: inout CompAgg, idx: UInt8) -> Bool {
+    if idx >= agg.count { return false }
+    if agg.state == COMP_TEARING { return false }
+    agg.attachedMask = agg.attachedMask | (1 << idx.to[UInt32]())
+    if agg.requiredMask != 0 && (agg.attachedMask & agg.requiredMask) == agg.requiredMask {
+        agg.state = COMP_BOUND
+        return true
+    }
+    agg.state = COMP_WAITING
+    false
+}
+
+public func compAggBeginDetach(_ agg: inout CompAgg, idx: UInt8) -> Bool {
+    if idx >= agg.count { return false }
+    let wasBound = agg.state == COMP_BOUND
+    agg.attachedMask = agg.attachedMask & ~(1 << idx.to[UInt32]())
+    if wasBound {
+        agg.state = COMP_TEARING
+        return true
+    }
+    if agg.state != COMP_TEARING {
+        agg.state = COMP_WAITING
+    }
+    false
+}
+
+public func compAggFinishDetach(_ agg: inout CompAgg) {
+    if agg.state == COMP_TEARING || agg.attachedMask == 0 {
+        agg.state = COMP_UNBOUND
+    } else {
+        agg.state = COMP_WAITING
+    }
+}
+
+public func compAggIsBound(_ agg: CompAgg) -> Bool {
+    agg.state == COMP_BOUND && agg.requiredMask != 0
+        && (agg.attachedMask & agg.requiredMask) == agg.requiredMask
+}
+
+// MARK: - Milestone M8: Hardware Video Codec, NPU Validation, & Unified Thermal QoS
+
+public const CODEC_H264: UInt32 = 1
+public const CODEC_HEVC: UInt32 = 2
+public const CODEC_AV1: UInt32  = 3
+public const CODEC_VP9: UInt32  = 4
+
+public const NPU_OP_CONV2D: UInt32   = 1
+public const NPU_OP_MATMUL: UInt32   = 2
+public const NPU_OP_POSTPROC: UInt32 = 3
+
+public const QOS_NOMINAL: UInt8         = 0
+public const QOS_PACED: UInt8           = 1
+public const QOS_DEGRADED: UInt8        = 2
+public const QOS_EMERGENCY_CLAMP: UInt8 = 3
+
+public func mediaValidateDecode(
+    codec: UInt32,
+    width: UInt32,
+    height: UInt32,
+    fourcc: UInt32,
+    bitstreamBytes: UInt32,
+    srcBufSize: UInt64,
+    dstBufSize: UInt64
+) throws(errno.Errno) {
+    if codec < CODEC_H264 || codec > CODEC_VP9 {
+        throw errno.EINVAL
+    }
+    if width < 16 || height < 16 || width > 7680 || height > 4320 {
+        throw errno.EINVAL
+    }
+    if bitstreamBytes == 0 || bitstreamBytes.to[UInt64]() > srcBufSize {
+        throw errno.EINVAL
+    }
+    let needDst = try formatValidateSurface(fourcc: fourcc, width: width, height: height, pitch0: 0)
+    if dstBufSize < needDst {
+        throw errno.EINVAL
+    }
+}
+
+public func npuValidateJob(
+    opCode: UInt32,
+    tensorBytes: UInt32,
+    inBufSize: UInt64,
+    outBufSize: UInt64
+) throws(errno.Errno) {
+    if opCode < NPU_OP_CONV2D || opCode > NPU_OP_POSTPROC {
+        throw errno.EINVAL
+    }
+    if tensorBytes == 0 || tensorBytes.to[UInt64]() > inBufSize || tensorBytes.to[UInt64]() > outBufSize {
+        throw errno.EINVAL
+    }
+}
+
+public struct HeteroQos {
+    public var tier: UInt8
+    public var gpuDemandPct: UInt8
+    public var vpuDemandPct: UInt8
+    public var npuDemandPct: UInt8
+    public var paceDelayUs: UInt32
+
+    public comptime static func empty() -> HeteroQos {
+        HeteroQos(tier: QOS_NOMINAL, gpuDemandPct: 75, vpuDemandPct: 60, npuDemandPct: 50, paceDelayUs: 0)
+    }
+}
+
+// Integer-only heterogeneous thermal QoS evaluation (docs/lld/media-interface.md).
+public func heteroEvalQos(
+    groupBudgetMw: UInt32,
+    sustainableMw: UInt32,
+    peakTempMc: Int32,
+    emergency: Bool
+) -> HeteroQos {
+    if emergency || peakTempMc >= 95_000 {
+        return HeteroQos(
+            tier: QOS_EMERGENCY_CLAMP,
+            gpuDemandPct: 10,
+            vpuDemandPct: 15,
+            npuDemandPct: 5,
+            paceDelayUs: 8000
+        )
+    }
+    let sus = if sustainableMw > 0 { sustainableMw } else { 15_000 }
+    let pct = (groupBudgetMw.to[UInt64]() &* 100) / sus.to[UInt64]()
+    if pct <= 45 || peakTempMc >= 82_000 {
+        return HeteroQos(
+            tier: QOS_DEGRADED,
+            gpuDemandPct: 30,
+            vpuDemandPct: 35,
+            npuDemandPct: 20,
+            paceDelayUs: 4000
+        )
+    }
+    if pct <= 75 || peakTempMc >= 72_000 {
+        return HeteroQos(
+            tier: QOS_PACED,
+            gpuDemandPct: 55,
+            vpuDemandPct: 50,
+            npuDemandPct: 35,
+            paceDelayUs: 1000
+        )
+    }
+    HeteroQos(
+        tier: QOS_NOMINAL,
+        gpuDemandPct: 80,
+        vpuDemandPct: 65,
+        npuDemandPct: 55,
+        paceDelayUs: 0
+    )
+}

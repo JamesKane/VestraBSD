@@ -42,6 +42,8 @@ public const FILE_DRM: UInt8 = 21
 public const FILE_DMABUF: UInt8 = 22
 public const FILE_SYNC_FILE: UInt8 = 23
 public const FILE_ACPI: UInt8 = 24
+public const FILE_MEDIA: UInt8 = 25
+public const FILE_NPU: UInt8 = 26
 
 // Open flags (FreeBSD sys/fcntl.h)
 public const O_RDONLY: UInt32 = 0x0000
@@ -347,7 +349,7 @@ public func fileRelease(_ id: UInt32) {
             pty.ptyRelease(unit: aux, isMaster: true)
         } else if kind == FILE_PTY_SLAVE {
             pty.ptyRelease(unit: aux, isMaster: false)
-        } else if kind == FILE_KQUEUE || kind == FILE_INOTIFY || kind == FILE_SOCKET || kind == FILE_PROCDESC || kind == FILE_SHM || kind == FILE_BPF || kind == FILE_EVDEV || kind == FILE_DSP || kind == FILE_MIXER || kind == FILE_DRM || kind == FILE_DMABUF || kind == FILE_SYNC_FILE {
+        } else if kind == FILE_KQUEUE || kind == FILE_INOTIFY || kind == FILE_SOCKET || kind == FILE_PROCDESC || kind == FILE_SHM || kind == FILE_BPF || kind == FILE_EVDEV || kind == FILE_DSP || kind == FILE_MIXER || kind == FILE_DRM || kind == FILE_DMABUF || kind == FILE_SYNC_FILE || kind == FILE_MEDIA || kind == FILE_NPU {
             if let ch = closeHook {
                 ch(kind, id, aux)
             }

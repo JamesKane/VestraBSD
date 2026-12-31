@@ -1,0 +1,1767 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Layer 2 Pure Zero-Unsafe Arm Mali-G720-Immortalis CSF ("panthor") Hardware
+// Engine (Track G4, docs/lld/panthor.md). Cross-checked directly against
+// AbyssBSD-v2 `drivers/gpu/arm/panthor/hw` (BSD-2-Clause).
+// Compiled identically for kernel, host tests, 50k fuzz, and check/ models.
+// Zero unsafe capabilities; zero floating-point operations.
+
+module panthor_lib
+forbid RawMemory, Mmio, Asm, Extern
+
+import foundation.errno
+
+// MARK: - Register Map (Mali CSF Arch 10..13, AbyssBSD-v2 regs.rs)
+
+public const REG_GPU_ID: UInt32                    = 0x000
+public const REG_L2_FEATURES: UInt32               = 0x004
+public const REG_CORE_FEATURES: UInt32             = 0x008
+public const REG_TILER_FEATURES: UInt32            = 0x00c
+public const REG_MEM_FEATURES: UInt32              = 0x010
+public const REG_MMU_FEATURES: UInt32              = 0x014
+public const REG_AS_PRESENT: UInt32                = 0x018
+public const REG_CSF_ID: UInt32                    = 0x01c
+public const REG_GPU_INT: UInt32                   = 0x020
+public const REG_GPU_CMD: UInt32                   = 0x030
+public const REG_GPU_STATUS: UInt32                = 0x034
+public const REG_GPU_FAULT_STATUS: UInt32          = 0x03c
+public const REG_GPU_FAULT_ADDR: UInt32            = 0x040
+public const REG_L2_CONFIG: UInt32                 = 0x048
+public const REG_GPU_FEATURES: UInt32              = 0x060
+public const REG_TIMESTAMP_OFFSET: UInt32          = 0x088
+public const REG_CYCLE_COUNT: UInt32               = 0x090
+public const REG_TIMESTAMP: UInt32                 = 0x098
+public const REG_THREAD_MAX_THREADS: UInt32        = 0x0a0
+public const REG_THREAD_MAX_WORKGROUP_SIZE: UInt32 = 0x0a4
+public const REG_THREAD_MAX_BARRIER_SIZE: UInt32   = 0x0a8
+public const REG_THREAD_FEATURES: UInt32           = 0x0ac
+public const REG_TEXTURE_FEATURES: UInt32          = 0x0b0
+public const REG_SHADER_PRESENT: UInt32            = 0x100
+public const REG_TILER_PRESENT: UInt32             = 0x110
+public const REG_L2_PRESENT: UInt32                = 0x120
+public const REG_SHADER_READY: UInt32              = 0x140
+public const REG_TILER_READY: UInt32               = 0x150
+public const REG_L2_READY: UInt32                  = 0x160
+public const REG_L2_PWRON: UInt32                  = 0x1a0
+public const REG_L2_PWROFF: UInt32                 = 0x1e0
+public const REG_L2_PWRTRANS: UInt32               = 0x220
+public const REG_REVID: UInt32                     = 0x280
+public const REG_COHERENCY_FEATURES: UInt32        = 0x300
+public const REG_COHERENCY_PROTOCOL: UInt32        = 0x304
+public const REG_SYSC_PBHA_OVERRIDE: UInt32        = 0x320
+public const REG_SYSC_ALLOC: UInt32                = 0x340
+
+// MCU control
+public const REG_MCU_CONTROL: UInt32      = 0x700
+public const REG_MCU_STATUS: UInt32       = 0x704
+public const MCU_CTRL_DISABLE: UInt32     = 0
+public const MCU_CTRL_ENABLE: UInt32      = 1
+public const MCU_CTRL_AUTO: UInt32        = 2
+public const MCU_STATUS_DISABLED: UInt32  = 0
+public const MCU_STATUS_ENABLED: UInt32   = 1
+public const MCU_STATUS_HALTED: UInt32    = 2
+public const MCU_STATUS_FATAL: UInt32     = 3
+
+// Interrupt blocks
+public const REG_JOB_INT: UInt32          = 0x1000
+public const REG_MMU_INT: UInt32          = 0x2000
+public const INT_RAWSTAT: UInt32          = 0x0
+public const INT_CLEAR: UInt32            = 0x4
+public const INT_MASK: UInt32             = 0x8
+public const INT_STAT: UInt32             = 0xc
+
+// GPU_INT bits
+public const INT_FAULT: UInt32                  = 1 << 0
+public const INT_PROTM_FAULT: UInt32            = 1 << 1
+public const INT_RESET_COMPLETED: UInt32        = 1 << 8
+public const INT_POWER_CHANGED: UInt32          = 1 << 9
+public const INT_POWER_CHANGED_ALL: UInt32      = 1 << 10
+public const INT_CLEAN_CACHES_COMPLETED: UInt32 = 1 << 17
+public const INT_MCU_STATUS_CHANGED: UInt32     = 1 << 19
+public const GPU_FAULTS: UInt32                 = INT_FAULT | INT_PROTM_FAULT
+public const GPU_EVENTS: UInt32                 = GPU_FAULTS | INT_MCU_STATUS_CHANGED
+
+public const JOB_INT_GLOBAL: UInt32       = 1 << 31
+public const DOORBELL_BASE: UInt32        = 0x80000
+public const DOORBELL_STRIDE: UInt32      = 0x10000
+
+public const CMD_SOFT_RESET: UInt32       = 0x101
+public const CMD_FLUSH_CACHES: UInt32     = 0x04
+
+public const COHERENCY_ACE_LITE: UInt32        = 0
+public const COHERENCY_NONE: UInt32            = 31
+public const COHERENCY_SHAREABLE_CACHE: UInt32 = 1 << 5
+
+public const FEATURE_RAY_INTERSECTION: UInt64  = 1 << 2
+public const FEATURE_RAY_TRAVERSAL: UInt64     = 1 << 5
+
+// MMU Address-Space slot registers
+public const AS_BASE: UInt32              = 0x2400
+public const AS_STRIDE: UInt32            = 0x40
+public const AS_TRANSTAB: UInt32          = 0x00
+public const AS_MEMATTR: UInt32           = 0x08
+public const AS_LOCKADDR: UInt32          = 0x10
+public const AS_COMMAND: UInt32           = 0x18
+public const AS_FAULTSTATUS: UInt32       = 0x1c
+public const AS_FAULTADDRESS: UInt32      = 0x20
+public const AS_STATUS: UInt32            = 0x28
+public const AS_TRANSCFG: UInt32          = 0x30
+
+public const AS_CMD_UPDATE: UInt32        = 1
+public const AS_CMD_LOCK: UInt32          = 2
+public const AS_CMD_UNLOCK: UInt32        = 3
+
+// CIX Sky1 hardware integration facts (AbyssBSD-v2 sky1.rs)
+public const SKY1_RCSU_PGCTRL: UInt32         = 0x218
+public const SKY1_RCSU_FUSES: UInt32          = 0x304
+public const SKY1_FULL_SHADER_PRESENT: UInt64 = 0x0055_0555
+public const SKY1_PBHA_OVERRIDE3: UInt32      = 0x2200_0000
+public const SKY1_RCSU_PA: UInt64             = 0x1500_0000
+public const SKY1_GPU_PA: UInt64              = 0x1501_0000
+public const SKY1_S5_RESET_PA: UInt64         = 0x1600_0000
+public const SKY1_SCMI_SMC_SHMEM_PA: UInt64   = 0x8438_0000
+public const SKY1_SCMI_SMC_FID: UInt64        = 0xc200_0001
+public const SKY1_PD_GPU: UInt32              = 21
+public const SKY1_CLK_CORE: UInt32            = 31
+public const SKY1_CLK_STACKS: UInt32          = 32
+public const SKY1_CLK_200M: UInt32            = 272
+public const SKY1_CLK_400M: UInt32            = 30
+public const SKY1_RST_GPU: UInt32             = 9
+public const SKY1_RST_GPU_RCSU: UInt32        = 119 // NEVER pulse this!
+public const SKY1_IRQ_JOB: UInt32             = 0x10d
+public const SKY1_IRQ_MMU: UInt32             = 0x10e
+public const SKY1_IRQ_GPU: UInt32             = 0x10f
+
+public const SKY1_SYSC_ALLOC: [8]UInt32 = [
+    0x0023_0000,
+    0x0000_0023,
+    0,
+    0,
+    0x0052_3222,
+    0x0052_3200,
+    0x0000_0022,
+    0x0000_0032,
+]
+
+// MARK: - Protocols for Zero-Unsafe Hardware / Simulator Abstraction
+
+public protocol PanthorRegs {
+    inout func read32(_ off: UInt32) -> UInt32
+    inout func write32(_ off: UInt32, _ v: UInt32)
+}
+
+public protocol PanthorDelay {
+    inout func delayUs(_ us: UInt32)
+}
+
+public protocol PanthorTables {
+    inout func allocTable() -> UInt64?
+    func readDesc(_ tablePa: UInt64, _ idx: Int) -> UInt64
+    inout func writeDesc(_ tablePa: UInt64, _ idx: Int, _ desc: UInt64)
+}
+
+public protocol PanthorShared {
+    func sharedLen() -> Int
+    func read32(_ off: Int) -> UInt32
+    inout func write32(_ off: Int, _ v: UInt32)
+}
+
+public func regsRead64[R: PanthorRegs](_ r: inout R, _ off: UInt32) -> UInt64 {
+    let lo = r.read32(off).to[UInt64]()
+    let hi = r.read32(off &+ 4).to[UInt64]()
+    lo | (hi << 32)
+}
+
+public func regsWrite64[R: PanthorRegs](_ r: inout R, _ off: UInt32, _ v: UInt64) {
+    r.write32(off, (v & 0xffff_ffff).toWrapping[UInt32]())
+    r.write32(off &+ 4, (v >> 32).toWrapping[UInt32]())
+}
+
+// Carry-safe free-running 64-bit counter read: hi -> lo -> hi.
+public func regsReadCounter[R: PanthorRegs](_ r: inout R, _ off: UInt32) -> UInt64 {
+    var tries: Int = 0
+    while tries < 64 {
+        let hi = r.read32(off &+ 4)
+        let lo = r.read32(off)
+        if r.read32(off &+ 4) == hi {
+            return (hi.to[UInt64]() << 32) | lo.to[UInt64]()
+        }
+        tries = tries &+ 1
+    }
+    regsRead64(&r, off)
+}
+
+// MARK: - GPU Identification & Sky1 Integration (AbyssBSD-v2 id.rs & sky1.rs)
+
+public struct GpuInfo {
+    public var gpuId: UInt32
+    public var csfId: UInt32
+    public var revid: UInt32
+    public var coreFeatures: UInt32
+    public var l2Features: UInt32
+    public var tilerFeatures: UInt32
+    public var memFeatures: UInt32
+    public var mmuFeatures: UInt32
+    public var threadFeatures: UInt32
+    public var threadMaxThreads: UInt32
+    public var threadMaxWorkgroupSize: UInt32
+    public var threadMaxBarrierSize: UInt32
+    public var coherencyFeatures: UInt32
+    public var textureFeatures: [4]UInt32
+    public var asPresent: UInt32
+    public var gpuFeatures: UInt64
+    public var shaderPresent: UInt64
+    public var tilerPresent: UInt64
+    public var l2Present: UInt64
+
+    public comptime static func empty() -> GpuInfo {
+        GpuInfo(
+            gpuId: 0,
+            csfId: 0,
+            revid: 0,
+            coreFeatures: 0,
+            l2Features: 0,
+            tilerFeatures: 0,
+            memFeatures: 0,
+            mmuFeatures: 0,
+            threadFeatures: 0,
+            threadMaxThreads: 0,
+            threadMaxWorkgroupSize: 0,
+            threadMaxBarrierSize: 0,
+            coherencyFeatures: 0,
+            textureFeatures: [0; 4],
+            asPresent: 0,
+            gpuFeatures: 0,
+            shaderPresent: 0,
+            tilerPresent: 0,
+            l2Present: 0
+        )
+    }
+
+    public func archMajor() -> UInt8 { ((self.gpuId >> 28) & 0xf).toWrapping[UInt8]() }
+    public func archMinor() -> UInt8 { ((self.gpuId >> 24) & 0xf).toWrapping[UInt8]() }
+    public func archRev() -> UInt8 { ((self.gpuId >> 20) & 0xf).toWrapping[UInt8]() }
+    public func productMajor() -> UInt8 { ((self.gpuId >> 16) & 0xf).toWrapping[UInt8]() }
+    public func vaBits() -> UInt8 {
+        let v = (self.mmuFeatures & 0xff).toWrapping[UInt8]()
+        if v > 48 { 48 } else { v }
+    }
+    public func paBits() -> UInt8 { ((self.mmuFeatures >> 8) & 0xff).toWrapping[UInt8]() }
+    public func l2LineLog2() -> UInt8 { (self.l2Features & 0xff).toWrapping[UInt8]() }
+}
+
+public func popcount64(_ x: UInt64) -> UInt32 {
+    var v = x
+    var c: UInt32 = 0
+    while v != 0 {
+        v = v & (v &- 1)
+        c = c &+ 1
+    }
+    c
+}
+
+public func productName(_ info: GpuInfo) -> Str {
+    let cores = popcount64(info.shaderPresent)
+    let ray = (info.gpuFeatures & FEATURE_RAY_INTERSECTION) != 0
+    let maj = info.archMajor()
+    let pm = info.productMajor()
+    if maj == 10 {
+        if pm == 2 { return "Mali-G710" }
+        if pm == 3 { return "Mali-G510" }
+        if pm == 4 { return "Mali-G310" }
+        if pm == 7 { return "Mali-G610" }
+    } else if maj == 11 {
+        if pm == 2 {
+            if cores >= 10 && ray { return "Mali-G715-Immortalis" }
+            if cores >= 7 { return "Mali-G715" }
+            return "Mali-G615"
+        }
+        if pm == 3 { return "Mali-G615" }
+    } else if maj == 12 {
+        if pm == 0 {
+            if cores >= 10 && ray { return "Mali-G720-Immortalis" }
+            if cores >= 6 { return "Mali-G720" }
+            return "Mali-G620"
+        }
+        if pm == 1 { return "Mali-G620" }
+    } else if maj == 13 {
+        if pm == 0 {
+            if cores >= 10 && ray { return "Mali-G925-Immortalis" }
+            if cores >= 6 { return "Mali-G725" }
+            return "Mali-G625"
+        }
+        if pm == 1 { return "Mali-G625" }
+    }
+    "unknown Mali"
+}
+
+public func probe[R: PanthorRegs](_ r: inout R) throws(errno.Errno) -> GpuInfo {
+    let gid = r.read32(REG_GPU_ID)
+    if gid == 0 { throw errno.ENODEV }
+    let maj = ((gid >> 28) & 0xf).toWrapping[UInt8]()
+    if maj < 10 || maj > 13 { throw errno.ENOTSUP }
+
+    var info = GpuInfo.empty()
+    info.gpuId = gid
+    info.csfId = r.read32(REG_CSF_ID)
+    info.revid = r.read32(REG_REVID)
+    info.coreFeatures = r.read32(REG_CORE_FEATURES)
+    info.l2Features = r.read32(REG_L2_FEATURES)
+    info.tilerFeatures = r.read32(REG_TILER_FEATURES)
+    info.memFeatures = r.read32(REG_MEM_FEATURES)
+    info.mmuFeatures = r.read32(REG_MMU_FEATURES)
+    info.threadFeatures = r.read32(REG_THREAD_FEATURES)
+    info.threadMaxThreads = r.read32(REG_THREAD_MAX_THREADS)
+    info.threadMaxWorkgroupSize = r.read32(REG_THREAD_MAX_WORKGROUP_SIZE)
+    info.threadMaxBarrierSize = r.read32(REG_THREAD_MAX_BARRIER_SIZE)
+    info.coherencyFeatures = r.read32(REG_COHERENCY_FEATURES)
+    info.textureFeatures[0] = r.read32(REG_TEXTURE_FEATURES)
+    info.textureFeatures[1] = r.read32(REG_TEXTURE_FEATURES &+ 4)
+    info.textureFeatures[2] = r.read32(REG_TEXTURE_FEATURES &+ 8)
+    info.textureFeatures[3] = r.read32(REG_TEXTURE_FEATURES &+ 12)
+    info.asPresent = r.read32(REG_AS_PRESENT)
+    info.gpuFeatures = regsRead64(&r, REG_GPU_FEATURES)
+    info.shaderPresent = regsRead64(&r, REG_SHADER_PRESENT)
+    info.tilerPresent = regsRead64(&r, REG_TILER_PRESENT)
+    info.l2Present = regsRead64(&r, REG_L2_PRESENT)
+
+    if info.l2Present == 0 || info.asPresent == 0 {
+        throw errno.EIO
+    }
+    let pa = info.paBits()
+    let va = info.vaBits()
+    if pa < 32 || pa > 52 || va < 32 || va > 52 {
+        throw errno.EIO
+    }
+    info
+}
+
+// Sky1 shader-core harvesting: fuses in RCSU 0x304 bits [27:4].
+public func sky1Harvested(shaderPresent: UInt64, fuses: UInt32) -> UInt64 {
+    let available = ~((fuses & 0x0fff_fff0).to[UInt64]() >> 4) & SKY1_FULL_SHADER_PRESENT
+    shaderPresent & available
+}
+
+public func sky1Coherency(_ info: GpuInfo) -> UInt32 {
+    COHERENCY_ACE_LITE | (info.coherencyFeatures & COHERENCY_SHAREABLE_CACHE)
+}
+
+public func sky1SyscFromPairs(
+    ids: Span[UInt8],
+    policies: Span[UInt8],
+    count: Int
+) throws(errno.Errno) -> [8]UInt32 {
+    var words: [8]UInt32 = [0; 8]
+    var i: Int = 0
+    while i < count {
+        let id = ids.get(i) ?? 255
+        let pol = policies.get(i) ?? 0
+        let n = (id / 4).to[Int]()
+        if n >= 8 { throw errno.EINVAL }
+        let shift = ((id % 4).to[UInt32]()) &* 8
+        words[n] = words[n] | (pol.to[UInt32]() << shift)
+        i = i &+ 1
+    }
+    words
+}
+
+public func sky1ProgramSysc[R: PanthorRegs](_ r: inout R) {
+    r.write32(REG_SYSC_PBHA_OVERRIDE &+ 12, SKY1_PBHA_OVERRIDE3)
+    var i: Int = 0
+    while i < 8 {
+        r.write32(REG_SYSC_ALLOC &+ (i * 4).toWrapping[UInt32](), SKY1_SYSC_ALLOC[i])
+        i = i &+ 1
+    }
+}
+
+// Maps CIX Sky1 S5 reset line index to register offset and bit.
+// Refuses gpu_rcsu_reset (119) per AbyssBSD hardware rule!
+public func sky1S5ResetBit(_ index: UInt32) -> (UInt32, UInt32)? {
+    if index == SKY1_RST_GPU_RCSU { return nil }
+    if index == SKY1_RST_GPU {
+        return (0x400, 6)
+    }
+    if index < 128 {
+        return (0x400 &+ (index / 32) * 4, index % 32)
+    }
+    nil
+}
+
+// MARK: - GPU Control Sequences (AbyssBSD-v2 control.rs)
+
+public struct FlushSpec {
+    public var l2: UInt8
+    public var lsc: UInt8
+    public var other: UInt8
+}
+
+public const FLUSH_PAGE_TABLES: FlushSpec = FlushSpec(l2: 3, lsc: 3, other: 2)
+public const FLUSH_SUSPEND: FlushSpec     = FlushSpec(l2: 1, lsc: 1, other: 0)
+
+public func flushCmd(_ f: FlushSpec) -> UInt32 {
+    let payload: UInt32 = (f.l2 & 3).to[UInt32]()
+        | ((f.lsc & 3).to[UInt32]() << 4)
+        | ((f.other & 3).to[UInt32]() << 8)
+    CMD_FLUSH_CACHES | (payload << 8)
+}
+
+public func maskBlock[R: PanthorRegs](_ r: inout R, block: UInt32) {
+    r.write32(block &+ INT_MASK, 0)
+    r.write32(block &+ INT_CLEAR, 0xffff_ffff)
+}
+
+public func unmaskBlock[R: PanthorRegs](_ r: inout R, block: UInt32, events: UInt32) {
+    r.write32(block &+ INT_CLEAR, events)
+    r.write32(block &+ INT_MASK, events)
+}
+
+public func softReset[R: PanthorRegs, D: PanthorDelay](
+    _ r: inout R,
+    _ d: inout D
+) throws(errno.Errno) {
+    r.write32(REG_GPU_INT &+ INT_CLEAR, INT_RESET_COMPLETED)
+    r.write32(REG_GPU_CMD, CMD_SOFT_RESET)
+    var waited: UInt32 = 0
+    while (r.read32(REG_GPU_INT &+ INT_RAWSTAT) & INT_RESET_COMPLETED) == 0 {
+        if waited >= 100_000 { throw errno.ETIMEDOUT }
+        d.delayUs(100)
+        waited = waited &+ 100
+    }
+    r.write32(REG_GPU_INT &+ INT_CLEAR, INT_RESET_COMPLETED)
+    maskBlock(&r, block: REG_GPU_INT)
+    maskBlock(&r, block: REG_JOB_INT)
+    maskBlock(&r, block: REG_MMU_INT)
+}
+
+public func l2PowerUp[R: PanthorRegs, D: PanthorDelay](
+    _ r: inout R,
+    _ d: inout D,
+    coherency: UInt32
+) throws(errno.Errno) {
+    r.write32(REG_COHERENCY_PROTOCOL, coherency)
+    var waited: UInt32 = 0
+    while (regsRead64(&r, REG_L2_PWRTRANS) & 1) != 0 {
+        if waited >= 20_000 { throw errno.ETIMEDOUT }
+        d.delayUs(100)
+        waited = waited &+ 100
+    }
+    regsWrite64(&r, REG_L2_PWRON, 1)
+    waited = 0
+    while (regsRead64(&r, REG_L2_READY) & 1) == 0 {
+        if waited >= 20_000 { throw errno.ETIMEDOUT }
+        d.delayUs(100)
+        waited = waited &+ 100
+    }
+}
+
+public func l2PowerDown[R: PanthorRegs, D: PanthorDelay](
+    _ r: inout R,
+    _ d: inout D
+) throws(errno.Errno) {
+    let mask = regsRead64(&r, REG_L2_PRESENT)
+    var waited: UInt32 = 0
+    while (regsRead64(&r, REG_L2_PWRTRANS) & mask) != 0 {
+        if waited >= 20_000 { throw errno.ETIMEDOUT }
+        d.delayUs(100)
+        waited = waited &+ 100
+    }
+    regsWrite64(&r, REG_L2_PWROFF, mask)
+    waited = 0
+    while (regsRead64(&r, REG_L2_PWRTRANS) & mask) != 0 {
+        if waited >= 20_000 { throw errno.ETIMEDOUT }
+        d.delayUs(100)
+        waited = waited &+ 100
+    }
+}
+
+public func flushCaches[R: PanthorRegs, D: PanthorDelay](
+    _ r: inout R,
+    _ d: inout D,
+    _ f: FlushSpec
+) throws(errno.Errno) {
+    r.write32(REG_GPU_INT &+ INT_CLEAR, INT_CLEAN_CACHES_COMPLETED)
+    r.write32(REG_GPU_CMD, flushCmd(f))
+    var waited: UInt32 = 0
+    while (r.read32(REG_GPU_INT &+ INT_RAWSTAT) & INT_CLEAN_CACHES_COMPLETED) == 0 {
+        if waited >= 100_000 { throw errno.ETIMEDOUT }
+        d.delayUs(10)
+        waited = waited &+ 10
+    }
+    r.write32(REG_GPU_INT &+ INT_CLEAR, INT_CLEAN_CACHES_COMPLETED)
+}
+
+// MARK: - 4-Level AArch64 Stage-1 4 KiB LPAE GPU MMU (AbyssBSD-v2 mmu.rs)
+
+public const LPAE_VALID_TABLE: UInt64 = 0b11
+public const LPAE_PAGE_DESC: UInt64   = 0b11
+public const LPAE_OA_MASK: UInt64     = 0x0000_ffff_ffff_f000
+const LPAE_AP1: UInt64                = 1 << 6
+const LPAE_AP2: UInt64                = 1 << 7
+const LPAE_AF: UInt64                 = 1 << 10
+const LPAE_NG: UInt64                 = 1 << 11
+const LPAE_PXN: UInt64                = 1 << 53
+const LPAE_UXN: UInt64                = 1 << 54
+
+public struct MmuMapAttrs {
+    public var readOnly: Bool
+    public var noExec: Bool
+    public var cacheable: Bool
+}
+
+public func mmuPageDesc(pa: UInt64, attrs: MmuMapAttrs) -> UInt64 {
+    let attr: UInt64 = if attrs.cacheable { 1 } else { 0 }
+    let sh: UInt64 = if attrs.cacheable { 3 } else { 2 }
+    var d = LPAE_PAGE_DESC | (attr << 2) | LPAE_AP1 | (sh << 8) | LPAE_AF | LPAE_NG | (pa & LPAE_OA_MASK)
+    if attrs.readOnly { d = d | LPAE_AP2 }
+    if attrs.noExec { d = d | LPAE_PXN | LPAE_UXN }
+    d
+}
+
+public func mmuLevels(vaBits: UInt8) -> UInt32 {
+    if vaBits <= 12 { return 1 }
+    ((vaBits.to[UInt32]() &- 12) &+ 8) / 9
+}
+
+public func mmuMap[T: PanthorTables](
+    _ t: inout T,
+    root: UInt64,
+    vaBits: UInt8,
+    va: UInt64,
+    pa: UInt64,
+    len: UInt64,
+    attrs: MmuMapAttrs
+) throws(errno.Errno) {
+    if ((va | pa | len) & 0xfff) != 0 { throw errno.EINVAL }
+    if vaBits < 21 || vaBits > 48 { throw errno.EINVAL }
+    let (end, ovf) = va.addingChecked(len)
+    let limit: UInt64 = 1 << vaBits.to[UInt64]()
+    if ovf || end > limit { throw errno.EINVAL }
+
+    let n = mmuLevels(vaBits: vaBits)
+    var off: UInt64 = 0
+    while off < len {
+        let v = va &+ off
+        var table = root
+        var level = 4 &- n
+        while level < 3 {
+            let shift = (39 &- 9 * level).to[UInt64]()
+            let idx = ((v >> shift) & 0x1ff).to[Int]()
+            let d = t.readDesc(table, idx)
+            if (d & 3) == LPAE_VALID_TABLE {
+                table = d & LPAE_OA_MASK
+            } else if d == 0 {
+                let next = if let p = t.allocTable() { p } else { throw errno.ENOMEM }
+                t.writeDesc(table, idx, next | LPAE_VALID_TABLE)
+                table = next
+            } else {
+                throw errno.EEXIST
+            }
+            level = level &+ 1
+        }
+        let l3 = ((v >> 12) & 0x1ff).to[Int]()
+        if t.readDesc(table, l3) != 0 {
+            throw errno.EEXIST
+        }
+        t.writeDesc(table, l3, mmuPageDesc(pa: pa &+ off, attrs: attrs))
+        off = off &+ 0x1000
+    }
+}
+
+public func mmuUnmap[T: PanthorTables](
+    _ t: inout T,
+    root: UInt64,
+    vaBits: UInt8,
+    va: UInt64,
+    len: UInt64
+) throws(errno.Errno) {
+    if ((va | len) & 0xfff) != 0 { throw errno.EINVAL }
+    if vaBits < 21 || vaBits > 48 { throw errno.EINVAL }
+    let (end, ovf) = va.addingChecked(len)
+    let limit: UInt64 = 1 << vaBits.to[UInt64]()
+    if ovf || end > limit { throw errno.EINVAL }
+
+    let n = mmuLevels(vaBits: vaBits)
+    var off: UInt64 = 0
+    while off < len {
+        let v = va &+ off
+        var table = root
+        var valid = true
+        var level = 4 &- n
+        while level < 3 {
+            let shift = (39 &- 9 * level).to[UInt64]()
+            let d = t.readDesc(table, ((v >> shift) & 0x1ff).to[Int]())
+            if (d & 3) != LPAE_VALID_TABLE {
+                valid = false
+                break
+            }
+            table = d & LPAE_OA_MASK
+            level = level &+ 1
+        }
+        if valid {
+            t.writeDesc(table, ((v >> 12) & 0x1ff).to[Int](), 0)
+        }
+        off = off &+ 0x1000
+    }
+}
+
+public func mmuWalk[T: PanthorTables](
+    _ t: T,
+    root: UInt64,
+    vaBits: UInt8,
+    va: UInt64
+) -> UInt64 {
+    if vaBits < 21 || vaBits > 48 || root == 0 { return 0 }
+    let n = mmuLevels(vaBits: vaBits)
+    var table = root
+    var level = 4 &- n
+    while level < 3 {
+        let shift = (39 &- 9 * level).to[UInt64]()
+        let d = t.readDesc(table, ((va >> shift) & 0x1ff).to[Int]())
+        if (d & 3) != LPAE_VALID_TABLE { return 0 }
+        table = d & LPAE_OA_MASK
+        level = level &+ 1
+    }
+    t.readDesc(table, ((va >> 12) & 0x1ff).to[Int]())
+}
+
+public func mmuMemattr(coherent: Bool) -> UInt64 {
+    if coherent { 0x4c4c_4c4c_9c4c_9f4c } else { 0x4c4c_4c4c_8c4c_8f4c }
+}
+
+public func mmuTranscfg(vaBits: UInt8, coherent: Bool) -> UInt64 {
+    let ina = (55 &- vaBits).to[UInt64]()
+    let sh: UInt64 = if coherent { 2 } else { 0 }
+    6 | (ina << 6) | (2 << 24) | (sh << 28) | (1 << 30)
+}
+
+func clz64(_ x: UInt64) -> UInt32 {
+    if x == 0 { return 64 }
+    var v = x
+    var n: UInt32 = 0
+    if (v & 0xffff_ffff_0000_0000) == 0 { n = n &+ 32; v = v << 32 }
+    if (v & 0xffff_0000_0000_0000) == 0 { n = n &+ 16; v = v << 16 }
+    if (v & 0xff00_0000_0000_0000) == 0 { n = n &+ 8; v = v << 8 }
+    if (v & 0xf000_0000_0000_0000) == 0 { n = n &+ 4; v = v << 4 }
+    if (v & 0xc000_0000_0000_0000) == 0 { n = n &+ 2; v = v << 2 }
+    if (v & 0x8000_0000_0000_0000) == 0 { n = n &+ 1 }
+    n
+}
+
+public func mmuLockaddr(start: UInt64, end: UInt64) -> UInt64 {
+    if end <= start { return start | 14 }
+    let last = end &- 1
+    let h: UInt32 = if start == last { 0 } else { 64 &- clz64(start ^ last) }
+    let w: UInt32 = (if h < 15 { 15 } else { h }) &- 1
+    let mask: UInt64 = if w >= 63 { 0xffff_ffff_ffff_ffff } else { (1 << (w &+ 1).to[UInt64]()) &- 1 }
+    let base = start & ~mask
+    base | w.to[UInt64]()
+}
+
+public func mmuAsReg(slot: UInt32, reg: UInt32) -> UInt32 {
+    AS_BASE &+ slot &* AS_STRIDE &+ reg
+}
+
+public func mmuCommand[R: PanthorRegs, D: PanthorDelay](
+    _ r: inout R,
+    _ d: inout D,
+    slot: UInt32,
+    cmd: UInt32
+) throws(errno.Errno) {
+    let stReg = mmuAsReg(slot: slot, reg: AS_STATUS)
+    var tries: Int = 0
+    while (r.read32(stReg) & 1) != 0 {
+        if tries >= 10_000 { throw errno.ETIMEDOUT }
+        d.delayUs(10)
+        tries = tries &+ 1
+    }
+    r.write32(mmuAsReg(slot: slot, reg: AS_COMMAND), cmd)
+    tries = 0
+    while (r.read32(stReg) & 1) != 0 {
+        if tries >= 10_000 { throw errno.ETIMEDOUT }
+        d.delayUs(10)
+        tries = tries &+ 1
+    }
+}
+
+public func mmuEnable[R: PanthorRegs, D: PanthorDelay](
+    _ r: inout R,
+    _ d: inout D,
+    slot: UInt32,
+    root: UInt64,
+    memattr: UInt64,
+    transcfg: UInt64
+) throws(errno.Errno) {
+    let bit: UInt32 = 1 << slot
+    r.write32(REG_MMU_INT &+ INT_CLEAR, bit)
+    let m = r.read32(REG_MMU_INT &+ INT_MASK)
+    r.write32(REG_MMU_INT &+ INT_MASK, m | bit)
+    regsWrite64(&r, mmuAsReg(slot: slot, reg: AS_TRANSTAB), root)
+    regsWrite64(&r, mmuAsReg(slot: slot, reg: AS_MEMATTR), memattr)
+    regsWrite64(&r, mmuAsReg(slot: slot, reg: AS_TRANSCFG), transcfg)
+    try mmuCommand(&r, &d, slot: slot, cmd: AS_CMD_UPDATE)
+}
+
+public func mmuDisable[R: PanthorRegs, D: PanthorDelay](
+    _ r: inout R,
+    _ d: inout D,
+    slot: UInt32
+) throws(errno.Errno) {
+    let m = r.read32(REG_MMU_INT &+ INT_MASK)
+    r.write32(REG_MMU_INT &+ INT_MASK, m & ~(1 << slot))
+    regsWrite64(&r, mmuAsReg(slot: slot, reg: AS_TRANSTAB), 0)
+    regsWrite64(&r, mmuAsReg(slot: slot, reg: AS_MEMATTR), 0)
+    regsWrite64(&r, mmuAsReg(slot: slot, reg: AS_TRANSCFG), 1)
+    try mmuCommand(&r, &d, slot: slot, cmd: AS_CMD_UPDATE)
+}
+
+public func mmuLock[R: PanthorRegs, D: PanthorDelay](
+    _ r: inout R,
+    _ d: inout D,
+    slot: UInt32,
+    start: UInt64,
+    end: UInt64
+) throws(errno.Errno) {
+    regsWrite64(&r, mmuAsReg(slot: slot, reg: AS_LOCKADDR), mmuLockaddr(start: start, end: end))
+    try mmuCommand(&r, &d, slot: slot, cmd: AS_CMD_LOCK)
+}
+
+// MARK: - Untrusted Firmware Image Parser (mali_csffw.bin, AbyssBSD-v2 fw.rs)
+
+public const FW_MAGIC: UInt32        = 0xc3f1_3a6e
+public const FW_HEADER_LEN: Int      = 0x14
+public const FW_SHARED_VA: UInt32    = 0x0400_0000
+public const FW_PAGE: UInt32         = 0x1000
+public const FW_MAX_SECTIONS: Int    = 16
+
+public const FW_FLAG_RD: UInt32      = 1 << 0
+public const FW_FLAG_WR: UInt32      = 1 << 1
+public const FW_FLAG_EX: UInt32      = 1 << 2
+public const FW_FLAG_PROT: UInt32    = 1 << 5
+public const FW_FLAG_SHARED: UInt32  = 1 << 30
+public const FW_FLAG_ZERO: UInt32    = 1 << 31
+const FW_FLAGS_KNOWN: UInt32         = FW_FLAG_RD | FW_FLAG_WR | FW_FLAG_EX | (3 << 3) | FW_FLAG_PROT | FW_FLAG_SHARED | FW_FLAG_ZERO
+
+public struct FwSection {
+    public var flags: UInt32
+    public var vaStart: UInt32
+    public var vaEnd: UInt32
+    public var dataStart: UInt32
+    public var dataEnd: UInt32
+
+    public comptime static func empty() -> FwSection {
+        FwSection(flags: 0, vaStart: 0, vaEnd: 0, dataStart: 0, dataEnd: 0)
+    }
+
+    public func cacheable() -> Bool { ((self.flags >> 3) & 3) == 1 }
+    public func writable() -> Bool { (self.flags & FW_FLAG_WR) != 0 }
+    public func executable() -> Bool { (self.flags & FW_FLAG_EX) != 0 }
+    public func isShared() -> Bool { (self.flags & FW_FLAG_SHARED) != 0 }
+    public func size() -> UInt32 { self.vaEnd &- self.vaStart }
+}
+
+public struct FwImage {
+    public var versionHash: UInt32
+    public var sections: [16]FwSection
+    public var count: Int
+    public var sharedIdx: Int
+    public var skippedProtected: Int
+    public var hasGitSha: Bool
+    public var gitShaStart: Int
+    public var gitShaEnd: Int
+
+    public comptime static func empty() -> FwImage {
+        FwImage(
+            versionHash: 0,
+            sections: [FwSection.empty(); 16],
+            count: 0,
+            sharedIdx: -1,
+            skippedProtected: 0,
+            hasGitSha: false,
+            gitShaStart: 0,
+            gitShaEnd: 0
+        )
+    }
+}
+
+func rdLe32(_ s: Span[UInt8], _ off: Int) -> UInt32 {
+    let b0 = (s.get(off) ?? 0).to[UInt32]()
+    let b1 = (s.get(off &+ 1) ?? 0).to[UInt32]()
+    let b2 = (s.get(off &+ 2) ?? 0).to[UInt32]()
+    let b3 = (s.get(off &+ 3) ?? 0).to[UInt32]()
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+func wrLe32(_ out: inout MutSpan[UInt8], _ off: Int, _ v: UInt32) {
+    if off &+ 4 <= out.count {
+        out[off] = (v & 0xff).toWrapping[UInt8]()
+        out[off &+ 1] = ((v >> 8) & 0xff).toWrapping[UInt8]()
+        out[off &+ 2] = ((v >> 16) & 0xff).toWrapping[UInt8]()
+        out[off &+ 3] = ((v >> 24) & 0xff).toWrapping[UInt8]()
+    }
+}
+
+public func fwParse(_ data: Span[UInt8]) throws(errno.Errno) -> FwImage {
+    if data.count < FW_HEADER_LEN { throw errno.EINVAL }
+    if rdLe32(data, 0) != FW_MAGIC { throw errno.EINVAL }
+    if (data.get(5) ?? 1) != 0 { throw errno.EINVAL }
+    let imgSize = rdLe32(data, 0x10).to[Int]()
+    if imgSize < FW_HEADER_LEN || imgSize > data.count { throw errno.EINVAL }
+
+    var img = FwImage.empty()
+    img.versionHash = rdLe32(data, 0x08)
+
+    var at: Int = FW_HEADER_LEN
+    var sharedCount: Int = 0
+    while at < imgSize {
+        if at &+ 4 > imgSize { throw errno.EINVAL }
+        let hdr = rdLe32(data, at)
+        let ty = (hdr & 0xff).toWrapping[UInt8]()
+        let elen = ((hdr >> 8) & 0xff).to[Int]()
+        let optional = (hdr & (1 << 31)) != 0
+        if elen < 4 || (elen & 3) != 0 || at &+ elen > imgSize {
+            throw errno.EINVAL
+        }
+        let payOff = at &+ 4
+        let payLen = elen &- 4
+        if ty == 0 {
+            if payLen < 20 { throw errno.EINVAL }
+            let sec = FwSection(
+                flags: rdLe32(data, payOff),
+                vaStart: rdLe32(data, payOff &+ 4),
+                vaEnd: rdLe32(data, payOff &+ 8),
+                dataStart: rdLe32(data, payOff &+ 12),
+                dataEnd: rdLe32(data, payOff &+ 16)
+            )
+            if sec.dataEnd < sec.dataStart || sec.vaEnd < sec.vaStart { throw errno.EINVAL }
+            if sec.dataEnd.to[Int]() > data.count { throw errno.EINVAL }
+            if (sec.vaStart & (FW_PAGE &- 1)) != 0 || (sec.vaEnd & (FW_PAGE &- 1)) != 0 { throw errno.EINVAL }
+            if (sec.flags & ~FW_FLAGS_KNOWN) != 0 { throw errno.EINVAL }
+            if (sec.flags & FW_FLAG_PROT) != 0 {
+                img.skippedProtected = img.skippedProtected &+ 1
+            } else {
+                if sec.vaStart == FW_SHARED_VA && !sec.isShared() { throw errno.EINVAL }
+                if (sec.dataEnd &- sec.dataStart) > (sec.vaEnd &- sec.vaStart) { throw errno.EINVAL }
+                if sec.vaEnd != sec.vaStart {
+                    if img.count >= FW_MAX_SECTIONS { throw errno.ENOSPC }
+                    if sec.vaStart == FW_SHARED_VA {
+                        img.sharedIdx = img.count
+                        sharedCount = sharedCount &+ 1
+                    }
+                    img.sections[img.count] = sec
+                    img.count = img.count &+ 1
+                }
+            }
+        } else if ty >= 1 && ty <= 4 {
+            // Known informational entries
+        } else if ty == 6 {
+            if payLen >= 8 {
+                let st = rdLe32(data, payOff).to[Int]()
+                let ln = rdLe32(data, payOff &+ 4).to[Int]()
+                if ln > 9 && st >= 0 && st &+ ln <= data.count && (data.get(st &+ ln &- 1) ?? 1) == 0 {
+                    // Check "git_sha: " prefix (9 bytes)
+                    let pfx = "git_sha: ".bytes()
+                    var matchPfx = true
+                    var k: Int = 0
+                    while k < 9 {
+                        if (data.get(st &+ k) ?? 0) != (pfx.get(k) ?? 0) {
+                            matchPfx = false
+                            break
+                        }
+                        k = k &+ 1
+                    }
+                    if matchPfx {
+                        img.hasGitSha = true
+                        img.gitShaStart = st &+ 9
+                        img.gitShaEnd = st &+ ln &- 1
+                    }
+                }
+            }
+        } else if !optional {
+            throw errno.EINVAL
+        }
+        at = at &+ elen
+    }
+    if sharedCount != 1 { throw errno.EINVAL }
+    img
+}
+
+// Builds a valid synthetic mali_csffw.bin image with code (0x00000000), shared
+// interface (0x04000000, 128 KiB), and a skipped protected section + git_sha.
+public func fwBuildSynth(_ out: inout MutSpan[UInt8]) -> Int {
+    // Header (20) + 3 type-0 entries (3*24=72) + type-6 entry (12) = 104 bytes header block + 32 bytes git_sha
+    let total = 136
+    if out.count < total { return 0 }
+    var z: Int = 0
+    while z < total { out[z] = 0; z = z &+ 1 }
+
+    wrLe32(&out, 0x00, FW_MAGIC)
+    wrLe32(&out, 0x04, 0)           // major=0, minor=0
+    wrLe32(&out, 0x08, 0x3130_0001) // version hash
+    wrLe32(&out, 0x0c, 0)
+    wrLe32(&out, 0x10, 104)         // entries end at 104
+
+    // Entry 0: code section [0x00000000, 0x00004000), RD|EX|CACHED|ZERO
+    let e0 = 0x14
+    wrLe32(&out, e0, 0 | (24 << 8))
+    wrLe32(&out, e0 &+ 4, FW_FLAG_RD | FW_FLAG_EX | (1 << 3) | FW_FLAG_ZERO)
+    wrLe32(&out, e0 &+ 8, 0x0000_0000)
+    wrLe32(&out, e0 &+ 12, 0x0000_4000)
+    wrLe32(&out, e0 &+ 16, 0)
+    wrLe32(&out, e0 &+ 20, 0)
+
+    // Entry 1: shared interface section [0x04000000, 0x04020000) (128 KiB), RD|WR|SHARED|ZERO
+    let e1 = e0 &+ 24
+    wrLe32(&out, e1, 0 | (24 << 8))
+    wrLe32(&out, e1 &+ 4, FW_FLAG_RD | FW_FLAG_WR | FW_FLAG_SHARED | FW_FLAG_ZERO)
+    wrLe32(&out, e1 &+ 8, FW_SHARED_VA)
+    wrLe32(&out, e1 &+ 12, FW_SHARED_VA &+ 0x0002_0000)
+    wrLe32(&out, e1 &+ 16, 0)
+    wrLe32(&out, e1 &+ 20, 0)
+
+    // Entry 2: protected section (skipped cleanly by parser per spec 05 §5.2.3 rule 7)
+    let e2 = e1 &+ 24
+    wrLe32(&out, e2, 0 | (24 << 8))
+    wrLe32(&out, e2 &+ 4, FW_FLAG_RD | FW_FLAG_PROT)
+    wrLe32(&out, e2 &+ 8, 0x0800_0000)
+    wrLe32(&out, e2 &+ 12, 0x0800_1000)
+    wrLe32(&out, e2 &+ 16, 0)
+    wrLe32(&out, e2 &+ 20, 0)
+
+    // Entry 3: type-6 build_info pointing to "git_sha: vestra-csf-3.13\0" at offset 104
+    let e3 = e2 &+ 24
+    let shaStr = "git_sha: vestra-csf-3.13".bytes()
+    wrLe32(&out, e3, 6 | (12 << 8))
+    wrLe32(&out, e3 &+ 4, 104)
+    wrLe32(&out, e3 &+ 8, (shaStr.count &+ 1).toWrapping[UInt32]())
+    var k: Int = 0
+    while k < shaStr.count {
+        out[104 &+ k] = shaStr.get(k) ?? 0
+        k = k &+ 1
+    }
+    out[104 &+ shaStr.count] = 0
+    total
+}
+
+// MARK: - 64-Bit CSF Ring Instructions & 16-Word Job Builder (AbyssBSD-v2 ring.rs)
+
+public const RING_JOB_WORDS: Int    = 16
+public const RING_JOB_BYTES: UInt64 = 128
+
+public func csMov48(reg: UInt8, imm: UInt64) -> UInt64 {
+    (0x01 << 56) | (reg.to[UInt64]() << 48) | (imm & 0xffff_ffff_ffff)
+}
+
+public func csMov32(reg: UInt8, imm: UInt32) -> UInt64 {
+    (0x02 << 56) | (reg.to[UInt64]() << 48) | imm.to[UInt64]()
+}
+
+public func csWait(mask: UInt16) -> UInt64 {
+    (0x03 << 56) | (mask.to[UInt64]() << 16)
+}
+
+public func csCall(addrReg: UInt8, sizeReg: UInt8) -> UInt64 {
+    (0x20 << 56) | (addrReg.to[UInt64]() << 40) | (sizeReg.to[UInt64]() << 32)
+}
+
+public func csFlushCache2(flushIdReg: UInt8) -> UInt64 {
+    (0x24 << 56) | (flushIdReg.to[UInt64]() << 40) | 0x233
+}
+
+public func csSyncAdd64(addrReg: UInt8, valReg: UInt8) -> UInt64 {
+    (0x33 << 56) | (addrReg.to[UInt64]() << 40) | (valReg.to[UInt64]() << 32) | 1
+}
+
+public func csErrorBarrier() -> UInt64 {
+    0x2f << 56
+}
+
+public func ringBuildJob(
+    workRegs: UInt32,
+    scoreboards: UInt32,
+    streamVa: UInt64,
+    streamSize: UInt32,
+    syncVa: UInt64,
+    flushId: UInt32
+) -> [16]UInt64 {
+    let ra: UInt8 = (if workRegs >= 4 { workRegs &- 4 } else { 0 } & 0xff).toWrapping[UInt8]()
+    let rv: UInt8 = ra &+ 2
+    let allSb: UInt16 = if scoreboards >= 16 {
+        0xffff
+    } else {
+        (((1 << scoreboards) &- 1) & 0xffff).toWrapping[UInt16]()
+    }
+    var w: [16]UInt64 = [0; 16]
+    w[0] = csMov32(reg: rv, imm: flushId)
+    w[1] = csFlushCache2(flushIdReg: rv)
+    w[2] = csMov48(reg: ra, imm: streamVa)
+    w[3] = csMov32(reg: rv, imm: streamSize)
+    w[4] = csWait(mask: 1)
+    w[5] = csCall(addrReg: ra, sizeReg: rv)
+    w[6] = csMov48(reg: ra, imm: syncVa)
+    w[7] = csMov48(reg: rv, imm: 1)
+    w[8] = csWait(mask: allSb)
+    w[9] = csSyncAdd64(addrReg: ra, valReg: rv)
+    w[10] = csErrorBarrier()
+    w
+}
+
+// MARK: - CSF Shared Firmware Interface (v3.x & v4.x, AbyssBSD-v2 csf.rs)
+
+public const GLB_REQ: Int              = 0x00
+public const GLB_ACK_IRQ_MASK: Int     = 0x04
+public const GLB_DB_REQ: Int           = 0x08
+public const GLB_PROGRESS_TIMER: Int   = 0x10
+public const GLB_PWROFF_TIMER: Int     = 0x14
+public const GLB_ALLOC_EN: Int         = 0x18
+public const GLB_IDLE_TIMER: Int       = 0x80
+public const GLB_ACK: Int              = 0x00
+public const GLB_DB_ACK: Int           = 0x08
+public const GLB_HALT_STATUS: Int      = 0x10
+
+public const GLB_REQ_HALT: UInt32               = 1 << 0
+public const GLB_REQ_CFG_PROGRESS_TIMER: UInt32 = 1 << 1
+public const GLB_REQ_CFG_ALLOC_EN: UInt32       = 1 << 2
+public const GLB_REQ_CFG_PWROFF_TIMER: UInt32   = 1 << 3
+public const GLB_REQ_COUNTER_EN: UInt32         = 1 << 7
+public const GLB_REQ_PING: UInt32               = 1 << 8
+public const GLB_REQ_IDLE_EN: UInt32            = 1 << 10
+public const GLB_REQ_STATE_MASK: UInt32         = 7 << 12
+public const GLB_REQ_STATE_HALT: UInt32         = 1 << 12
+public const GLB_CONFIG_BITS: UInt32            = GLB_REQ_CFG_ALLOC_EN | GLB_REQ_CFG_PWROFF_TIMER | GLB_REQ_CFG_PROGRESS_TIMER
+public const GLB_IDLE: UInt32                   = 1 << 26
+
+public const CSG_REQ: Int               = 0x00
+public const CSG_ACK_IRQ_MASK: Int      = 0x04
+public const CSG_DB_REQ: Int            = 0x08
+public const CSG_CS_IRQ_ACK: Int        = 0x0c
+public const CSG_ALLOW_COMPUTE: Int     = 0x20
+public const CSG_ALLOW_FRAGMENT: Int    = 0x28
+public const CSG_ALLOW_OTHER: Int       = 0x30
+public const CSG_EP_REQ: Int            = 0x34
+public const CSG_EP_REQ_64: Int         = 0x38
+public const CSG_SUSPEND_BUF: Int       = 0x40
+public const CSG_PROTM_SUSPEND_BUF: Int = 0x48
+public const CSG_CONFIG: Int            = 0x50
+public const CSG_ACK: Int               = 0x00
+public const CSG_DB_ACK: Int            = 0x08
+public const CSG_CS_IRQ_REQ: Int        = 0x0c
+
+public const CSG_STATE_MASK: UInt32      = 7
+public const CSG_TERMINATE: UInt32       = 0
+public const CSG_START: UInt32           = 1
+public const CSG_SUSPEND: UInt32         = 2
+public const CSG_RESUME: UInt32          = 3
+public const CSG_ENDPOINT_CONFIG: UInt32 = 1 << 4
+public const CSG_SYNC_UPDATE: UInt32     = 1 << 28
+public const CSG_IDLE: UInt32            = 1 << 29
+public const CSG_PROGRESS_TIMER: UInt32  = 1 << 31
+public const CSG_EVENTS: UInt32          = CSG_SYNC_UPDATE | CSG_IDLE | CSG_PROGRESS_TIMER
+
+public const CS_REQ: Int              = 0x00
+public const CS_CONFIG: Int           = 0x04
+public const CS_ACK_IRQ_MASK: Int     = 0x0c
+public const CS_BASE: Int             = 0x10
+public const CS_SIZE: Int             = 0x18
+public const CS_HEAP_START: Int       = 0x20
+public const CS_HEAP_END: Int         = 0x28
+public const CS_USER_INPUT: Int       = 0x30
+public const CS_USER_OUTPUT: Int      = 0x38
+public const CS_ACK: Int              = 0x00
+public const CS_FAULT: Int            = 0x80
+public const CS_FATAL: Int            = 0x84
+public const CS_FAULT_INFO: Int       = 0x88
+public const CS_FATAL_INFO: Int       = 0x90
+public const CS_HEAP_VT_START: Int    = 0xc0
+public const CS_HEAP_VT_END: Int      = 0xc4
+public const CS_HEAP_FRAG_END: Int    = 0xcc
+public const CS_HEAP_ADDRESS: Int     = 0xd0
+
+public const CS_TILER_OOM: UInt32     = 1 << 26
+public const CS_FATAL_EVENT: UInt32   = 1 << 30
+public const CS_UNRECOVERABLE: UInt32 = 0x41
+public const CS_FAULT_EVENT: UInt32   = 1 << 31
+
+const CSF_GLB_INPUT_SIZE: Int  = 0x84
+const CSF_GLB_OUTPUT_SIZE: Int = 0x1c
+const CSF_CSG_INPUT_SIZE: Int  = 0x58
+const CSF_CSG_OUTPUT_SIZE: Int = 0x20
+const CSF_CS_INPUT_SIZE: Int   = 0x58
+const CSF_CS_OUTPUT_SIZE: Int  = 0xd8
+
+public struct CsfVersion {
+    public var major: UInt8
+    public var minor: UInt8
+    public var patch: UInt16
+
+    public func hasStateField() -> Bool {
+        self.major > 4 || (self.major == 4 && self.minor >= 1)
+    }
+}
+
+public struct CsfIface {
+    public var version: CsfVersion
+    public var features: UInt32
+    public var instrFeatures: UInt32
+    public var glbInput: Int
+    public var glbOutput: Int
+    public var groups: UInt32
+    public var groupStride: UInt32
+    public var csgFeatures: UInt32
+    public var suspendSize: UInt32
+    public var protmSuspendSize: UInt32
+    public var streams: UInt32
+    public var streamStride: UInt32
+    public var csFeatures: UInt32
+
+    public comptime static func empty() -> CsfIface {
+        CsfIface(
+            version: CsfVersion(major: 0, minor: 0, patch: 0),
+            features: 0,
+            instrFeatures: 0,
+            glbInput: 0,
+            glbOutput: 0,
+            groups: 0,
+            groupStride: 0,
+            csgFeatures: 0,
+            suspendSize: 0,
+            protmSuspendSize: 0,
+            streams: 0,
+            streamStride: 0,
+            csFeatures: 0
+        )
+    }
+
+    public func workRegs() -> UInt32 { (self.csFeatures & 0xff) &+ 1 }
+}
+
+public struct CsfBlocks {
+    public var input: Int
+    public var output: Int
+
+    public comptime static func empty() -> CsfBlocks { CsfBlocks(input: 0, output: 0) }
+}
+
+public struct CsfStreamCfg {
+    public var ring: UInt64
+    public var ringSize: UInt32
+    public var userInput: UInt64
+    public var userOutput: UInt64
+    public var priority: UInt8
+    public var doorbell: UInt8
+}
+
+public struct CsfGroupCfg {
+    public var compute: UInt64
+    public var fragment: UInt64
+    public var tiler: UInt32
+    public var maxCompute: UInt8
+    public var maxFragment: UInt8
+    public var maxTiler: UInt8
+    public var priority: UInt8
+    public var asSlot: UInt32
+    public var suspend: UInt64
+    public var protmSuspend: UInt64
+}
+
+func csfCheckBlock[S: PanthorShared](_ s: S, off: Int, size: Int) throws(errno.Errno) {
+    if off < 0 || size < 0 || (off & 3) != 0 || off &+ size > s.sharedLen() {
+        throw errno.EIO
+    }
+}
+
+func csfResolve[S: PanthorShared](_ s: S, va: UInt32, size: Int) throws(errno.Errno) -> Int {
+    if va < FW_SHARED_VA { throw errno.EIO }
+    let off = (va &- FW_SHARED_VA).to[Int]()
+    try csfCheckBlock(s, off: off, size: size)
+    off
+}
+
+public func csfDiscover[S: PanthorShared](_ s: S) throws(errno.Errno) -> CsfIface {
+    try csfCheckBlock(s, off: 0, size: 0x20)
+    let w0 = s.read32(0)
+    if w0 == 0 { throw errno.EIO }
+    let ver = CsfVersion(
+        major: ((w0 >> 24) & 0xff).toWrapping[UInt8](),
+        minor: ((w0 >> 16) & 0xff).toWrapping[UInt8](),
+        patch: (w0 & 0xffff).toWrapping[UInt16]()
+    )
+    let glbIn = try csfResolve(s, va: s.read32(0x08), size: CSF_GLB_INPUT_SIZE)
+    let glbOut = try csfResolve(s, va: s.read32(0x0c), size: CSF_GLB_OUTPUT_SIZE)
+    let groups = s.read32(0x10)
+    let groupStride = s.read32(0x14)
+    if groups < 3 || groups > 31 { throw errno.EIO }
+    let instrFeat: UInt32 = if ver.major > 1 || (ver.major == 1 && ver.minor >= 1) {
+        s.read32(0x1c)
+    } else { 0 }
+
+    var haveFirst = false
+    var f0: UInt32 = 0
+    var f1: UInt32 = 0
+    var f2: UInt32 = 0
+    var f3: UInt32 = 0
+    var f4: UInt32 = 0
+    var haveCs = false
+    var csFeat: UInt32 = 0
+
+    var g: UInt32 = 0
+    while g < groups {
+        let base = 0x1000 &+ (g.to[Int]() &* groupStride.to[Int]())
+        try csfCheckBlock(s, off: base, size: 0x1c)
+        let c0 = s.read32(base)
+        let _ = try csfResolve(s, va: s.read32(base &+ 0x04), size: CSF_CSG_INPUT_SIZE)
+        let _ = try csfResolve(s, va: s.read32(base &+ 0x08), size: CSF_CSG_OUTPUT_SIZE)
+        let c1 = s.read32(base &+ 0x0c)
+        let c2 = s.read32(base &+ 0x10)
+        let c3 = s.read32(base &+ 0x14)
+        let c4 = s.read32(base &+ 0x18)
+        if c3 < 8 || c3 > 32 { throw errno.EIO }
+        if !haveFirst {
+            haveFirst = true; f0 = c0; f1 = c1; f2 = c2; f3 = c3; f4 = c4
+        } else if f0 != c0 || f1 != c1 || f2 != c2 || f3 != c3 {
+            throw errno.EIO
+        }
+        var k: UInt32 = 0
+        while k < c3 {
+            let csOff = base &+ 0x40 &+ (k.to[Int]() &* c4.to[Int]())
+            try csfCheckBlock(s, off: csOff, size: 0x0c)
+            let _ = try csfResolve(s, va: s.read32(csOff &+ 0x04), size: CSF_CS_INPUT_SIZE)
+            let _ = try csfResolve(s, va: s.read32(csOff &+ 0x08), size: CSF_CS_OUTPUT_SIZE)
+            let cf = s.read32(csOff)
+            if !haveCs {
+                haveCs = true; csFeat = cf
+            } else if csFeat != cf {
+                throw errno.EIO
+            }
+            k = k &+ 1
+        }
+        g = g &+ 1
+    }
+    if !haveFirst || !haveCs { throw errno.EIO }
+
+    CsfIface(
+        version: ver,
+        features: s.read32(0x04),
+        instrFeatures: instrFeat,
+        glbInput: glbIn,
+        glbOutput: glbOut,
+        groups: groups,
+        groupStride: groupStride,
+        csgFeatures: f0,
+        suspendSize: f1,
+        protmSuspendSize: f2,
+        streams: f3,
+        streamStride: f4,
+        csFeatures: csFeat
+    )
+}
+
+public func csfTimer(us: UInt64, coreHz: UInt64) -> UInt32 {
+    if coreHz == 0 { return 0xffff_ffff }
+    let denom: UInt64 = 1_000_000 * 1024
+    let (prod, ovf) = us.multiplyingChecked(coreHz)
+    if ovf { return 0xffff_ffff }
+    var v = (prod &+ denom &- 1) / denom
+    if v > 0x7fff_ffff { v = 0x7fff_ffff }
+    v.toWrapping[UInt32]() | (1 << 31)
+}
+
+public func csfWrite64[S: PanthorShared](_ s: inout S, _ off: Int, _ v: UInt64) {
+    s.write32(off, (v & 0xffff_ffff).toWrapping[UInt32]())
+    s.write32(off &+ 4, (v >> 32).toWrapping[UInt32]())
+}
+
+public func csfRead64[S: PanthorShared](_ s: S, _ off: Int) -> UInt64 {
+    s.read32(off).to[UInt64]() | (s.read32(off &+ 4).to[UInt64]() << 32)
+}
+
+public func csfToggle[S: PanthorShared](_ s: inout S, reqOff: Int, ackOff: Int, mask: UInt32) {
+    let r = s.read32(reqOff)
+    let a = s.read32(ackOff)
+    s.write32(reqOff, (~a & mask) | (r & ~mask))
+}
+
+public func csfSetField[S: PanthorShared](_ s: inout S, reqOff: Int, mask: UInt32, val: UInt32) {
+    let r = s.read32(reqOff)
+    s.write32(reqOff, (val & mask) | (r & ~mask))
+}
+
+public func csfAckEvents[S: PanthorShared](_ s: inout S, reqOff: Int, ackOff: Int, mask: UInt32) {
+    let r = s.read32(reqOff)
+    let a = s.read32(ackOff)
+    s.write32(reqOff, (a & mask) | (r & ~mask))
+}
+
+public func csfEvents[S: PanthorShared](_ s: S, reqOff: Int, ackOff: Int, mask: UInt32) -> UInt32 {
+    (s.read32(reqOff) ^ s.read32(ackOff)) & mask
+}
+
+// 30-minute shader power-off timer matches AbyssBSD-v2 Sky1 hardware finding!
+public func csfConfigure[S: PanthorShared](
+    _ s: inout S,
+    _ iface: CsfIface,
+    shaderPresent: UInt64,
+    coreHz: UInt64
+) {
+    let shadersOffUs: UInt64 = 30 * 60 * 1_000_000
+    let inp = iface.glbInput
+    let ack = s.read32(iface.glbOutput &+ GLB_ACK)
+    csfWrite64(&s, inp &+ GLB_ALLOC_EN, shaderPresent)
+    s.write32(inp &+ GLB_PWROFF_TIMER, csfTimer(us: shadersOffUs, coreHz: coreHz))
+    s.write32(inp &+ GLB_PROGRESS_TIMER, 2_560_000)
+    s.write32(inp &+ GLB_IDLE_TIMER, csfTimer(us: 800, coreHz: coreHz))
+    let mask: UInt32 = if iface.version.hasStateField() { 0x0400_750e } else { 0x0400_050e }
+    s.write32(inp &+ GLB_ACK_IRQ_MASK, mask)
+    var req = s.read32(inp &+ GLB_REQ) | GLB_REQ_IDLE_EN | GLB_REQ_COUNTER_EN
+    req = (req & ~GLB_CONFIG_BITS) | (~ack & GLB_CONFIG_BITS)
+    s.write32(inp &+ GLB_REQ, req)
+}
+
+public func csfPing[S: PanthorShared](_ s: inout S, _ iface: CsfIface) {
+    csfToggle(&s, reqOff: iface.glbInput &+ GLB_REQ, ackOff: iface.glbOutput &+ GLB_ACK, mask: GLB_REQ_PING)
+}
+
+public func csfRequestHalt[S: PanthorShared](_ s: inout S, _ iface: CsfIface) {
+    if iface.version.hasStateField() {
+        csfSetField(&s, reqOff: iface.glbInput &+ GLB_REQ, mask: GLB_REQ_STATE_MASK, val: GLB_REQ_STATE_HALT)
+    } else {
+        csfSetField(&s, reqOff: iface.glbInput &+ GLB_REQ, mask: GLB_REQ_HALT, val: GLB_REQ_HALT)
+    }
+}
+
+public func csfHalted[S: PanthorShared](_ s: S, _ iface: CsfIface, mcuStatus: UInt32) -> Bool {
+    if mcuStatus != MCU_STATUS_HALTED { return false }
+    if !iface.version.hasStateField() { return true }
+    (s.read32(iface.glbOutput &+ GLB_ACK) & GLB_REQ_STATE_MASK) == GLB_REQ_STATE_HALT
+}
+
+public func csfAcked[S: PanthorShared](_ s: S, _ iface: CsfIface, bits: UInt32) -> Bool {
+    ((s.read32(iface.glbInput &+ GLB_REQ) ^ s.read32(iface.glbOutput &+ GLB_ACK)) & bits) == 0
+}
+
+public func csfRingGroup[S: PanthorShared](_ s: inout S, _ iface: CsfIface, g: UInt32) {
+    csfToggle(&s, reqOff: iface.glbInput &+ GLB_DB_REQ, ackOff: iface.glbOutput &+ GLB_DB_ACK, mask: 1 << g)
+}
+
+public func csfCsg[S: PanthorShared](_ s: S, _ iface: CsfIface, g: UInt32) throws(errno.Errno) -> CsfBlocks {
+    if g >= iface.groups { throw errno.EINVAL }
+    let base = 0x1000 &+ (g.to[Int]() &* iface.groupStride.to[Int]())
+    try csfCheckBlock(s, off: base, size: 0x1c)
+    let inp = try csfResolve(s, va: s.read32(base &+ 0x04), size: CSF_CSG_INPUT_SIZE)
+    let out = try csfResolve(s, va: s.read32(base &+ 0x08), size: CSF_CSG_OUTPUT_SIZE)
+    CsfBlocks(input: inp, output: out)
+}
+
+public func csfCs[S: PanthorShared](_ s: S, _ iface: CsfIface, g: UInt32, j: UInt32) throws(errno.Errno) -> CsfBlocks {
+    if g >= iface.groups || j >= iface.streams { throw errno.EINVAL }
+    let base = 0x1000 &+ (g.to[Int]() &* iface.groupStride.to[Int]()) &+ 0x40 &+ (j.to[Int]() &* iface.streamStride.to[Int]())
+    try csfCheckBlock(s, off: base, size: 0x0c)
+    let inp = try csfResolve(s, va: s.read32(base &+ 0x04), size: CSF_CS_INPUT_SIZE)
+    let out = try csfResolve(s, va: s.read32(base &+ 0x08), size: CSF_CS_OUTPUT_SIZE)
+    CsfBlocks(input: inp, output: out)
+}
+
+public func csfProgramStream[S: PanthorShared](_ s: inout S, _ cs: CsfBlocks, _ st: CsfStreamCfg) {
+    csfWrite64(&s, cs.input &+ CS_BASE, st.ring)
+    s.write32(cs.input &+ CS_SIZE, st.ringSize)
+    csfWrite64(&s, cs.input &+ CS_USER_INPUT, st.userInput)
+    csfWrite64(&s, cs.input &+ CS_USER_OUTPUT, st.userOutput)
+    s.write32(cs.input &+ CS_CONFIG, (st.priority & 0xf).to[UInt32]() | (st.doorbell.to[UInt32]() << 8))
+    s.write32(cs.input &+ CS_ACK_IRQ_MASK, 0xffff_ffff)
+    csfSetField(&s, reqOff: cs.input &+ CS_REQ, mask: 0x507, val: 0x501)
+}
+
+public func csfStopStream[S: PanthorShared](_ s: inout S, _ cs: CsfBlocks) {
+    csfSetField(&s, reqOff: cs.input &+ CS_REQ, mask: 7, val: 0)
+}
+
+public func csfEndpoint(_ g: CsfGroupCfg) -> UInt32 {
+    g.maxCompute.to[UInt32]()
+        | (g.maxFragment.to[UInt32]() << 8)
+        | ((g.maxTiler & 0xf).to[UInt32]() << 16)
+        | ((g.priority & 0xf).to[UInt32]() << 28)
+}
+
+func csfWriteEndpoint[S: PanthorShared](_ s: inout S, _ iface: CsfIface, _ csg: CsfBlocks, _ g: CsfGroupCfg) {
+    let ep = csfEndpoint(g)
+    if iface.version.major >= 4 {
+        csfWrite64(&s, csg.input &+ CSG_EP_REQ_64, ep.to[UInt64]())
+    } else {
+        s.write32(csg.input &+ CSG_EP_REQ, ep)
+    }
+}
+
+public func csfStartGroup[S: PanthorShared](
+    _ s: inout S,
+    _ iface: CsfIface,
+    _ csg: CsfBlocks,
+    _ g: CsfGroupCfg,
+    streams: UInt32,
+    state: UInt32
+) {
+    csfWrite64(&s, csg.input &+ CSG_ALLOW_COMPUTE, g.compute)
+    csfWrite64(&s, csg.input &+ CSG_ALLOW_FRAGMENT, g.fragment)
+    s.write32(csg.input &+ CSG_ALLOW_OTHER, g.tiler)
+    csfWriteEndpoint(&s, iface, csg, g)
+    s.write32(csg.input &+ CSG_CONFIG, g.asSlot)
+    csfWrite64(&s, csg.input &+ CSG_SUSPEND_BUF, g.suspend)
+    csfWrite64(&s, csg.input &+ CSG_PROTM_SUSPEND_BUF, g.protmSuspend)
+    s.write32(csg.input &+ CSG_ACK_IRQ_MASK, 0xffff_ffff)
+    csfToggle(&s, reqOff: csg.input &+ CSG_DB_REQ, ackOff: csg.output &+ CSG_DB_ACK, mask: streams)
+    csfSetField(&s, reqOff: csg.input &+ CSG_REQ, mask: CSG_STATE_MASK, val: state)
+    csfToggle(&s, reqOff: csg.input &+ CSG_REQ, ackOff: csg.output &+ CSG_ACK, mask: CSG_ENDPOINT_CONFIG)
+}
+
+public func csfSetPriority[S: PanthorShared](
+    _ s: inout S,
+    _ iface: CsfIface,
+    _ csg: CsfBlocks,
+    _ g: CsfGroupCfg
+) {
+    csfWriteEndpoint(&s, iface, csg, g)
+    csfToggle(&s, reqOff: csg.input &+ CSG_REQ, ackOff: csg.output &+ CSG_ACK, mask: CSG_ENDPOINT_CONFIG)
+}
+
+public func csfStopGroup[S: PanthorShared](_ s: inout S, _ csg: CsfBlocks, state: UInt32) {
+    csfSetField(&s, reqOff: csg.input &+ CSG_REQ, mask: CSG_STATE_MASK, val: state)
+}
+
+public func csfCsgAcked[S: PanthorShared](_ s: S, _ csg: CsfBlocks, mask: UInt32) -> Bool {
+    ((s.read32(csg.input &+ CSG_REQ) ^ s.read32(csg.output &+ CSG_ACK)) & (CSG_STATE_MASK | mask)) == 0
+}
+
+// MARK: - 10 ms Turn Scheduler & 5 s Job Watchdog (AbyssBSD-v2 plan.rs & watch.rs)
+
+public const TICK_NS: UInt64           = 10_000_000      // 10 ms
+public const STARVED_NS: UInt64        = 100_000_000     // 100 ms
+public const LIMIT_NS: UInt64          = 5_000_000_000   // 5 s
+public const LOOK_NS: UInt64           = 1_000_000_000   // 1 s
+public const AT_ONCE: Int              = 4
+public const PLAN_MAX_ENTRIES: Int     = 64
+public const PLAN_MAX_SLOTS: Int       = 16
+
+public struct PlanEntry {
+    public var user: UInt8
+    public var hasCsg: Bool
+    public var csg: UInt8
+    public var spaceFile: UInt64
+    public var spaceVm: UInt32
+    public var busy: Bool
+    public var ran: UInt64
+
+    public comptime static func empty() -> PlanEntry {
+        PlanEntry(user: 1, hasCsg: false, csg: 0, spaceFile: 0, spaceVm: 0, busy: false, ran: 0)
+    }
+}
+
+public struct PlanRoom {
+    public var slots: Int
+    public var spaces: Int
+}
+
+public struct PlanOut {
+    public var order: [16]Int
+    public var count: Int
+    public var ahead: Bool
+
+    public comptime static func empty() -> PlanOut {
+        PlanOut(order: [0; 16], count: 0, ahead: false)
+    }
+}
+
+func sortByCsgDesc(_ arr: inout [64]UInt8, _ n: Int, _ entries: Span[PlanEntry]) {
+    var i: Int = 1
+    while i < n {
+        let key = arr[i]
+        let kcsg = (entries.get(key.to[Int]()) ?? PlanEntry.empty()).csg
+        var j = i
+        while j > 0 && (entries.get(arr[j &- 1].to[Int]()) ?? PlanEntry.empty()).csg < kcsg {
+            arr[j] = arr[j &- 1]
+            j = j &- 1
+        }
+        arr[j] = key
+        i = i &+ 1
+    }
+}
+
+func sortByRanAsc(_ arr: inout [64]UInt8, _ n: Int, _ entries: Span[PlanEntry]) {
+    var i: Int = 1
+    while i < n {
+        let key = arr[i]
+        let kran = (entries.get(key.to[Int]()) ?? PlanEntry.empty()).ran
+        var j = i
+        while j > 0 && (entries.get(arr[j &- 1].to[Int]()) ?? PlanEntry.empty()).ran > kran {
+            arr[j] = arr[j &- 1]
+            j = j &- 1
+        }
+        arr[j] = key
+        i = i &+ 1
+    }
+}
+
+public func plan(
+    entries: Span[PlanEntry],
+    count: Int,
+    room: PlanRoom,
+    nowNs: UInt64,
+    fullTick: Bool,
+    due: Bool
+) -> PlanOut {
+    var out = PlanOut.empty()
+    let cnt = if count > PLAN_MAX_ENTRIES { PLAN_MAX_ENTRIES } else if count < 0 { 0 } else { count }
+    let maxSlots = if room.slots > PLAN_MAX_SLOTS { PLAN_MAX_SLOTS } else if room.slots < 0 { 0 } else { room.slots }
+    if cnt == 0 || maxSlots == 0 { return out }
+
+    var wanted: [64]UInt8 = [0; 64]
+    var wn: Int = 0
+
+    var user: Int = 3
+    while user >= 0 {
+        var idle: [64]UInt8 = [0; 64]
+        var on: [64]UInt8 = [0; 64]
+        var off: [64]UInt8 = [0; 64]
+        var nIdle: Int = 0
+        var nOn: Int = 0
+        var nOff: Int = 0
+
+        var i: Int = 0
+        while i < cnt {
+            let e = entries.get(i) ?? PlanEntry.empty()
+            let u: Int = if e.user > 3 { 3 } else { e.user.to[Int]() }
+            if u == user {
+                if e.hasCsg && !e.busy {
+                    idle[nIdle] = i.toWrapping[UInt8]()
+                    nIdle = nIdle &+ 1
+                } else if e.hasCsg && e.busy {
+                    on[nOn] = i.toWrapping[UInt8]()
+                    nOn = nOn &+ 1
+                } else if !e.hasCsg && e.busy {
+                    off[nOff] = i.toWrapping[UInt8]()
+                    nOff = nOff &+ 1
+                }
+            }
+            i = i &+ 1
+        }
+        sortByCsgDesc(&idle, nIdle, entries)
+        sortByCsgDesc(&on, nOn, entries)
+        sortByRanAsc(&off, nOff, entries)
+
+        let haveLed = fullTick && nOn > 0
+        let led: UInt8 = if haveLed { on[0] } else { 0 }
+        var k: Int = 0
+        while k < nIdle { wanted[wn] = idle[k]; wn = wn &+ 1; k = k &+ 1 }
+        k = if haveLed { 1 } else { 0 }
+        while k < nOn { wanted[wn] = on[k]; wn = wn &+ 1; k = k &+ 1 }
+        k = 0
+        while k < nOff { wanted[wn] = off[k]; wn = wn &+ 1; k = k &+ 1 }
+        if haveLed { wanted[wn] = led; wn = wn &+ 1 }
+
+        user = user &- 1
+    }
+
+    // Starvation boost: at most once per 100 ms, lift longest-starved non-RT group ahead.
+    var haveStarved = false
+    var starvedIdx: UInt8 = 0
+    if due {
+        var oldestRan: UInt64 = 0xffff_ffff_ffff_ffff
+        var k: Int = 0
+        while k < wn {
+            let idx = wanted[k]
+            let e = entries.get(idx.to[Int]()) ?? PlanEntry.empty()
+            if e.busy && e.user < 3 {
+                let waited = if nowNs > e.ran { nowNs &- e.ran } else { 0 }
+                if waited >= STARVED_NS {
+                    var higherBusy = false
+                    var j: Int = 0
+                    while j < cnt {
+                        let o = entries.get(j) ?? PlanEntry.empty()
+                        if o.busy && o.user > e.user {
+                            higherBusy = true
+                            break
+                        }
+                        j = j &+ 1
+                    }
+                    if higherBusy && (!haveStarved || e.ran < oldestRan) {
+                        haveStarved = true
+                        starvedIdx = idx
+                        oldestRan = e.ran
+                    }
+                }
+            }
+            k = k &+ 1
+        }
+    }
+
+    if haveStarved {
+        var pos = wn
+        var k: Int = 0
+        while k < wn {
+            if wanted[k] == starvedIdx { pos = k; break }
+            k = k &+ 1
+        }
+        if pos < wn {
+            k = pos
+            while k &+ 1 < wn {
+                wanted[k] = wanted[k &+ 1]
+                k = k &+ 1
+            }
+            wn = wn &- 1
+            var ins: Int = 0
+            while ins < wn && (entries.get(wanted[ins].to[Int]()) ?? PlanEntry.empty()).user >= 3 {
+                ins = ins &+ 1
+            }
+            k = wn
+            while k > ins {
+                wanted[k] = wanted[k &- 1]
+                k = k &- 1
+            }
+            wanted[ins] = starvedIdx
+            wn = wn &+ 1
+        }
+    }
+
+    var chosen: [64]Bool = [false; 64]
+    var spFile: [16]UInt64 = [0; 16]
+    var spVm: [16]UInt32 = [0; 16]
+    var spCnt: Int = 0
+    var left = maxSlots
+
+    var pass: Int = 0
+    while pass < 2 {
+        let wantBusy = pass == 0
+        var k: Int = 0
+        while k < wn {
+            let idx = wanted[k].to[Int]()
+            let e = entries.get(idx) ?? PlanEntry.empty()
+            if e.busy == wantBusy && left > 0 {
+                var known = false
+                var s: Int = 0
+                while s < spCnt {
+                    if spFile[s] == e.spaceFile && spVm[s] == e.spaceVm {
+                        known = true
+                        break
+                    }
+                    s = s &+ 1
+                }
+                if known || (spCnt < room.spaces && spCnt < PLAN_MAX_SLOTS) {
+                    if !known {
+                        spFile[spCnt] = e.spaceFile
+                        spVm[spCnt] = e.spaceVm
+                        spCnt = spCnt &+ 1
+                    }
+                    left = left &- 1
+                    chosen[idx] = true
+                }
+            }
+            k = k &+ 1
+        }
+        pass = pass &+ 1
+    }
+
+    var k: Int = 0
+    while k < wn && out.count < PLAN_MAX_SLOTS {
+        let idx = wanted[k].to[Int]()
+        if chosen[idx] {
+            out.order[out.count] = idx
+            out.count = out.count &+ 1
+        }
+        k = k &+ 1
+    }
+    out.ahead = haveStarved && chosen[starvedIdx.to[Int]()]
+    out
+}
+
+public func pickPriorities(keptMask: UInt16, n: Int, outPrios: inout MutSpan[UInt8]) -> Int {
+    var got: Int = 0
+    var p: Int = 15
+    while p >= 0 && got < n && got < outPrios.count {
+        let bit: UInt16 = 1 << p.toWrapping[UInt16]()
+        if (keptMask & bit) == 0 {
+            outPrios[got] = p.toWrapping[UInt8]()
+            got = got &+ 1
+        }
+        p = p &- 1
+    }
+    got
+}
+
+public func pickCsgPriority(takenMask: UInt16, userPrio: UInt8) -> UInt8 {
+    let u: Int = if userPrio > 3 { 3 } else { userPrio.to[Int]() }
+    let top = 4 * u &+ 3
+    var p = top
+    while p >= 0 {
+        if (takenMask & (1 << p.toWrapping[UInt16]())) == 0 {
+            return p.toWrapping[UInt8]()
+        }
+        p = p &- 1
+    }
+    p = top &+ 1
+    while p < 16 {
+        if (takenMask & (1 << p.toWrapping[UInt16]())) == 0 {
+            return p.toWrapping[UInt8]()
+        }
+        p = p &+ 1
+    }
+    0
+}
+
+public struct WatchRank {
+    public var user: UInt8
+    public var csg: UInt8
+}
+
+public const WATCH_LOOK_IDLE: UInt8    = 0
+public const WATCH_LOOK_UNTIL: UInt8   = 1
+public const WATCH_LOOK_OVERDUE: UInt8 = 2
+
+public struct WatchClock {
+    public var done: UInt64
+    public var at: UInt64
+    public var ran: UInt64
+
+    public comptime static func empty() -> WatchClock {
+        WatchClock(done: 0, at: 0, ran: 0)
+    }
+}
+
+public func heldBack(me: WatchRank, all: Span[WatchRank], count: Int) -> Bool {
+    var beforeCnt: Int = 0
+    var i: Int = 0
+    while i < count {
+        let o = all.get(i) ?? WatchRank(user: 0, csg: 0)
+        if o.csg > me.csg {
+            if o.user > me.user { return true }
+            beforeCnt = beforeCnt &+ 1
+        }
+        i = i &+ 1
+    }
+    beforeCnt >= AT_ONCE
+}
+
+public func watchLook(
+    _ w: inout WatchClock,
+    done: UInt64,
+    issued: UInt64,
+    couldRun: Bool,
+    nowNs: UInt64
+) -> (UInt8, UInt64) {
+    let idle = done >= issued
+    if idle || done != w.done {
+        w.done = done
+        w.ran = 0
+    } else if couldRun {
+        let delta = if nowNs > w.at { nowNs &- w.at } else { 0 }
+        let (sum, ovf) = w.ran.addingChecked(delta)
+        w.ran = if ovf { 0xffff_ffff_ffff_ffff } else { sum }
+    }
+    w.at = nowNs
+    if idle {
+        return (WATCH_LOOK_IDLE, 0)
+    }
+    if w.ran >= LIMIT_NS {
+        return (WATCH_LOOK_OVERDUE, 0)
+    }
+    let rem = LIMIT_NS &- w.ran
+    let (u, ovf) = nowNs.addingChecked(rem)
+    (WATCH_LOOK_UNTIL, if ovf { 0xffff_ffff_ffff_ffff } else { u })
+}

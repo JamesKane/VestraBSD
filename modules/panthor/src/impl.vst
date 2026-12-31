@@ -1,0 +1,87 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Zero-unsafe loadable `panthor.ko` driver module (Track G4, docs/lld/panthor.md).
+// Attaches the Mali-G720-Immortalis CSF GPU under the module lease on `kldload`
+// and detaches cleanly with `ledger_rem == 0` on `kldunload`.
+
+module panthor.impl
+forbid RawMemory, Mmio, Asm, Extern
+
+import foundation.errno
+import foundation.kapi
+import foundation.kld_abi_hash
+import foundation.sync
+
+struct PanthorModState {
+    var attached: Bool
+    var leaseId: UInt32
+    var pingCount: UInt64
+
+    comptime static func initial() -> PanthorModState {
+        PanthorModState(attached: false, leaseId: 0, pingCount: 0)
+    }
+}
+
+static gMod: sync.SpinLock[PanthorModState] = sync.SpinLock[PanthorModState].make(PanthorModState.initial())
+
+func exportedStatus(_ arg: UInt64) -> UInt64 {
+    let _ = arg
+    gMod.withLock({ st =>
+        st.pingCount = st.pingCount &+ 1
+        if st.attached { 1 } else { 0 }
+    })
+}
+
+func onAttach(_ leaseId: UInt32, _ kap: kapi.Kapi) -> Int32 {
+    if let call = kap.kldCallSym {
+        let nm = "vb_panthor_attach"
+        let (ok, rc) = call(nm.bytes(), nm.bytes().count, leaseId.to[UInt64]())
+        if !ok {
+            return 0 &- errno.ENOSYS.code
+        }
+        // rc == 0 (fresh attach) or EEXIST (already built-in; module still loads cleanly).
+        if rc != 0 && rc != errno.EEXIST.code.to[UInt64]() {
+            return 0 &- rc.toWrapping[Int32]()
+        }
+    }
+    gMod.withLock({ st =>
+        st.attached = true
+        st.leaseId = leaseId
+    })
+    if let lg = kap.logLine {
+        let msg = "panthor.ko attached (Mali-G720-Immortalis CSF GPU)"
+        lg(msg.bytes(), msg.bytes().count)
+    }
+    0
+}
+
+func onQuiesce(_ leaseId: UInt32, _ force: Bool) -> Int32 {
+    let _ = leaseId; let _ = force
+    0
+}
+
+func onDetach(_ leaseId: UInt32) {
+    let _ = leaseId
+    gMod.withLock({ st =>
+        st.attached = false
+        st.leaseId = 0
+    })
+}
+
+public comptime func makeHeader() -> kapi.ModuleHeader {
+    kapi.ModuleHeader.make(
+        abiHash: kld_abi_hash.vbModuleAbiHash(),
+        modVersion: 1,
+        kind: kapi.MOD_KIND_DRIVER,
+        name: "panthor"
+    )
+}
+
+public func fillOps(_ kap: kapi.Kapi, _ out: inout kapi.ModuleOps) -> UInt64 {
+    out.attach = onAttach
+    out.quiesce = onQuiesce
+    out.detach = onDetach
+    out.addExport(kapi.ModExportSym.make("panthor_ko_status", exportedStatus))
+    0
+}

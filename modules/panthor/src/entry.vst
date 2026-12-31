@@ -1,0 +1,20 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Layer 7 `.ko` ELF entry shim for `panthor.ko`.
+
+module panthor.entry
+
+import foundation.kapi
+import panthor.impl
+import vb_ko_rt
+
+@section(".vb_module")
+@symbol("__vb_module_desc")
+@visibility(.protected)
+public static gModuleDesc: kapi.ModuleHeader = impl.makeHeader()
+
+@symbol("vb_ko_entry")
+public func vbKoEntry(_ kap: kapi.Kapi, _ out: inout kapi.ModuleOps) -> UInt64 {
+    impl.fillOps(kap, &out)
+}

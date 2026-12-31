@@ -1,0 +1,881 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Register-Faithful Arm Mali-G720-Immortalis CSF + 4-Level LPAE MMU Hardware
+// Simulator (Track G4, docs/lld/panthor.md).
+// Strictly zero-unsafe: accesses physical memory exclusively through the
+// caller-supplied `PanthorPhys` protocol (backed by zero-unsafe `core.dma` +
+// `core.accel_buf` in the kernel, or flat RAM arrays in host tests).
+
+module panthor_lib.sim
+forbid RawMemory, Mmio, Asm, Extern
+
+import panthor_lib
+
+public const SIM_MAX_CSG: Int       = 8
+public const SIM_MAX_CS: Int        = 8
+public const SIM_MAX_AS: Int        = 8
+public const SIM_WORK_REGS: Int     = 128
+
+const SIM_GLB_IN_OFF: UInt32        = 0x0100
+const SIM_GLB_OUT_OFF: UInt32       = 0x0200
+const SIM_CSG_META_BASE: UInt32     = 0x1000
+const SIM_CSG_STRIDE: UInt32        = 0x0400
+const SIM_CS_META_OFF: UInt32       = 0x0040
+const SIM_CS_STRIDE: UInt32         = 0x0020
+const SIM_CSG_IO_BASE: UInt32       = 0x4000
+const SIM_CSG_IO_STRIDE: UInt32     = 0x1000
+const SIM_CS_IO_STRIDE: UInt32      = 0x0180
+
+public protocol PanthorPhys {
+    func readPhys(_ pa: UInt64, _ dst: inout MutSpan[UInt8], _ len: Int) -> Bool
+    inout func writePhys(_ pa: UInt64, _ src: Span[UInt8], _ len: Int) -> Bool
+}
+
+public struct SimStream {
+    public var active: Bool
+    public var pausedOom: Bool
+    public var inCall: Bool
+    public var ringVa: UInt64
+    public var ringSize: UInt32
+    public var userInVa: UInt64
+    public var userOutVa: UInt64
+    public var extract: UInt64
+    public var jobPc: UInt64
+    public var jobEnd: UInt64
+    public var callVa: UInt64
+    public var callPc: UInt32
+    public var callLen: UInt32
+    public var priority: UInt8
+    public var doorbell: UInt8
+    public var regs: [128]UInt64
+
+    public comptime static func empty() -> SimStream {
+        SimStream(
+            active: false,
+            pausedOom: false,
+            inCall: false,
+            ringVa: 0,
+            ringSize: 0,
+            userInVa: 0,
+            userOutVa: 0,
+            extract: 0,
+            jobPc: 0,
+            jobEnd: 0,
+            callVa: 0,
+            callPc: 0,
+            callLen: 0,
+            priority: 0,
+            doorbell: 0,
+            regs: [0; 128]
+        )
+    }
+}
+
+public struct SimCsg {
+    public var active: Bool
+    public var csgPriority: UInt8
+    public var asSlot: UInt32
+    public var suspendVa: UInt64
+    public var protmSuspendVa: UInt64
+    public var streams: [8]SimStream
+
+    public comptime static func empty() -> SimCsg {
+        SimCsg(
+            active: false,
+            csgPriority: 0,
+            asSlot: 0,
+            suspendVa: 0,
+            protmSuspendVa: 0,
+            streams: [SimStream.empty(); 8]
+        )
+    }
+}
+
+public struct PanthorSim {
+    public var dead: Bool
+    public var l2Ready: Bool
+    public var coherencyProto: UInt32
+    public var syscPbha3: UInt32
+    public var syscAlloc: [8]UInt32
+    public var mcuControl: UInt32
+    public var mcuStatus: UInt32
+    public var gpuIntRaw: UInt32
+    public var gpuIntMask: UInt32
+    public var jobIntRaw: UInt32
+    public var jobIntMask: UInt32
+    public var mmuIntRaw: UInt32
+    public var mmuIntMask: UInt32
+    public var gpuFaultStatus: UInt32
+    public var gpuFaultAddr: UInt64
+    public var timestampTicks: UInt64
+    public var cycleCount: UInt64
+    public var asTranstab: [8]UInt64
+    public var asMemattr: [8]UInt64
+    public var asTranscfg: [8]UInt64
+    public var asLockaddr: [8]UInt64
+    public var asFaultStatus: [8]UInt32
+    public var asFaultAddr: [8]UInt64
+    public var rcsuPgctrl: UInt32
+    public var rcsuFuses: UInt32
+    public var csgs: [8]SimCsg
+    public var pendingIrqBits: UInt8 // bit 0=JOB, bit 1=MMU, bit 2=GPU
+
+    public comptime static func make() -> PanthorSim {
+        PanthorSim(
+            dead: false,
+            l2Ready: false,
+            coherencyProto: 0,
+            syscPbha3: 0,
+            syscAlloc: [0; 8],
+            mcuControl: 0,
+            mcuStatus: 0,
+            gpuIntRaw: 0,
+            gpuIntMask: 0,
+            jobIntRaw: 0,
+            jobIntMask: 0,
+            mmuIntRaw: 0,
+            mmuIntMask: 0,
+            gpuFaultStatus: 0,
+            gpuFaultAddr: 0,
+            timestampTicks: 0,
+            cycleCount: 0,
+            asTranstab: [0; 8],
+            asMemattr: [0; 8],
+            asTranscfg: [0; 8],
+            asLockaddr: [0; 8],
+            asFaultStatus: [0; 8],
+            asFaultAddr: [0; 8],
+            rcsuPgctrl: 0x03e7_7000,
+            rcsuFuses: 0x0000_000f,
+            csgs: [SimCsg.empty(); 8],
+            pendingIrqBits: 0
+        )
+    }
+}
+
+func bRd32(_ b: Span[UInt8], _ off: Int) -> UInt32 {
+    (b.get(off) ?? 0).to[UInt32]()
+        | ((b.get(off &+ 1) ?? 0).to[UInt32]() << 8)
+        | ((b.get(off &+ 2) ?? 0).to[UInt32]() << 16)
+        | ((b.get(off &+ 3) ?? 0).to[UInt32]() << 24)
+}
+
+func bRd64(_ b: Span[UInt8], _ off: Int) -> UInt64 {
+    bRd32(b, off).to[UInt64]() | (bRd32(b, off &+ 4).to[UInt64]() << 32)
+}
+
+func bWr32(_ b: inout [8]UInt8, _ off: Int, _ v: UInt32) {
+    b[off] = (v & 0xff).toWrapping[UInt8]()
+    b[off &+ 1] = ((v >> 8) & 0xff).toWrapping[UInt8]()
+    b[off &+ 2] = ((v >> 16) & 0xff).toWrapping[UInt8]()
+    b[off &+ 3] = ((v >> 24) & 0xff).toWrapping[UInt8]()
+}
+
+func bWr64(_ b: inout [8]UInt8, _ v: UInt64) {
+    bWr32(&b, 0, (v & 0xffff_ffff).toWrapping[UInt32]())
+    bWr32(&b, 4, (v >> 32).toWrapping[UInt32]())
+}
+
+func simWalkVa[P: PanthorPhys](_ sim: PanthorSim, _ phys: P, asSlot: UInt32, va: UInt64) -> UInt64? {
+    if asSlot.to[Int]() >= SIM_MAX_AS { return nil }
+    let idx = asSlot.to[Int]()
+    let root = sim.asTranstab[idx]
+    if root == 0 || (sim.asTranscfg[idx] & 0xf) != 6 { return nil }
+
+    var table = root & panthor_lib.LPAE_OA_MASK
+    var buf: [8]UInt8 = [0; 8]
+    var level: UInt32 = 0
+    while level < 3 {
+        let shift = (39 &- 9 * level).to[UInt64]()
+        let eIdx = (va >> shift) & 0x1ff
+        var sp = buf.mutSpan()
+        if !phys.readPhys(table &+ eIdx * 8, &sp, 8) { return nil }
+        let d = bRd64(buf.span(), 0)
+        if (d & 3) != panthor_lib.LPAE_VALID_TABLE { return nil }
+        table = d & panthor_lib.LPAE_OA_MASK
+        level = level &+ 1
+    }
+    let l3 = (va >> 12) & 0x1ff
+    var sp = buf.mutSpan()
+    if !phys.readPhys(table &+ l3 * 8, &sp, 8) { return nil }
+    let desc = bRd64(buf.span(), 0)
+    if (desc & 3) != panthor_lib.LPAE_PAGE_DESC { return nil }
+    (desc & panthor_lib.LPAE_OA_MASK) | (va & 0xfff)
+}
+
+func simVaRead[P: PanthorPhys](
+    _ sim: PanthorSim,
+    _ phys: P,
+    asSlot: UInt32,
+    va: UInt64,
+    dst: inout MutSpan[UInt8],
+    len: Int
+) -> Bool {
+    var done: Int = 0
+    var tmp: [64]UInt8 = [0; 64]
+    while done < len {
+        let cur = va &+ done.to[UInt64]()
+        var chunk = 0x1000 &- (cur & 0xfff).to[Int]()
+        if chunk > len &- done { chunk = len &- done }
+        if chunk > 64 { chunk = 64 }
+        let pa = if let p = simWalkVa(sim, phys, asSlot: asSlot, va: cur) { p } else { return false }
+        var tsp = tmp.mutSpan()
+        if !phys.readPhys(pa, &tsp, chunk) { return false }
+        var k: Int = 0
+        while k < chunk {
+            dst[done &+ k] = tmp[k]
+            k = k &+ 1
+        }
+        done = done &+ chunk
+    }
+    true
+}
+
+func simVaWrite[P: PanthorPhys](
+    _ sim: PanthorSim,
+    _ phys: inout P,
+    asSlot: UInt32,
+    va: UInt64,
+    src: Span[UInt8],
+    len: Int
+) -> Bool {
+    var done: Int = 0
+    while done < len {
+        let cur = va &+ done.to[UInt64]()
+        var chunk = 0x1000 &- (cur & 0xfff).to[Int]()
+        if chunk > len &- done { chunk = len &- done }
+        let pa = if let p = simWalkVa(sim, phys, asSlot: asSlot, va: cur) { p } else { return false }
+        let sub = if let s = src.slice(from: done, to: done &+ chunk) { s } else { return false }
+        if !phys.writePhys(pa, sub, chunk) { return false }
+        done = done &+ chunk
+    }
+    true
+}
+
+func simShRd32[P: PanthorPhys](_ sim: PanthorSim, _ phys: P, off: UInt32) -> UInt32 {
+    var b: [8]UInt8 = [0; 8]
+    var sp = b.mutSpan()
+    if !simVaRead(sim, phys, asSlot: 0, va: panthor_lib.FW_SHARED_VA.to[UInt64]() &+ off.to[UInt64](), dst: &sp, len: 4) {
+        return 0
+    }
+    bRd32(b.span(), 0)
+}
+
+func simShWr32[P: PanthorPhys](_ sim: PanthorSim, _ phys: inout P, off: UInt32, v: UInt32) {
+    var b: [8]UInt8 = [0; 8]
+    bWr32(&b, 0, v)
+    let _ = simVaWrite(sim, &phys, asSlot: 0, va: panthor_lib.FW_SHARED_VA.to[UInt64]() &+ off.to[UInt64](), src: b.span(), len: 4)
+}
+
+func simShRd64[P: PanthorPhys](_ sim: PanthorSim, _ phys: P, off: UInt32) -> UInt64 {
+    var b: [8]UInt8 = [0; 8]
+    var sp = b.mutSpan()
+    if !simVaRead(sim, phys, asSlot: 0, va: panthor_lib.FW_SHARED_VA.to[UInt64]() &+ off.to[UInt64](), dst: &sp, len: 8) {
+        return 0
+    }
+    bRd64(b.span(), 0)
+}
+
+func simCsgInOff(_ g: UInt32) -> UInt32 { SIM_CSG_IO_BASE &+ g &* SIM_CSG_IO_STRIDE }
+func simCsgOutOff(_ g: UInt32) -> UInt32 { SIM_CSG_IO_BASE &+ g &* SIM_CSG_IO_STRIDE &+ 0x100 }
+func simCsInOff(_ g: UInt32, _ j: UInt32) -> UInt32 {
+    SIM_CSG_IO_BASE &+ g &* SIM_CSG_IO_STRIDE &+ 0x200 &+ j &* SIM_CS_IO_STRIDE
+}
+func simCsOutOff(_ g: UInt32, _ j: UInt32) -> UInt32 { simCsInOff(g, j) &+ 0x80 }
+
+func simNoteIrq(_ sim: inout PanthorSim, line: UInt8) {
+    let active: Bool = if line == 0 {
+        (sim.jobIntRaw & sim.jobIntMask) != 0
+    } else if line == 1 {
+        (sim.mmuIntRaw & sim.mmuIntMask) != 0
+    } else {
+        (sim.gpuIntRaw & sim.gpuIntMask) != 0
+    }
+    if active {
+        sim.pendingIrqBits = sim.pendingIrqBits | (1 << line)
+    }
+}
+
+func simFaultAs(_ sim: inout PanthorSim, asSlot: UInt32, badVa: UInt64) {
+    if asSlot.to[Int]() >= SIM_MAX_AS { return }
+    let idx = asSlot.to[Int]()
+    sim.asFaultStatus[idx] = 0xc3
+    sim.asFaultAddr[idx] = badVa
+    sim.mmuIntRaw = sim.mmuIntRaw | (1 << asSlot)
+    simNoteIrq(&sim, line: 1)
+}
+
+func simBootFirmware[P: PanthorPhys](_ sim: inout PanthorSim, _ phys: inout P) {
+    if simWalkVa(sim, phys, asSlot: 0, va: panthor_lib.FW_SHARED_VA.to[UInt64]()) == nil {
+        simFaultAs(&sim, asSlot: 0, badVa: panthor_lib.FW_SHARED_VA.to[UInt64]())
+        return
+    }
+    // Global header: CSF v3.13.0
+    simShWr32(sim, &phys, off: 0x00, v: (3 << 24) | (13 << 16))
+    simShWr32(sim, &phys, off: 0x04, v: 1)
+    simShWr32(sim, &phys, off: 0x08, v: panthor_lib.FW_SHARED_VA &+ SIM_GLB_IN_OFF)
+    simShWr32(sim, &phys, off: 0x0c, v: panthor_lib.FW_SHARED_VA &+ SIM_GLB_OUT_OFF)
+    simShWr32(sim, &phys, off: 0x10, v: SIM_MAX_CSG.toWrapping[UInt32]())
+    simShWr32(sim, &phys, off: 0x14, v: SIM_CSG_STRIDE)
+    simShWr32(sim, &phys, off: 0x1c, v: 0)
+    simShWr32(sim, &phys, off: SIM_GLB_IN_OFF &+ panthor_lib.GLB_REQ.toWrapping[UInt32](), v: 0)
+    simShWr32(sim, &phys, off: SIM_GLB_OUT_OFF &+ panthor_lib.GLB_ACK.toWrapping[UInt32](), v: 0)
+    simShWr32(sim, &phys, off: SIM_GLB_IN_OFF &+ panthor_lib.GLB_DB_REQ.toWrapping[UInt32](), v: 0)
+    simShWr32(sim, &phys, off: SIM_GLB_OUT_OFF &+ panthor_lib.GLB_DB_ACK.toWrapping[UInt32](), v: 0)
+
+    var g: UInt32 = 0
+    while g < SIM_MAX_CSG.toWrapping[UInt32]() {
+        let meta = SIM_CSG_META_BASE &+ g &* SIM_CSG_STRIDE
+        simShWr32(sim, &phys, off: meta &+ 0x00, v: 1)
+        simShWr32(sim, &phys, off: meta &+ 0x04, v: panthor_lib.FW_SHARED_VA &+ simCsgInOff(g))
+        simShWr32(sim, &phys, off: meta &+ 0x08, v: panthor_lib.FW_SHARED_VA &+ simCsgOutOff(g))
+        simShWr32(sim, &phys, off: meta &+ 0x0c, v: 0x4000) // 16 KiB suspend buf
+        simShWr32(sim, &phys, off: meta &+ 0x10, v: 0x1000) // 4 KiB protm suspend
+        simShWr32(sim, &phys, off: meta &+ 0x14, v: SIM_MAX_CS.toWrapping[UInt32]())
+        simShWr32(sim, &phys, off: meta &+ 0x18, v: SIM_CS_STRIDE)
+
+        simShWr32(sim, &phys, off: simCsgInOff(g) &+ panthor_lib.CSG_REQ.toWrapping[UInt32](), v: 0)
+        simShWr32(sim, &phys, off: simCsgOutOff(g) &+ panthor_lib.CSG_ACK.toWrapping[UInt32](), v: 0)
+        simShWr32(sim, &phys, off: simCsgInOff(g) &+ panthor_lib.CSG_DB_REQ.toWrapping[UInt32](), v: 0)
+        simShWr32(sim, &phys, off: simCsgOutOff(g) &+ panthor_lib.CSG_DB_ACK.toWrapping[UInt32](), v: 0)
+        simShWr32(sim, &phys, off: simCsgInOff(g) &+ panthor_lib.CSG_CS_IRQ_ACK.toWrapping[UInt32](), v: 0)
+        simShWr32(sim, &phys, off: simCsgOutOff(g) &+ panthor_lib.CSG_CS_IRQ_REQ.toWrapping[UInt32](), v: 0)
+
+        var j: UInt32 = 0
+        while j < SIM_MAX_CS.toWrapping[UInt32]() {
+            let cmeta = meta &+ SIM_CS_META_OFF &+ j &* SIM_CS_STRIDE
+            simShWr32(sim, &phys, off: cmeta &+ 0x00, v: 0x0000_087f) // 128 work regs, 8 scoreboards
+            simShWr32(sim, &phys, off: cmeta &+ 0x04, v: panthor_lib.FW_SHARED_VA &+ simCsInOff(g, j))
+            simShWr32(sim, &phys, off: cmeta &+ 0x08, v: panthor_lib.FW_SHARED_VA &+ simCsOutOff(g, j))
+            simShWr32(sim, &phys, off: simCsInOff(g, j) &+ panthor_lib.CS_REQ.toWrapping[UInt32](), v: 0)
+            simShWr32(sim, &phys, off: simCsOutOff(g, j) &+ panthor_lib.CS_ACK.toWrapping[UInt32](), v: 0)
+            j = j &+ 1
+        }
+        sim.csgs[g.to[Int]()] = SimCsg.empty()
+        g = g &+ 1
+    }
+
+    sim.mcuStatus = panthor_lib.MCU_STATUS_ENABLED
+    sim.jobIntRaw = sim.jobIntRaw | panthor_lib.JOB_INT_GLOBAL
+    simNoteIrq(&sim, line: 0)
+}
+
+func simSaveSuspend[P: PanthorPhys](_ sim: PanthorSim, _ phys: inout P, g: Int) {
+    let sva = sim.csgs[g].suspendVa
+    if sva == 0 { return }
+    var b: [8]UInt8 = [0; 8]
+    var j: Int = 0
+    while j < SIM_MAX_CS {
+        let base = sva &+ (j * 1024).to[UInt64]()
+        var r: Int = 0
+        while r < SIM_WORK_REGS {
+            bWr64(&b, sim.csgs[g].streams[j].regs[r])
+            let _ = simVaWrite(sim, &phys, asSlot: 0, va: base &+ (r * 8).to[UInt64](), src: b.span(), len: 8)
+            r = r &+ 1
+        }
+        j = j &+ 1
+    }
+}
+
+func simRestoreSuspend[P: PanthorPhys](_ sim: inout PanthorSim, _ phys: P, g: Int) {
+    let sva = sim.csgs[g].suspendVa
+    if sva == 0 { return }
+    var b: [8]UInt8 = [0; 8]
+    var j: Int = 0
+    while j < SIM_MAX_CS {
+        let base = sva &+ (j * 1024).to[UInt64]()
+        var r: Int = 0
+        while r < SIM_WORK_REGS {
+            var sp = b.mutSpan()
+            if simVaRead(sim, phys, asSlot: 0, va: base &+ (r * 8).to[UInt64](), dst: &sp, len: 8) {
+                sim.csgs[g].streams[j].regs[r] = bRd64(b.span(), 0)
+            }
+            r = r &+ 1
+        }
+        j = j &+ 1
+    }
+}
+
+func simExecInsn[P: PanthorPhys](
+    _ sim: inout PanthorSim,
+    _ phys: inout P,
+    g: Int,
+    j: Int,
+    insn: UInt64,
+    inCall: Bool
+) -> (Bool, Int32) {
+    let asSlot = sim.csgs[g].asSlot
+    let op = ((insn >> 56) & 0xff).toWrapping[UInt8]()
+
+    if op == 0x00 || op == 0x03 || op == 0x24 || op == 0x2f {
+        return (true, 1)
+    }
+    if op == 0x01 { // MOV48 r, imm48
+        let r = ((insn >> 48) & 0x7f).to[Int]()
+        sim.csgs[g].streams[j].regs[r] = insn & 0xffff_ffff_ffff
+        return (true, 1)
+    }
+    if op == 0x02 { // MOV32 r, imm32
+        let r = ((insn >> 48) & 0x7f).to[Int]()
+        sim.csgs[g].streams[j].regs[r] = insn & 0xffff_ffff
+        return (true, 1)
+    }
+    if op == 0x16 { // BRANCH: cond in [31:28], signed 16-bit offset in [15:0]
+        let cond = ((insn >> 28) & 0xf).toWrapping[UInt32]()
+        if cond == 6 {
+            let rel = (insn & 0xffff).toWrapping[Int16]()
+            return (true, 1 &+ rel.to[Int32]())
+        }
+        return (true, 1)
+    }
+    if op == 0x20 { // CALL addrReg, sizeReg
+        if !inCall {
+            let ra = ((insn >> 40) & 0x7f).to[Int]()
+            let rs = ((insn >> 32) & 0x7f).to[Int]()
+            let targetVa = sim.csgs[g].streams[j].regs[ra]
+            let sz = (sim.csgs[g].streams[j].regs[rs] & 0xffff_ffff).toWrapping[UInt32]()
+            if sz > 0 {
+                if simWalkVa(sim, phys, asSlot: asSlot, va: targetVa) == nil {
+                    simFaultAs(&sim, asSlot: asSlot, badVa: targetVa)
+                    sim.csgs[g].streams[j].active = false
+                    return (false, 1)
+                }
+                sim.csgs[g].streams[j].inCall = true
+                sim.csgs[g].streams[j].callVa = targetVa
+                sim.csgs[g].streams[j].callPc = 0
+                sim.csgs[g].streams[j].callLen = sz / 8
+            }
+        }
+        return (true, 1)
+    }
+    if op == 0x33 { // SYNC_ADD64 [addr] += val
+        let ra = ((insn >> 40) & 0x7f).to[Int]()
+        let rv = ((insn >> 32) & 0x7f).to[Int]()
+        let va = sim.csgs[g].streams[j].regs[ra]
+        let add = sim.csgs[g].streams[j].regs[rv]
+        var b: [8]UInt8 = [0; 8]
+        var sp = b.mutSpan()
+        if !simVaRead(sim, phys, asSlot: asSlot, va: va, dst: &sp, len: 8) {
+            simFaultAs(&sim, asSlot: asSlot, badVa: va)
+            sim.csgs[g].streams[j].active = false
+            return (false, 1)
+        }
+        let cur = bRd64(b.span(), 0) &+ add
+        bWr64(&b, cur)
+        if !simVaWrite(sim, &phys, asSlot: asSlot, va: va, src: b.span(), len: 8) {
+            simFaultAs(&sim, asSlot: asSlot, badVa: va)
+            sim.csgs[g].streams[j].active = false
+            return (false, 1)
+        }
+        return (true, 1)
+    }
+    if op == 0x3e { // Trigger CS_TILER_OOM for heap ctx VA in regs[0]
+        let gu = g.toWrapping[UInt32]()
+        let ju = j.toWrapping[UInt32]()
+        let cout = simCsOutOff(gu, ju)
+        let cin = simCsInOff(gu, ju)
+        let heapVa = sim.csgs[g].streams[j].regs[0]
+        simShWr32(sim, &phys, off: cout &+ panthor_lib.CS_HEAP_VT_START.toWrapping[UInt32](), v: 2)
+        simShWr32(sim, &phys, off: cout &+ panthor_lib.CS_HEAP_VT_END.toWrapping[UInt32](), v: 1)
+        simShWr32(sim, &phys, off: cout &+ panthor_lib.CS_HEAP_FRAG_END.toWrapping[UInt32](), v: 0)
+        simShWr32(sim, &phys, off: cout &+ panthor_lib.CS_HEAP_ADDRESS.toWrapping[UInt32](), v: (heapVa & 0xffff_ffff).toWrapping[UInt32]())
+        simShWr32(sim, &phys, off: cout &+ panthor_lib.CS_HEAP_ADDRESS.toWrapping[UInt32]() &+ 4, v: (heapVa >> 32).toWrapping[UInt32]())
+        let creq = simShRd32(sim, phys, off: cin &+ panthor_lib.CS_REQ.toWrapping[UInt32]())
+        var cack = simShRd32(sim, phys, off: cout &+ panthor_lib.CS_ACK.toWrapping[UInt32]())
+        cack = (cack & ~panthor_lib.CS_TILER_OOM) | (~creq & panthor_lib.CS_TILER_OOM)
+        simShWr32(sim, &phys, off: cout &+ panthor_lib.CS_ACK.toWrapping[UInt32](), v: cack)
+
+        let csgOut = simCsgOutOff(gu)
+        let csgIn = simCsgInOff(gu)
+        var ireq = simShRd32(sim, phys, off: csgOut &+ panthor_lib.CSG_CS_IRQ_REQ.toWrapping[UInt32]())
+        let iack = simShRd32(sim, phys, off: csgIn &+ panthor_lib.CSG_CS_IRQ_ACK.toWrapping[UInt32]())
+        let bit: UInt32 = 1 << ju
+        ireq = (ireq & ~bit) | (~iack & bit)
+        simShWr32(sim, &phys, off: csgOut &+ panthor_lib.CSG_CS_IRQ_REQ.toWrapping[UInt32](), v: ireq)
+
+        sim.csgs[g].streams[j].pausedOom = true
+        if inCall {
+            sim.csgs[g].streams[j].callPc = sim.csgs[g].streams[j].callPc &+ 1
+        }
+        sim.jobIntRaw = sim.jobIntRaw | (1 << gu)
+        simNoteIrq(&sim, line: 0)
+        return (false, 1)
+    }
+    (true, 1)
+}
+
+public func simStep[P: PanthorPhys](_ sim: inout PanthorSim, _ phys: inout P, budgetInsns: UInt32) {
+    if sim.dead || sim.mcuStatus != panthor_lib.MCU_STATUS_ENABLED || !sim.l2Ready {
+        return
+    }
+    sim.cycleCount = sim.cycleCount &+ 1000
+    sim.timestampTicks = sim.timestampTicks &+ 24_000
+
+    var order: [8]Int = [0; 8]
+    var nAct: Int = 0
+    var g: Int = 0
+    while g < SIM_MAX_CSG {
+        if sim.csgs[g].active {
+            order[nAct] = g
+            nAct = nAct &+ 1
+        }
+        g = g &+ 1
+    }
+    var oi: Int = 1
+    while oi < nAct {
+        let key = order[oi]
+        let kp = sim.csgs[key].csgPriority
+        var k = oi
+        while k > 0 && sim.csgs[order[k &- 1]].csgPriority < kp {
+            order[k] = order[k &- 1]
+            k = k &- 1
+        }
+        order[k] = key
+        oi = oi &+ 1
+    }
+
+    var ranGroups: Int = 0
+    var idx: Int = 0
+    while idx < nAct && ranGroups < panthor_lib.AT_ONCE {
+        let gi = order[idx]
+        let gu = gi.toWrapping[UInt32]()
+        var groupHasWork = false
+        var syncUpdated = false
+
+        var ji: Int = 0
+        while ji < SIM_MAX_CS {
+            if sim.csgs[gi].streams[ji].active && !sim.csgs[gi].streams[ji].pausedOom && sim.csgs[gi].streams[ji].ringSize > 0 {
+                var ib: [8]UInt8 = [0; 8]
+                var ibSp = ib.mutSpan()
+                if simVaRead(sim, phys, asSlot: 0, va: sim.csgs[gi].streams[ji].userInVa, dst: &ibSp, len: 8) {
+                    let insert = bRd64(ib.span(), 0)
+                    if sim.csgs[gi].streams[ji].extract < insert
+                        || sim.csgs[gi].streams[ji].inCall
+                        || sim.csgs[gi].streams[ji].jobPc < sim.csgs[gi].streams[ji].jobEnd
+                    {
+                        groupHasWork = true
+                        var step: UInt32 = 0
+                        while step < budgetInsns {
+                            if !sim.csgs[gi].streams[ji].active || sim.csgs[gi].streams[ji].pausedOom {
+                                break
+                            }
+                            if sim.csgs[gi].streams[ji].inCall {
+                                if sim.csgs[gi].streams[ji].callPc >= sim.csgs[gi].streams[ji].callLen {
+                                    sim.csgs[gi].streams[ji].inCall = false
+                                    step = step &+ 1
+                                    continue
+                                }
+                                let iva = sim.csgs[gi].streams[ji].callVa &+ sim.csgs[gi].streams[ji].callPc.to[UInt64]() * 8
+                                var wb: [8]UInt8 = [0; 8]
+                                var wsp = wb.mutSpan()
+                                if !simVaRead(sim, phys, asSlot: sim.csgs[gi].asSlot, va: iva, dst: &wsp, len: 8) {
+                                    simFaultAs(&sim, asSlot: sim.csgs[gi].asSlot, badVa: iva)
+                                    sim.csgs[gi].streams[ji].active = false
+                                    break
+                                }
+                                let (ok, delta) = simExecInsn(&sim, &phys, g: gi, j: ji, insn: bRd64(wb.span(), 0), inCall: true)
+                                if !ok { break }
+                                let nxt = sim.csgs[gi].streams[ji].callPc.to[Int64]() &+ delta.to[Int64]()
+                                sim.csgs[gi].streams[ji].callPc = if nxt < 0 { 0 } else { nxt.toWrapping[UInt32]() }
+                                step = step &+ 1
+                                continue
+                            }
+
+                            if sim.csgs[gi].streams[ji].jobPc >= sim.csgs[gi].streams[ji].jobEnd {
+                                if sim.csgs[gi].streams[ji].extract >= insert {
+                                    break
+                                }
+                                sim.csgs[gi].streams[ji].jobPc = sim.csgs[gi].streams[ji].extract
+                                sim.csgs[gi].streams[ji].jobEnd = sim.csgs[gi].streams[ji].extract &+ panthor_lib.RING_JOB_BYTES
+                            }
+
+                            let off = sim.csgs[gi].streams[ji].jobPc % sim.csgs[gi].streams[ji].ringSize.to[UInt64]()
+                            let rva = sim.csgs[gi].streams[ji].ringVa &+ off
+                            var wb: [8]UInt8 = [0; 8]
+                            var wsp = wb.mutSpan()
+                            if !simVaRead(sim, phys, asSlot: sim.csgs[gi].asSlot, va: rva, dst: &wsp, len: 8) {
+                                simFaultAs(&sim, asSlot: sim.csgs[gi].asSlot, badVa: rva)
+                                sim.csgs[gi].streams[ji].active = false
+                                break
+                            }
+                            let (ok, _) = simExecInsn(&sim, &phys, g: gi, j: ji, insn: bRd64(wb.span(), 0), inCall: false)
+                            if !ok { break }
+                            sim.csgs[gi].streams[ji].jobPc = sim.csgs[gi].streams[ji].jobPc &+ 8
+                            if sim.csgs[gi].streams[ji].jobPc >= sim.csgs[gi].streams[ji].jobEnd && !sim.csgs[gi].streams[ji].inCall {
+                                sim.csgs[gi].streams[ji].extract = sim.csgs[gi].streams[ji].jobEnd
+                                var eb: [8]UInt8 = [0; 8]
+                                bWr64(&eb, sim.csgs[gi].streams[ji].extract)
+                                let _ = simVaWrite(sim, &phys, asSlot: 0, va: sim.csgs[gi].streams[ji].userOutVa, src: eb.span(), len: 8)
+                                syncUpdated = true
+                            }
+                            step = step &+ 1
+                        }
+                    }
+                }
+            }
+            ji = ji &+ 1
+        }
+
+        if groupHasWork { ranGroups = ranGroups &+ 1 }
+        if syncUpdated {
+            let inp = simCsgInOff(gu)
+            let outp = simCsgOutOff(gu)
+            let req = simShRd32(sim, phys, off: inp &+ panthor_lib.CSG_REQ.toWrapping[UInt32]())
+            var ack = simShRd32(sim, phys, off: outp &+ panthor_lib.CSG_ACK.toWrapping[UInt32]())
+            ack = (ack & ~panthor_lib.CSG_SYNC_UPDATE) | (~req & panthor_lib.CSG_SYNC_UPDATE)
+            simShWr32(sim, &phys, off: outp &+ panthor_lib.CSG_ACK.toWrapping[UInt32](), v: ack)
+            sim.jobIntRaw = sim.jobIntRaw | (1 << gu)
+            simNoteIrq(&sim, line: 0)
+        }
+        idx = idx &+ 1
+    }
+}
+
+func simHandleGlobalDb[P: PanthorPhys](_ sim: inout PanthorSim, _ phys: inout P) {
+    if sim.mcuStatus != panthor_lib.MCU_STATUS_ENABLED || sim.dead { return }
+    let greq = simShRd32(sim, phys, off: SIM_GLB_IN_OFF &+ panthor_lib.GLB_REQ.toWrapping[UInt32]())
+    var gack = simShRd32(sim, phys, off: SIM_GLB_OUT_OFF &+ panthor_lib.GLB_ACK.toWrapping[UInt32]())
+    let toggles = panthor_lib.GLB_CONFIG_BITS | panthor_lib.GLB_REQ_PING
+    gack = (gack & ~toggles) | (greq & toggles)
+
+    if (greq & panthor_lib.GLB_REQ_HALT) != 0 {
+        gack = gack | panthor_lib.GLB_REQ_HALT
+        simShWr32(sim, &phys, off: SIM_GLB_OUT_OFF &+ panthor_lib.GLB_ACK.toWrapping[UInt32](), v: gack)
+        sim.mcuStatus = panthor_lib.MCU_STATUS_HALTED
+        return
+    }
+    simShWr32(sim, &phys, off: SIM_GLB_OUT_OFF &+ panthor_lib.GLB_ACK.toWrapping[UInt32](), v: gack)
+
+    let dbReq = simShRd32(sim, phys, off: SIM_GLB_IN_OFF &+ panthor_lib.GLB_DB_REQ.toWrapping[UInt32]())
+    let dbAck = simShRd32(sim, phys, off: SIM_GLB_OUT_OFF &+ panthor_lib.GLB_DB_ACK.toWrapping[UInt32]())
+    let dbDiff = dbReq ^ dbAck
+    simShWr32(sim, &phys, off: SIM_GLB_OUT_OFF &+ panthor_lib.GLB_DB_ACK.toWrapping[UInt32](), v: dbReq)
+
+    var resumedOom = false
+    var g: UInt32 = 0
+    while g < SIM_MAX_CSG.toWrapping[UInt32]() {
+        if (dbDiff & (1 << g)) != 0 {
+            let gi = g.to[Int]()
+            let inp = simCsgInOff(g)
+            let outp = simCsgOutOff(g)
+            let req = simShRd32(sim, phys, off: inp &+ panthor_lib.CSG_REQ.toWrapping[UInt32]())
+            var ack = simShRd32(sim, phys, off: outp &+ panthor_lib.CSG_ACK.toWrapping[UInt32]())
+            let wantState = req & panthor_lib.CSG_STATE_MASK
+
+            if ((req ^ ack) & panthor_lib.CSG_ENDPOINT_CONFIG) != 0 {
+                let ep = simShRd32(sim, phys, off: inp &+ panthor_lib.CSG_EP_REQ.toWrapping[UInt32]())
+                sim.csgs[gi].csgPriority = ((ep >> 28) & 0xf).toWrapping[UInt8]()
+                ack = (ack & ~panthor_lib.CSG_ENDPOINT_CONFIG) | (req & panthor_lib.CSG_ENDPOINT_CONFIG)
+            }
+
+            if wantState == panthor_lib.CSG_START || wantState == panthor_lib.CSG_RESUME {
+                sim.csgs[gi].asSlot = simShRd32(sim, phys, off: inp &+ panthor_lib.CSG_CONFIG.toWrapping[UInt32]()) & 0xf
+                sim.csgs[gi].suspendVa = simShRd64(sim, phys, off: inp &+ panthor_lib.CSG_SUSPEND_BUF.toWrapping[UInt32]())
+                sim.csgs[gi].protmSuspendVa = simShRd64(sim, phys, off: inp &+ panthor_lib.CSG_PROTM_SUSPEND_BUF.toWrapping[UInt32]())
+                if wantState == panthor_lib.CSG_RESUME && !sim.csgs[gi].active {
+                    simRestoreSuspend(&sim, phys, g: gi)
+                } else if wantState == panthor_lib.CSG_START && !sim.csgs[gi].active {
+                    sim.csgs[gi].streams = [SimStream.empty(); 8]
+                }
+                sim.csgs[gi].active = true
+
+                let sdbReq = simShRd32(sim, phys, off: inp &+ panthor_lib.CSG_DB_REQ.toWrapping[UInt32]())
+                simShWr32(sim, &phys, off: outp &+ panthor_lib.CSG_DB_ACK.toWrapping[UInt32](), v: sdbReq)
+
+                var j: UInt32 = 0
+                while j < SIM_MAX_CS.toWrapping[UInt32]() {
+                    let ji = j.to[Int]()
+                    let cin = simCsInOff(g, j)
+                    let cout = simCsOutOff(g, j)
+                    let creq = simShRd32(sim, phys, off: cin &+ panthor_lib.CS_REQ.toWrapping[UInt32]())
+                    if (creq & 7) == 1 {
+                        sim.csgs[gi].streams[ji].active = true
+                        sim.csgs[gi].streams[ji].ringVa = simShRd64(sim, phys, off: cin &+ panthor_lib.CS_BASE.toWrapping[UInt32]())
+                        sim.csgs[gi].streams[ji].ringSize = simShRd32(sim, phys, off: cin &+ panthor_lib.CS_SIZE.toWrapping[UInt32]())
+                        sim.csgs[gi].streams[ji].userInVa = simShRd64(sim, phys, off: cin &+ panthor_lib.CS_USER_INPUT.toWrapping[UInt32]())
+                        sim.csgs[gi].streams[ji].userOutVa = simShRd64(sim, phys, off: cin &+ panthor_lib.CS_USER_OUTPUT.toWrapping[UInt32]())
+                        let cfg = simShRd32(sim, phys, off: cin &+ panthor_lib.CS_CONFIG.toWrapping[UInt32]())
+                        sim.csgs[gi].streams[ji].priority = (cfg & 0xf).toWrapping[UInt8]()
+                        sim.csgs[gi].streams[ji].doorbell = ((cfg >> 8) & 0xff).toWrapping[UInt8]()
+                        var eb: [8]UInt8 = [0; 8]
+                        var esp = eb.mutSpan()
+                        if simVaRead(sim, phys, asSlot: 0, va: sim.csgs[gi].streams[ji].userOutVa, dst: &esp, len: 8) {
+                            sim.csgs[gi].streams[ji].extract = bRd64(eb.span(), 0)
+                        }
+                        if sim.csgs[gi].streams[ji].pausedOom {
+                            let cack = simShRd32(sim, phys, off: cout &+ panthor_lib.CS_ACK.toWrapping[UInt32]())
+                            if ((creq ^ cack) & panthor_lib.CS_TILER_OOM) == 0 {
+                                sim.csgs[gi].streams[ji].pausedOom = false
+                                resumedOom = true
+                            }
+                        }
+                        var cack = simShRd32(sim, phys, off: cout &+ panthor_lib.CS_ACK.toWrapping[UInt32]())
+                        cack = (cack & ~7) | 1
+                        simShWr32(sim, &phys, off: cout &+ panthor_lib.CS_ACK.toWrapping[UInt32](), v: cack)
+                    }
+                    j = j &+ 1
+                }
+                ack = (ack & ~panthor_lib.CSG_STATE_MASK) | wantState
+            } else if wantState == panthor_lib.CSG_SUSPEND {
+                if sim.csgs[gi].active {
+                    simSaveSuspend(sim, &phys, g: gi)
+                    sim.csgs[gi].active = false
+                }
+                ack = (ack & ~panthor_lib.CSG_STATE_MASK) | panthor_lib.CSG_SUSPEND
+            } else if wantState == panthor_lib.CSG_TERMINATE {
+                sim.csgs[gi].active = false
+                sim.csgs[gi].streams = [SimStream.empty(); 8]
+                ack = (ack & ~panthor_lib.CSG_STATE_MASK) | panthor_lib.CSG_TERMINATE
+            }
+            simShWr32(sim, &phys, off: outp &+ panthor_lib.CSG_ACK.toWrapping[UInt32](), v: ack)
+        }
+        g = g &+ 1
+    }
+    if resumedOom {
+        simStep(&sim, &phys, budgetInsns: 64)
+    }
+}
+
+public func simRead32(_ sim: inout PanthorSim, _ off: UInt32) -> UInt32 {
+    if off == panthor_lib.REG_GPU_ID { return 0xc870_0008 }
+    if off == panthor_lib.REG_L2_FEATURES { return 0x0813_0306 }
+    if off == panthor_lib.REG_CORE_FEATURES { return 0 }
+    if off == panthor_lib.REG_TILER_FEATURES { return 0x0000_0809 }
+    if off == panthor_lib.REG_MEM_FEATURES { return 0x0000_0301 }
+    if off == panthor_lib.REG_MMU_FEATURES { return 0x0000_2830 }
+    if off == panthor_lib.REG_AS_PRESENT { return 0x0000_00ff }
+    if off == panthor_lib.REG_CSF_ID { return 0x0420_0412 }
+    if off == panthor_lib.REG_GPU_FEATURES { return (panthor_lib.FEATURE_RAY_INTERSECTION & 0xffff_ffff).toWrapping[UInt32]() }
+    if off == panthor_lib.REG_GPU_FEATURES &+ 4 { return 0 }
+    if off == panthor_lib.REG_SHADER_PRESENT { return (panthor_lib.SKY1_FULL_SHADER_PRESENT & 0xffff_ffff).toWrapping[UInt32]() }
+    if off == panthor_lib.REG_SHADER_PRESENT &+ 4 { return 0 }
+    if off == panthor_lib.REG_TILER_PRESENT { return 1 }
+    if off == panthor_lib.REG_TILER_PRESENT &+ 4 { return 0 }
+    if off == panthor_lib.REG_L2_PRESENT { return 1 }
+    if off == panthor_lib.REG_L2_PRESENT &+ 4 { return 0 }
+    if off == panthor_lib.REG_L2_READY { return if sim.l2Ready { 1 } else { 0 } }
+    if off == panthor_lib.REG_L2_READY &+ 4 || off == panthor_lib.REG_L2_PWRTRANS || off == panthor_lib.REG_L2_PWRTRANS &+ 4 { return 0 }
+    if off == panthor_lib.REG_THREAD_MAX_THREADS { return 2048 }
+    if off == panthor_lib.REG_THREAD_MAX_WORKGROUP_SIZE { return 1024 }
+    if off == panthor_lib.REG_THREAD_MAX_BARRIER_SIZE { return 1024 }
+    if off == panthor_lib.REG_THREAD_FEATURES { return 0x0a04_0000 }
+    if off == panthor_lib.REG_COHERENCY_FEATURES { return 0x21 }
+    if off == panthor_lib.REG_COHERENCY_PROTOCOL { return sim.coherencyProto }
+    if off == panthor_lib.REG_MCU_CONTROL { return sim.mcuControl }
+    if off == panthor_lib.REG_MCU_STATUS { return sim.mcuStatus }
+    if off == panthor_lib.REG_GPU_INT &+ panthor_lib.INT_RAWSTAT { return sim.gpuIntRaw }
+    if off == panthor_lib.REG_GPU_INT &+ panthor_lib.INT_MASK { return sim.gpuIntMask }
+    if off == panthor_lib.REG_GPU_INT &+ panthor_lib.INT_STAT { return sim.gpuIntRaw & sim.gpuIntMask }
+    if off == panthor_lib.REG_JOB_INT &+ panthor_lib.INT_RAWSTAT { return sim.jobIntRaw }
+    if off == panthor_lib.REG_JOB_INT &+ panthor_lib.INT_MASK { return sim.jobIntMask }
+    if off == panthor_lib.REG_JOB_INT &+ panthor_lib.INT_STAT { return sim.jobIntRaw & sim.jobIntMask }
+    if off == panthor_lib.REG_MMU_INT &+ panthor_lib.INT_RAWSTAT { return sim.mmuIntRaw }
+    if off == panthor_lib.REG_MMU_INT &+ panthor_lib.INT_MASK { return sim.mmuIntMask }
+    if off == panthor_lib.REG_MMU_INT &+ panthor_lib.INT_STAT { return sim.mmuIntRaw & sim.mmuIntMask }
+    if off == panthor_lib.REG_GPU_FAULT_STATUS { return sim.gpuFaultStatus }
+    if off == panthor_lib.REG_GPU_FAULT_ADDR { return (sim.gpuFaultAddr & 0xffff_ffff).toWrapping[UInt32]() }
+    if off == panthor_lib.REG_GPU_FAULT_ADDR &+ 4 { return (sim.gpuFaultAddr >> 32).toWrapping[UInt32]() }
+    if off == panthor_lib.REG_TIMESTAMP {
+        sim.timestampTicks = sim.timestampTicks &+ 240
+        return (sim.timestampTicks & 0xffff_ffff).toWrapping[UInt32]()
+    }
+    if off == panthor_lib.REG_TIMESTAMP &+ 4 { return (sim.timestampTicks >> 32).toWrapping[UInt32]() }
+    if off == panthor_lib.REG_CYCLE_COUNT {
+        sim.cycleCount = sim.cycleCount &+ 900
+        return (sim.cycleCount & 0xffff_ffff).toWrapping[UInt32]()
+    }
+    if off == panthor_lib.REG_CYCLE_COUNT &+ 4 { return (sim.cycleCount >> 32).toWrapping[UInt32]() }
+
+    if off >= panthor_lib.AS_BASE && off < panthor_lib.AS_BASE &+ SIM_MAX_AS.toWrapping[UInt32]() * panthor_lib.AS_STRIDE {
+        let slot = ((off &- panthor_lib.AS_BASE) / panthor_lib.AS_STRIDE).to[Int]()
+        let reg = (off &- panthor_lib.AS_BASE) % panthor_lib.AS_STRIDE
+        if reg == panthor_lib.AS_STATUS { return if sim.dead { 1 } else { 0 } }
+        if reg == panthor_lib.AS_FAULTSTATUS { return sim.asFaultStatus[slot] }
+        if reg == panthor_lib.AS_FAULTADDRESS { return (sim.asFaultAddr[slot] & 0xffff_ffff).toWrapping[UInt32]() }
+        if reg == panthor_lib.AS_FAULTADDRESS &+ 4 { return (sim.asFaultAddr[slot] >> 32).toWrapping[UInt32]() }
+    }
+    0
+}
+
+public func simWrite32[P: PanthorPhys](_ sim: inout PanthorSim, _ phys: inout P, _ off: UInt32, _ v: UInt32) {
+    if off == panthor_lib.REG_GPU_INT &+ panthor_lib.INT_CLEAR { sim.gpuIntRaw = sim.gpuIntRaw & ~v; return }
+    if off == panthor_lib.REG_GPU_INT &+ panthor_lib.INT_MASK { sim.gpuIntMask = v; return }
+    if off == panthor_lib.REG_JOB_INT &+ panthor_lib.INT_CLEAR { sim.jobIntRaw = sim.jobIntRaw & ~v; return }
+    if off == panthor_lib.REG_JOB_INT &+ panthor_lib.INT_MASK { sim.jobIntMask = v; return }
+    if off == panthor_lib.REG_MMU_INT &+ panthor_lib.INT_CLEAR { sim.mmuIntRaw = sim.mmuIntRaw & ~v; return }
+    if off == panthor_lib.REG_MMU_INT &+ panthor_lib.INT_MASK { sim.mmuIntMask = v; return }
+    if off == panthor_lib.REG_COHERENCY_PROTOCOL { sim.coherencyProto = v; return }
+    if off == panthor_lib.REG_SYSC_PBHA_OVERRIDE &+ 12 { sim.syscPbha3 = v; return }
+    if off == panthor_lib.REG_GPU_CMD {
+        if sim.dead { return }
+        if (v & 0xff) == 1 {
+            sim.l2Ready = false
+            sim.mcuControl = 0
+            sim.mcuStatus = panthor_lib.MCU_STATUS_DISABLED
+            sim.csgs = [SimCsg.empty(); 8]
+            sim.gpuIntRaw = sim.gpuIntRaw | panthor_lib.INT_RESET_COMPLETED
+        } else if (v & 0xff) == 4 {
+            sim.gpuIntRaw = sim.gpuIntRaw | panthor_lib.INT_CLEAN_CACHES_COMPLETED
+        }
+        return
+    }
+    if off == panthor_lib.REG_L2_PWRON {
+        if !sim.dead && (v & 1) != 0 { sim.l2Ready = true }
+        return
+    }
+    if off == panthor_lib.REG_L2_PWROFF {
+        if !sim.dead && (v & 1) != 0 { sim.l2Ready = false }
+        return
+    }
+    if off == panthor_lib.REG_MCU_CONTROL {
+        let prev = sim.mcuStatus
+        sim.mcuControl = v
+        if sim.dead { return }
+        if v == panthor_lib.MCU_CTRL_AUTO || v == panthor_lib.MCU_CTRL_ENABLE {
+            simBootFirmware(&sim, &phys)
+        } else if v == panthor_lib.MCU_CTRL_DISABLE {
+            sim.mcuStatus = panthor_lib.MCU_STATUS_DISABLED
+            if prev == panthor_lib.MCU_STATUS_ENABLED {
+                sim.gpuIntRaw = sim.gpuIntRaw | panthor_lib.INT_MCU_STATUS_CHANGED
+                simNoteIrq(&sim, line: 2)
+            }
+        }
+        return
+    }
+    if off == panthor_lib.DOORBELL_BASE {
+        simHandleGlobalDb(&sim, &phys)
+        return
+    }
+    if off >= panthor_lib.REG_SYSC_ALLOC && off < panthor_lib.REG_SYSC_ALLOC &+ 32 {
+        sim.syscAlloc[((off &- panthor_lib.REG_SYSC_ALLOC) / 4).to[Int]()] = v
+        return
+    }
+    if off >= panthor_lib.AS_BASE && off < panthor_lib.AS_BASE &+ SIM_MAX_AS.toWrapping[UInt32]() * panthor_lib.AS_STRIDE {
+        let slot = ((off &- panthor_lib.AS_BASE) / panthor_lib.AS_STRIDE).to[Int]()
+        let reg = (off &- panthor_lib.AS_BASE) % panthor_lib.AS_STRIDE
+        if reg == panthor_lib.AS_TRANSTAB {
+            sim.asTranstab[slot] = (sim.asTranstab[slot] & 0xffff_ffff_0000_0000) | v.to[UInt64]()
+        } else if reg == panthor_lib.AS_TRANSTAB &+ 4 {
+            sim.asTranstab[slot] = (sim.asTranstab[slot] & 0x0000_0000_ffff_ffff) | (v.to[UInt64]() << 32)
+        } else if reg == panthor_lib.AS_MEMATTR {
+            sim.asMemattr[slot] = (sim.asMemattr[slot] & 0xffff_ffff_0000_0000) | v.to[UInt64]()
+        } else if reg == panthor_lib.AS_MEMATTR &+ 4 {
+            sim.asMemattr[slot] = (sim.asMemattr[slot] & 0x0000_0000_ffff_ffff) | (v.to[UInt64]() << 32)
+        } else if reg == panthor_lib.AS_TRANSCFG {
+            sim.asTranscfg[slot] = (sim.asTranscfg[slot] & 0xffff_ffff_0000_0000) | v.to[UInt64]()
+        } else if reg == panthor_lib.AS_TRANSCFG &+ 4 {
+            sim.asTranscfg[slot] = (sim.asTranscfg[slot] & 0x0000_0000_ffff_ffff) | (v.to[UInt64]() << 32)
+        } else if reg == panthor_lib.AS_LOCKADDR {
+            sim.asLockaddr[slot] = (sim.asLockaddr[slot] & 0xffff_ffff_0000_0000) | v.to[UInt64]()
+        } else if reg == panthor_lib.AS_LOCKADDR &+ 4 {
+            sim.asLockaddr[slot] = (sim.asLockaddr[slot] & 0x0000_0000_ffff_ffff) | (v.to[UInt64]() << 32)
+        }
+        return
+    }
+    if off >= panthor_lib.DOORBELL_BASE &+ panthor_lib.DOORBELL_STRIDE
+        && off < panthor_lib.DOORBELL_BASE &+ (SIM_MAX_CSG.toWrapping[UInt32]() &+ 1) * panthor_lib.DOORBELL_STRIDE
+    {
+        simStep(&sim, &phys, budgetInsns: 64)
+    }
+}

@@ -611,6 +611,8 @@ func commitFdtNode(
         subModel = graph.PEER_SCMI
     } else if n.compatOff >= 0 && compatContains(dtb, n.compatOff, n.compatLen, "snps,designware-i2c") {
         kind = graph.BLK_I2C
+    } else if n.compatOff >= 0 && compatContains(dtb, n.compatOff, n.compatLen, "arm,mali-valhall-csf") {
+        kind = graph.BLK_GPU
     } else if n.compatOff >= 0
         && (compatContains(dtb, n.compatOff, n.compatLen, "arm,pl061")
             || compatContains(dtb, n.compatOff, n.compatLen, "snps,dw-apb-gpio"))

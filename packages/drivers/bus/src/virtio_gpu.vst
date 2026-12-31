@@ -244,16 +244,16 @@ func vgpuSubmit(
     frameSeq: UInt32,
     opFlags: UInt32,
     inFenceId: UInt32
-) using exec_sched.Sleepable -> (errno.Errno?, UInt32) {
+) using exec_sched.Sleepable -> (errno.Errno?, UInt32, UInt32, UInt32) {
     let _ = drvCtx; let _ = opFlags
     let (active, lid, slot): (Bool, UInt32, UInt32) = gVgpu.withLock({ st =>
         (st.active && !st.stopped, st.leaseId, st.drmSlot)
     })
     if !active || lid == lease.LEASE_NONE {
-        return (errno.ENXIO, accel_fence.FENCE_NONE)
+        return (errno.ENXIO, accel_fence.FENCE_NONE, 0, 0)
     }
     let gate = if let g = try? lease.leaseEnter(lid) { g } else {
-        return (errno.ENXIO, accel_fence.FENCE_NONE)
+        return (errno.ENXIO, accel_fence.FENCE_NONE, 0, 0)
     }
     defer { lease.leaseLeave(gate) }
 
@@ -263,7 +263,7 @@ func vgpuSubmit(
             nil
         } catch let e { e }
         if let e = wErr {
-            return (e, accel_fence.FENCE_NONE)
+            return (e, accel_fence.FENCE_NONE, 0, 0)
         }
     }
 
@@ -294,9 +294,9 @@ func vgpuSubmit(
     let outFence = do {
         try accel_fence.fenceCreateSignalled(driverName: "virtio_gpu")
     } catch let e {
-        return (e, accel_fence.FENCE_NONE)
+        return (e, accel_fence.FENCE_NONE, 0, 0)
     }
-    (nil, outFence)
+    (nil, outFence, 0, 1_000_000)
 }
 
 func vgpuForceUnbind(_ drvCtx: UInt64) using exec_sched.Sleepable -> (errno.Errno?, UInt32) {
@@ -460,6 +460,9 @@ public func virtioGpuAttach(_ d: pci_types.PciDev) using exec_sched.Sleepable th
         desc.ops = accel_core.DrmDevOps(
             atomicCommit: vgpuAtomicCommit,
             gpuSubmit: vgpuSubmit,
+            privIoctl: nil,
+            fileClosed: nil,
+            mmapSpecial: nil,
             unbind: vgpuForceUnbind
         )
 
