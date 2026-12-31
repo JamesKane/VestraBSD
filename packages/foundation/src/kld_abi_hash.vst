@@ -1,18 +1,210 @@
 // SPDX-License-Identifier: BSD-2-Clause
 // Copyright (c) 2026, James R Kane
 //
-// Generated deterministically from `packages/foundation/src/kapi.vst` + target ISA.
-// Kernel and every `.ko` module embed this hash to enforce exact build-time ABI match.
+// Generated deterministically by `tools/vb/build_kernel.py`.
+// Enforces exact cross-image Tier-V Vestra ABI compatibility before `core.kld.invokeKoEntry`
+// loads any function pointer across kernel / `.ko` boundaries (docs/lld/module-linking.md).
+//
+// Covered ABI dimensions (any mismatch changes `vbModuleAbiHash()` -> ENOEXEC):
+//   1. compilerVersion   (vestrac version + commit)
+//   2. target            (target name, base, os, guard-size, thread-local)
+//   3. processorBaseline (target cpu / ISA baseline)
+//   4. stackFactor       ([profile.release].stack-factor)
+//   5. fiberReserve      ([[target]].fiber-reserve)
+//   6. buildSettings     ([build].nofp, profile, optimize, debug-info, kind, pie)
+//   7. kapiSchemaDigest + kapiTypesDigest (kapi.vst SHA-256 + comptime Type.of layouts
+//      of ModuleHeader, ModCdevOps, ModFsStat, ModFsDirent, ModFsOps, ModPciDriver,
+//      ModExportSym, Kapi, and ModuleOps)
 
 module foundation.kld_abi_hash
 forbid RawMemory, Mmio, Asm, Extern
 
-public comptime func vbModuleAbiHash() -> UInt64 {
-    comptime if cfg.arch == .x86_64 {
-        0x471322de70924b5e
-    } else if cfg.arch == .aarch64 {
-        0xdd6fe90a0d60964f
-    } else {
-        0x1c93f622e99a376a
+import foundation.kapi
+
+public struct KldAbiFingerprint {
+    public var compilerVersion: Str
+    public var target: Str
+    public var processorBaseline: Str
+    public var stackFactor: UInt32
+    public var fiberReserve: UInt32
+    public var buildSettings: Str
+    public var kapiSchemaDigest: UInt64
+    public var kapiTypesDigest: UInt64
+}
+
+const FNV_OFFSET: UInt64 = 0xcbf29ce484222325
+const FNV_PRIME: UInt64 = 0x00000100000001b3
+
+comptime func mixU64(_ h: UInt64, _ v: UInt64) -> UInt64 {
+    var x = h ^ v
+    x = x &* FNV_PRIME
+    x = x ^ (x >> 33)
+    x = x &* 0xff51afd7ed558ccd
+    x ^ (x >> 33)
+}
+
+comptime func mixStr(_ h: UInt64, _ tag: UInt64, _ s: Str) -> UInt64 {
+    var acc = mixU64(h, tag)
+    let bytes = s.bytes()
+    acc = mixU64(acc, bytes.count.to[UInt64]())
+    var i: Int = 0
+    while i < bytes.count {
+        let b = bytes[i].to[UInt64]()
+        acc = (acc ^ b) &* FNV_PRIME
+        i = i &+ 1
     }
+    mixU64(acc, 0xff)
+}
+
+comptime func mixTypeLayout[T](_ h: UInt64, _ tag: UInt64) -> UInt64 {
+    var acc = mixU64(h, tag)
+    acc = mixU64(acc, Type.of(T).size.to[UInt64]())
+    mixU64(acc, Type.of(T).alignment.to[UInt64]())
+}
+
+// Pure compile-time layout digest over EVERY type shared across the kapi boundary.
+comptime func computeKapiTypesDigest() -> UInt64 {
+    var h: UInt64 = FNV_OFFSET
+    // 1. ModuleHeader
+    h = mixTypeLayout[kapi.ModuleHeader](h, 0x0100)
+    h = mixU64(h, Type.of(kapi.ModuleHeader).field("magic").offset.to[UInt64]())
+    h = mixU64(h, Type.of(kapi.ModuleHeader).field("descVersion").offset.to[UInt64]())
+    h = mixU64(h, Type.of(kapi.ModuleHeader).field("abiHash").offset.to[UInt64]())
+    h = mixU64(h, Type.of(kapi.ModuleHeader).field("modVersion").offset.to[UInt64]())
+    h = mixU64(h, Type.of(kapi.ModuleHeader).field("kind").offset.to[UInt64]())
+    h = mixU64(h, Type.of(kapi.ModuleHeader).field("flags").offset.to[UInt64]())
+    h = mixU64(h, Type.of(kapi.ModuleHeader).field("depCount").offset.to[UInt64]())
+    h = mixU64(h, Type.of(kapi.ModuleHeader).field("name").offset.to[UInt64]())
+    h = mixU64(h, Type.of(kapi.ModuleHeader).field("deps").offset.to[UInt64]())
+    // 2. ModCdevOps
+    h = mixTypeLayout[kapi.ModCdevOps](h, 0x0200)
+    h = mixU64(h, Type.of(kapi.ModCdevOps).field("ctx").offset.to[UInt64]())
+    h = mixU64(h, Type.of(kapi.ModCdevOps).field("read").offset.to[UInt64]())
+    h = mixU64(h, Type.of(kapi.ModCdevOps).field("write").offset.to[UInt64]())
+    h = mixU64(h, Type.of(kapi.ModCdevOps).field("ioctl").offset.to[UInt64]())
+    // 3. ModFsStat
+    h = mixTypeLayout[kapi.ModFsStat](h, 0x0300)
+    h = mixU64(h, Type.of(kapi.ModFsStat).field("ino").offset.to[UInt64]())
+    h = mixU64(h, Type.of(kapi.ModFsStat).field("size").offset.to[UInt64]())
+    h = mixU64(h, Type.of(kapi.ModFsStat).field("mode").offset.to[UInt64]())
+    h = mixU64(h, Type.of(kapi.ModFsStat).field("nlink").offset.to[UInt64]())
+    h = mixU64(h, Type.of(kapi.ModFsStat).field("isDir").offset.to[UInt64]())
+    // 4. ModFsDirent
+    h = mixTypeLayout[kapi.ModFsDirent](h, 0x0400)
+    h = mixU64(h, Type.of(kapi.ModFsDirent).field("ino").offset.to[UInt64]())
+    h = mixU64(h, Type.of(kapi.ModFsDirent).field("isDir").offset.to[UInt64]())
+    h = mixU64(h, Type.of(kapi.ModFsDirent).field("name").offset.to[UInt64]())
+    h = mixU64(h, Type.of(kapi.ModFsDirent).field("nameLen").offset.to[UInt64]())
+    // 5. ModFsOps
+    h = mixTypeLayout[kapi.ModFsOps](h, 0x0500)
+    h = mixU64(h, Type.of(kapi.ModFsOps).field("fsName").offset.to[UInt64]())
+    h = mixU64(h, Type.of(kapi.ModFsOps).field("fsNameLen").offset.to[UInt64]())
+    h = mixU64(h, Type.of(kapi.ModFsOps).field("mount").offset.to[UInt64]())
+    h = mixU64(h, Type.of(kapi.ModFsOps).field("unmount").offset.to[UInt64]())
+    h = mixU64(h, Type.of(kapi.ModFsOps).field("lookup").offset.to[UInt64]())
+    h = mixU64(h, Type.of(kapi.ModFsOps).field("create").offset.to[UInt64]())
+    h = mixU64(h, Type.of(kapi.ModFsOps).field("unlink").offset.to[UInt64]())
+    h = mixU64(h, Type.of(kapi.ModFsOps).field("stat").offset.to[UInt64]())
+    h = mixU64(h, Type.of(kapi.ModFsOps).field("read").offset.to[UInt64]())
+    h = mixU64(h, Type.of(kapi.ModFsOps).field("write").offset.to[UInt64]())
+    h = mixU64(h, Type.of(kapi.ModFsOps).field("readdir").offset.to[UInt64]())
+    // 6. ModPciDriver
+    h = mixTypeLayout[kapi.ModPciDriver](h, 0x0600)
+    h = mixU64(h, Type.of(kapi.ModPciDriver).field("vendorId").offset.to[UInt64]())
+    h = mixU64(h, Type.of(kapi.ModPciDriver).field("deviceId").offset.to[UInt64]())
+    h = mixU64(h, Type.of(kapi.ModPciDriver).field("classCode").offset.to[UInt64]())
+    h = mixU64(h, Type.of(kapi.ModPciDriver).field("matchClass").offset.to[UInt64]())
+    h = mixU64(h, Type.of(kapi.ModPciDriver).field("probeAttach").offset.to[UInt64]())
+    h = mixU64(h, Type.of(kapi.ModPciDriver).field("detach").offset.to[UInt64]())
+    // 7. ModExportSym
+    h = mixTypeLayout[kapi.ModExportSym](h, 0x0700)
+    h = mixU64(h, Type.of(kapi.ModExportSym).field("name").offset.to[UInt64]())
+    h = mixU64(h, Type.of(kapi.ModExportSym).field("nameLen").offset.to[UInt64]())
+    h = mixU64(h, Type.of(kapi.ModExportSym).field("handler").offset.to[UInt64]())
+    // 8. Kapi
+    h = mixTypeLayout[kapi.Kapi](h, 0x0800)
+    h = mixU64(h, Type.of(kapi.Kapi).field("logLine").offset.to[UInt64]())
+    h = mixU64(h, Type.of(kapi.Kapi).field("devfsRegisterCdev").offset.to[UInt64]())
+    h = mixU64(h, Type.of(kapi.Kapi).field("devfsUnregisterCdev").offset.to[UInt64]())
+    h = mixU64(h, Type.of(kapi.Kapi).field("vfsRegisterFs").offset.to[UInt64]())
+    h = mixU64(h, Type.of(kapi.Kapi).field("vfsUnregisterFs").offset.to[UInt64]())
+    h = mixU64(h, Type.of(kapi.Kapi).field("pciRegisterDriver").offset.to[UInt64]())
+    h = mixU64(h, Type.of(kapi.Kapi).field("pciUnregisterDriver").offset.to[UInt64]())
+    h = mixU64(h, Type.of(kapi.Kapi).field("kldFindSym").offset.to[UInt64]())
+    h = mixU64(h, Type.of(kapi.Kapi).field("kldCallSym").offset.to[UInt64]())
+    h = mixU64(h, Type.of(kapi.Kapi).field("ticksNow").offset.to[UInt64]())
+    // 9. ModuleOps
+    h = mixTypeLayout[kapi.ModuleOps](h, 0x0900)
+    h = mixU64(h, Type.of(kapi.ModuleOps).field("attach").offset.to[UInt64]())
+    h = mixU64(h, Type.of(kapi.ModuleOps).field("quiesce").offset.to[UInt64]())
+    h = mixU64(h, Type.of(kapi.ModuleOps).field("detach").offset.to[UInt64]())
+    h = mixU64(h, Type.of(kapi.ModuleOps).field("exportCount").offset.to[UInt64]())
+    h = mixU64(h, Type.of(kapi.ModuleOps).field("exports").offset.to[UInt64]())
+    h
+}
+
+public const KAPI_TYPES_DIGEST: UInt64 = computeKapiTypesDigest()
+
+public comptime func kldKapiTypesDigest() -> UInt64 {
+    KAPI_TYPES_DIGEST
+}
+
+public comptime func kldComputeAbiHash(_ fp: KldAbiFingerprint) -> UInt64 {
+    var h: UInt64 = FNV_OFFSET
+    h = mixStr(h, 0x1001, fp.compilerVersion)
+    h = mixStr(h, 0x1002, fp.target)
+    h = mixStr(h, 0x1003, fp.processorBaseline)
+    h = mixU64(h, 0x1004)
+    h = mixU64(h, fp.stackFactor.to[UInt64]())
+    h = mixU64(h, 0x1005)
+    h = mixU64(h, fp.fiberReserve.to[UInt64]())
+    h = mixStr(h, 0x1006, fp.buildSettings)
+    h = mixU64(h, 0x1007)
+    h = mixU64(h, fp.kapiSchemaDigest)
+    h = mixU64(h, 0x1008)
+    h = mixU64(h, fp.kapiTypesDigest)
+    h
+}
+
+public comptime func vbModuleAbiFingerprint() -> KldAbiFingerprint {
+    comptime if cfg.arch == .x86_64 {
+        KldAbiFingerprint(
+            compilerVersion: "vestrac 0.5.0-phase5:5983672b618d",
+            target: "vestrabsd-amd64;base=x86_64-freestanding;os=freestanding;guard=16384;tls=false",
+            processorBaseline: "x86-64",
+            stackFactor: 1,
+            fiberReserve: 4096,
+            buildSettings: "profile=release;optimize=speed;debug-info=false;nofp=true;kind=program;pie=true",
+            kapiSchemaDigest: 0x2e23ef89ea10a5f7,
+            kapiTypesDigest: KAPI_TYPES_DIGEST
+        )
+    } else if cfg.arch == .aarch64 {
+        KldAbiFingerprint(
+            compilerVersion: "vestrac 0.5.0-phase5:5983672b618d",
+            target: "vestrabsd-arm64;base=aarch64-freestanding;os=freestanding;guard=16384;tls=false",
+            processorBaseline: "armv8.2-a",
+            stackFactor: 1,
+            fiberReserve: 4096,
+            buildSettings: "profile=release;optimize=speed;debug-info=false;nofp=true;kind=program;pie=true",
+            kapiSchemaDigest: 0x2e23ef89ea10a5f7,
+            kapiTypesDigest: KAPI_TYPES_DIGEST
+        )
+    } else {
+        KldAbiFingerprint(
+            compilerVersion: "vestrac 0.5.0-phase5:5983672b618d",
+            target: "vestrabsd-riscv64;base=riscv64-freestanding;os=freestanding;guard=16384;tls=false",
+            processorBaseline: "rv64gc-lp64d",
+            stackFactor: 1,
+            fiberReserve: 4096,
+            buildSettings: "profile=release;optimize=speed;debug-info=false;nofp=true;kind=program;pie=true",
+            kapiSchemaDigest: 0x2e23ef89ea10a5f7,
+            kapiTypesDigest: KAPI_TYPES_DIGEST
+        )
+    }
+}
+
+public const VB_MODULE_ABI_HASH: UInt64 = kldComputeAbiHash(vbModuleAbiFingerprint())
+
+public comptime func vbModuleAbiHash() -> UInt64 {
+    VB_MODULE_ABI_HASH
 }

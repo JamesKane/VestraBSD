@@ -13,7 +13,7 @@ Triggers: **I** (shared interface for all loadable drivers, filesystems, GEOM cl
 - Load and unload standard **ELF64 `ET_DYN` (`.ko`)** native Vestra kernel modules on `amd64`, `arm64`, and `riscv64` via:
   1. Stock FreeBSD `loader.efi` preloading (`/boot/loader.conf`: `<name>_load="YES"`), and
   2. Runtime FreeBSD syscalls (`kldload(2)`, `kldunload(2)`, `kldunloadf(2)`, `kldfind(2)`, `kldnext(2)`, `kldstat(2)`, `kldfirstmod(2)`, `kldsym(2)`, `modfind(2)`, `modnext(2)`, `modfnext(2)`, `modstat(2)`).
-- Enforce a strict **build-time 64-bit interface fingerprint (`VB_MODULE_ABI_HASH`)** computed over `packages/foundation/src/kapi.vst` and target ISA; refuse mismatched `.ko` binaries with `ENOEXEC` before relocating or executing any module code.
+- Enforce a strict **build-time 64-bit interface fingerprint (`VB_MODULE_ABI_HASH`)** covering compiler version, target, processor baseline, stack factor, fiber reserve, build settings, and every type shared through `foundation.kapi`; refuse mismatched `.ko` binaries with `ENOEXEC` before relocating or executing any module code.
 - Enforce **strict W^X** across all 3 ISAs: map `RW` during segment copy and relocation, synchronize instruction caches (`archIcacheSync` on `arm64`/`riscv64`), and lock segments down to `PROT_RO` / `PROT_RX` / `PROT_RW` via `kmapProtect` with cross-CPU TLB shootdown before calling module entry or attach callbacks.
 - Enforce **strictly zero-unsafe (`forbid RawMemory, Mmio, Asm, Extern`)** on every loadable L4/L5 `.ko` driver and filesystem implementation! Because Vestra `fn(...)` values passed via `foundation.kapi.Kapi` require zero `Extern` capability, loadable `.ko` modules achieve the exact same zero-unsafe discipline as built-in L4/L5 packages (`vestrac audit --unsafe` reports **0** unsafe discharges in module implementations).
 - Enforce **lease-based unloading**: every loaded module owns a kernel `Lease` (`core.lease`); every registered character device (`devfs`), dynamic VFS filesystem, or dynamic PCI driver binding is tracked in the module's lease ledger. Unload verifies reverse dependencies (`depRefs == 0`), runs quiesce (`EBUSY` unless `LINKER_UNLOAD_FORCE`), closes gates, drains in-flight callers, empties the ledger (`ledger_rem == 0`), and only then unmaps and frees the `.ko`'s text/data pages.
@@ -51,9 +51,9 @@ Each `.ko` package builds with `vestrac build --release --emit-object` using `[[
 
 `ld.lld -shared -Bsymbolic -z now --hash-style=sysv -z max-page-size=0x1000 --allow-shlib-undefined -T ld/module.ld`
 
-- **Segment 0 (`PT_LOAD`, `PF_R`):** `FILEHDR PHDRS`, `.hash`, `.dynsym`, `.dynstr`, `.rela.dyn`, `.rela.plt`, `.rodata` → `PROT_RO`.
+- **Segment 0 (`PT_LOAD`, `PF_R`):** `FILEHDR PHDRS`, `.hash`, `.dynsym`, `.dynstr`, `.rela.dyn`, `.rela.plt`, `.vb_module` (exported via `@symbol("__vb_module_desc") @visibility(.protected)` so references inside the `.ko` stay direct while `.dynsym` exposes the descriptor), `.rodata` → `PROT_RO`.
 - **Segment 1 (`PT_LOAD`, `PF_R|PF_X`, 4 KiB aligned):** `.text`, `.plt` → `PROT_RX` after `archIcacheSync`.
-- **Segment 2 (`PT_LOAD`, `PF_R|PF_W`, 4 KiB aligned):** `.vb_module` (exported as `GLOBAL DEFAULT` symbol `__vb_module_desc`), `.data.rel.ro`, `.dynamic`, `.got`, `.got.plt`, `.data`, `.bss` → `PROT_RW`.
+- **Segment 2 (`PT_LOAD`, `PF_R|PF_W`, 4 KiB aligned):** `.data.rel.ro`, `.dynamic`, `.got`, `.got.plt`, `.data`, `.bss` → `PROT_RW`.
 
 ### Supported ELF64 Relocations (`DT_RELA` and `DT_JMPREL`)
 
@@ -76,16 +76,26 @@ Each `.ko` package builds with `vestrac build --release --emit-object` using `[[
 
 ---
 
-## 4. Pure-Data `.vb_module` Header & `Kapi` Handshake
+## 4. Pure-Data `.vb_module` Header, `invokeKoEntry` Trust Boundary, & `VB_MODULE_ABI_HASH`
 
-Because Vestra forbids function pointers inside `comptime` `static` initializers, the module descriptor cleanly splits into:
-1. **`ModuleHeader` (`@repr(C)` pure data in `.vb_module`, symbol `__vb_module_desc`):**
+Because Vestra forbids function pointers inside `comptime` `static` initializers (evaluated in `check` as of `vestrac 5983672`), the module descriptor cleanly splits into:
+1. **`ModuleHeader` (`@repr(C)` pure data in `.vb_module`, exported via `@symbol("__vb_module_desc") @visibility(.protected)`):**
    - `magic: UInt32` (`0x5642_4b4d`, `"VBKM"`), `descVersion: UInt32` (`1`), `abiHash: UInt64` (`VB_MODULE_ABI_HASH`), `modVersion: UInt32`, `kind: UInt8` (`MOD_MISC/DRIVER/FS/GEOM/PROTO/MAC`), `flags: UInt8`, `depCount: UInt16`, `name: [48]UInt8`, `deps: [8][48]UInt8`.
    - Zero embedded pointers: `core.kld` validates `magic`, `descVersion`, `abiHash`, `name`, and `deps` **before** relocating or executing any instruction in the `.ko`.
-2. **`vb_ko_entry` (`e_entry` in `RX` text):**
-   - Called ONLY after ABI verification, relocation, and W^X lockdown + `archIcacheSync`.
-   - Populates `ModuleOps` (`attach`, `quiesce`, `detach`, optional `fsOps`, optional `exports[]` for cross-module calls and `kldsym(2)`).
-   - Receives `Kapi` (safe function-pointer table into L3/L4/L5 kernel services) so the module's driver/FS implementation stays **100% zero-unsafe (`forbid RawMemory, Mmio, Asm, Extern`)**.
+2. **`vb_ko_entry` (`e_entry` in `RX` text, invoked by `core.kld.invokeKoEntry`):**
+   - `invokeKoEntry` loads a native Tier-V Vestra `fn(kapi.Kapi, inout kapi.ModuleOps) -> UInt64` from raw memory (`with RawMemory`) and invokes it across two separately compiled `pie = true` images (`kernel` and `<mod>.ko`). The compiler performs **zero** cross-image ABI checks at that cast.
+   - Therefore, before `invokeKoEntry` is ever called, `core.kld` MUST verify:
+     1. `entryOff` lies strictly within an executable, non-writable (`PF_X && !PF_W`) `PT_LOAD` segment (`kldlib.kldEntryInExecSegment`), segments are W^X-locked (`PROT_RO`/`PROT_RX`/`PROT_RW`), and `archIcacheSync` has completed.
+     2. `hdr.abiHash == foundation.kld_abi_hash.vbModuleAbiHash()` (`kldlib.kldVerifyAbiHash`), where `KldAbiFingerprint` hashes **all seven** cross-image Tier-V ABI dimensions (mirroring SPEC §13.1 image records):
+        - **Compiler version:** `vestrac --version` + Vestra compiler git commit SHA (or binary digest).
+        - **Target:** target name (`vestrabsd-{amd64,arm64,riscv64}`), `base`, `os`, `guard-size`, and `thread-local` from `packages/platform/Vestra.toml`.
+        - **Processor baseline:** target `cpu` / ISA baseline (`x86-64`, `armv8.2-a`, `rv64gc-lp64d`).
+        - **Stack factor:** `[profile.release].stack-factor` (checked identical between kernel and all `.ko` manifests).
+        - **Fiber reserve:** `[[target]].fiber-reserve` (default `4096`).
+        - **Build settings:** `[build].nofp`, profile (`release`), `optimize`, `debug-info`, `[[image]].kind` (`"program"`), and `pie = true` (checked identical between kernel and all `.ko` manifests).
+        - **Every type shared through `foundation.kapi`:** SHA-256 of `packages/foundation/src/kapi.vst` (field names, signatures, `read`/`inout` modes, constants) **plus** a pure `comptime` `Type.of(T)` size/alignment/field-offset digest (`kldKapiTypesDigest()`) over all 9 shared types (`ModuleHeader`, `ModCdevOps`, `ModFsStat`, `ModFsDirent`, `ModFsOps`, `ModPciDriver`, `ModExportSym`, `Kapi`, `ModuleOps`).
+   - Any mismatch in any of the seven dimensions changes `abiHash` and causes `core.kld` to refuse the `.ko` with `ENOEXEC` before any relocation or execution.
+   - `vb_ko_entry` populates `ModuleOps` (`attach`, `quiesce`, `detach`, `exports[]`) and receives `Kapi` (safe function-pointer table into L3/L4/L5 kernel services) so the module's driver/FS implementation (`src/impl.vst`) stays **100% zero-unsafe (`forbid RawMemory, Mmio, Asm, Extern`)**.
 
 ---
 

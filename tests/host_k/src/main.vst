@@ -8,6 +8,7 @@ module host_k
 
 import foundation.errno
 import foundation.kapi
+import foundation.kld_abi_hash
 import kldlib
 import std.endian
 import std.io
@@ -298,6 +299,114 @@ func testIsaEndToEnd(machine: UInt16) -> Int32 {
         return fail("wrong e_machine was not rejected")
     }
 
+    // Verify e_entry pointing outside RX text segment (e.g., into RW data at 0x2000) is rejected with ENOEXEC.
+    let _ = buildSyntheticKo(&img, machine: machine, abiHash: hash, badWx: false, badType: kldlib.ET_DYN)
+    w64(&img, 24, 0x2000) // e_entry in RW segment
+    let badEntSpan = img.span().slice(from: 0, to: sz) ?? img.span()
+    let badEntErr: errno.Errno = do {
+        let _ = try kldlib.kldParseElf(badEntSpan, expectedMachine: machine)
+        errno.OK
+    } catch let e { e }
+    if badEntErr != errno.ENOEXEC {
+        return fail("e_entry outside RX segment was not rejected")
+    }
+
+    0
+}
+
+func assertAbiRefused(
+    _ label: Str,
+    expectedHash: UInt64,
+    mismatchedFp: kld_abi_hash.KldAbiFingerprint
+) -> Bool {
+    let badHash = kld_abi_hash.kldComputeAbiHash(mismatchedFp)
+    if badHash == expectedHash {
+        let _ = fail(label)
+        return false
+    }
+    let hdr = kapi.ModuleHeader.make(
+        abiHash: badHash,
+        modVersion: 1,
+        kind: kapi.MOD_KIND_DRIVER,
+        name: "vb_mismatch"
+    )
+    let err: errno.Errno = do {
+        try kldlib.kldVerifyAbiHash(hdr, expected: expectedHash)
+        errno.OK
+    } catch let e { e }
+    if err != errno.ENOEXEC {
+        let _ = fail(label)
+        return false
+    }
+    true
+}
+
+// Verifies that a mismatch in EACH of the 7 cross-image Tier-V ABI dimensions
+// changes `abiHash` and is refused with ENOEXEC before `invokeKoEntry` can run.
+func testAbiHashCoverage() -> Int32 {
+    let base = kld_abi_hash.vbModuleAbiFingerprint()
+    let expected = kld_abi_hash.vbModuleAbiHash()
+    if expected != kld_abi_hash.kldComputeAbiHash(base) {
+        return fail("vbModuleAbiHash != kldComputeAbiHash(vbModuleAbiFingerprint())")
+    }
+    // Positive check: exact match passes.
+    let okHdr = kapi.ModuleHeader.make(
+        abiHash: expected,
+        modVersion: 1,
+        kind: kapi.MOD_KIND_DRIVER,
+        name: "vb_ok"
+    )
+    let okErr: errno.Errno = do {
+        try kldlib.kldVerifyAbiHash(okHdr, expected: expected)
+        errno.OK
+    } catch let e { e }
+    if okErr != errno.OK {
+        return fail("exact ABI match was unexpectedly rejected")
+    }
+
+    // 1. Compiler version mismatch
+    var f1 = kld_abi_hash.vbModuleAbiFingerprint()
+    f1.compilerVersion = "vestrac 0.5.0-other:0000000"
+    if !assertAbiRefused("abiHash mismatch: compilerVersion", expectedHash: expected, mismatchedFp: f1) { return 1 }
+
+    // 2. Target mismatch
+    var f2 = kld_abi_hash.vbModuleAbiFingerprint()
+    f2.target = "vestrabsd-other;base=x86_64-freestanding;os=freestanding;guard=16384;tls=false"
+    if !assertAbiRefused("abiHash mismatch: target", expectedHash: expected, mismatchedFp: f2) { return 1 }
+
+    // 3. Processor baseline mismatch
+    var f3 = kld_abi_hash.vbModuleAbiFingerprint()
+    f3.processorBaseline = "x86-64-v3"
+    if !assertAbiRefused("abiHash mismatch: processorBaseline", expectedHash: expected, mismatchedFp: f3) { return 1 }
+
+    // 4. Stack factor mismatch
+    var f4 = kld_abi_hash.vbModuleAbiFingerprint()
+    f4.stackFactor = f4.stackFactor &+ 1
+    if !assertAbiRefused("abiHash mismatch: stackFactor", expectedHash: expected, mismatchedFp: f4) { return 1 }
+
+    // 5. Fiber reserve mismatch
+    var f5 = kld_abi_hash.vbModuleAbiFingerprint()
+    f5.fiberReserve = f5.fiberReserve &+ 4096
+    if !assertAbiRefused("abiHash mismatch: fiberReserve", expectedHash: expected, mismatchedFp: f5) { return 1 }
+
+    // 6. Build settings mismatch (e.g. nofp/profile/pie)
+    var f6 = kld_abi_hash.vbModuleAbiFingerprint()
+    f6.buildSettings = "profile=debug;optimize=none;debug-info=true;nofp=false;kind=program;pie=true"
+    if !assertAbiRefused("abiHash mismatch: buildSettings", expectedHash: expected, mismatchedFp: f6) { return 1 }
+
+    // 7a. Shared kapi schema mismatch (field/signature/constant change in kapi.vst)
+    var f7a = kld_abi_hash.vbModuleAbiFingerprint()
+    f7a.kapiSchemaDigest = f7a.kapiSchemaDigest ^ 1
+    if !assertAbiRefused("abiHash mismatch: kapiSchemaDigest", expectedHash: expected, mismatchedFp: f7a) { return 1 }
+
+    // 7b. Shared kapi Type.of layout digest mismatch (size/alignment/offset change in any kapi type)
+    var f7b = kld_abi_hash.vbModuleAbiFingerprint()
+    f7b.kapiTypesDigest = f7b.kapiTypesDigest ^ 1
+    if !assertAbiRefused("abiHash mismatch: kapiTypesDigest", expectedHash: expected, mismatchedFp: f7b) { return 1 }
+    if kld_abi_hash.kldKapiTypesDigest() == 0 {
+        return fail("kldKapiTypesDigest returned 0")
+    }
+
     0
 }
 
@@ -357,8 +466,9 @@ public func main() -> Int32 {
     if testIsaEndToEnd(machine: kldlib.EM_X86_64) != 0 { return 1 }
     if testIsaEndToEnd(machine: kldlib.EM_AARCH64) != 0 { return 2 }
     if testIsaEndToEnd(machine: kldlib.EM_RISCV) != 0 { return 3 }
-    if testFuzz50k() != 0 { return 4 }
+    if testAbiHashCoverage() != 0 { return 4 }
+    if testFuzz50k() != 0 { return 5 }
 
-    io.print("VB_HOST_K_OK (kldlib 3-ISA ELF64 + relocs + ABI hash + 50,000 malformed-ELF fuzz iterations)")
+    io.print("VB_HOST_K_OK (kldlib 3-ISA ELF64 + relocs + 7-way ABI hash refusal + 50,000 malformed-ELF fuzz iterations)")
     0
 }

@@ -305,7 +305,6 @@ public comptime func makeHeader() -> kapi.ModuleHeader {
 }
 
 public func fillOps(_ kap: kapi.Kapi, _ out: inout kapi.ModuleOps) -> UInt64 {
-    let _ = kap.ticksNow
     out.attach = onAttach
     out.quiesce = nil
     out.detach = onDetach

@@ -10,6 +10,8 @@ import vb_ko_rt
 import vb_bad_abi.impl
 
 @section(".vb_module")
+@symbol("__vb_module_desc")
+@visibility(.protected)
 public static gModuleDesc: kapi.ModuleHeader = impl.makeHeader()
 
 @symbol("vb_ko_entry")

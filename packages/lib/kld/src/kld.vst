@@ -322,11 +322,38 @@ func parsePhdrsIntoPlan(
     if eEntry != 0 {
         if eEntry < minVa || eEntry >= maxVa { throw errno.ENOEXEC }
         plan.entryOff = eEntry &- minVa
+        if !kldEntryInExecSegment(plan, entryOff: plan.entryOff) {
+            throw errno.ENOEXEC
+        }
     }
     plan.minVaddr = minVa
     plan.imageSize = span
     plan.totalPages = span.dividedRoundingUp(by: 4096) ?? 0
     plan
+}
+
+// Verify that `entryOff` lies strictly within an executable, non-writable (PF_X && !PF_W) PT_LOAD segment.
+public func kldEntryInExecSegment(_ plan: KldPlan, entryOff: UInt64) -> Bool {
+    if entryOff == 0 { return false }
+    var i: Int = 0
+    while i < plan.segCount {
+        let seg = plan.segs[i]
+        if (seg.flags & PF_X) != 0 && (seg.flags & PF_W) == 0 {
+            let (endVa, ovf) = seg.vaddr.addingChecked(seg.memsz)
+            if !ovf && entryOff >= seg.vaddr && entryOff < endVa {
+                return true
+            }
+        }
+        i = i &+ 1
+    }
+    false
+}
+
+// Verify that a parsed `ModuleHeader` matches the exact expected build-time ABI hash.
+public func kldVerifyAbiHash(_ hdr: kapi.ModuleHeader, expected: UInt64) throws(errno.Errno) {
+    if hdr.abiHash != expected {
+        throw errno.ENOEXEC
+    }
 }
 
 // Parse an ELF64 ET_DYN `.ko` file read from VFS into a validated W^X segment plan.

@@ -16,7 +16,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 from abi import run_abi
 from av_harness import avtest_one_isa
-from build_kernel import MODULE_NAMES, build_kernel_isa, build_modules_isa
+from build_kernel import MODULE_NAMES, build_kernel_isa, build_modules_isa, generate_kld_abi_hash
 from dump import run_dump
 from env import (
     ALL_ISAS,
@@ -538,6 +538,7 @@ def _summarize_audit(ws: WorkspaceEnv) -> Optional[str]:
 def cmd_check(ws: WorkspaceEnv, args: Sequence[str]) -> int:
     update_audit = "--update-audit" in args
     all_packages = "--all-packages" in args
+    generate_kld_abi_hash(ws)
     print("==> checking VestraBSD workspace invariants")
     errors: List[str] = []
     errors.extend(_check_spdx(ws.root))

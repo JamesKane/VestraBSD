@@ -27,7 +27,6 @@ SECTIONS
   .rela.dyn : { *(.rela.dyn .rela.*) }
   .rela.plt : { *(.rela.plt) }
   .vb_module : ALIGN(8) {
-    __vb_module_desc = .;
     KEEP(*(.vb_module))
   }
   .rodata : { *(.rodata .rodata.* .srodata .srodata.*) }

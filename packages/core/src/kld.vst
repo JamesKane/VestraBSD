@@ -560,8 +560,10 @@ func kldLeaseStop(_ leaseId: UInt32, _ drvCtx: UInt64, _ cause: lease_core.EndCa
 
 func invokeKoEntry(_ entryVa: UInt64, _ kapiVal: kapi.Kapi, _ ops: inout kapi.ModuleOps) -> UInt64 {
     var addrBox: [1]UInt64 = [entryVa]
-    // Safety: `entryVa` was validated to lie inside the RX text segment of a verified,
-    // ABI-hash-matched, relocated, icache-synced `.ko` image.
+    // Safety: `entryVa` was validated to lie strictly inside the RX (PF_X && !PF_W) text
+    // segment of a relocated, W^X-locked, icache-synced `.ko` whose `ModuleHeader.abiHash`
+    // matched `kld_abi_hash.vbModuleAbiHash()` (covering compiler version, target, processor
+    // baseline, stack factor, fiber reserve, build settings, and every shared `kapi` type).
     let entryFn: fn(kapi.Kapi, inout kapi.ModuleOps) -> UInt64 = with RawMemory {
         addrBox.span().pointer.cast[fn(kapi.Kapi, inout kapi.ModuleOps) -> UInt64]().load()
     }
@@ -652,7 +654,11 @@ func loadMappedImageLocked(
 
     // 4. Strict build-time ABI-hash gate BEFORE any relocation or module code execution!
     let expectedHash = kld_abi_hash.vbModuleAbiHash()
-    if hdr.abiHash != expectedHash {
+    let abiOk: Bool = do {
+        try kldlib.kldVerifyAbiHash(hdr, expected: expectedHash)
+        true
+    } catch _ { false }
+    if !abiOk {
         gKldLock.withLock({
             // Safety: increments abiRejections telemetry counter under gKldLock.
             with RawMemory {
@@ -813,7 +819,7 @@ func loadMappedImageLocked(
     lease.leaseMarkLive(lid)
 
     var ops = kapi.ModuleOps.empty()
-    if entryOff == 0 {
+    if entryOff == 0 || !kldlib.kldEntryInExecSegment(plan, entryOff: entryOff) {
         let _ = lease.leaseEnd(lid, cause: .failed)
         gKldLock.withLock({
             // Safety: clears failed slot under gKldLock.
