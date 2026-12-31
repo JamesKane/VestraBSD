@@ -18,6 +18,7 @@ import drivers.pci_types
 import drivers.rge
 import drivers.sdhci
 import drivers.virtio_blk
+import drivers.virtio_gpu
 import drivers.virtio_input
 import drivers.virtio_net
 import drivers.virtio_rng
@@ -404,6 +405,14 @@ public func pciProbeAll() using exec_sched.Sleepable throws(errno.Errno) {
                     true
                 } catch _ {
                     log.logLine("  pci: virtio-net attach failed")
+                    false
+                }
+            } else if pd.deviceId == 0x1050 {
+                let _ = do {
+                    try virtio_gpu.virtioGpuAttach(pd)
+                    true
+                } catch _ {
+                    log.logLine("  pci: virtio-gpu attach failed")
                     false
                 }
             } else if pd.deviceId == 0x1052 {

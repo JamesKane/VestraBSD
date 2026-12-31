@@ -13,6 +13,8 @@ import arch.trap
 import arch.uaccess
 import contract_syscall.io_ops
 import contract_syscall.m5_net_ops
+import core.accel_buf
+import core.accel_fence
 import core.exec_sched
 import core.mem_vmobj
 import foundation.errno
@@ -20,6 +22,7 @@ import auth
 import std.endian
 import proc.table
 import signals
+import svc_accel.accel_svc
 import svc_event.event
 import svc_input.input_svc
 import svc_net.bpf
@@ -100,6 +103,12 @@ public func m4OnFileClose(kind: UInt8, fileId: UInt32, auxId: UInt32) {
         sound_svc.dspClose(auxId)
     } else if kind == fd.FILE_MIXER {
         sound_svc.mixerClose(auxId)
+    } else if kind == fd.FILE_DRM {
+        accel_svc.drmClientClose(auxId)
+    } else if kind == fd.FILE_DMABUF {
+        accel_buf.bufRelease(auxId)
+    } else if kind == fd.FILE_SYNC_FILE {
+        accel_fence.fenceRelease(auxId)
     }
 }
 

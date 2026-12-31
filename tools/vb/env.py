@@ -191,7 +191,12 @@ def _first_executable(candidates: List[Path]) -> Optional[Path]:
     return None
 
 
-def run_capture(argv: List[str], cwd: Optional[Path] = None, env: Optional[Dict[str, str]] = None) -> Tuple[int, str]:
+def run_capture(
+    argv: List[str],
+    cwd: Optional[Path] = None,
+    env: Optional[Dict[str, str]] = None,
+    timeout: int = 60,
+) -> Tuple[int, str]:
     try:
         proc = subprocess.run(
             argv,
@@ -200,7 +205,7 @@ def run_capture(argv: List[str], cwd: Optional[Path] = None, env: Optional[Dict[
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
-            timeout=15,
+            timeout=timeout,
         )
         return proc.returncode, (proc.stdout or "").strip()
     except (OSError, subprocess.SubprocessError) as exc:

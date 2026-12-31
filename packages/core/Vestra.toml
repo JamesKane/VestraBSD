@@ -21,6 +21,7 @@ lease_core = { path = "../lib/lease" }
 epoch_smr  = { path = "../lib/epoch" }
 schedlib   = { path = "../lib/sched" }
 kldlib     = { path = "../lib/kld" }
+accel_lib  = { path = "../lib/accel" }
 machine    = { path = "../machine" }
 arch       = { path = "../arch" }
 
@@ -41,6 +42,8 @@ arch       = { path = "../arch" }
 "core.dma"           = ["src/dma.vst"]
 "core.page_cache"    = ["src/page_cache.vst"]
 "core.kld"           = ["src/kld.vst"]
+"core.accel_fence"   = ["src/accel_fence.vst"]
+"core.accel_buf"     = ["src/accel_buf.vst"]
 "core.m1_selftest"   = ["src/selftest.vst"]
 
 [build]

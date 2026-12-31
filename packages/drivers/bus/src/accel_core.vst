@@ -1,0 +1,582 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Layer 4 Zero-Unsafe DRM & Accelerator Device Registry, Minor Allocator,
+// vt(4) Master Hand-Over, Seamless UEFI GOP Hand-Over, Telemetry, and
+// Forced Mid-Stream Unbind Coordinator (Track G1-G2, docs/lld/drm-core.md,
+// docs/lld/drm-buffers.md).
+
+module drivers.accel_core
+forbid RawMemory, Mmio, Asm, Extern
+
+import accel_lib
+import core.accel_buf
+import core.accel_fence
+import core.exec_sched
+import core.lease
+import foundation.errno
+import foundation.log
+import foundation.sync
+
+public const ACCEL_MAX_DRM: Int = 8
+public const DRM_MINOR_NONE: UInt32 = 0xffff_ffff
+
+public const DRM_DEV_FWFB: UInt8       = 0
+public const DRM_DEV_VIRTIO_GPU: UInt8 = 1
+public const DRM_DEV_DISPLAY: UInt8    = 2
+public const DRM_DEV_RENDER: UInt8     = 3
+
+public const DRM_CAP_MODESET: UInt32     = 1 << 0
+public const DRM_CAP_RENDER: UInt32      = 1 << 1
+public const DRM_CAP_PRIME: UInt32       = 1 << 2
+public const DRM_CAP_SYNCOBJ: UInt32     = 1 << 3
+public const DRM_CAP_ATOMIC: UInt32      = 1 << 4
+public const DRM_CAP_VIRGL_VENUS: UInt32 = 1 << 5
+
+public struct DrmDevOps {
+    // atomicCommit(drvCtx, req, scanoutBufId, inFenceId) -> (errOpt, outFenceId)
+    public var atomicCommit: (fn(UInt64, accel_lib.KmsAtomicReq, UInt32, UInt32) using exec_sched.Sleepable -> (errno.Errno?, UInt32))?
+    // gpuSubmit(drvCtx, srcBufId, dstBufId, frameSeq, opFlags, inFenceId) -> (errOpt, outFenceId)
+    public var gpuSubmit: (fn(UInt64, UInt32, UInt32, UInt32, UInt32, UInt32) using exec_sched.Sleepable -> (errno.Errno?, UInt32))?
+    // unbind(drvCtx) -> (errOpt, ledgerRem)
+    public var unbind: (fn(UInt64) using exec_sched.Sleepable -> (errno.Errno?, UInt32))?
+
+    public comptime static func empty() -> DrmDevOps {
+        DrmDevOps(atomicCommit: nil, gpuSubmit: nil, unbind: nil)
+    }
+}
+
+public struct DrmDevDesc {
+    public var active: Bool
+    public var slotIdx: UInt32
+    public var hasCard: Bool
+    public var hasRender: Bool
+    public var cardMinor: UInt32
+    public var renderMinor: UInt32
+    public var kind: UInt8
+    public var caps: UInt32
+    public var versionMajor: Int32
+    public var versionMinor: Int32
+    public var versionPatchlevel: Int32
+    public var name: [32]UInt8
+    public var nameLen: Int
+    public var desc: [64]UInt8
+    public var descLen: Int
+    public var busid: [48]UInt8
+    public var busidLen: Int
+    public var modeW: UInt32
+    public var modeH: UInt32
+    public var refreshMhz: UInt32
+    public var leaseId: UInt32
+    public var drvCtx: UInt64
+    public var commits: UInt64
+    public var gpuJobs: UInt64
+    public var ops: DrmDevOps
+
+    public comptime static func empty() -> DrmDevDesc {
+        DrmDevDesc(
+            active: false,
+            slotIdx: 0,
+            hasCard: false,
+            hasRender: false,
+            cardMinor: DRM_MINOR_NONE,
+            renderMinor: DRM_MINOR_NONE,
+            kind: DRM_DEV_FWFB,
+            caps: 0,
+            versionMajor: 1,
+            versionMinor: 4,
+            versionPatchlevel: 0,
+            name: [0; 32],
+            nameLen: 0,
+            desc: [0; 64],
+            descLen: 0,
+            busid: [0; 48],
+            busidLen: 0,
+            modeW: 1920,
+            modeH: 1080,
+            refreshMhz: 60000,
+            leaseId: lease.LEASE_NONE,
+            drvCtx: 0,
+            commits: 0,
+            gpuJobs: 0,
+            ops: DrmDevOps.empty()
+        )
+    }
+
+    public func clone() -> DrmDevDesc {
+        DrmDevDesc(
+            active: self.active,
+            slotIdx: self.slotIdx,
+            hasCard: self.hasCard,
+            hasRender: self.hasRender,
+            cardMinor: self.cardMinor,
+            renderMinor: self.renderMinor,
+            kind: self.kind,
+            caps: self.caps,
+            versionMajor: self.versionMajor,
+            versionMinor: self.versionMinor,
+            versionPatchlevel: self.versionPatchlevel,
+            name: copy self.name,
+            nameLen: self.nameLen,
+            desc: copy self.desc,
+            descLen: self.descLen,
+            busid: copy self.busid,
+            busidLen: self.busidLen,
+            modeW: self.modeW,
+            modeH: self.modeH,
+            refreshMhz: self.refreshMhz,
+            leaseId: self.leaseId,
+            drvCtx: self.drvCtx,
+            commits: self.commits,
+            gpuJobs: self.gpuJobs,
+            ops: self.ops
+        )
+    }
+}
+
+public struct AccelTelemetry {
+    public var drmCount: UInt32
+    public var activeDmabufs: UInt32
+    public var activeFences: UInt32
+    public var zeroCopyHandoffs: UInt64
+    public var cpuCopyBytes: UInt64
+    public var dispFlips: UInt64
+    public var gpuFrames: UInt64
+    public var lastUnbindLedgerRem: UInt32
+    public var fwfbHandedOver: Bool
+    public var vtMasterActive: Bool
+
+    public comptime static func empty() -> AccelTelemetry {
+        AccelTelemetry(
+            drmCount: 0,
+            activeDmabufs: 0,
+            activeFences: 0,
+            zeroCopyHandoffs: 0,
+            cpuCopyBytes: 0,
+            dispFlips: 0,
+            gpuFrames: 0,
+            lastUnbindLedgerRem: 0,
+            fwfbHandedOver: false,
+            vtMasterActive: true
+        )
+    }
+}
+
+struct AccelRegState {
+    var devs: [8]DrmDevDesc
+    var nextCardMinor: UInt32
+    var nextRenderMinor: UInt32
+    var fwfbHandedOver: Bool
+    var vtMasterActive: Bool
+    var lastUnbindLedgerRem: UInt32
+    var fwfbRetireFn: (fn() using exec_sched.Sleepable -> Unit)?
+    var onPublish: (fn(Bool, UInt32, Bool, UInt32) -> Unit)?
+    var onUnpublish: (fn(Bool, UInt32, Bool, UInt32) -> Unit)?
+
+    comptime static func empty() -> AccelRegState {
+        AccelRegState(
+            devs: [DrmDevDesc.empty(); 8],
+            nextCardMinor: 0,
+            nextRenderMinor: 128,
+            fwfbHandedOver: false,
+            vtMasterActive: true,
+            lastUnbindLedgerRem: 0,
+            fwfbRetireFn: nil,
+            onPublish: nil,
+            onUnpublish: nil
+        )
+    }
+}
+
+static gAccel: sync.SpinLock[AccelRegState] = sync.SpinLock[AccelRegState].make(AccelRegState.empty())
+
+public func copyStrToBuf32(_ dst: inout [32]UInt8, _ s: Str) -> Int {
+    let sp = s.bytes()
+    var i: Int = 0
+    while i < 31 && i < sp.count {
+        dst[i] = sp.get(i) ?? 0
+        i = i &+ 1
+    }
+    dst[i] = 0
+    i
+}
+
+public func copyStrToBuf48(_ dst: inout [48]UInt8, _ s: Str) -> Int {
+    let sp = s.bytes()
+    var i: Int = 0
+    while i < 47 && i < sp.count {
+        dst[i] = sp.get(i) ?? 0
+        i = i &+ 1
+    }
+    dst[i] = 0
+    i
+}
+
+public func copyStrToBuf64(_ dst: inout [64]UInt8, _ s: Str) -> Int {
+    let sp = s.bytes()
+    var i: Int = 0
+    while i < 63 && i < sp.count {
+        dst[i] = sp.get(i) ?? 0
+        i = i &+ 1
+    }
+    dst[i] = 0
+    i
+}
+
+public func accelRegisterVfsHooks(
+    onPublish: fn(Bool, UInt32, Bool, UInt32) -> Unit,
+    onUnpublish: fn(Bool, UInt32, Bool, UInt32) -> Unit
+) {
+    gAccel.withLock({ st =>
+        st.onPublish = onPublish
+        st.onUnpublish = onUnpublish
+    })
+}
+
+public func accelRegisterFwfbRetire(_ fnPtr: fn() using exec_sched.Sleepable -> Unit) {
+    gAccel.withLock({ st => st.fwfbRetireFn = fnPtr })
+}
+
+func allocCardMinorLocked(_ st: inout AccelRegState) -> UInt32 {
+    var m: UInt32 = 0
+    while m < 64 {
+        var used = false
+        var j: Int = 0
+        while j < ACCEL_MAX_DRM {
+            if st.devs[j].active && st.devs[j].hasCard && st.devs[j].cardMinor == m {
+                used = true
+                break
+            }
+            j = j &+ 1
+        }
+        if !used {
+            if m >= st.nextCardMinor { st.nextCardMinor = m &+ 1 }
+            return m
+        }
+        m = m &+ 1
+    }
+    let out = st.nextCardMinor
+    st.nextCardMinor = out &+ 1
+    out
+}
+
+func allocRenderMinorLocked(_ st: inout AccelRegState) -> UInt32 {
+    var m: UInt32 = 128
+    while m < 192 {
+        var used = false
+        var j: Int = 0
+        while j < ACCEL_MAX_DRM {
+            if st.devs[j].active && st.devs[j].hasRender && st.devs[j].renderMinor == m {
+                used = true
+                break
+            }
+            j = j &+ 1
+        }
+        if !used {
+            if m >= st.nextRenderMinor { st.nextRenderMinor = m &+ 1 }
+            return m
+        }
+        m = m &+ 1
+    }
+    let out = st.nextRenderMinor
+    st.nextRenderMinor = out &+ 1
+    out
+}
+
+public func accelDrmRegister(_ devIn: DrmDevDesc) throws(errno.Errno) -> UInt32 {
+    let (slot, hasCard, cMinor, hasRender, rMinor, pubHook): (Int, Bool, UInt32, Bool, UInt32, (fn(Bool, UInt32, Bool, UInt32) -> Unit)?) = gAccel.withLock({ st =>
+        var i: Int = 0
+        while i < ACCEL_MAX_DRM {
+            if !st.devs[i].active {
+                var d = devIn.clone()
+                d.active = true
+                d.slotIdx = i.toWrapping[UInt32]()
+                if d.hasCard {
+                    if d.cardMinor == DRM_MINOR_NONE {
+                        d.cardMinor = allocCardMinorLocked(&st)
+                    } else if d.cardMinor >= st.nextCardMinor {
+                        st.nextCardMinor = d.cardMinor &+ 1
+                    }
+                }
+                if d.hasRender {
+                    if d.renderMinor == DRM_MINOR_NONE {
+                        d.renderMinor = allocRenderMinorLocked(&st)
+                    } else if d.renderMinor >= st.nextRenderMinor {
+                        st.nextRenderMinor = d.renderMinor &+ 1
+                    }
+                }
+                let hc = d.hasCard
+                let cm = d.cardMinor
+                let hr = d.hasRender
+                let rm = d.renderMinor
+                st.devs[i] = d
+                return (i, hc, cm, hr, rm, st.onPublish)
+            }
+            i = i &+ 1
+        }
+        (-1, false, DRM_MINOR_NONE, false, DRM_MINOR_NONE, nil)
+    })
+    if slot < 0 {
+        throw errno.ENOSPC
+    }
+    if let hook = pubHook {
+        hook(hasCard, cMinor, hasRender, rMinor)
+    }
+    slot.toWrapping[UInt32]()
+}
+
+public func accelDrmUnregister(_ slotIdx: UInt32) {
+    if slotIdx.to[Int]() >= ACCEL_MAX_DRM { return }
+    let (had, hasCard, cMinor, hasRender, rMinor, unpubHook): (Bool, Bool, UInt32, Bool, UInt32, (fn(Bool, UInt32, Bool, UInt32) -> Unit)?) = gAccel.withLock({ st =>
+        let idx = slotIdx.to[Int]()
+        if !st.devs[idx].active {
+            return (false, false, DRM_MINOR_NONE, false, DRM_MINOR_NONE, nil)
+        }
+        let hc = st.devs[idx].hasCard
+        let cm = st.devs[idx].cardMinor
+        let hr = st.devs[idx].hasRender
+        let rm = st.devs[idx].renderMinor
+        st.devs[idx] = DrmDevDesc.empty()
+        (true, hc, cm, hr, rm, st.onUnpublish)
+    })
+    if had {
+        if let hook = unpubHook {
+            hook(hasCard, cMinor, hasRender, rMinor)
+        }
+    }
+}
+
+public func accelDrmCount() -> Int {
+    gAccel.withLock({ st =>
+        var n: Int = 0
+        var i: Int = 0
+        while i < ACCEL_MAX_DRM {
+            if st.devs[i].active { n = n &+ 1 }
+            i = i &+ 1
+        }
+        n
+    })
+}
+
+public func accelDrmGetByIndex(_ activeIdx: Int) -> DrmDevDesc? {
+    if activeIdx < 0 { return nil }
+    gAccel.withLock({ st =>
+        var seen: Int = 0
+        var i: Int = 0
+        while i < ACCEL_MAX_DRM {
+            if st.devs[i].active {
+                if seen == activeIdx {
+                    return st.devs[i].clone()
+                }
+                seen = seen &+ 1
+            }
+            i = i &+ 1
+        }
+        nil
+    })
+}
+
+public func accelDrmGetSlot(_ slotIdx: Int) -> DrmDevDesc? {
+    if slotIdx < 0 || slotIdx >= ACCEL_MAX_DRM { return nil }
+    gAccel.withLock({ st =>
+        if st.devs[slotIdx].active { st.devs[slotIdx].clone() } else { nil }
+    })
+}
+
+public func accelDrmFindCard(_ cardMinor: UInt32) -> DrmDevDesc? {
+    gAccel.withLock({ st =>
+        var i: Int = 0
+        while i < ACCEL_MAX_DRM {
+            if st.devs[i].active && st.devs[i].hasCard && st.devs[i].cardMinor == cardMinor {
+                return st.devs[i].clone()
+            }
+            i = i &+ 1
+        }
+        nil
+    })
+}
+
+public func accelDrmFindRender(_ renderMinor: UInt32) -> DrmDevDesc? {
+    gAccel.withLock({ st =>
+        var i: Int = 0
+        while i < ACCEL_MAX_DRM {
+            if st.devs[i].active && st.devs[i].hasRender && st.devs[i].renderMinor == renderMinor {
+                return st.devs[i].clone()
+            }
+            i = i &+ 1
+        }
+        nil
+    })
+}
+
+public func accelDrmIncCommits(_ slotIdx: UInt32) {
+    if slotIdx.to[Int]() >= ACCEL_MAX_DRM { return }
+    gAccel.withLock({ st =>
+        let idx = slotIdx.to[Int]()
+        if st.devs[idx].active {
+            st.devs[idx].commits = st.devs[idx].commits &+ 1
+        }
+    })
+}
+
+public func accelDrmIncGpuJobs(_ slotIdx: UInt32) {
+    if slotIdx.to[Int]() >= ACCEL_MAX_DRM { return }
+    gAccel.withLock({ st =>
+        let idx = slotIdx.to[Int]()
+        if st.devs[idx].active {
+            st.devs[idx].gpuJobs = st.devs[idx].gpuJobs &+ 1
+        }
+    })
+}
+
+public func accelSetVtMaster(_ active: Bool) {
+    gAccel.withLock({ st => st.vtMasterActive = active })
+}
+
+public func accelVtMasterActive() -> Bool {
+    gAccel.withLock({ st => st.vtMasterActive })
+}
+
+public func accelDrmHandoverFwfb(newOwner: Str) using exec_sched.Sleepable -> Bool {
+    let (shouldRun, retireFn): (Bool, (fn() using exec_sched.Sleepable -> Unit)?) = gAccel.withLock({ st =>
+        if st.fwfbHandedOver {
+            return (false, nil)
+        }
+        st.fwfbHandedOver = true
+        (true, st.fwfbRetireFn)
+    })
+    if shouldRun {
+        if let rf = retireFn {
+            rf()
+        }
+        var lb = log.LogBuf.empty()
+        lb.appendStr("  drm: seamless UEFI GOP hand-over from simpledrm -> ")
+        lb.appendStr(newOwner)
+        lb.flush()
+    }
+    shouldRun
+}
+
+func nameMatchesBytes(_ arr: [32]UInt8, _ len: Int, _ s: Span[UInt8], _ slen: Int) -> Bool {
+    if len != slen { return false }
+    var i: Int = 0
+    while i < len {
+        if arr[i] != (s.get(i) ?? 0) { return false }
+        i = i &+ 1
+    }
+    true
+}
+
+public func accelForceUnbind(
+    engineName: Span[UInt8],
+    nameLen: Int
+) using exec_sched.Sleepable throws(errno.Errno) -> UInt32 {
+    let (found, unbindFn, ctx): (Bool, (fn(UInt64) using exec_sched.Sleepable -> (errno.Errno?, UInt32))?, UInt64) = gAccel.withLock({ st =>
+        var i: Int = 0
+        while i < ACCEL_MAX_DRM {
+            if st.devs[i].active && nameMatchesBytes(st.devs[i].name, st.devs[i].nameLen, engineName, nameLen) {
+                return (true, st.devs[i].ops.unbind, st.devs[i].drvCtx)
+            }
+            i = i &+ 1
+        }
+        (false, nil, 0)
+    })
+    if !found {
+        throw errno.ENOENT
+    }
+    let fnPtr = if let f = unbindFn { f } else { throw errno.EOPNOTSUPP }
+    let (errOpt, rem) = fnPtr(ctx)
+    if let e = errOpt {
+        throw e
+    }
+    gAccel.withLock({ st => st.lastUnbindLedgerRem = rem })
+    rem
+}
+
+public func accelGetTelemetry() -> AccelTelemetry {
+    var out = AccelTelemetry.empty()
+    out.activeDmabufs = accel_buf.bufActiveCount()
+    out.activeFences = accel_fence.fenceActiveCount()
+    out.zeroCopyHandoffs = accel_buf.bufTotalHandoffs()
+    out.cpuCopyBytes = accel_buf.bufTotalCpuCopyBytes()
+    gAccel.withLock({ st =>
+        out.lastUnbindLedgerRem = st.lastUnbindLedgerRem
+        out.fwfbHandedOver = st.fwfbHandedOver
+        out.vtMasterActive = st.vtMasterActive
+        var i: Int = 0
+        while i < ACCEL_MAX_DRM {
+            if st.devs[i].active {
+                out.drmCount = out.drmCount &+ 1
+                out.dispFlips = out.dispFlips &+ st.devs[i].commits
+                out.gpuFrames = out.gpuFrames &+ st.devs[i].gpuJobs
+            }
+            i = i &+ 1
+        }
+    })
+    out
+}
+
+func appendU32Dec(_ out: inout MutSpan[UInt8], _ pos: inout Int, _ v: UInt32) {
+    var tmp: [12]UInt8 = [0; 12]
+    var n: Int = 0
+    var x = v
+    if x == 0 {
+        tmp[0] = b'0'
+        n = 1
+    } else {
+        while x > 0 && n < 12 {
+            tmp[n] = b'0' &+ (x % 10).toWrapping[UInt8]()
+            x = x / 10
+            n = n &+ 1
+        }
+    }
+    while n > 0 && pos < out.count {
+        n = n &- 1
+        out[pos] = tmp[n]
+        pos = pos &+ 1
+    }
+}
+
+func appendStrBuf(_ out: inout MutSpan[UInt8], _ pos: inout Int, _ s: Str) {
+    let sp = s.bytes()
+    var i: Int = 0
+    while i < sp.count && pos < out.count {
+        out[pos] = sp.get(i) ?? 0
+        pos = pos &+ 1
+        i = i &+ 1
+    }
+}
+
+public func accelFormatEngines(out: inout MutSpan[UInt8]) -> Int {
+    var pos: Int = 0
+    var i: Int = 0
+    while i < ACCEL_MAX_DRM {
+        if let d = accelDrmGetSlot(i) {
+            if pos > 0 && pos < out.count {
+                out[pos] = b' '
+                pos = pos &+ 1
+            }
+            var j: Int = 0
+            while j < d.nameLen && pos < out.count {
+                out[pos] = d.name[j]
+                pos = pos &+ 1
+                j = j &+ 1
+            }
+            appendStrBuf(&out, &pos, "(card=")
+            if d.hasCard {
+                appendU32Dec(&out, &pos, d.cardMinor)
+            } else {
+                appendStrBuf(&out, &pos, "-1")
+            }
+            appendStrBuf(&out, &pos, ",render=")
+            if d.hasRender {
+                appendU32Dec(&out, &pos, d.renderMinor)
+            } else {
+                appendStrBuf(&out, &pos, "-1")
+            }
+            appendStrBuf(&out, &pos, ")")
+        }
+        i = i &+ 1
+    }
+    pos
+}

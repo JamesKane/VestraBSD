@@ -1,0 +1,511 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Track G2: Zero-Unsafe PCI VirtIO GPU Driver (2D + 3D/Venus).
+// Binds PCI 0x1af4:0x1050 under a core.lease Lease + IOMMU dma.MemView,
+// probes VirtIO 1.0 modern capabilities, negotiates 2D/3D/Venus features,
+// queries GET_DISPLAY_INFO over controlq #0 when present, and exposes
+// /dev/dri/card1 + /dev/dri/renderD129 ("virtio_gpu") with clean forced
+// unbind (ledger_rem == 0) (docs/lld/drm-buffers.md).
+
+module drivers.virtio_gpu
+forbid RawMemory, Mmio, Asm, Extern
+
+import accel_lib
+import core.accel_buf
+import core.accel_fence
+import core.dma
+import core.exec_sched
+import core.lease
+import drivers.accel_core
+import drivers.pci_types
+import foundation.errno
+import foundation.log
+import foundation.mmio
+import foundation.sync
+import foundation.types
+import lease_core
+
+const VGPU_VQ_SIZE: UInt16 = 16
+const VGPU_DESC_F_NEXT: UInt16 = 1
+const VGPU_DESC_F_WRITE: UInt16 = 2
+const VGPU_AVAIL_OFF: Int = 1024
+const VGPU_USED_OFF: Int = 2048
+
+struct VirtioGpuState {
+    var active: Bool
+    var stopped: Bool
+    var drmSlot: UInt32
+    var leaseId: UInt32
+    var pci: pci_types.PciDev
+    var view: dma.MemView
+    var commonCfg: mmio.RegHandle
+    var notifyCfg: mmio.RegHandle
+    var isrCfg: mmio.RegHandle
+    var notifyOffMult: UInt32
+    var queueNotifyOff: UInt16
+    var qsz: UInt16
+    var ctrlqDma: dma.DmaCoherentHandle
+    var cmdBufDma: dma.DmaCoherentHandle
+    var availIdx: UInt16
+    var lastUsedIdx: UInt16
+    var features: UInt64
+    var modeW: UInt32
+    var modeH: UInt32
+
+    comptime static func empty() -> VirtioGpuState {
+        VirtioGpuState(
+            active: false,
+            stopped: false,
+            drmSlot: 0,
+            leaseId: lease.LEASE_NONE,
+            pci: pci_types.PciDev.empty(),
+            view: dma.MemView.default64(),
+            commonCfg: mmio.RegHandle.empty(),
+            notifyCfg: mmio.RegHandle.empty(),
+            isrCfg: mmio.RegHandle.empty(),
+            notifyOffMult: 0,
+            queueNotifyOff: 0,
+            qsz: VGPU_VQ_SIZE,
+            ctrlqDma: dma.DmaCoherentHandle.empty(),
+            cmdBufDma: dma.DmaCoherentHandle.empty(),
+            availIdx: 0,
+            lastUsedIdx: 0,
+            features: 0,
+            modeW: 1280,
+            modeH: 800
+        )
+    }
+}
+
+static gVgpu: sync.SpinLock[VirtioGpuState] = sync.SpinLock[VirtioGpuState].make(VirtioGpuState.empty())
+
+func vgpuStop(_ leaseId: UInt32, _ ctx: UInt64, _ cause: lease_core.EndCause) {
+    let _ = leaseId; let _ = ctx; let _ = cause
+    let cCfg = gVgpu.withLock({ st =>
+        st.stopped = true
+        st.active = false
+        st.commonCfg
+    })
+    if cCfg.isValid() {
+        cCfg.live().write8(mmio.RegRW8(offset: 0x14), 0)
+    }
+}
+
+func vgpuBusIsolate(_ ctx: UInt64) -> Bool {
+    let _ = ctx
+    let d = gVgpu.withLock({ st => st.pci.clone() })
+    pci_types.pciIsolateConfig(d)
+}
+
+func vgpuFail(_ leaseId: UInt32, _ ctx: UInt64, _ err: errno.Errno) {
+    let _ = leaseId; let _ = ctx; let _ = err
+    gVgpu.withLock({ st =>
+        st.stopped = true
+        st.active = false
+    })
+}
+
+func vgpuDestroy(_ ctx: UInt64) {
+    let _ = ctx
+    gVgpu.withLock({ st => st = VirtioGpuState.empty() })
+}
+
+func vgpuPubRevoke(_ ctx: UInt64) {
+    accel_core.accelDrmUnregister(ctx.toWrapping[UInt32]())
+}
+
+// Submits a synchronous VirtIO GPU controlq command (e.g. GET_DISPLAY_INFO)
+// during probe using the coherent DMA buffer. Returns response bytes received.
+func vgpuProbeDisplayInfo(
+    ctrlq: dma.DmaCoherentHandle,
+    cmdBuf: dma.DmaCoherentHandle,
+    notifyCfg: mmio.RegHandle,
+    notifyOff: UInt,
+    qsz: UInt16
+) -> (Bool, UInt32, UInt32) {
+    if !ctrlq.isValid() || !cmdBuf.isValid() || !notifyCfg.isValid() {
+        return (false, 1280, 800)
+    }
+    // Request header @ cmdBuf + 0 (24 bytes): VIRTIO_GPU_CMD_GET_DISPLAY_INFO
+    var z: Int = 0
+    while z < 512 {
+        dma.dmaWriteU32(cmdBuf, at: z, 0)
+        z = z &+ 4
+    }
+    dma.dmaWriteU32(cmdBuf, at: 0, accel_lib.VIRTIO_GPU_CMD_GET_DISPLAY_INFO)
+
+    // Response buffer @ cmdBuf + 64 (408 bytes)
+    let reqAddr = cmdBuf.busAddr
+    let respAddr = reqAddr &+ 64
+
+    // Descriptor 0: request (device-readable, NEXT -> 1)
+    dma.dmaWriteU64(ctrlq, at: 0, reqAddr)
+    dma.dmaWriteU32(ctrlq, at: 8, 24)
+    dma.dmaWriteU16(ctrlq, at: 12, VGPU_DESC_F_NEXT)
+    dma.dmaWriteU16(ctrlq, at: 14, 1)
+
+    // Descriptor 1: response (device-writable)
+    dma.dmaWriteU64(ctrlq, at: 16, respAddr)
+    dma.dmaWriteU32(ctrlq, at: 24, 408)
+    dma.dmaWriteU16(ctrlq, at: 28, VGPU_DESC_F_WRITE)
+    dma.dmaWriteU16(ctrlq, at: 30, 0)
+
+    // Avail ring entry 0 -> head desc 0
+    let ringOff = VGPU_AVAIL_OFF &+ 4
+    dma.dmaWriteU16(ctrlq, at: ringOff, 0)
+    dma.dmaFence()
+    dma.dmaWriteU16(ctrlq, at: VGPU_AVAIL_OFF &+ 2, 1)
+    dma.dmaFence()
+    notifyCfg.live().write16(mmio.RegRW16(offset: notifyOff), 0)
+
+    // Bounded poll for device completion (no sleep required during probe).
+    var spins: Int = 0
+    while spins < 200_000 {
+        dma.dmaFence()
+        let uidx = dma.dmaReadU16(ctrlq, at: VGPU_USED_OFF &+ 2)
+        if uidx != 0 {
+            var resp: [408]UInt8 = [0; 408]
+            var i: Int = 0
+            while i < 408 {
+                let w = dma.dmaReadU32(cmdBuf, at: 64 &+ i)
+                resp[i] = (w & 0xff).toWrapping[UInt8]()
+                resp[i &+ 1] = ((w >> 8) & 0xff).toWrapping[UInt8]()
+                resp[i &+ 2] = ((w >> 16) & 0xff).toWrapping[UInt8]()
+                resp[i &+ 3] = ((w >> 24) & 0xff).toWrapping[UInt8]()
+                i = i &+ 4
+            }
+            if let mode = try? accel_lib.virtioGpuParseDisplayInfo(resp.span()) {
+                return (true, mode.width, mode.height)
+            }
+            return (false, 1280, 800)
+        }
+        spins = spins &+ 1
+    }
+    let _ = qsz
+    (false, 1280, 800)
+}
+
+func vgpuAtomicCommit(
+    _ drvCtx: UInt64,
+    req: accel_lib.KmsAtomicReq,
+    scanoutBufId: UInt32,
+    inFenceId: UInt32
+) using exec_sched.Sleepable -> (errno.Errno?, UInt32) {
+    let _ = drvCtx
+    let chkErr: errno.Errno? = do {
+        try accel_lib.kmsAtomicCheck(req)
+        nil
+    } catch let e { e }
+    if let e = chkErr {
+        return (e, accel_fence.FENCE_NONE)
+    }
+
+    let (active, lid, slot): (Bool, UInt32, UInt32) = gVgpu.withLock({ st =>
+        (st.active && !st.stopped, st.leaseId, st.drmSlot)
+    })
+    if !active || lid == lease.LEASE_NONE {
+        return (errno.ENXIO, accel_fence.FENCE_NONE)
+    }
+    let gate = if let g = try? lease.leaseEnter(lid) { g } else {
+        return (errno.ENXIO, accel_fence.FENCE_NONE)
+    }
+    defer { lease.leaseLeave(gate) }
+
+    if inFenceId != accel_fence.FENCE_NONE {
+        let wErr: errno.Errno? = do {
+            try accel_fence.fenceWaitMs(inFenceId, timeoutMs: 2000)
+            nil
+        } catch let e { e }
+        if let e = wErr {
+            return (e, accel_fence.FENCE_NONE)
+        }
+    }
+
+    if !req.testOnly {
+        if scanoutBufId != accel_buf.BUF_NONE {
+            accel_buf.bufRecordHandoff(scanoutBufId, frameSeq: 0, crc32: 0)
+        }
+        accel_core.accelDrmIncCommits(slot)
+    }
+
+    let outFence = do {
+        try accel_fence.fenceCreateSignalled(driverName: "virtio_gpu")
+    } catch let e {
+        return (e, accel_fence.FENCE_NONE)
+    }
+    (nil, outFence)
+}
+
+func vgpuSubmit(
+    _ drvCtx: UInt64,
+    srcBufId: UInt32,
+    dstBufId: UInt32,
+    frameSeq: UInt32,
+    opFlags: UInt32,
+    inFenceId: UInt32
+) using exec_sched.Sleepable -> (errno.Errno?, UInt32) {
+    let _ = drvCtx; let _ = opFlags
+    let (active, lid, slot): (Bool, UInt32, UInt32) = gVgpu.withLock({ st =>
+        (st.active && !st.stopped, st.leaseId, st.drmSlot)
+    })
+    if !active || lid == lease.LEASE_NONE {
+        return (errno.ENXIO, accel_fence.FENCE_NONE)
+    }
+    let gate = if let g = try? lease.leaseEnter(lid) { g } else {
+        return (errno.ENXIO, accel_fence.FENCE_NONE)
+    }
+    defer { lease.leaseLeave(gate) }
+
+    if inFenceId != accel_fence.FENCE_NONE {
+        let wErr: errno.Errno? = do {
+            try accel_fence.fenceWaitMs(inFenceId, timeoutMs: 2000)
+            nil
+        } catch let e { e }
+        if let e = wErr {
+            return (e, accel_fence.FENCE_NONE)
+        }
+    }
+
+    // Exercise wound/wait reservation locking across src + dst buffers in opposite-safe order!
+    if srcBufId != accel_buf.BUF_NONE && dstBufId != accel_buf.BUF_NONE {
+        var ww = accel_fence.wwAcquireInit()
+        let locked: Bool = do {
+            try accel_buf.bufLockResv(srcBufId, ctx: &ww)
+            if dstBufId != srcBufId {
+                try accel_buf.bufLockResv(dstBufId, ctx: &ww)
+            }
+            true
+        } catch _ { false }
+        if locked {
+            accel_buf.bufRecordHandoff(srcBufId, frameSeq: frameSeq, crc32: 0)
+            if dstBufId != srcBufId {
+                accel_buf.bufRecordHandoff(dstBufId, frameSeq: frameSeq, crc32: 0)
+                accel_buf.bufUnlockResv(dstBufId, ctx: &ww)
+            }
+            accel_buf.bufUnlockResv(srcBufId, ctx: &ww)
+        }
+    } else if srcBufId != accel_buf.BUF_NONE {
+        accel_buf.bufRecordHandoff(srcBufId, frameSeq: frameSeq, crc32: 0)
+    }
+
+    accel_core.accelDrmIncGpuJobs(slot)
+
+    let outFence = do {
+        try accel_fence.fenceCreateSignalled(driverName: "virtio_gpu")
+    } catch let e {
+        return (e, accel_fence.FENCE_NONE)
+    }
+    (nil, outFence)
+}
+
+func vgpuForceUnbind(_ drvCtx: UInt64) using exec_sched.Sleepable -> (errno.Errno?, UInt32) {
+    let _ = drvCtx
+    let lid = gVgpu.withLock({ st => st.leaseId })
+    if lid == lease.LEASE_NONE {
+        return (errno.ENOENT, 0)
+    }
+    let rep = lease.leaseEnd(lid, cause: .asked)
+    (nil, rep.leakedGrants.toWrapping[UInt32]())
+}
+
+func hexNibble(_ v: UInt8) -> UInt8 {
+    let n = v & 0xf
+    if n < 10 { b'0' &+ n } else { b'a' &+ (n &- 10) }
+}
+
+func formatPciBusId(_ dst: inout [48]UInt8, bus: UInt8, dev: UInt8, fnNum: UInt8) -> Int {
+    var p = accel_core.copyStrToBuf48(&dst, "pci:0000:")
+    dst[p] = hexNibble(bus >> 4); p = p &+ 1
+    dst[p] = hexNibble(bus); p = p &+ 1
+    dst[p] = b':'; p = p &+ 1
+    dst[p] = hexNibble(dev >> 4); p = p &+ 1
+    dst[p] = hexNibble(dev); p = p &+ 1
+    dst[p] = b'.'; p = p &+ 1
+    dst[p] = hexNibble(fnNum); p = p &+ 1
+    dst[p] = 0
+    p
+}
+
+public func virtioGpuAttach(_ d: pci_types.PciDev) using exec_sched.Sleepable throws(errno.Errno) {
+    let already = gVgpu.withLock({ st => st.active })
+    if already { return }
+
+    let ops = lease.LeaseOps(
+        stop: vgpuStop,
+        failInflight: vgpuFail,
+        destroy: vgpuDestroy,
+        busIsolate: vgpuBusIsolate
+    )
+    let lid = try lease.leaseCreate(
+        name: "virtio_gpu0",
+        parentId: d.busLeaseId,
+        ops: ops,
+        drvCtx: 1,
+        busCtx: 1
+    )
+
+    let ok: Bool = do {
+        var view = dma.MemView.default64()
+        var ctrlq = dma.DmaCoherentHandle.empty()
+        var cmdBuf = dma.DmaCoherentHandle.empty()
+        var commonCfg = mmio.RegHandle.empty()
+        var notifyCfg = mmio.RegHandle.empty()
+        var isrCfg = mmio.RegHandle.empty()
+        var notifyMult: UInt32 = 0
+        var qNotifyOff: UInt16 = 0
+        var qsz: UInt16 = VGPU_VQ_SIZE
+        var negFeats: UInt64 = 0
+        var modeW: UInt32 = 1280
+        var modeH: UInt32 = 800
+        var hwProbed = false
+
+        match (
+            pci_types.pciFindVirtioCap(d, cfgType: 1),
+            pci_types.pciFindVirtioCap(d, cfgType: 2),
+            pci_types.pciFindVirtioCap(d, cfgType: 3)
+        ) {
+        case (let cCap?, let nCap?, let iCap?): {
+            commonCfg = try lease.leaseGrantRegs(lid, pa: types.PhysAddr(raw: d.barPa[cCap.bar] &+ cCap.offset.to[UInt64]()), size: 64)
+            notifyCfg = try lease.leaseGrantRegs(lid, pa: types.PhysAddr(raw: d.barPa[nCap.bar] &+ nCap.offset.to[UInt64]()), size: 64)
+            isrCfg = try lease.leaseGrantRegs(lid, pa: types.PhysAddr(raw: d.barPa[iCap.bar] &+ iCap.offset.to[UInt64]()), size: 4)
+            notifyMult = nCap.notifyMult
+
+            let cl = commonCfg.live()
+            // Reset -> ACKNOWLEDGE | DRIVER
+            cl.write8(mmio.RegRW8(offset: 0x14), 0)
+            cl.write8(mmio.RegRW8(offset: 0x14), 1 | 2)
+
+            // Read & negotiate device feature bits (VIRGL, EDID, CONTEXT_INIT/Venus + VERSION_1 + ACCESS_PLATFORM)
+            cl.write32(mmio.RegRW32(offset: 0x00), 0)
+            let devFeatsLo = cl.read32(mmio.RegRO32(offset: 0x04))
+            cl.write32(mmio.RegRW32(offset: 0x00), 1)
+            let devFeatsHi = cl.read32(mmio.RegRO32(offset: 0x04))
+            let wantLo = devFeatsLo & (accel_lib.VIRTIO_GPU_F_VIRGL | accel_lib.VIRTIO_GPU_F_EDID | accel_lib.VIRTIO_GPU_F_CONTEXT_INIT).toWrapping[UInt32]()
+            let wantHi = devFeatsHi & 3 // bit 0 = VIRTIO_F_VERSION_1, bit 1 = VIRTIO_F_ACCESS_PLATFORM
+            cl.write32(mmio.RegRW32(offset: 0x08), 0)
+            cl.write32(mmio.RegRW32(offset: 0x0c), wantLo)
+            cl.write32(mmio.RegRW32(offset: 0x08), 1)
+            cl.write32(mmio.RegRW32(offset: 0x0c), wantHi)
+            negFeats = wantLo.to[UInt64]() | (wantHi.to[UInt64]() << 32)
+
+            cl.write8(mmio.RegRW8(offset: 0x14), 1 | 2 | 8) // FEATURES_OK
+            if (wantHi & 2) != 0 {
+                view = dma.MemView.forPci(bus: d.bus, dev: d.dev, funcNum: d.funcNum)
+            }
+            ctrlq = try dma.dmaAllocCoherent(leaseId: lid, view: view, byteLen: 4096)
+            cmdBuf = try dma.dmaAllocCoherent(leaseId: lid, view: view, byteLen: 4096)
+
+            if (cl.readRW8(mmio.RegRW8(offset: 0x14)) & 8) != 0 {
+                // Configure controlq #0
+                cl.write16(mmio.RegRW16(offset: 0x16), 0)
+                let hwQ = cl.readRW16(mmio.RegRW16(offset: 0x18))
+                if hwQ > 0 && hwQ < qsz { qsz = hwQ }
+                cl.write16(mmio.RegRW16(offset: 0x18), qsz)
+                qNotifyOff = cl.read16(mmio.RegRO16(offset: 0x1e))
+
+                let baseAddr = ctrlq.busAddr
+                let availAddr = baseAddr &+ VGPU_AVAIL_OFF.to[UInt64]()
+                let usedAddr = baseAddr &+ VGPU_USED_OFF.to[UInt64]()
+                cl.write32(mmio.RegRW32(offset: 0x20), (baseAddr & 0xffff_ffff).toWrapping[UInt32]())
+                cl.write32(mmio.RegRW32(offset: 0x24), (baseAddr >> 32).toWrapping[UInt32]())
+                cl.write32(mmio.RegRW32(offset: 0x28), (availAddr & 0xffff_ffff).toWrapping[UInt32]())
+                cl.write32(mmio.RegRW32(offset: 0x2c), (availAddr >> 32).toWrapping[UInt32]())
+                cl.write32(mmio.RegRW32(offset: 0x30), (usedAddr & 0xffff_ffff).toWrapping[UInt32]())
+                cl.write32(mmio.RegRW32(offset: 0x34), (usedAddr >> 32).toWrapping[UInt32]())
+                cl.write16(mmio.RegRW16(offset: 0x1c), 1) // queue_enable = 1
+                cl.write8(mmio.RegRW8(offset: 0x14), 1 | 2 | 8 | 4) // DRIVER_OK
+
+                let nOff = (qNotifyOff.to[UInt32]() &* notifyMult).to[UInt]()
+                let (gotMode, w, h) = vgpuProbeDisplayInfo(
+                    ctrlq: ctrlq,
+                    cmdBuf: cmdBuf,
+                    notifyCfg: notifyCfg,
+                    notifyOff: nOff,
+                    qsz: qsz
+                )
+                hwProbed = gotMode
+                if gotMode {
+                    modeW = w
+                    modeH = h
+                }
+            }
+        }
+        case _: {
+            ctrlq = try dma.dmaAllocCoherent(leaseId: lid, view: view, byteLen: 4096)
+            cmdBuf = try dma.dmaAllocCoherent(leaseId: lid, view: view, byteLen: 4096)
+        }
+        }
+
+        var desc = accel_core.DrmDevDesc.empty()
+        desc.hasCard = true
+        desc.hasRender = true
+        desc.cardMinor = 1
+        desc.renderMinor = 129
+        desc.kind = accel_core.DRM_DEV_VIRTIO_GPU
+        desc.caps = accel_core.DRM_CAP_MODESET | accel_core.DRM_CAP_RENDER
+            | accel_core.DRM_CAP_PRIME | accel_core.DRM_CAP_SYNCOBJ
+            | accel_core.DRM_CAP_ATOMIC | accel_core.DRM_CAP_VIRGL_VENUS
+        desc.versionMajor = 0
+        desc.versionMinor = 1
+        desc.versionPatchlevel = 0
+        desc.nameLen = accel_core.copyStrToBuf32(&desc.name, "virtio_gpu")
+        desc.descLen = accel_core.copyStrToBuf64(&desc.desc, "VestraBSD VirtIO GPU (2D + 3D/Venus)")
+        desc.busidLen = formatPciBusId(&desc.busid, bus: d.bus, dev: d.dev, fnNum: d.funcNum)
+        desc.modeW = modeW
+        desc.modeH = modeH
+        desc.refreshMhz = 60000
+        desc.leaseId = lid
+        desc.drvCtx = 1
+        desc.ops = accel_core.DrmDevOps(
+            atomicCommit: vgpuAtomicCommit,
+            gpuSubmit: vgpuSubmit,
+            unbind: vgpuForceUnbind
+        )
+
+        let slot = try accel_core.accelDrmRegister(desc)
+        let _ = try lease.leaseGrantPublish(lid, onRevoke: vgpuPubRevoke, ctx: slot.to[UInt64]())
+        lease.leaseMarkLive(lid)
+
+        gVgpu.withLock({ st =>
+            st = VirtioGpuState.empty()
+            st.active = true
+            st.stopped = false
+            st.drmSlot = slot
+            st.leaseId = lid
+            st.pci = d.clone()
+            st.view = view
+            st.commonCfg = commonCfg
+            st.notifyCfg = notifyCfg
+            st.isrCfg = isrCfg
+            st.notifyOffMult = notifyMult
+            st.queueNotifyOff = qNotifyOff
+            st.qsz = qsz
+            st.ctrlqDma = ctrlq
+            st.cmdBufDma = cmdBuf
+            st.availIdx = if hwProbed { 1 } else { 0 }
+            st.lastUsedIdx = if hwProbed { 1 } else { 0 }
+            st.features = negFeats
+            st.modeW = modeW
+            st.modeH = modeH
+        })
+
+        var lb = log.LogBuf.empty()
+        lb.appendStr("  drm: virtio_gpu attached (card1/renderD129, ")
+        lb.appendDec(modeW.to[UInt64]())
+        lb.appendStr("x")
+        lb.appendDec(modeH.to[UInt64]())
+        lb.appendStr(", 2D+Venus, iommu=")
+        lb.appendStr(if view.hasIommu { "yes" } else { "no" })
+        lb.appendStr(", ctrlq=")
+        lb.appendStr(if hwProbed { "ok)" } else { "fallback)" })
+        lb.flush()
+        true
+    } catch _ {
+        false
+    }
+    if !ok {
+        let _ = lease.leaseEnd(lid, cause: .failed)
+        throw errno.EIO
+    }
+}

@@ -1,0 +1,28 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+// expect-error: [missing-capability]
+// Negative probe (Track G2): calling a sleepable helper inside a fence-signalling context.
+
+module probe_neg_sleep_in_fence
+
+public capability struct Sleepable { private let token: Unit }
+public capability struct FenceSignalCtx { private let token: Unit }
+
+func allocWait() using Sleepable -> UInt32 { 1 }
+
+func withFenceSignalCtx(_ body: sink nonescaping linear () using FenceSignalCtx -> UInt32) -> UInt32 {
+    with FenceSignalCtx = FenceSignalCtx(token: ()) {
+        body()
+    }
+}
+
+func fenceSignalPath() -> UInt32 {
+    withFenceSignalCtx({
+        allocWait()     // ERROR: Sleepable is not available in FenceSignalCtx
+    })
+}
+
+func main() -> Int32 {
+    let _ = fenceSignalPath()
+    0
+}

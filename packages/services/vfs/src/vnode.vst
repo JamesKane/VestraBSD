@@ -69,6 +69,8 @@ public const DEV_EVDEV: UInt8 = 15
 public const DEV_DSP: UInt8 = 16
 public const DEV_MIXER: UInt8 = 17
 public const DEV_SNDSTAT: UInt8 = 18
+public const DEV_DRM_CARD: UInt8 = 19
+public const DEV_DRM_RENDER: UInt8 = 20
 
 // POSIX S_IF* file type bits
 public const S_IFMT: UInt32 = 0o170000
@@ -183,6 +185,7 @@ struct VfsState {
     var devPtsDirId: UInt32
     var devFdDirId: UInt32
     var devInputDirId: UInt32
+    var devDriDirId: UInt32
     var nextIno: UInt64
     var initialized: Bool
     var isUfsRoot: Bool
@@ -200,6 +203,7 @@ struct VfsState {
             devPtsDirId: VNODE_NONE,
             devFdDirId: VNODE_NONE,
             devInputDirId: VNODE_NONE,
+            devDriDirId: VNODE_NONE,
             nextIno: 2,
             initialized: false,
             isUfsRoot: false,
@@ -613,6 +617,10 @@ public func vfsInit() {
         addDentStrLocked(&st, parentId: dev, childId: inpDir, name: "input")
         st.devInputDirId = inpDir
 
+        let driDir = allocVnodeLocked(&st, fsKind: FS_DEVFS, kind: VDIR, mode: 0o755, devKind: DEV_NONE, parentId: dev)
+        addDentStrLocked(&st, parentId: dev, childId: driDir, name: "dri")
+        st.devDriDirId = driDir
+
         let dspDef = allocVnodeLocked(&st, fsKind: FS_DEVFS, kind: VCHR, mode: 0o666, devKind: DEV_DSP, parentId: dev)
         if dspDef != VNODE_NONE {
             st.vnodes[(dspDef &- 1).to[Int]()].geomProviderId = 0xffff_ffff
@@ -757,6 +765,89 @@ public func vfsUnpublishInputDev(_ unit: UInt32) {
                     st.dents[i] = DirEntSlot.empty()
                     st.vnodes[(cid &- 1).to[Int]()].nlink = 0
                     let _ = maybeReclaimLocked(&st, cid)
+                }
+            }
+            i = i &+ 1
+        }
+    })
+    namecache.ncPurgeAll()
+}
+
+func formatDevPrefixU32(prefix: Str, num: UInt32, out: inout [16]UInt8) -> Int {
+    let sp = prefix.bytes()
+    var n: Int = 0
+    while n < sp.count && n < 10 {
+        out[n] = sp.get(n) ?? 0
+        n = n &+ 1
+    }
+    var tmp: [6]UInt8 = [0; 6]
+    var k: Int = 0
+    var x = num
+    if x == 0 {
+        tmp[0] = b'0'
+        k = 1
+    } else {
+        while x > 0 && k < 6 {
+            tmp[k] = b'0' &+ (x % 10).toWrapping[UInt8]()
+            x = x / 10
+            k = k &+ 1
+        }
+    }
+    while k > 0 && n < 15 {
+        k = k &- 1
+        out[n] = tmp[k]
+        n = n &+ 1
+    }
+    out[n] = 0
+    n
+}
+
+public func vfsPublishDrmDev(hasCard: Bool, cardMinor: UInt32, hasRender: Bool, renderMinor: UInt32) {
+    vfsInit()
+    var cbuf: [16]UInt8 = [0; 16]
+    let clen = if hasCard { formatDevPrefixU32(prefix: "card", num: cardMinor, out: &cbuf) } else { 0 }
+    var rbuf: [16]UInt8 = [0; 16]
+    let rlen = if hasRender { formatDevPrefixU32(prefix: "renderD", num: renderMinor, out: &rbuf) } else { 0 }
+    gVfs.withLock({ st =>
+        let ddir = st.devDriDirId
+        if ddir == VNODE_NONE { return }
+        if hasCard && clen > 0 && findChildLocked(st, parentId: ddir, buf: cbuf.span(), off: 0, len: clen) == nil {
+            let cid = allocVnodeLocked(&st, fsKind: FS_DEVFS, kind: VCHR, mode: 0o660, devKind: DEV_DRM_CARD, parentId: ddir)
+            if cid != VNODE_NONE {
+                st.vnodes[(cid &- 1).to[Int]()].geomProviderId = cardMinor
+                let _ = addDentLocked(&st, parentId: ddir, childId: cid, name: cbuf.span(), off: 0, len: clen)
+            }
+        }
+        if hasRender && rlen > 0 && findChildLocked(st, parentId: ddir, buf: rbuf.span(), off: 0, len: rlen) == nil {
+            let rid = allocVnodeLocked(&st, fsKind: FS_DEVFS, kind: VCHR, mode: 0o666, devKind: DEV_DRM_RENDER, parentId: ddir)
+            if rid != VNODE_NONE {
+                st.vnodes[(rid &- 1).to[Int]()].geomProviderId = renderMinor
+                let _ = addDentLocked(&st, parentId: ddir, childId: rid, name: rbuf.span(), off: 0, len: rlen)
+            }
+        }
+    })
+    namecache.ncPurgeAll()
+}
+
+public func vfsUnpublishDrmDev(hasCard: Bool, cardMinor: UInt32, hasRender: Bool, renderMinor: UInt32) {
+    gVfs.withLock({ st =>
+        let ddir = st.devDriDirId
+        if ddir == VNODE_NONE { return }
+        var i: Int = 0
+        while i < MAX_DIR_ENTS {
+            if st.dents[i].inUse && st.dents[i].parentId == ddir {
+                let cid = st.dents[i].childId
+                if validVn(cid) {
+                    let vIdx = (cid &- 1).to[Int]()
+                    let dk = st.vnodes[vIdx].devKind
+                    let gp = st.vnodes[vIdx].geomProviderId
+                    let matchCard = hasCard && dk == DEV_DRM_CARD && gp == cardMinor
+                    let matchRender = hasRender && dk == DEV_DRM_RENDER && gp == renderMinor
+                    if matchCard || matchRender {
+                        st.dents[i] = DirEntSlot.empty()
+                        st.vnodes[vIdx].nlink = 0
+                        let _ = maybeReclaimLocked(&st, cid)
+                    }
                 }
             }
             i = i &+ 1

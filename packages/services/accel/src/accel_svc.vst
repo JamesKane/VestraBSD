@@ -1,0 +1,1043 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Layer 5 Zero-Unsafe Native Vestra DRM Core, GEM Handle Tables, Framebuffer
+// Registry (ADDFB2/RMFB), Atomic Modesetting Dispatch, Binary & Timeline
+// Syncobjs, vt(4) Master Hand-Over, and Fence Poll Readiness
+// (Track G1-G2, docs/lld/drm-core.md, docs/lld/drm-buffers.md).
+
+module svc_accel.accel_svc
+forbid RawMemory, Mmio, Asm, Extern
+
+import accel_lib
+import core.accel_buf
+import core.accel_fence
+import core.exec_sched
+import core.mem_vmobj
+import drivers.accel_core
+import foundation.errno
+import foundation.sync
+
+const MAX_DRM_CLIENTS: Int = 16
+const DRM_MAX_HANDLES: Int = 32
+const DRM_MAX_FBS: Int = 16
+const DRM_MAX_SYNCOBJS: Int = 16
+const DRM_SYNCOBJ_MAX_POINTS: Int = 8
+
+struct DrmGemSlot {
+    var used: Bool
+    var handle: UInt32
+    var mmapOffset: UInt64
+    var bufId: UInt32
+
+    comptime static func empty() -> DrmGemSlot {
+        DrmGemSlot(used: false, handle: 0, mmapOffset: 0, bufId: accel_buf.BUF_NONE)
+    }
+}
+
+struct DrmFbSlot {
+    var used: Bool
+    var fbId: UInt32
+    var width: UInt32
+    var height: UInt32
+    var pitch: UInt32
+    var fourcc: UInt32
+    var bufId: UInt32
+
+    comptime static func empty() -> DrmFbSlot {
+        DrmFbSlot(
+            used: false,
+            fbId: 0,
+            width: 0,
+            height: 0,
+            pitch: 0,
+            fourcc: 0,
+            bufId: accel_buf.BUF_NONE
+        )
+    }
+}
+
+struct DrmTimelinePt {
+    var used: Bool
+    var point: UInt64
+    var fenceId: UInt32
+
+    comptime static func empty() -> DrmTimelinePt {
+        DrmTimelinePt(used: false, point: 0, fenceId: accel_fence.FENCE_NONE)
+    }
+}
+
+struct DrmSyncobjSlot {
+    var used: Bool
+    var handle: UInt32
+    var fenceId: UInt32
+    var isPlaceholder: Bool
+    var points: [8]DrmTimelinePt
+
+    comptime static func empty() -> DrmSyncobjSlot {
+        DrmSyncobjSlot(
+            used: false,
+            handle: 0,
+            fenceId: accel_fence.FENCE_NONE,
+            isPlaceholder: false,
+            points: [DrmTimelinePt.empty(); 8]
+        )
+    }
+}
+
+struct DrmClientSlot {
+    var inUse: Bool
+    var fileId: UInt64
+    var isRender: Bool
+    var minor: UInt32
+    var isMaster: Bool
+    var nextHandle: UInt32
+    var nextFbId: UInt32
+    var nextSyncobj: UInt32
+    var gems: [32]DrmGemSlot
+    var fbs: [16]DrmFbSlot
+    var syncobjs: [16]DrmSyncobjSlot
+
+    comptime static func empty() -> DrmClientSlot {
+        DrmClientSlot(
+            inUse: false,
+            fileId: 0,
+            isRender: false,
+            minor: 0,
+            isMaster: false,
+            nextHandle: 1,
+            nextFbId: 100,
+            nextSyncobj: 1,
+            gems: [DrmGemSlot.empty(); 32],
+            fbs: [DrmFbSlot.empty(); 16],
+            syncobjs: [DrmSyncobjSlot.empty(); 16]
+        )
+    }
+}
+
+struct AccelSvcState {
+    var clients: [16]DrmClientSlot
+    var nextFileId: UInt64
+
+    comptime static func empty() -> AccelSvcState {
+        AccelSvcState(clients: [DrmClientSlot.empty(); 16], nextFileId: 1)
+    }
+}
+
+static gAccelSvc: sync.SpinLock[AccelSvcState] = sync.SpinLock[AccelSvcState].make(AccelSvcState.empty())
+
+public func accelSvcInit(onWake: fn() -> Unit) {
+    accel_fence.fenceSetIoNotifyCb(onWake)
+}
+
+func validClient(_ cid: UInt32) -> Bool {
+    cid >= 1 && cid.to[Int]() <= MAX_DRM_CLIENTS
+}
+
+public func drmClientOpen(isRender: Bool, minor: UInt32) throws(errno.Errno) -> UInt32 {
+    let devOpt = if isRender {
+        accel_core.accelDrmFindRender(minor)
+    } else {
+        accel_core.accelDrmFindCard(minor)
+    }
+    if devOpt == nil {
+        throw errno.ENXIO
+    }
+    let cid: UInt32 = gAccelSvc.withLock({ st =>
+        var i: Int = 0
+        while i < MAX_DRM_CLIENTS {
+            if !st.clients[i].inUse {
+                let fid = st.nextFileId
+                st.nextFileId = fid &+ 1
+                st.clients[i] = DrmClientSlot.empty()
+                st.clients[i].inUse = true
+                st.clients[i].fileId = fid
+                st.clients[i].isRender = isRender
+                st.clients[i].minor = minor
+                st.clients[i].isMaster = !isRender
+                return (i &+ 1).toWrapping[UInt32]()
+            }
+            i = i &+ 1
+        }
+        0
+    })
+    if cid == 0 {
+        throw errno.ENOMEM
+    }
+    if !isRender {
+        accel_core.accelSetVtMaster(false)
+    }
+    cid
+}
+
+public func drmClientClose(_ cid: UInt32) {
+    if !validClient(cid) { return }
+    var dropBufs: [48]UInt32 = [0; 48]
+    var nb: Int = 0
+    var dropFences: [64]UInt32 = [0; 64]
+    var nf: Int = 0
+    var cancelFences: [32]UInt32 = [0; 32]
+    var nc: Int = 0
+    var anyOtherMaster = false
+    var wasCard = false
+
+    gAccelSvc.withLock({ st =>
+        let idx = (cid &- 1).to[Int]()
+        if !st.clients[idx].inUse { return }
+        wasCard = !st.clients[idx].isRender
+        var i: Int = 0
+        while i < DRM_MAX_HANDLES {
+            if st.clients[idx].gems[i].used && st.clients[idx].gems[i].bufId != accel_buf.BUF_NONE {
+                if nb < 48 {
+                    dropBufs[nb] = st.clients[idx].gems[i].bufId
+                    nb = nb &+ 1
+                }
+            }
+            i = i &+ 1
+        }
+        i = 0
+        while i < DRM_MAX_FBS {
+            if st.clients[idx].fbs[i].used && st.clients[idx].fbs[i].bufId != accel_buf.BUF_NONE {
+                if nb < 48 {
+                    dropBufs[nb] = st.clients[idx].fbs[i].bufId
+                    nb = nb &+ 1
+                }
+            }
+            i = i &+ 1
+        }
+        i = 0
+        while i < DRM_MAX_SYNCOBJS {
+            if st.clients[idx].syncobjs[i].used {
+                let fid = st.clients[idx].syncobjs[i].fenceId
+                if fid != accel_fence.FENCE_NONE {
+                    if st.clients[idx].syncobjs[i].isPlaceholder && nc < 32 {
+                        cancelFences[nc] = fid
+                        nc = nc &+ 1
+                    }
+                    if nf < 64 {
+                        dropFences[nf] = fid
+                        nf = nf &+ 1
+                    }
+                }
+                var p: Int = 0
+                while p < DRM_SYNCOBJ_MAX_POINTS {
+                    if st.clients[idx].syncobjs[i].points[p].used {
+                        let pf = st.clients[idx].syncobjs[i].points[p].fenceId
+                        if pf != accel_fence.FENCE_NONE && nf < 64 {
+                            dropFences[nf] = pf
+                            nf = nf &+ 1
+                        }
+                    }
+                    p = p &+ 1
+                }
+            }
+            i = i &+ 1
+        }
+        st.clients[idx] = DrmClientSlot.empty()
+
+        i = 0
+        while i < MAX_DRM_CLIENTS {
+            if st.clients[i].inUse && !st.clients[i].isRender && st.clients[i].isMaster {
+                anyOtherMaster = true
+                break
+            }
+            i = i &+ 1
+        }
+    })
+
+    var ci: Int = 0
+    while ci < nc {
+        accel_fence.fenceCompletePlaceholder(cancelFences[ci], err: errno.ECANCELED)
+        ci = ci &+ 1
+    }
+    var fi: Int = 0
+    while fi < nf {
+        accel_fence.fenceRelease(dropFences[fi])
+        fi = fi &+ 1
+    }
+    var bi: Int = 0
+    while bi < nb {
+        accel_buf.bufRelease(dropBufs[bi])
+        bi = bi &+ 1
+    }
+    if wasCard && !anyOtherMaster {
+        accel_core.accelSetVtMaster(true)
+    }
+}
+
+public func drmClientResolveDev(_ cid: UInt32) -> accel_core.DrmDevDesc? {
+    if !validClient(cid) { return nil }
+    let (ok, isRender, minor): (Bool, Bool, UInt32) = gAccelSvc.withLock({ st =>
+        let idx = (cid &- 1).to[Int]()
+        if !st.clients[idx].inUse { return (false, false, 0) }
+        (true, st.clients[idx].isRender, st.clients[idx].minor)
+    })
+    if !ok { return nil }
+    if isRender {
+        accel_core.accelDrmFindRender(minor)
+    } else {
+        accel_core.accelDrmFindCard(minor)
+    }
+}
+
+public func drmClientSetMaster(_ cid: UInt32, enable: Bool) throws(errno.Errno) {
+    if !validClient(cid) { throw errno.EBADF }
+    if drmClientResolveDev(cid) == nil { throw errno.ENXIO }
+    let ok: Bool = gAccelSvc.withLock({ st =>
+        let idx = (cid &- 1).to[Int]()
+        if !st.clients[idx].inUse { return false }
+        st.clients[idx].isMaster = enable
+        true
+    })
+    if !ok { throw errno.EBADF }
+    accel_core.accelSetVtMaster(!enable)
+}
+
+// MARK: - GEM Handle Management
+
+public func drmClientInsertGem(_ cid: UInt32, bufId: UInt32) throws(errno.Errno) -> UInt32 {
+    if !validClient(cid) { throw errno.EBADF }
+    accel_buf.bufRetain(bufId)
+    let handle: UInt32 = gAccelSvc.withLock({ st =>
+        let idx = (cid &- 1).to[Int]()
+        if !st.clients[idx].inUse { return 0 }
+        var i: Int = 0
+        while i < DRM_MAX_HANDLES {
+            if !st.clients[idx].gems[i].used {
+                let h = st.clients[idx].nextHandle
+                st.clients[idx].nextHandle = h &+ 1
+                st.clients[idx].gems[i].used = true
+                st.clients[idx].gems[i].handle = h
+                st.clients[idx].gems[i].mmapOffset = h.to[UInt64]() << 24
+                st.clients[idx].gems[i].bufId = bufId
+                return h
+            }
+            i = i &+ 1
+        }
+        0
+    })
+    if handle == 0 {
+        accel_buf.bufRelease(bufId)
+        throw errno.ENOSPC
+    }
+    handle
+}
+
+// Returns retained bufId + mmapOffset (caller MUST call accel_buf.bufRelease).
+public func drmClientLookupGem(_ cid: UInt32, handle: UInt32) -> (UInt32, UInt64) {
+    if !validClient(cid) { return (accel_buf.BUF_NONE, 0) }
+    let (bid, off): (UInt32, UInt64) = gAccelSvc.withLock({ st =>
+        let idx = (cid &- 1).to[Int]()
+        if !st.clients[idx].inUse { return (accel_buf.BUF_NONE, 0) }
+        var i: Int = 0
+        while i < DRM_MAX_HANDLES {
+            if st.clients[idx].gems[i].used && st.clients[idx].gems[i].handle == handle {
+                return (st.clients[idx].gems[i].bufId, st.clients[idx].gems[i].mmapOffset)
+            }
+            i = i &+ 1
+        }
+        (accel_buf.BUF_NONE, 0)
+    })
+    if bid != accel_buf.BUF_NONE {
+        accel_buf.bufRetain(bid)
+    }
+    (bid, off)
+}
+
+public func drmClientCreateDumb(
+    _ cid: UInt32,
+    width: UInt32,
+    height: UInt32,
+    bpp: UInt32
+) throws(errno.Errno) -> (UInt32, UInt32, UInt64) {
+    if drmClientResolveDev(cid) == nil { throw errno.ENXIO }
+    if width == 0 || height == 0 || bpp == 0 || bpp > 64 {
+        throw errno.EINVAL
+    }
+    let cpp = ((bpp &+ 7) / 8).to[UInt64]()
+    let (pitch, ovf0) = width.to[UInt64]().multiplyingChecked(cpp)
+    if ovf0 || pitch > 0xffff_ffff { throw errno.EOVERFLOW }
+    let (rawSz, ovf1) = pitch.multiplyingChecked(height.to[UInt64]())
+    if ovf1 { throw errno.EOVERFLOW }
+    let aligned = (rawSz &+ 4095) & ~4095
+    let bid = try accel_buf.bufCreate(
+        backing: accel_buf.BUF_BACKING_CONTIGUOUS,
+        size: aligned,
+        width: width,
+        height: height,
+        pitch: pitch.toWrapping[UInt32](),
+        fourcc: accel_lib.FMT_XRGB8888
+    )
+    let hOpt = try? drmClientInsertGem(cid, bufId: bid)
+    accel_buf.bufRelease(bid)
+    let handle = if let h = hOpt { h } else { throw errno.ENOSPC }
+    (handle, pitch.toWrapping[UInt32](), aligned)
+}
+
+public func drmClientMapDumb(_ cid: UInt32, handle: UInt32) throws(errno.Errno) -> UInt64 {
+    if drmClientResolveDev(cid) == nil { throw errno.ENXIO }
+    let (bid, off) = drmClientLookupGem(cid, handle: handle)
+    if bid == accel_buf.BUF_NONE {
+        throw errno.ENOENT
+    }
+    accel_buf.bufRelease(bid)
+    off
+}
+
+public func drmClientDestroyDumb(_ cid: UInt32, handle: UInt32) throws(errno.Errno) {
+    if drmClientResolveDev(cid) == nil { throw errno.ENXIO }
+    let victim: UInt32 = gAccelSvc.withLock({ st =>
+        let idx = (cid &- 1).to[Int]()
+        if !st.clients[idx].inUse { return accel_buf.BUF_NONE }
+        var i: Int = 0
+        while i < DRM_MAX_HANDLES {
+            if st.clients[idx].gems[i].used && st.clients[idx].gems[i].handle == handle {
+                let b = st.clients[idx].gems[i].bufId
+                st.clients[idx].gems[i] = DrmGemSlot.empty()
+                return b
+            }
+            i = i &+ 1
+        }
+        accel_buf.BUF_NONE
+    })
+    if victim == accel_buf.BUF_NONE {
+        throw errno.ENOENT
+    }
+    accel_buf.bufRelease(victim)
+}
+
+public func drmClientMmapVmObj(_ cid: UInt32, mapOffset: UInt64, mapLen: UInt64) -> UInt32 {
+    let _ = mapLen
+    if !validClient(cid) { return mem_vmobj.VM_OBJ_NONE }
+    let bid: UInt32 = gAccelSvc.withLock({ st =>
+        let idx = (cid &- 1).to[Int]()
+        if !st.clients[idx].inUse { return accel_buf.BUF_NONE }
+        var i: Int = 0
+        while i < DRM_MAX_HANDLES {
+            if st.clients[idx].gems[i].used && st.clients[idx].gems[i].mmapOffset == mapOffset {
+                return st.clients[idx].gems[i].bufId
+            }
+            i = i &+ 1
+        }
+        accel_buf.BUF_NONE
+    })
+    if bid == accel_buf.BUF_NONE { return mem_vmobj.VM_OBJ_NONE }
+    accel_buf.bufGetVmObj(bid)
+}
+
+// MARK: - Framebuffer Registry & KMS Atomic Commit
+
+public func drmClientAddFb2(
+    _ cid: UInt32,
+    width: UInt32,
+    height: UInt32,
+    pixelFormat: UInt32,
+    handle0: UInt32,
+    pitch0: UInt32
+) throws(errno.Errno) -> UInt32 {
+    if drmClientResolveDev(cid) == nil { throw errno.ENXIO }
+    let need = try accel_lib.formatValidateSurface(
+        fourcc: pixelFormat,
+        width: width,
+        height: height,
+        pitch0: pitch0
+    )
+    let (bid, _) = drmClientLookupGem(cid, handle: handle0)
+    if bid == accel_buf.BUF_NONE { throw errno.ENOENT }
+    if accel_buf.bufGetSize(bid) < need {
+        accel_buf.bufRelease(bid)
+        throw errno.EINVAL
+    }
+
+    let fbId: UInt32 = gAccelSvc.withLock({ st =>
+        let idx = (cid &- 1).to[Int]()
+        if !st.clients[idx].inUse { return 0 }
+        var i: Int = 0
+        while i < DRM_MAX_FBS {
+            if !st.clients[idx].fbs[i].used {
+                let id = st.clients[idx].nextFbId
+                st.clients[idx].nextFbId = id &+ 1
+                st.clients[idx].fbs[i] = DrmFbSlot(
+                    used: true,
+                    fbId: id,
+                    width: width,
+                    height: height,
+                    pitch: pitch0,
+                    fourcc: pixelFormat,
+                    bufId: bid
+                )
+                return id
+            }
+            i = i &+ 1
+        }
+        0
+    })
+    if fbId == 0 {
+        accel_buf.bufRelease(bid)
+        throw errno.ENOSPC
+    }
+    fbId
+}
+
+public func drmClientRmFb(_ cid: UInt32, fbId: UInt32) throws(errno.Errno) {
+    if drmClientResolveDev(cid) == nil { throw errno.ENXIO }
+    let victim: UInt32 = gAccelSvc.withLock({ st =>
+        let idx = (cid &- 1).to[Int]()
+        if !st.clients[idx].inUse { return accel_buf.BUF_NONE }
+        var i: Int = 0
+        while i < DRM_MAX_FBS {
+            if st.clients[idx].fbs[i].used && st.clients[idx].fbs[i].fbId == fbId {
+                let b = st.clients[idx].fbs[i].bufId
+                st.clients[idx].fbs[i] = DrmFbSlot.empty()
+                return b
+            }
+            i = i &+ 1
+        }
+        accel_buf.BUF_NONE
+    })
+    if victim == accel_buf.BUF_NONE {
+        throw errno.ENOENT
+    }
+    accel_buf.bufRelease(victim)
+}
+
+public func drmClientAtomicCommit(
+    _ cid: UInt32,
+    flags: UInt32,
+    crtcId: UInt32,
+    fbId: UInt32,
+    srcW: UInt32,
+    srcH: UInt32,
+    crtcW: UInt32,
+    crtcH: UInt32,
+    inFenceId: UInt32
+) using exec_sched.Sleepable throws(errno.Errno) -> UInt32 {
+    let dev = if let d = drmClientResolveDev(cid) { d } else { throw errno.ENXIO }
+    let commitFn = if let f = dev.ops.atomicCommit { f } else { throw errno.EOPNOTSUPP }
+
+    let (found, scanoutBid, fbW, fbH, fbPitch, fbFourcc): (Bool, UInt32, UInt32, UInt32, UInt32, UInt32) = gAccelSvc.withLock({ st =>
+        let idx = (cid &- 1).to[Int]()
+        if !st.clients[idx].inUse { return (false, accel_buf.BUF_NONE, 0, 0, 0, 0) }
+        var i: Int = 0
+        while i < DRM_MAX_FBS {
+            if st.clients[idx].fbs[i].used && st.clients[idx].fbs[i].fbId == fbId {
+                let fb = st.clients[idx].fbs[i]
+                return (true, fb.bufId, fb.width, fb.height, fb.pitch, fb.fourcc)
+            }
+            i = i &+ 1
+        }
+        (false, accel_buf.BUF_NONE, 0, 0, 0, 0)
+    })
+    if !found || scanoutBid == accel_buf.BUF_NONE {
+        throw errno.ENOENT
+    }
+    accel_buf.bufRetain(scanoutBid)
+    defer { accel_buf.bufRelease(scanoutBid) }
+
+    var kreq = accel_lib.KmsAtomicReq.empty()
+    kreq.crtcCount = 1
+    kreq.planeCount = 1
+    kreq.testOnly = (flags & 1) != 0
+    kreq.allowModeset = (flags & 2) != 0
+    let useCrtc = if crtcId != 0 { crtcId } else { 31 }
+    kreq.crtcs[0] = accel_lib.KmsCrtcReq(
+        crtcId: useCrtc,
+        active: true,
+        modeW: dev.modeW,
+        modeH: dev.modeH,
+        refreshMhz: dev.refreshMhz
+    )
+    kreq.planes[0] = accel_lib.KmsPlaneReq(
+        planeId: 61,
+        crtcId: useCrtc,
+        fbId: fbId,
+        planeType: accel_lib.DRM_PLANE_PRIMARY,
+        fourcc: fbFourcc,
+        fbW: fbW,
+        fbH: fbH,
+        fbPitch: fbPitch,
+        fbBufBytes: accel_buf.bufGetSize(scanoutBid),
+        srcX: 0,
+        srcY: 0,
+        srcW: if srcW != 0 { srcW } else { fbW },
+        srcH: if srcH != 0 { srcH } else { fbH },
+        crtcX: 0,
+        crtcY: 0,
+        crtcW: if crtcW != 0 { crtcW } else { fbW },
+        crtcH: if crtcH != 0 { crtcH } else { fbH }
+    )
+
+    let (errOpt, outFenceId) = commitFn(dev.drvCtx, kreq, scanoutBid, inFenceId)
+    if let e = errOpt {
+        if outFenceId != accel_fence.FENCE_NONE {
+            accel_fence.fenceRelease(outFenceId)
+        }
+        throw e
+    }
+    outFenceId
+}
+
+public func drmClientGpuSubmit(
+    _ cid: UInt32,
+    srcHandle: UInt32,
+    dstHandle: UInt32,
+    frameSeq: UInt32,
+    opFlags: UInt32,
+    inFenceId: UInt32
+) using exec_sched.Sleepable throws(errno.Errno) -> UInt32 {
+    let dev = if let d = drmClientResolveDev(cid) { d } else { throw errno.ENXIO }
+    let subFn = if let f = dev.ops.gpuSubmit { f } else { throw errno.EOPNOTSUPP }
+
+    let (srcBid, _) = drmClientLookupGem(cid, handle: srcHandle)
+    if srcBid == accel_buf.BUF_NONE { throw errno.ENOENT }
+    defer { accel_buf.bufRelease(srcBid) }
+
+    let (dstBid, _) = drmClientLookupGem(cid, handle: dstHandle)
+    if dstBid == accel_buf.BUF_NONE { throw errno.ENOENT }
+    defer { accel_buf.bufRelease(dstBid) }
+
+    let (errOpt, outFenceId) = subFn(dev.drvCtx, srcBid, dstBid, frameSeq, opFlags, inFenceId)
+    if let e = errOpt {
+        if outFenceId != accel_fence.FENCE_NONE {
+            accel_fence.fenceRelease(outFenceId)
+        }
+        throw e
+    }
+    outFenceId
+}
+
+// MARK: - Binary & Timeline Syncobjs
+
+func syncobjGetFence(_ cid: UInt32, handle: UInt32, timeline: Bool, point: UInt64) -> (Bool, UInt32) {
+    if !validClient(cid) { return (false, accel_fence.FENCE_NONE) }
+    let (exists, fid): (Bool, UInt32) = gAccelSvc.withLock({ st =>
+        let idx = (cid &- 1).to[Int]()
+        if !st.clients[idx].inUse { return (false, accel_fence.FENCE_NONE) }
+        var i: Int = 0
+        while i < DRM_MAX_SYNCOBJS {
+            if st.clients[idx].syncobjs[i].used && st.clients[idx].syncobjs[i].handle == handle {
+                if timeline && point != 0 {
+                    var bestPt: UInt64 = 0xffff_ffff_ffff_ffff
+                    var bestFid = accel_fence.FENCE_NONE
+                    var p: Int = 0
+                    while p < DRM_SYNCOBJ_MAX_POINTS {
+                        let pt = st.clients[idx].syncobjs[i].points[p]
+                        if pt.used && pt.point >= point && pt.point <= bestPt {
+                            bestPt = pt.point
+                            bestFid = pt.fenceId
+                        }
+                        p = p &+ 1
+                    }
+                    return (true, bestFid)
+                }
+                return (true, st.clients[idx].syncobjs[i].fenceId)
+            }
+            i = i &+ 1
+        }
+        (false, accel_fence.FENCE_NONE)
+    })
+    if fid != accel_fence.FENCE_NONE {
+        accel_fence.fenceRetain(fid)
+    }
+    (exists, fid)
+}
+
+func syncobjSetFence(
+    _ cid: UInt32,
+    handle: UInt32,
+    timeline: Bool,
+    point: UInt64,
+    newFenceId: UInt32
+) throws(errno.Errno) {
+    if !validClient(cid) { throw errno.EBADF }
+    if newFenceId != accel_fence.FENCE_NONE {
+        accel_fence.fenceRetain(newFenceId)
+    }
+    let newIsDone = newFenceId != accel_fence.FENCE_NONE && accel_fence.fenceIsDone(newFenceId)
+    let (ok, oldFid, completePlaceholderFid): (Bool, UInt32, UInt32) = gAccelSvc.withLock({ st =>
+        let idx = (cid &- 1).to[Int]()
+        if !st.clients[idx].inUse { return (false, accel_fence.FENCE_NONE, accel_fence.FENCE_NONE) }
+        var i: Int = 0
+        while i < DRM_MAX_SYNCOBJS {
+            if st.clients[idx].syncobjs[i].used && st.clients[idx].syncobjs[i].handle == handle {
+                if timeline && point != 0 {
+                    var slot: Int = -1
+                    var p: Int = 0
+                    while p < DRM_SYNCOBJ_MAX_POINTS {
+                        if st.clients[idx].syncobjs[i].points[p].used
+                            && st.clients[idx].syncobjs[i].points[p].point == point
+                        {
+                            slot = p
+                            break
+                        }
+                        if !st.clients[idx].syncobjs[i].points[p].used && slot < 0 {
+                            slot = p
+                        }
+                        p = p &+ 1
+                    }
+                    if slot < 0 { slot = 0 }
+                    let prev = st.clients[idx].syncobjs[i].points[slot].fenceId
+                    st.clients[idx].syncobjs[i].points[slot].used = newFenceId != accel_fence.FENCE_NONE
+                    st.clients[idx].syncobjs[i].points[slot].point = point
+                    st.clients[idx].syncobjs[i].points[slot].fenceId = newFenceId
+                    return (true, prev, accel_fence.FENCE_NONE)
+                }
+                let prev = st.clients[idx].syncobjs[i].fenceId
+                var phToComplete = accel_fence.FENCE_NONE
+                if newIsDone && st.clients[idx].syncobjs[i].isPlaceholder && prev != accel_fence.FENCE_NONE {
+                    phToComplete = prev
+                    st.clients[idx].syncobjs[i].isPlaceholder = false
+                }
+                st.clients[idx].syncobjs[i].fenceId = newFenceId
+                return (true, prev, phToComplete)
+            }
+            i = i &+ 1
+        }
+        (false, accel_fence.FENCE_NONE, accel_fence.FENCE_NONE)
+    })
+    if completePlaceholderFid != accel_fence.FENCE_NONE {
+        accel_fence.fenceCompletePlaceholder(completePlaceholderFid, err: errno.OK)
+    }
+    if oldFid != accel_fence.FENCE_NONE {
+        accel_fence.fenceRelease(oldFid)
+    }
+    if !ok {
+        if newFenceId != accel_fence.FENCE_NONE {
+            accel_fence.fenceRelease(newFenceId)
+        }
+        throw errno.ENOENT
+    }
+}
+
+public func drmSyncobjCreate(_ cid: UInt32, flags: UInt32) throws(errno.Errno) -> UInt32 {
+    if drmClientResolveDev(cid) == nil { throw errno.ENXIO }
+    var initFence = accel_fence.FENCE_NONE
+    if (flags & 1) != 0 {
+        initFence = try accel_fence.fenceCreateSignalled(driverName: "drm_syncobj")
+    }
+    let handle: UInt32 = gAccelSvc.withLock({ st =>
+        let idx = (cid &- 1).to[Int]()
+        if !st.clients[idx].inUse { return 0 }
+        var i: Int = 0
+        while i < DRM_MAX_SYNCOBJS {
+            if !st.clients[idx].syncobjs[i].used {
+                let h = st.clients[idx].nextSyncobj
+                st.clients[idx].nextSyncobj = h &+ 1
+                st.clients[idx].syncobjs[i] = DrmSyncobjSlot.empty()
+                st.clients[idx].syncobjs[i].used = true
+                st.clients[idx].syncobjs[i].handle = h
+                st.clients[idx].syncobjs[i].fenceId = initFence
+                return h
+            }
+            i = i &+ 1
+        }
+        0
+    })
+    if handle == 0 {
+        if initFence != accel_fence.FENCE_NONE { accel_fence.fenceRelease(initFence) }
+        throw errno.ENOSPC
+    }
+    handle
+}
+
+public func drmSyncobjDestroy(_ cid: UInt32, handle: UInt32) throws(errno.Errno) {
+    if drmClientResolveDev(cid) == nil { throw errno.ENXIO }
+    var dropFences: [20]UInt32 = [0; 20]
+    var nf: Int = 0
+    var cancelPh = accel_fence.FENCE_NONE
+    let found: Bool = gAccelSvc.withLock({ st =>
+        let idx = (cid &- 1).to[Int]()
+        if !st.clients[idx].inUse { return false }
+        var i: Int = 0
+        while i < DRM_MAX_SYNCOBJS {
+            if st.clients[idx].syncobjs[i].used && st.clients[idx].syncobjs[i].handle == handle {
+                let fid = st.clients[idx].syncobjs[i].fenceId
+                if fid != accel_fence.FENCE_NONE {
+                    if st.clients[idx].syncobjs[i].isPlaceholder {
+                        cancelPh = fid
+                    }
+                    dropFences[nf] = fid
+                    nf = nf &+ 1
+                }
+                var p: Int = 0
+                while p < DRM_SYNCOBJ_MAX_POINTS {
+                    if st.clients[idx].syncobjs[i].points[p].used {
+                        let pf = st.clients[idx].syncobjs[i].points[p].fenceId
+                        if pf != accel_fence.FENCE_NONE && nf < 20 {
+                            dropFences[nf] = pf
+                            nf = nf &+ 1
+                        }
+                    }
+                    p = p &+ 1
+                }
+                st.clients[idx].syncobjs[i] = DrmSyncobjSlot.empty()
+                return true
+            }
+            i = i &+ 1
+        }
+        false
+    })
+    if !found { throw errno.ENOENT }
+    if cancelPh != accel_fence.FENCE_NONE {
+        accel_fence.fenceCompletePlaceholder(cancelPh, err: errno.ECANCELED)
+    }
+    var k: Int = 0
+    while k < nf {
+        accel_fence.fenceRelease(dropFences[k])
+        k = k &+ 1
+    }
+}
+
+// Returns retained fenceId for sync_file export.
+public func drmSyncobjExportFence(_ cid: UInt32, handle: UInt32, flags: UInt32) throws(errno.Errno) -> UInt32 {
+    if drmClientResolveDev(cid) == nil { throw errno.ENXIO }
+    if (flags & ~1) != 0 { throw errno.EINVAL }
+    let exportSyncFile = (flags & 1) != 0
+
+    let (found, existingFid): (Bool, UInt32) = gAccelSvc.withLock({ st =>
+        let idx = (cid &- 1).to[Int]()
+        if !st.clients[idx].inUse { return (false, accel_fence.FENCE_NONE) }
+        var i: Int = 0
+        while i < DRM_MAX_SYNCOBJS {
+            if st.clients[idx].syncobjs[i].used && st.clients[idx].syncobjs[i].handle == handle {
+                return (true, st.clients[idx].syncobjs[i].fenceId)
+            }
+            i = i &+ 1
+        }
+        (false, accel_fence.FENCE_NONE)
+    })
+    if !found { throw errno.ENOENT }
+    if existingFid != accel_fence.FENCE_NONE {
+        accel_fence.fenceRetain(existingFid)
+        return existingFid
+    }
+    if exportSyncFile {
+        throw errno.EINVAL
+    }
+    // Exporting an empty syncobj handle: create a shared placeholder fence.
+    let ph = try accel_fence.fenceCreatePlaceholder(
+        driverName: "drm_syncobj",
+        timelineName: "syncobj",
+        contextId: handle
+    )
+    let installed: Bool = gAccelSvc.withLock({ st =>
+        let idx = (cid &- 1).to[Int]()
+        if !st.clients[idx].inUse { return false }
+        var i: Int = 0
+        while i < DRM_MAX_SYNCOBJS {
+            if st.clients[idx].syncobjs[i].used && st.clients[idx].syncobjs[i].handle == handle {
+                st.clients[idx].syncobjs[i].fenceId = ph
+                st.clients[idx].syncobjs[i].isPlaceholder = true
+                return true
+            }
+            i = i &+ 1
+        }
+        false
+    })
+    if !installed {
+        accel_fence.fenceCompletePlaceholder(ph, err: errno.ECANCELED)
+        accel_fence.fenceRelease(ph)
+        throw errno.ENOENT
+    }
+    accel_fence.fenceRetain(ph)
+    ph
+}
+
+// Imports retained fenceId into new (handle==0) or existing syncobj handle.
+public func drmSyncobjImportFence(_ cid: UInt32, handleIn: UInt32, flags: UInt32, fenceId: UInt32) throws(errno.Errno) -> UInt32 {
+    if drmClientResolveDev(cid) == nil { throw errno.ENXIO }
+    if (flags & ~1) != 0 || fenceId == accel_fence.FENCE_NONE { throw errno.EINVAL }
+    accel_fence.fenceRetain(fenceId)
+    let (ok, outHandle, oldFid): (Bool, UInt32, UInt32) = gAccelSvc.withLock({ st =>
+        let idx = (cid &- 1).to[Int]()
+        if !st.clients[idx].inUse { return (false, 0, accel_fence.FENCE_NONE) }
+        if handleIn == 0 {
+            var i: Int = 0
+            while i < DRM_MAX_SYNCOBJS {
+                if !st.clients[idx].syncobjs[i].used {
+                    let h = st.clients[idx].nextSyncobj
+                    st.clients[idx].nextSyncobj = h &+ 1
+                    st.clients[idx].syncobjs[i] = DrmSyncobjSlot.empty()
+                    st.clients[idx].syncobjs[i].used = true
+                    st.clients[idx].syncobjs[i].handle = h
+                    st.clients[idx].syncobjs[i].fenceId = fenceId
+                    return (true, h, accel_fence.FENCE_NONE)
+                }
+                i = i &+ 1
+            }
+            return (false, 0, accel_fence.FENCE_NONE)
+        }
+        var i: Int = 0
+        while i < DRM_MAX_SYNCOBJS {
+            if st.clients[idx].syncobjs[i].used && st.clients[idx].syncobjs[i].handle == handleIn {
+                let prev = st.clients[idx].syncobjs[i].fenceId
+                st.clients[idx].syncobjs[i].fenceId = fenceId
+                st.clients[idx].syncobjs[i].isPlaceholder = false
+                return (true, handleIn, prev)
+            }
+            i = i &+ 1
+        }
+        (false, 0, accel_fence.FENCE_NONE)
+    })
+    if oldFid != accel_fence.FENCE_NONE {
+        accel_fence.fenceRelease(oldFid)
+    }
+    if !ok {
+        accel_fence.fenceRelease(fenceId)
+        throw if handleIn == 0 { errno.ENOSPC } else { errno.ENOENT }
+    }
+    outHandle
+}
+
+public func drmSyncobjSignal(_ cid: UInt32, handle: UInt32, timeline: Bool, point: UInt64) throws(errno.Errno) {
+    if drmClientResolveDev(cid) == nil { throw errno.ENXIO }
+    let fid = try accel_fence.fenceCreateSignalled(driverName: "drm_syncobj")
+    let res: errno.Errno? = do {
+        try syncobjSetFence(cid, handle: handle, timeline: timeline, point: point, newFenceId: fid)
+        nil
+    } catch let e { e }
+    accel_fence.fenceRelease(fid)
+    if let e = res { throw e }
+}
+
+public func drmSyncobjReset(_ cid: UInt32, handle: UInt32) throws(errno.Errno) {
+    if drmClientResolveDev(cid) == nil { throw errno.ENXIO }
+    try syncobjSetFence(cid, handle: handle, timeline: false, point: 0, newFenceId: accel_fence.FENCE_NONE)
+}
+
+public func drmSyncobjWait(
+    _ cid: UInt32,
+    handles: Span[UInt32],
+    points: Span[UInt64],
+    count: Int,
+    useTimeline: Bool,
+    waitAll: Bool,
+    timeoutAbsNs: Int64
+) using exec_sched.Sleepable throws(errno.Errno) -> UInt32 {
+    if drmClientResolveDev(cid) == nil { throw errno.ENXIO }
+    if count <= 0 || count > 32 { throw errno.EINVAL }
+    let deadlineNs: UInt64 = if timeoutAbsNs > 0 { timeoutAbsNs.to[UInt64]() } else { 0 }
+
+    while true {
+        var doneCount: Int = 0
+        var i: Int = 0
+        while i < count {
+            let h = handles.get(i) ?? 0
+            let pt = if useTimeline { points.get(i) ?? 0 } else { 0 }
+            let (exists, fid) = syncobjGetFence(cid, handle: h, timeline: useTimeline && pt != 0, point: pt)
+            if !exists { throw errno.ENOENT }
+            if !useTimeline && fid == accel_fence.FENCE_NONE {
+                throw errno.EINVAL
+            }
+            let done = fid != accel_fence.FENCE_NONE && accel_fence.fenceIsDone(fid)
+            if fid != accel_fence.FENCE_NONE { accel_fence.fenceRelease(fid) }
+            if done {
+                if !waitAll {
+                    return i.toWrapping[UInt32]()
+                }
+                doneCount = doneCount &+ 1
+            }
+            i = i &+ 1
+        }
+        if waitAll && doneCount == count {
+            return 0
+        }
+        let now = accel_fence.fenceNowNs()
+        if deadlineNs <= now {
+            throw errno.ETIMEDOUT
+        }
+        var rem = deadlineNs &- now
+        if rem > 5_000_000 { rem = 5_000_000 }
+        let h0 = handles.get(0) ?? 0
+        let pt0 = if useTimeline { points.get(0) ?? 0 } else { 0 }
+        let (_, f0) = syncobjGetFence(cid, handle: h0, timeline: useTimeline && pt0 != 0, point: pt0)
+        if f0 != accel_fence.FENCE_NONE {
+            let _ = try? accel_fence.fenceWaitNs(f0, timeoutNs: rem)
+            accel_fence.fenceRelease(f0)
+        } else {
+            exec_sched.sleepMs(1)
+        }
+    }
+}
+
+public func drmSyncobjQuery(
+    _ cid: UInt32,
+    handles: Span[UInt32],
+    count: Int,
+    outPoints: inout MutSpan[UInt64]
+) throws(errno.Errno) {
+    if drmClientResolveDev(cid) == nil { throw errno.ENXIO }
+    if count <= 0 || count > 32 || outPoints.count < count { throw errno.EINVAL }
+
+    var i: Int = 0
+    while i < count {
+        let h = handles.get(i) ?? 0
+        var candPts: [16]UInt64 = [0; 16]
+        var candFids: [16]UInt32 = [0; 16]
+        var nCand: Int = 0
+        gAccelSvc.withLock({ st =>
+            let idx = (cid &- 1).to[Int]()
+            if !st.clients[idx].inUse { return }
+            var s: Int = 0
+            while s < DRM_MAX_SYNCOBJS {
+                if st.clients[idx].syncobjs[s].used && st.clients[idx].syncobjs[s].handle == h {
+                    var p: Int = 0
+                    while p < DRM_SYNCOBJ_MAX_POINTS {
+                        let pt = st.clients[idx].syncobjs[s].points[p]
+                        if pt.used && pt.fenceId != accel_fence.FENCE_NONE {
+                            candPts[nCand] = pt.point
+                            candFids[nCand] = pt.fenceId
+                            nCand = nCand &+ 1
+                        }
+                        p = p &+ 1
+                    }
+                    break
+                }
+                s = s &+ 1
+            }
+        })
+        var maxPt: UInt64 = 0
+        var c: Int = 0
+        while c < nCand {
+            if accel_fence.fenceIsDone(candFids[c]) && candPts[c] > maxPt {
+                maxPt = candPts[c]
+            }
+            c = c &+ 1
+        }
+        outPoints[i] = maxPt
+        i = i &+ 1
+    }
+}
+
+public func drmSyncobjTransfer(
+    _ cid: UInt32,
+    srcHandle: UInt32,
+    dstHandle: UInt32,
+    srcPoint: UInt64,
+    dstPoint: UInt64
+) throws(errno.Errno) {
+    if drmClientResolveDev(cid) == nil { throw errno.ENXIO }
+    let (exists, fid) = syncobjGetFence(cid, handle: srcHandle, timeline: srcPoint != 0, point: srcPoint)
+    if !exists { throw errno.ENOENT }
+    let res: errno.Errno? = do {
+        try syncobjSetFence(cid, handle: dstHandle, timeline: dstPoint != 0, point: dstPoint, newFenceId: fid)
+        nil
+    } catch let e { e }
+    if fid != accel_fence.FENCE_NONE {
+        accel_fence.fenceRelease(fid)
+    }
+    if let e = res { throw e }
+}
+
+// MARK: - sync_file Poll / Kqueue Readiness
+
+public func drmSyncFilePoll(_ fenceId: UInt32) -> UInt16 {
+    let st = accel_fence.fenceGetState(fenceId)
+    if st == accel_lib.FENCE_PENDING {
+        return 0
+    }
+    if st == accel_lib.FENCE_FAILED {
+        return 0x0001 | 0x0008 // POLLIN | POLLERR
+    }
+    0x0001 // POLLIN
+}

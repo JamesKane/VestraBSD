@@ -18,12 +18,15 @@ import contract_syscall.kld_ops
 import contract_syscall.m3_selftest
 import contract_syscall.m4_ops
 import contract_syscall.sysctl
+import core.accel_buf
 import core.epoch
 import core.exec_platform
 import core.exec_sched
 import core.kld
 import core.mem_vmobj
 import core.mem_vmspace
+import drivers.accel_core
+import drivers.fwfb
 import drivers.input_core
 import drivers.pci
 import drivers.platform_bus
@@ -37,6 +40,7 @@ import maps
 import proc.exec
 import proc.table
 import signals
+import svc_accel.accel_svc
 import svc_event.event
 import svc_geom.graph
 import svc_input.input_svc
@@ -189,6 +193,11 @@ func handleMmap(addr: UInt64, len: UInt64, protRaw: UInt64, flags: UInt64, fdRaw
         let f = if let desc = fd.fileGet(fid) { desc } else { throw errno.EBADF }
         if f.kind == fd.FILE_SHM {
             objId = f.auxId
+        } else if f.kind == fd.FILE_DMABUF {
+            objId = accel_buf.bufGetVmObj(f.auxId)
+        } else if f.kind == fd.FILE_DRM {
+            objId = accel_svc.drmClientMmapVmObj(f.auxId, mapOffset: pos, mapLen: len)
+            off = 0
         } else if f.kind == fd.FILE_VNODE {
             objId = vnode.vfsVnodeVmObjRange(f.vnodeId, offset: pos, len: len)
         } else {
@@ -980,6 +989,16 @@ public func bootstrapSystem(_ info: boot_info.BootInfo, _ mg: machine.graph.Grap
     vnode.vfsInit()
     input_svc.inputSvcInit(onWake: event.eventWakeAll)
     sound_svc.soundSvcInit(onWake: event.eventWakeAll)
+    accel_svc.accelSvcInit(onWake: event.eventWakeAll)
+    accel_core.accelRegisterVfsHooks(onPublish: vnode.vfsPublishDrmDev, onUnpublish: vnode.vfsUnpublishDrmDev)
+    fwfb.fwfbInit(
+        hasGop: info.hasEfiFb,
+        fbPa: info.fbAddr,
+        fbSize: info.fbSize,
+        w: info.fbWidth,
+        h: info.fbHeight,
+        stride: info.fbStride
+    )
     xhci.usbSetKbdCallback(tty.ttyPushInputByte)
     let _ = do { try pci.pciProbeAll(); true } catch _ { false }
     platform_bus.platformBusInit(mg)
@@ -1036,6 +1055,7 @@ public func bootstrapSystem(_ info: boot_info.BootInfo, _ mg: machine.graph.Grap
     )
     event.eventRegisterHooks(sockPoll: socket.sockPollFlags, bpfPoll: bpf.bpfPollFlags, procExited: table.procIsExited)
     event.eventRegisterAvHooks(evdevPoll: input_svc.inputClientPoll, dspPoll: sound_svc.dspPoll)
+    event.eventRegisterDrmHooks(syncFilePoll: accel_svc.drmSyncFilePoll)
     pipe.pipeRegisterEventWake(event.eventWakeAll)
     netstack.netStackInit()
     transport.inetTransportInit()

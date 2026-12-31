@@ -141,6 +141,14 @@ public func main() -> Int32 {
     if !checkClean("sound-vchan-dma-unbind", models.SoundVchanDmaUnbindModel(bugFreeDmaBeforeGateDrain: false), weak: true) { return 58 }
     if !checkBug("sound-vchan-dma-unbind/free-before-drain", models.SoundVchanDmaUnbindModel(bugFreeDmaBeforeGateDrain: true), weak: true) { return 59 }
 
-    io.print("VB_CHECK_OK (25/25 clean models passed, 34/34 planted bugs caught)")
+    // Model 26 (Track G2): fence completer abandonment fails fence with ECANCELED & wakes waiter (clean + 1 planted bug)
+    if !checkClean("fence-abandon-nofreeze", models.FenceAbandonNofreezeModel(bugSkipAbandonFail: false), weak: true) { return 60 }
+    if !checkBug("fence-abandon-nofreeze/skip-abandon-fail", models.FenceAbandonNofreezeModel(bugSkipAbandonFail: true), weak: true) { return 61 }
+
+    // Model 27 (Track G2): wound/wait multi-buffer opposite-order lock deadlock-freedom (clean + 1 planted bug)
+    if !checkClean("ww-mutex-deadlock-free", models.WwMutexDeadlockFreeModel(bugIgnoreWound: false), weak: false) { return 62 }
+    if !checkBug("ww-mutex-deadlock-free/ignore-wound", models.WwMutexDeadlockFreeModel(bugIgnoreWound: true), weak: false) { return 63 }
+
+    io.print("VB_CHECK_OK (27/27 clean models passed, 36/36 planted bugs caught)")
     0
 }

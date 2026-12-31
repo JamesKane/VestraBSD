@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: BSD-2-Clause
+# Copyright (c) 2026, James R Kane
+#
+# Layer 5 Zero-Unsafe Native DRM Core, GEM, KMS Atomic, Syncobj, dma-buf, and
+# sync_file Service (Track G1-G2, docs/lld/drm-core.md, docs/lld/drm-buffers.md).
+
+[package]
+name = "svc_accel"
+targets = ["vestrabsd-amd64", "vestrabsd-arm64", "vestrabsd-riscv64"]
+forbid = ["RawMemory", "Mmio", "Asm", "Extern"]
+
+[dependencies]
+platform   = { path = "../../platform" }
+foundation = { path = "../../foundation" }
+accel_lib  = { path = "../../lib/accel" }
+core       = { path = "../../core" }
+drivers    = { path = "../../drivers/bus" }
+
+[modules]
+"svc_accel.accel_svc" = ["src/accel_svc.vst"]
+
+[build]
+nofp = true

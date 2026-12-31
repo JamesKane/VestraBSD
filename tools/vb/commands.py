@@ -17,6 +17,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 from abi import run_abi
 from av_harness import avtest_one_isa
 from build_kernel import MODULE_NAMES, build_kernel_isa, build_modules_isa, generate_kld_abi_hash
+from drm_harness import drmtest_one_isa
 from dump import run_dump
 from env import (
     ALL_ISAS,
@@ -914,6 +915,27 @@ def cmd_avtest(ws: WorkspaceEnv, args: Sequence[str]) -> int:
     return 0
 
 
+def cmd_drmtest(ws: WorkspaceEnv, args: Sequence[str]) -> int:
+    isas = _parse_isas(args)
+    if isas is None:
+        return 1
+    if cmd_check(ws, []) != 0:
+        return 1
+    env = child_env(ws)
+    host_g = ws.root / "tests" / "host_g"
+    if host_g.is_dir() and ws.vestrac.found:
+        print("==> running Track G1-G2 native host unit + 50,000-iteration fuzz campaign (tests/host_g)")
+        rc = _run_stream([str(ws.vestrac.path), "run", "--package", str(host_g)], cwd=ws.root, env=env)
+        if rc != 0:
+            return rc
+    for isa in isas:
+        rc = drmtest_one_isa(ws, isa)
+        if rc != 0:
+            return rc
+    print("==> drmtest passed")
+    return 0
+
+
 def cmd_bench(ws: WorkspaceEnv, args: Sequence[str]) -> int:
     isas = _parse_isas(args)
     if isas is None:
@@ -989,6 +1011,7 @@ def cmd_test(ws: WorkspaceEnv, _args: Sequence[str]) -> int:
         ("native Vestra M6 AML/50k-fuzz/sched (tests/host_m6)", Path("tests/host_m6")),
         ("native Vestra Track K ELF64/50k-fuzz (tests/host_k)", Path("tests/host_k")),
         ("native Vestra Track H input/sound + 50k fuzz (tests/host_h)", Path("tests/host_h")),
+        ("native Vestra Track G1-G2 DRM/fences + 50k fuzz (tests/host_g)", Path("tests/host_g")),
         ("zero-unsafe stateless model checker (check/)", Path("check")),
     ):
         pkg_dir = ws.root / pkg_rel

@@ -84,7 +84,7 @@ D1–D5, D6 (first half: UFS2 first), D7 (native Vestra AML), D8–D12, D16 (out
 |---|---|---|
 | M0 Step 1 | D13 (host tooling language / Linux `vestrac` readiness) | Confirms whether `./vb` and `check/` run natively as Vestra binaries on both macOS and Linux hosts |
 | Z1 starts | D6 second half (ZFS approach) | Decided after Z0 format/cost study |
-| G1 starts | D14 (native DRM & GPU drivers) | Shapes L5 accel and L4 graphics |
+| G1 starts | **D14 (Settled 2026-12-31):** Native Vestra DRM core & GPU/display drivers (zero LinuxKPI, zero `drm-kmod`, zero raw-boundary escapes) | Shapes L5 accel (`svc_accel`) and L4 graphics (`fwfb`, `virtio_gpu`, future G3–G8) |
 | K1 starts | Module format (Vestra `loadable` §13.4 vs interim ELF64 C-ABI entry) | Depends on `vestrac` dynamic linking schedule |
 | G7 starts | D15 (clean-room NVIDIA Nova spec) | Decides RTX 4070 / 5070 Ti bring-up |
 
@@ -242,9 +242,10 @@ Each parallel track publishes a retrospective upon completion of its major phase
 - **C5:** Remaining `GENERIC` items (NFS, FUSE, extra GEOM classes, SCTP) — built or finalized on omission list.
 - **C6:** **The guarantee:** full `/usr/tests` matches oracle baseline minus omissions; FreeBSD builds itself on VestraBSD.
 
-### Track G: Graphics (G1–G2 after M5; G3 after M6; G4 after M7)
-- **G1:** Native DRM display core + UEFI firmware framebuffer + `vt(4)` hand-over — ✎ **`drm-core`** (I).
-- **G2:** Buffers, `linear` fences, syncobjs, `dma-buf`, `sync_file`, virtio-gpu (2D + 3D/Venus) — ✎ **`drm-buffers`** (I, C).
+### Track G: Graphics (G1–G2 Complete — 2026-12-31; G3 after M6; G4 after M7)
+- **G1:** Native DRM display core + UEFI firmware framebuffer (`simpledrm`) + `vt(4)` hand-over — ✎ [**`drm-core`**](lld/drm-core.md) (I). **Done (2026-12-31).**
+- **G2:** Buffers (`EngineBuffer`), `linear struct FenceCompleter`, `FenceSignalCtx`, `WwMutex`, binary & timeline syncobjs, `dma-buf` (`mmap` + `SCM_RIGHTS`), `sync_file` (`SYNC_IOC_MERGE` + `kqueue`), PCI `virtio-gpu` (2D + 3D/Venus, real `controlq` + IOMMU) — ✎ [**`drm-buffers`**](lld/drm-buffers.md) (I, C). **Done (2026-12-31).**
+  - **Exit test.** *Passed on 2026-12-31:* `./vb check` (39 packages, **0 new unsafe discharges**, 77.0% kernel zero-unsafe across 81,841 LOC), `./vb probe` (14/14 including `neg_sleep_in_fence` & `neg_dropped_fence_completer`), `./vb test` (`tests/host_g` + 50k fuzz, `check/` 27/27 clean & 36/36 planted bugs caught), `./vb drmtest` on `amd64` (VT-d), `arm64` (SMMUv3), and `riscv64` (`ctrlq=ok`, `ledger_rem=0`, `active_dmabufs=0`, `active_fences=0`, `cpu_copy_bytes=0`, [bring-up report](bringup/track-g1-g2-drm.md)), and [Track G1–G2 Retrospective](retrospectives/track-g1-g2-drm.md) published (Charter D17).
 - **G3:** Sky1 display chain (DPU + DP TX + PHY + panel + backlight) — ✎ **`display-chain`** (I, C).
 - **G4:** Mali-G720 (`panthor`) — ✎ **`panthor`** (C, D).
 - **G5:** Radeon RDNA2 & Southern Islands — ✎ **`radeon`** (D).

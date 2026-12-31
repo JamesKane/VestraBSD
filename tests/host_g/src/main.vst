@@ -1,0 +1,317 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Native Vestra host unit tests & 50,000-iteration fuzz campaign for Track G1-G2
+// zero-unsafe `packages/lib/accel` (FourCC, EDID, DP link, KMS atomic, FenceCore,
+// WwLockCore, VirtIO GPU wire parser).
+
+module host_g
+
+import accel_lib
+import foundation.errno
+import std.io
+
+@extern("C") @symbol("vb_platform_irq_save") public func hostIrqSave() -> UInt64 { 0x200 }
+@extern("C") @symbol("vb_platform_irq_restore") public func hostIrqRestore(_ s: UInt64) { let _ = s }
+@extern("C") @symbol("vb_platform_cpu_relax") public func hostCpuRelax() {}
+@extern("C") @symbol("vb_platform_lock_check_acquire") public func hostLockAcq(_ r: UInt8) { let _ = r }
+@extern("C") @symbol("vb_platform_lock_check_release") public func hostLockRel(_ r: UInt8) { let _ = r }
+@extern("C") @symbol("vb_platform_post_irq_enable") public func hostPostIrq() {}
+@extern("C") @symbol("vb_platform_log_write") public func hostLogWrite(_ buf: Ptr[UInt8], _ len: UInt) {
+    let _ = buf; let _ = len
+}
+
+func fail(_ msg: Str) -> Int32 {
+    io.print(msg)
+    1
+}
+
+func testFormats() -> Int32 {
+    if accel_lib.formatLookup(accel_lib.FMT_XRGB8888) == nil { return fail("missing XRGB8888") }
+    if accel_lib.formatLookup(accel_lib.FMT_NV12) == nil { return fail("missing NV12") }
+    if accel_lib.formatLookup(0xdead_beef) != nil { return fail("unknown fourcc accepted") }
+
+    let rgbBytes = do {
+        try accel_lib.formatValidateSurface(fourcc: accel_lib.FMT_XRGB8888, width: 1920, height: 1080, pitch0: 0)
+    } catch _ { return fail("valid XRGB8888 failed") }
+    if rgbBytes != 1920 * 1080 * 4 { return fail("wrong XRGB8888 byte size") }
+
+    let nv12Bytes = do {
+        try accel_lib.formatValidateSurface(fourcc: accel_lib.FMT_NV12, width: 1920, height: 1080, pitch0: 1920)
+    } catch _ { return fail("valid NV12 failed") }
+    if nv12Bytes != 1920 * 1080 * 3 / 2 { return fail("wrong NV12 byte size") }
+
+    // Odd NV12 width must be rejected
+    let oddErr: errno.Errno = do {
+        let _ = try accel_lib.formatValidateSurface(fourcc: accel_lib.FMT_NV12, width: 1921, height: 1080, pitch0: 0)
+        errno.OK
+    } catch let e { e }
+    if oddErr != errno.EINVAL { return fail("odd NV12 width not rejected") }
+
+    // Under-sized pitch must be rejected
+    let pitchErr: errno.Errno = do {
+        let _ = try accel_lib.formatValidateSurface(fourcc: accel_lib.FMT_XRGB8888, width: 640, height: 480, pitch0: 640)
+        errno.OK
+    } catch let e { e }
+    if pitchErr != errno.EINVAL { return fail("small pitch not rejected") }
+
+    0
+}
+
+func makeValidEdid1080p() -> [128]UInt8 {
+    var edid: [128]UInt8 = [0; 128]
+    edid[0] = 0x00
+    var i: Int = 1
+    while i < 7 { edid[i] = 0xff; i = i &+ 1 }
+    edid[7] = 0x00
+    // Mfg "VBS": V=22 (0x16), B=2 (0x02), S=19 (0x13) -> (22<<10)|(2<<5)|19 = 0x5853
+    edid[8] = 0x58
+    edid[9] = 0x53
+    edid[10] = 0x01
+    edid[11] = 0x00
+    edid[18] = 1 // EDID 1.4
+    edid[19] = 4
+    // DTD #0 @ 54: 148.50 MHz (14850 = 0x3a02), 1920 active (0x780), 280 blank (0x118),
+    // 1080 active (0x438), 45 blank (0x02d) -> 2200 * 1125 = 2,475,000 -> 60000 mHz!
+    edid[54] = 0x02
+    edid[55] = 0x3a
+    edid[56] = 0x80 // h_active low
+    edid[57] = 0x18 // h_blank low
+    edid[58] = 0x71 // h_active high (7) | h_blank high (1)
+    edid[59] = 0x38 // v_active low
+    edid[60] = 0x2d // v_blank low
+    edid[61] = 0x40 // v_active high (4) | v_blank high (0)
+    // Compute checksum byte 127
+    var sum: UInt8 = 0
+    i = 0
+    while i < 127 { sum = sum &+ edid[i]; i = i &+ 1 }
+    edid[127] = (0 &- sum)
+    edid
+}
+
+func testEdidAndDp() -> Int32 {
+    let edid = makeValidEdid1080p()
+    let info = do {
+        try accel_lib.edidParse(edid.span())
+    } catch _ { return fail("valid 1080p EDID rejected") }
+    if info.width != 1920 || info.height != 1080 || info.pixelClockKhz != 148500 || info.refreshMhz != 60000 {
+        return fail("wrong EDID 1080p timing")
+    }
+    if info.mfg[0] != b'V' || info.mfg[1] != b'B' || info.mfg[2] != b'S' {
+        return fail("wrong EDID manufacturer")
+    }
+
+    // Corrupted checksum -> EIO
+    var badSum = copy edid
+    badSum[127] = badSum[127] ^ 0x55
+    let sumErr: errno.Errno = do {
+        let _ = try accel_lib.edidParse(badSum.span())
+        errno.OK
+    } catch let e { e }
+    if sumErr != errno.EIO { return fail("bad EDID checksum not EIO") }
+
+    // DP link math: 4K60 (533250 kHz, 24bpp = 12,798,000 kbps) fits 4 lanes HBR2 (17,280,000 kbps)
+    let dp = do {
+        try accel_lib.dpCalcLink(pixelClockKhz: 533250, bpp: 24, maxLanes: 4, maxRateMbps: 5400)
+    } catch _ { return fail("DP 4K60 HBR2 failed") }
+    if dp.lanes != 4 || dp.linkRateMbps != 5400 { return fail("unexpected DP 4K60 link config") }
+
+    // Impossible link (1 lane RBR for 4K60) -> ENOSPC
+    let dpErr: errno.Errno = do {
+        let _ = try accel_lib.dpCalcLink(pixelClockKhz: 533250, bpp: 24, maxLanes: 1, maxRateMbps: 1620)
+        errno.OK
+    } catch let e { e }
+    if dpErr != errno.ENOSPC { return fail("impossible DP link not ENOSPC") }
+
+    0
+}
+
+func makeValidAtomicReq() -> accel_lib.KmsAtomicReq {
+    var req = accel_lib.KmsAtomicReq.empty()
+    req.crtcCount = 1
+    req.planeCount = 1
+    req.crtcs[0] = accel_lib.KmsCrtcReq(crtcId: 31, active: true, modeW: 1920, modeH: 1080, refreshMhz: 60000)
+    req.planes[0] = accel_lib.KmsPlaneReq(
+        planeId: 61,
+        crtcId: 31,
+        fbId: 100,
+        planeType: accel_lib.DRM_PLANE_PRIMARY,
+        fourcc: accel_lib.FMT_XRGB8888,
+        fbW: 1280,
+        fbH: 720,
+        fbPitch: 1280 * 4,
+        fbBufBytes: 1280 * 720 * 4,
+        srcX: 0,
+        srcY: 0,
+        srcW: 1280,
+        srcH: 720,
+        crtcX: 0,
+        crtcY: 0,
+        crtcW: 1280,
+        crtcH: 720
+    )
+    req
+}
+
+func testKmsAtomic() -> Int32 {
+    let okReq = makeValidAtomicReq()
+    let okErr: errno.Errno = do { try accel_lib.kmsAtomicCheck(okReq); errno.OK } catch let e { e }
+    if okErr != errno.OK { return fail("valid KMS atomic commit rejected") }
+
+    // Out-of-bounds source crop -> EINVAL
+    var badCrop = makeValidAtomicReq()
+    badCrop.planes[0].srcW = 1281
+    let cropErr: errno.Errno = do { try accel_lib.kmsAtomicCheck(badCrop); errno.OK } catch let e { e }
+    if cropErr != errno.EINVAL { return fail("bad source crop not EINVAL") }
+
+    // >8x scaling -> ERANGE
+    var badScale = makeValidAtomicReq()
+    badScale.planes[0].crtcW = 100
+    let scaleErr: errno.Errno = do { try accel_lib.kmsAtomicCheck(badScale); errno.OK } catch let e { e }
+    if scaleErr != errno.ERANGE { return fail(">8x scaling not ERANGE") }
+
+    // Primary plane exceeding CRTC mode bounds -> EINVAL
+    var badPos = makeValidAtomicReq()
+    badPos.planes[0].crtcX = 1000
+    let posErr: errno.Errno = do { try accel_lib.kmsAtomicCheck(badPos); errno.OK } catch let e { e }
+    if posErr != errno.EINVAL { return fail("out-of-bounds primary plane not EINVAL") }
+
+    // Buffer smaller than surface bytes -> EINVAL
+    var badBuf = makeValidAtomicReq()
+    badBuf.planes[0].fbBufBytes = 4096
+    let bufErr: errno.Errno = do { try accel_lib.kmsAtomicCheck(badBuf); errno.OK } catch let e { e }
+    if bufErr != errno.EINVAL { return fail("undersized FB buffer not EINVAL") }
+
+    0
+}
+
+func testFenceAndWwCore() -> Int32 {
+    // 1. Signal once; second signal returns false
+    var f1 = accel_lib.FenceCore.make(contextId: 1, seqno: 1)
+    if !accel_lib.fenceCoreSignal(&f1, nowNs: 12345) { return fail("fenceCoreSignal failed") }
+    if f1.state != accel_lib.FENCE_SIGNALLED || f1.timestampNs != 12345 { return fail("wrong signalled fence state") }
+    if accel_lib.fenceCoreSignal(&f1, nowNs: 99999) { return fail("double signal succeeded") }
+
+    // 2. Abandon fails with ECANCELED
+    var f2 = accel_lib.FenceCore.make(contextId: 1, seqno: 2)
+    if !accel_lib.fenceCoreDropAbandon(&f2, nowNs: 5555) { return fail("fenceCoreDropAbandon failed") }
+    if f2.state != accel_lib.FENCE_FAILED || accel_lib.fenceCoreError(f2) != errno.ECANCELED {
+        return fail("abandoned fence did not fail with ECANCELED")
+    }
+
+    // 3. Wound/wait multi-buffer opposite-order resolution
+    var lkA = accel_lib.WwLockCore.empty()
+    var lkB = accel_lib.WwLockCore.empty()
+    var t1 = accel_lib.WwCtx.make(stamp: 1, holderId: 10)
+    var t2 = accel_lib.WwCtx.make(stamp: 2, holderId: 20)
+
+    if accel_lib.wwLockCoreTry(&lkA, &t1) != errno.OK { return fail("t1 lock A failed") }
+    if accel_lib.wwLockCoreTry(&lkA, &t1) != errno.EALREADY { return fail("t1 re-lock A not EALREADY") }
+    if accel_lib.wwLockCoreTry(&lkB, &t2) != errno.OK { return fail("t2 lock B failed") }
+
+    // t1 (older) tries B (held by younger t2) -> EBUSY (wait)
+    if accel_lib.wwLockCoreTry(&lkB, &t1) != errno.EBUSY { return fail("older t1 on B not EBUSY") }
+    // t2 (younger, holds B) tries A (held by older t1) -> EDEADLK (wound!)
+    if accel_lib.wwLockCoreTry(&lkA, &t2) != errno.EDEADLK { return fail("younger t2 on A not EDEADLK") }
+    // t2 unwinds B -> t1 acquires B, completes, releases B & A -> t2 acquires both
+    accel_lib.wwLockCoreUnlock(&lkB, &t2)
+    if accel_lib.wwLockCoreTry(&lkB, &t1) != errno.OK { return fail("t1 lock B after wound failed") }
+    accel_lib.wwLockCoreUnlock(&lkB, &t1)
+    accel_lib.wwLockCoreUnlock(&lkA, &t1)
+    if accel_lib.wwLockCoreTry(&lkB, &t2) != errno.OK { return fail("t2 retry lock B failed") }
+    if accel_lib.wwLockCoreTry(&lkA, &t2) != errno.OK { return fail("t2 retry lock A failed") }
+    accel_lib.wwLockCoreUnlock(&lkA, &t2)
+    accel_lib.wwLockCoreUnlock(&lkB, &t2)
+
+    0
+}
+
+func putLE32Arr(_ b: inout [408]UInt8, off: Int, v: UInt32) {
+    b[off] = (v & 0xff).toWrapping[UInt8]()
+    b[off &+ 1] = ((v >> 8) & 0xff).toWrapping[UInt8]()
+    b[off &+ 2] = ((v >> 16) & 0xff).toWrapping[UInt8]()
+    b[off &+ 3] = ((v >> 24) & 0xff).toWrapping[UInt8]()
+}
+
+func testVirtioGpuWire() -> Int32 {
+    var resp: [408]UInt8 = [0; 408]
+    putLE32Arr(&resp, off: 0, v: accel_lib.VIRTIO_GPU_RESP_OK_DISPLAY_INFO)
+    // Scanout 0 disabled, scanout 1 enabled 1280x800
+    putLE32Arr(&resp, off: 24 &+ 24 &+ 8, v: 1280)
+    putLE32Arr(&resp, off: 24 &+ 24 &+ 12, v: 800)
+    putLE32Arr(&resp, off: 24 &+ 24 &+ 16, v: 1)
+
+    let mode = do {
+        try accel_lib.virtioGpuParseDisplayInfo(resp.span())
+    } catch _ { return fail("valid virtio-gpu display_info rejected") }
+    if !mode.enabled || mode.width != 1280 || mode.height != 800 {
+        return fail("wrong virtio-gpu mode parsed")
+    }
+
+    // Error response -> EIO
+    putLE32Arr(&resp, off: 0, v: accel_lib.VIRTIO_GPU_RESP_ERR_UNSPEC)
+    let errCode: errno.Errno = do {
+        let _ = try accel_lib.virtioGpuParseDisplayInfo(resp.span())
+        errno.OK
+    } catch let e { e }
+    if errCode != errno.EIO { return fail("virtio-gpu ERR_UNSPEC not EIO") }
+
+    0
+}
+
+func testFuzz50k() -> Int32 {
+    var edid = makeValidEdid1080p()
+    var vgpu: [408]UInt8 = [0; 408]
+    putLE32Arr(&vgpu, off: 0, v: accel_lib.VIRTIO_GPU_RESP_OK_DISPLAY_INFO)
+    var rng: UInt64 = 0x5642_4731_4732_4655
+    var iter: Int = 0
+    while iter < 50000 {
+        rng = rng ^ (rng << 13)
+        rng = rng ^ (rng >> 7)
+        rng = rng ^ (rng << 17)
+
+        // 1. Mutate EDID and ensure parser never traps
+        let eIdx = (rng % 128).to[Int]()
+        edid[eIdx] = edid[eIdx] ^ ((rng >> 8) & 0xff).toWrapping[UInt8]()
+        let _ = try? accel_lib.edidParse(edid.span())
+
+        // 2. Fuzz KMS atomic request fields
+        var req = makeValidAtomicReq()
+        req.crtcs[0].modeW = (rng & 0xffff).toWrapping[UInt32]()
+        req.crtcs[0].modeH = ((rng >> 16) & 0xffff).toWrapping[UInt32]()
+        req.planes[0].srcW = ((rng >> 32) & 0xffff).toWrapping[UInt32]()
+        req.planes[0].crtcW = ((rng >> 48) & 0xffff).toWrapping[UInt32]()
+        req.planes[0].crtcX = ((rng >> 12) & 0x3fff).toWrapping[Int32]() &- 4096
+        let _ = try? accel_lib.kmsAtomicCheck(req)
+
+        // 3. Fuzz VirtIO GPU response parser
+        let vIdx = ((rng >> 20) % 408).to[Int]()
+        vgpu[vIdx] = ((rng >> 28) & 0xff).toWrapping[UInt8]()
+        let vLen = ((rng >> 40) % 409).to[Int]()
+        let sp = vgpu.span().slice(from: 0, to: vLen) ?? vgpu.span()
+        let _ = try? accel_lib.virtioGpuParseDisplayInfo(sp)
+
+        // 4. Fuzz FourCC surface math
+        let _ = try? accel_lib.formatValidateSurface(
+            fourcc: accel_lib.FMT_NV12,
+            width: (rng & 0x7fff).toWrapping[UInt32](),
+            height: ((rng >> 15) & 0x7fff).toWrapping[UInt32](),
+            pitch0: ((rng >> 30) & 0xffff).toWrapping[UInt32]()
+        )
+
+        iter = iter &+ 1
+    }
+    0
+}
+
+public func main() -> Int32 {
+    if testFormats() != 0 { return 1 }
+    if testEdidAndDp() != 0 { return 2 }
+    if testKmsAtomic() != 0 { return 3 }
+    if testFenceAndWwCore() != 0 { return 4 }
+    if testVirtioGpuWire() != 0 { return 5 }
+    if testFuzz50k() != 0 { return 6 }
+
+    io.print("VB_HOST_G_OK (accel_lib FourCC + EDID + DP + KMS atomic + FenceCore + WwLockCore + VirtIO-GPU + 50,000 fuzz iterations)")
+    0
+}

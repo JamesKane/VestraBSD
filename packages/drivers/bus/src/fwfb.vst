@@ -1,0 +1,225 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Track G1: Zero-Unsafe UEFI GOP Firmware Framebuffer DRM Driver ("simpledrm").
+// Exposes /dev/dri/card0 immediately from loader.efi GOP metadata (with a
+// 1920x1080 headless fallback when running under -display none) and yields
+// cleanly without flicker when a native display driver adopts scan-out
+// (docs/lld/drm-core.md).
+
+module drivers.fwfb
+forbid RawMemory, Mmio, Asm, Extern
+
+import accel_lib
+import core.accel_buf
+import core.accel_fence
+import core.exec_sched
+import core.lease
+import drivers.accel_core
+import foundation.errno
+import foundation.log
+import foundation.sync
+import lease_core
+
+struct FwfbState {
+    var active: Bool
+    var drmSlot: UInt32
+    var leaseId: UInt32
+    var hasGop: Bool
+    var fbPa: UInt64
+    var fbSize: UInt64
+    var width: UInt32
+    var height: UInt32
+    var stride: UInt32
+
+    comptime static func empty() -> FwfbState {
+        FwfbState(
+            active: false,
+            drmSlot: 0,
+            leaseId: lease.LEASE_NONE,
+            hasGop: false,
+            fbPa: 0,
+            fbSize: 0,
+            width: 1920,
+            height: 1080,
+            stride: 1920
+        )
+    }
+}
+
+static gFwfb: sync.SpinLock[FwfbState] = sync.SpinLock[FwfbState].make(FwfbState.empty())
+
+func fwfbStop(_ leaseId: UInt32, _ ctx: UInt64, _ cause: lease_core.EndCause) {
+    let _ = leaseId; let _ = ctx; let _ = cause
+    gFwfb.withLock({ st => st.active = false })
+}
+
+func fwfbPubRevoke(_ ctx: UInt64) {
+    accel_core.accelDrmUnregister(ctx.toWrapping[UInt32]())
+}
+
+func fwfbAtomicCommit(
+    _ drvCtx: UInt64,
+    req: accel_lib.KmsAtomicReq,
+    scanoutBufId: UInt32,
+    inFenceId: UInt32
+) using exec_sched.Sleepable -> (errno.Errno?, UInt32) {
+    let _ = drvCtx
+    let chkErr: errno.Errno? = do {
+        try accel_lib.kmsAtomicCheck(req)
+        nil
+    } catch let e { e }
+    if let e = chkErr {
+        return (e, accel_fence.FENCE_NONE)
+    }
+
+    let (active, lid, slot): (Bool, UInt32, UInt32) = gFwfb.withLock({ st =>
+        (st.active, st.leaseId, st.drmSlot)
+    })
+    if !active || lid == lease.LEASE_NONE {
+        return (errno.ENXIO, accel_fence.FENCE_NONE)
+    }
+    let gate = if let g = try? lease.leaseEnter(lid) { g } else {
+        return (errno.ENXIO, accel_fence.FENCE_NONE)
+    }
+    defer { lease.leaseLeave(gate) }
+
+    if inFenceId != accel_fence.FENCE_NONE {
+        let wErr: errno.Errno? = do {
+            try accel_fence.fenceWaitMs(inFenceId, timeoutMs: 2000)
+            nil
+        } catch let e { e }
+        if let e = wErr {
+            return (e, accel_fence.FENCE_NONE)
+        }
+    }
+
+    if !req.testOnly {
+        if scanoutBufId != accel_buf.BUF_NONE {
+            accel_buf.bufRecordHandoff(scanoutBufId, frameSeq: 0, crc32: 0)
+        }
+        accel_core.accelDrmIncCommits(slot)
+    }
+
+    let outFence = do {
+        try accel_fence.fenceCreateSignalled(driverName: "simpledrm")
+    } catch let e {
+        return (e, accel_fence.FENCE_NONE)
+    }
+    (nil, outFence)
+}
+
+func fwfbForceUnbind(_ drvCtx: UInt64) using exec_sched.Sleepable -> (errno.Errno?, UInt32) {
+    let _ = drvCtx
+    let lid = gFwfb.withLock({ st => st.leaseId })
+    if lid == lease.LEASE_NONE {
+        return (errno.ENOENT, 0)
+    }
+    let rep = lease.leaseEnd(lid, cause: .asked)
+    gFwfb.withLock({ st => st = FwfbState.empty() })
+    (nil, rep.leakedGrants.toWrapping[UInt32]())
+}
+
+public func fwfbRetire() using exec_sched.Sleepable {
+    let (wasActive, lid): (Bool, UInt32) = gFwfb.withLock({ st =>
+        (st.active, st.leaseId)
+    })
+    if !wasActive || lid == lease.LEASE_NONE {
+        return
+    }
+    let _ = lease.leaseEnd(lid, cause: .asked)
+    gFwfb.withLock({ st => st = FwfbState.empty() })
+}
+
+public func fwfbInit(
+    hasGop: Bool,
+    fbPa: UInt64,
+    fbSize: UInt64,
+    w: UInt32,
+    h: UInt32,
+    stride: UInt32
+) using exec_sched.Sleepable {
+    let already = gFwfb.withLock({ st => st.active })
+    if already { return }
+
+    let ops = lease.LeaseOps(
+        stop: fwfbStop,
+        failInflight: nil,
+        destroy: nil,
+        busIsolate: nil
+    )
+    let lid = if let l = try? lease.leaseCreate(
+        name: "simpledrm0",
+        parentId: lease.LEASE_NONE,
+        ops: ops,
+        drvCtx: 1,
+        busCtx: 0
+    ) { l } else { return }
+
+    let useW: UInt32 = if hasGop && w > 0 { w } else { 1920 }
+    let useH: UInt32 = if hasGop && h > 0 { h } else { 1080 }
+    let useStride: UInt32 = if hasGop && stride > 0 { stride } else { useW }
+    let useSize: UInt64 = if hasGop && fbSize > 0 { fbSize } else { useW.to[UInt64]() &* useH.to[UInt64]() &* 4 }
+
+    var d = accel_core.DrmDevDesc.empty()
+    d.hasCard = true
+    d.hasRender = false
+    d.cardMinor = 0
+    d.renderMinor = accel_core.DRM_MINOR_NONE
+    d.kind = accel_core.DRM_DEV_FWFB
+    d.caps = accel_core.DRM_CAP_MODESET | accel_core.DRM_CAP_PRIME | accel_core.DRM_CAP_ATOMIC
+    d.versionMajor = 1
+    d.versionMinor = 0
+    d.versionPatchlevel = 0
+    d.nameLen = accel_core.copyStrToBuf32(&d.name, "simpledrm")
+    d.descLen = accel_core.copyStrToBuf64(&d.desc, "VestraBSD UEFI GOP Firmware Framebuffer")
+    d.busidLen = accel_core.copyStrToBuf48(&d.busid, "platform:simple-framebuffer.0")
+    d.modeW = useW
+    d.modeH = useH
+    d.refreshMhz = 60000
+    d.leaseId = lid
+    d.drvCtx = 1
+    d.ops = accel_core.DrmDevOps(
+        atomicCommit: fwfbAtomicCommit,
+        gpuSubmit: nil,
+        unbind: fwfbForceUnbind
+    )
+
+    let slotOpt = try? accel_core.accelDrmRegister(d)
+    let slot = if let s = slotOpt { s } else {
+        let _ = lease.leaseEnd(lid, cause: .failed)
+        return
+    }
+    let pubOk: Bool = do {
+        let _ = try lease.leaseGrantPublish(lid, onRevoke: fwfbPubRevoke, ctx: slot.to[UInt64]())
+        true
+    } catch _ { false }
+    if !pubOk {
+        accel_core.accelDrmUnregister(slot)
+        let _ = lease.leaseEnd(lid, cause: .failed)
+        return
+    }
+
+    lease.leaseMarkLive(lid)
+    gFwfb.withLock({ st =>
+        st.active = true
+        st.drmSlot = slot
+        st.leaseId = lid
+        st.hasGop = hasGop
+        st.fbPa = if hasGop { fbPa } else { 0 }
+        st.fbSize = useSize
+        st.width = useW
+        st.height = useH
+        st.stride = useStride
+    })
+    accel_core.accelRegisterFwfbRetire(fwfbRetire)
+
+    var lb = log.LogBuf.empty()
+    lb.appendStr("  drm: simpledrm attached (")
+    lb.appendDec(useW.to[UInt64]())
+    lb.appendStr("x")
+    lb.appendDec(useH.to[UInt64]())
+    lb.appendStr(", card0, gop=")
+    lb.appendStr(if hasGop { "yes)" } else { "headless)" })
+    lb.flush()
+}

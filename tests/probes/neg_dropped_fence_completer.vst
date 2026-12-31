@@ -1,0 +1,28 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+// expect-error: [linear-not-consumed]
+// Negative probe (Track G2): linear FenceCompleter cannot be abandoned without signal/fail/cancel.
+
+module probe_neg_dropped_fence_completer
+
+public linear struct FenceCompleter {
+    private let fenceId: UInt32
+
+    public sink func signal() -> UInt32 {
+        let FenceCompleter(fenceId: id) = self
+        id
+    }
+}
+
+func badSubmit(_ errPath: Bool) -> UInt32 {
+    let comp = FenceCompleter(fenceId: 7)
+    if errPath {
+        return 0    // ERROR: linear `comp` not consumed on early error return
+    }
+    comp.signal()
+}
+
+func main() -> Int32 {
+    let _ = badSubmit(true)
+    0
+}

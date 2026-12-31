@@ -1,0 +1,694 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Pure Layer 2 Graphics, Display, EDID, DP Link Math, KMS Atomic Validator,
+// Fence Core, Wound/Wait Lock Core, and VirtIO GPU Protocol Parser
+// (Track G1-G2, docs/lld/drm-core.md, docs/lld/drm-buffers.md).
+// Compiled identically for kernel, host tests, 50k fuzz, and check/ models.
+// Zero unsafe capabilities; zero floating-point operations.
+
+module accel_lib
+forbid RawMemory, Mmio, Asm, Extern
+
+import foundation.errno
+
+// MARK: - Pixel Formats (DRM FourCC)
+
+public comptime func fourcc(_ a: UInt8, _ b: UInt8, _ c: UInt8, _ d: UInt8) -> UInt32 {
+    a.to[UInt32]() | (b.to[UInt32]() << 8) | (c.to[UInt32]() << 16) | (d.to[UInt32]() << 24)
+}
+
+public const FMT_XRGB8888: UInt32 = fourcc(b'X', b'R', b'2', b'4')
+public const FMT_ARGB8888: UInt32 = fourcc(b'A', b'R', b'2', b'4')
+public const FMT_NV12: UInt32     = fourcc(b'N', b'V', b'1', b'2')
+public const FMT_P010: UInt32     = fourcc(b'P', b'0', b'1', b'0')
+public const FMT_YUYV: UInt32     = fourcc(b'Y', b'U', b'Y', b'V')
+
+public struct FormatInfo {
+    public var fourcc: UInt32
+    public var planes: UInt8
+    public var cpp0: UInt8
+    public var hsub: UInt8
+    public var vsub: UInt8
+    public var isYuv: Bool
+
+    public comptime static func empty() -> FormatInfo {
+        FormatInfo(fourcc: 0, planes: 0, cpp0: 0, hsub: 1, vsub: 1, isYuv: false)
+    }
+}
+
+public func formatLookup(_ fc: UInt32) -> FormatInfo? {
+    if fc == FMT_XRGB8888 {
+        return FormatInfo(fourcc: FMT_XRGB8888, planes: 1, cpp0: 4, hsub: 1, vsub: 1, isYuv: false)
+    }
+    if fc == FMT_ARGB8888 {
+        return FormatInfo(fourcc: FMT_ARGB8888, planes: 1, cpp0: 4, hsub: 1, vsub: 1, isYuv: false)
+    }
+    if fc == FMT_NV12 {
+        return FormatInfo(fourcc: FMT_NV12, planes: 2, cpp0: 1, hsub: 2, vsub: 2, isYuv: true)
+    }
+    if fc == FMT_P010 {
+        return FormatInfo(fourcc: FMT_P010, planes: 2, cpp0: 2, hsub: 2, vsub: 2, isYuv: true)
+    }
+    if fc == FMT_YUYV {
+        return FormatInfo(fourcc: FMT_YUYV, planes: 1, cpp0: 2, hsub: 2, vsub: 1, isYuv: true)
+    }
+    nil
+}
+
+public func formatValidateSurface(
+    fourcc: UInt32,
+    width: UInt32,
+    height: UInt32,
+    pitch0: UInt32
+) throws(errno.Errno) -> UInt64 {
+    let fi = if let info = formatLookup(fourcc) { info } else { throw errno.EINVAL }
+    if width == 0 || height == 0 || width > 16384 || height > 16384 {
+        throw errno.EINVAL
+    }
+    if (width % fi.hsub.to[UInt32]()) != 0 || (height % fi.vsub.to[UInt32]()) != 0 {
+        throw errno.EINVAL
+    }
+    let (minPitch, ovf0) = width.to[UInt64]().multiplyingChecked(fi.cpp0.to[UInt64]())
+    if ovf0 { throw errno.EOVERFLOW }
+    let usePitch: UInt64 = if pitch0 == 0 { minPitch } else { pitch0.to[UInt64]() }
+    if usePitch < minPitch {
+        throw errno.EINVAL
+    }
+    let (plane0, ovf1) = usePitch.multiplyingChecked(height.to[UInt64]())
+    if ovf1 { throw errno.EOVERFLOW }
+    var total = plane0
+    if fi.planes == 2 {
+        let uvRows = height.to[UInt64]() / fi.vsub.to[UInt64]()
+        let (plane1, ovf2) = usePitch.multiplyingChecked(uvRows)
+        if ovf2 { throw errno.EOVERFLOW }
+        let (sum, ovf3) = total.addingChecked(plane1)
+        if ovf3 { throw errno.EOVERFLOW }
+        total = sum
+    }
+    total
+}
+
+// MARK: - EDID 1.3/1.4 Parser & DisplayPort Link Math
+
+public struct EdidInfo {
+    public var mfg: [4]UInt8
+    public var productCode: UInt16
+    public var width: UInt32
+    public var height: UInt32
+    public var pixelClockKhz: UInt32
+    public var refreshMhz: UInt32
+    public var versionMajor: UInt8
+    public var versionMinor: UInt8
+
+    public comptime static func empty() -> EdidInfo {
+        EdidInfo(
+            mfg: [0; 4],
+            productCode: 0,
+            width: 0,
+            height: 0,
+            pixelClockKhz: 0,
+            refreshMhz: 0,
+            versionMajor: 0,
+            versionMinor: 0
+        )
+    }
+}
+
+public func edidParse(_ data: Span[UInt8]) throws(errno.Errno) -> EdidInfo {
+    if data.count < 128 {
+        throw errno.EINVAL
+    }
+    // Verify 8-byte EDID header: 00 ff ff ff ff ff ff 00
+    if (data.get(0) ?? 1) != 0x00 || (data.get(7) ?? 1) != 0x00 {
+        throw errno.EINVAL
+    }
+    var hi: Int = 1
+    while hi < 7 {
+        if (data.get(hi) ?? 0) != 0xff {
+            throw errno.EINVAL
+        }
+        hi = hi &+ 1
+    }
+
+    var sum: UInt8 = 0
+    var i: Int = 0
+    while i < 128 {
+        sum = sum &+ (data.get(i) ?? 0)
+        i = i &+ 1
+    }
+    if sum != 0 {
+        throw errno.EIO
+    }
+
+    var out = EdidInfo.empty()
+    let mfgRaw = ((data.get(8) ?? 0).to[UInt16]() << 8) | (data.get(9) ?? 0).to[UInt16]()
+    let c0 = (mfgRaw >> 10) & 0x1f
+    let c1 = (mfgRaw >> 5) & 0x1f
+    let c2 = mfgRaw & 0x1f
+    out.mfg[0] = b'A' &+ (if c0 > 0 { (c0 &- 1).toWrapping[UInt8]() } else { 0 })
+    out.mfg[1] = b'A' &+ (if c1 > 0 { (c1 &- 1).toWrapping[UInt8]() } else { 0 })
+    out.mfg[2] = b'A' &+ (if c2 > 0 { (c2 &- 1).toWrapping[UInt8]() } else { 0 })
+    out.mfg[3] = 0
+    out.productCode = (data.get(10) ?? 0).to[UInt16]() | ((data.get(11) ?? 0).to[UInt16]() << 8)
+    out.versionMajor = data.get(18) ?? 0
+    out.versionMinor = data.get(19) ?? 0
+    if out.versionMajor != 1 {
+        throw errno.EINVAL
+    }
+
+    // Detailed Timing Descriptor #0 at bytes 54..71
+    let pclk10Khz = (data.get(54) ?? 0).to[UInt32]() | ((data.get(55) ?? 0).to[UInt32]() << 8)
+    if pclk10Khz == 0 {
+        throw errno.EINVAL
+    }
+    let b56 = (data.get(56) ?? 0).to[UInt32]()
+    let b57 = (data.get(57) ?? 0).to[UInt32]()
+    let b58 = (data.get(58) ?? 0).to[UInt32]()
+    let b59 = (data.get(59) ?? 0).to[UInt32]()
+    let b60 = (data.get(60) ?? 0).to[UInt32]()
+    let b61 = (data.get(61) ?? 0).to[UInt32]()
+    let hActive = b56 | ((b58 & 0xf0) << 4)
+    let hBlank = b57 | ((b58 & 0x0f) << 8)
+    let vActive = b59 | ((b61 & 0xf0) << 4)
+    let vBlank = b60 | ((b61 & 0x0f) << 8)
+    if hActive == 0 || vActive == 0 || hActive > 16384 || vActive > 16384 {
+        throw errno.EINVAL
+    }
+    let hTotal = hActive.to[UInt64]() &+ hBlank.to[UInt64]()
+    let vTotal = vActive.to[UInt64]() &+ vBlank.to[UInt64]()
+    let (pxPerFrame, ovf) = hTotal.multiplyingChecked(vTotal)
+    if ovf || pxPerFrame == 0 {
+        throw errno.EINVAL
+    }
+    out.width = hActive
+    out.height = vActive
+    out.pixelClockKhz = pclk10Khz &* 10
+    let pclkMhz = out.pixelClockKhz.to[UInt64]() &* 1_000_000
+    out.refreshMhz = (pclkMhz / pxPerFrame).toWrapping[UInt32]()
+    out
+}
+
+public struct DpLinkCfg {
+    public var lanes: UInt8
+    public var linkRateMbps: UInt32
+    public var requiredKbps: UInt32
+    public var capacityKbps: UInt32
+
+    public comptime static func empty() -> DpLinkCfg {
+        DpLinkCfg(lanes: 0, linkRateMbps: 0, requiredKbps: 0, capacityKbps: 0)
+    }
+}
+
+public func dpCalcLink(
+    pixelClockKhz: UInt32,
+    bpp: UInt8,
+    maxLanes: UInt8,
+    maxRateMbps: UInt32
+) throws(errno.Errno) -> DpLinkCfg {
+    if pixelClockKhz == 0 || bpp < 18 || bpp > 48 || maxLanes == 0 || maxLanes > 4 {
+        throw errno.EINVAL
+    }
+    let (reqKbps, ovf) = pixelClockKhz.to[UInt64]().multiplyingChecked(bpp.to[UInt64]())
+    if ovf { throw errno.EOVERFLOW }
+
+    let lanesTbl: [3]UInt8 = [1, 2, 4]
+    let ratesTbl: [4]UInt32 = [1620, 2700, 5400, 8100]
+    var li: Int = 0
+    while li < 3 {
+        let lanes = lanesTbl[li]
+        if lanes <= maxLanes {
+            var ri: Int = 0
+            while ri < 4 {
+                let rate = ratesTbl[ri]
+                if rate <= maxRateMbps {
+                    // DisplayPort 8b/10b effective payload = 80% of raw link bandwidth
+                    let capKbps = rate.to[UInt64]() &* 800 &* lanes.to[UInt64]()
+                    if capKbps >= reqKbps {
+                        let reqClamped: UInt32 = if reqKbps > 0xffff_ffff { 0xffff_ffff } else { reqKbps.toWrapping[UInt32]() }
+                        let capClamped: UInt32 = if capKbps > 0xffff_ffff { 0xffff_ffff } else { capKbps.toWrapping[UInt32]() }
+                        return DpLinkCfg(
+                            lanes: lanes,
+                            linkRateMbps: rate,
+                            requiredKbps: reqClamped,
+                            capacityKbps: capClamped
+                        )
+                    }
+                }
+                ri = ri &+ 1
+            }
+        }
+        li = li &+ 1
+    }
+    throw errno.ENOSPC
+}
+
+// MARK: - Pure KMS Atomic Commit Validator
+
+public const KMS_MAX_CRTCS: Int = 4
+public const KMS_MAX_PLANES: Int = 8
+
+public const DRM_PLANE_OVERLAY: UInt8 = 0
+public const DRM_PLANE_PRIMARY: UInt8 = 1
+public const DRM_PLANE_CURSOR: UInt8  = 2
+
+public const DRM_CONN_CONNECTED: UInt8    = 1
+public const DRM_CONN_DISCONNECTED: UInt8 = 2
+public const DRM_CONN_UNKNOWN: UInt8      = 3
+
+public struct KmsCrtcReq {
+    public var crtcId: UInt32
+    public var active: Bool
+    public var modeW: UInt32
+    public var modeH: UInt32
+    public var refreshMhz: UInt32
+
+    public comptime static func empty() -> KmsCrtcReq {
+        KmsCrtcReq(crtcId: 0, active: false, modeW: 0, modeH: 0, refreshMhz: 0)
+    }
+}
+
+public struct KmsPlaneReq {
+    public var planeId: UInt32
+    public var crtcId: UInt32
+    public var fbId: UInt32
+    public var planeType: UInt8
+    public var fourcc: UInt32
+    public var fbW: UInt32
+    public var fbH: UInt32
+    public var fbPitch: UInt32
+    public var fbBufBytes: UInt64
+    public var srcX: UInt32
+    public var srcY: UInt32
+    public var srcW: UInt32
+    public var srcH: UInt32
+    public var crtcX: Int32
+    public var crtcY: Int32
+    public var crtcW: UInt32
+    public var crtcH: UInt32
+
+    public comptime static func empty() -> KmsPlaneReq {
+        KmsPlaneReq(
+            planeId: 0,
+            crtcId: 0,
+            fbId: 0,
+            planeType: DRM_PLANE_PRIMARY,
+            fourcc: 0,
+            fbW: 0,
+            fbH: 0,
+            fbPitch: 0,
+            fbBufBytes: 0,
+            srcX: 0,
+            srcY: 0,
+            srcW: 0,
+            srcH: 0,
+            crtcX: 0,
+            crtcY: 0,
+            crtcW: 0,
+            crtcH: 0
+        )
+    }
+}
+
+public struct KmsAtomicReq {
+    public var crtcCount: UInt32
+    public var planeCount: UInt32
+    public var allowModeset: Bool
+    public var testOnly: Bool
+    public var crtcs: [4]KmsCrtcReq
+    public var planes: [8]KmsPlaneReq
+
+    public comptime static func empty() -> KmsAtomicReq {
+        KmsAtomicReq(
+            crtcCount: 0,
+            planeCount: 0,
+            allowModeset: false,
+            testOnly: false,
+            crtcs: [KmsCrtcReq.empty(); 4],
+            planes: [KmsPlaneReq.empty(); 8]
+        )
+    }
+}
+
+public func kmsAtomicCheck(_ req: KmsAtomicReq) throws(errno.Errno) {
+    if req.crtcCount == 0 || req.crtcCount.to[Int]() > KMS_MAX_CRTCS
+        || req.planeCount.to[Int]() > KMS_MAX_PLANES
+    {
+        throw errno.EINVAL
+    }
+
+    var ci: Int = 0
+    while ci < req.crtcCount.to[Int]() {
+        let c = req.crtcs[ci]
+        if c.crtcId == 0 {
+            throw errno.EINVAL
+        }
+        var cj: Int = 0
+        while cj < ci {
+            if req.crtcs[cj].crtcId == c.crtcId {
+                throw errno.EINVAL
+            }
+            cj = cj &+ 1
+        }
+        if c.active {
+            if c.modeW == 0 || c.modeH == 0 || c.modeW > 16384 || c.modeH > 16384
+                || c.refreshMhz < 15000 || c.refreshMhz > 480000
+            {
+                throw errno.EINVAL
+            }
+        }
+        ci = ci &+ 1
+    }
+
+    var pi: Int = 0
+    while pi < req.planeCount.to[Int]() {
+        let pPlaneId = req.planes[pi].planeId
+        let pCrtcId = req.planes[pi].crtcId
+        let pFbId = req.planes[pi].fbId
+        let pType = req.planes[pi].planeType
+        let pFourcc = req.planes[pi].fourcc
+        let pFbW = req.planes[pi].fbW
+        let pFbH = req.planes[pi].fbH
+        let pFbPitch = req.planes[pi].fbPitch
+        let pFbBufBytes = req.planes[pi].fbBufBytes
+        let pSrcX = req.planes[pi].srcX
+        let pSrcY = req.planes[pi].srcY
+        let pSrcW = req.planes[pi].srcW
+        let pSrcH = req.planes[pi].srcH
+        let pCrtcX = req.planes[pi].crtcX
+        let pCrtcY = req.planes[pi].crtcY
+        let pCrtcW = req.planes[pi].crtcW
+        let pCrtcH = req.planes[pi].crtcH
+        if pPlaneId == 0 {
+            throw errno.EINVAL
+        }
+        if pFbId == 0 && pCrtcId == 0 {
+            pi = pi &+ 1
+            continue
+        }
+        if pFbId == 0 || pCrtcId == 0 {
+            throw errno.EINVAL
+        }
+        var foundIdx: Int = -1
+        var k: Int = 0
+        while k < req.crtcCount.to[Int]() {
+            if req.crtcs[k].crtcId == pCrtcId {
+                foundIdx = k
+                break
+            }
+            k = k &+ 1
+        }
+        if foundIdx < 0 || !req.crtcs[foundIdx].active {
+            throw errno.EINVAL
+        }
+        let crtcModeW = req.crtcs[foundIdx].modeW
+        let crtcModeH = req.crtcs[foundIdx].modeH
+
+        let needBytes = try formatValidateSurface(
+            fourcc: pFourcc,
+            width: pFbW,
+            height: pFbH,
+            pitch0: pFbPitch
+        )
+        if pFbBufBytes < needBytes {
+            throw errno.EINVAL
+        }
+        if pSrcW == 0 || pSrcH == 0 || pCrtcW == 0 || pCrtcH == 0 {
+            throw errno.EINVAL
+        }
+        let srcXEnd = pSrcX.to[UInt64]() &+ pSrcW.to[UInt64]()
+        let srcYEnd = pSrcY.to[UInt64]() &+ pSrcH.to[UInt64]()
+        if srcXEnd > pFbW.to[UInt64]() || srcYEnd > pFbH.to[UInt64]() {
+            throw errno.EINVAL
+        }
+        // Reject >8x downscale or >8x upscale
+        if pSrcW.to[UInt64]() > pCrtcW.to[UInt64]() &* 8
+            || pCrtcW.to[UInt64]() > pSrcW.to[UInt64]() &* 8
+            || pSrcH.to[UInt64]() > pCrtcH.to[UInt64]() &* 8
+            || pCrtcH.to[UInt64]() > pSrcH.to[UInt64]() &* 8
+        {
+            throw errno.ERANGE
+        }
+        if pType == DRM_PLANE_PRIMARY {
+            if pCrtcX < 0 || pCrtcY < 0 {
+                throw errno.EINVAL
+            }
+            let cxEnd = pCrtcX.to[UInt64]() &+ pCrtcW.to[UInt64]()
+            let cyEnd = pCrtcY.to[UInt64]() &+ pCrtcH.to[UInt64]()
+            if cxEnd > crtcModeW.to[UInt64]() || cyEnd > crtcModeH.to[UInt64]() {
+                throw errno.EINVAL
+            }
+        }
+        pi = pi &+ 1
+    }
+}
+
+// MARK: - Pure Fence State Machine Core
+
+public const FENCE_PENDING: UInt8   = 0
+public const FENCE_SIGNALLED: UInt8 = 1
+public const FENCE_FAILED: UInt8    = 2
+
+public struct FenceCore {
+    public var seqno: UInt64
+    public var contextId: UInt32
+    public var state: UInt8
+    public var errorCode: Int32
+    public var timestampNs: UInt64
+    public var completerActive: Bool
+    public var bugSkipAbandonFail: Bool // ONLY for check/ planted-bug models
+
+    public comptime static func make(contextId: UInt32, seqno: UInt64) -> FenceCore {
+        FenceCore(
+            seqno: seqno,
+            contextId: contextId,
+            state: FENCE_PENDING,
+            errorCode: 0,
+            timestampNs: 0,
+            completerActive: true,
+            bugSkipAbandonFail: false
+        )
+    }
+
+    public comptime static func empty() -> FenceCore {
+        FenceCore(
+            seqno: 0,
+            contextId: 0,
+            state: FENCE_PENDING,
+            errorCode: 0,
+            timestampNs: 0,
+            completerActive: false,
+            bugSkipAbandonFail: false
+        )
+    }
+}
+
+public func fenceCoreSignal(_ f: inout FenceCore, nowNs: UInt64) -> Bool {
+    if !f.completerActive {
+        return false
+    }
+    f.completerActive = false
+    if f.state != FENCE_PENDING {
+        return false
+    }
+    f.state = FENCE_SIGNALLED
+    f.errorCode = 0
+    f.timestampNs = nowNs
+    true
+}
+
+public func fenceCoreFail(_ f: inout FenceCore, err: errno.Errno, nowNs: UInt64) -> Bool {
+    if !f.completerActive {
+        return false
+    }
+    f.completerActive = false
+    if f.state != FENCE_PENDING {
+        return false
+    }
+    f.errorCode = if err.isErr() { err.code } else { errno.EIO.code }
+    f.state = FENCE_FAILED
+    f.timestampNs = nowNs
+    true
+}
+
+public func fenceCoreDropAbandon(_ f: inout FenceCore, nowNs: UInt64) -> Bool {
+    if !f.completerActive {
+        return false
+    }
+    if f.bugSkipAbandonFail {
+        f.completerActive = false
+        return false
+    }
+    fenceCoreFail(&f, err: errno.ECANCELED, nowNs: nowNs)
+}
+
+public func fenceCoreError(_ f: FenceCore) -> errno.Errno {
+    if f.errorCode != 0 { errno.Errno(code: f.errorCode) } else { errno.OK }
+}
+
+// MARK: - Pure Wound/Wait Multi-Buffer Lock Core
+
+public struct WwCtx {
+    public var stamp: UInt64      // monotonic ticket; smaller stamp = older/higher priority
+    public var holderId: UInt32
+    public var acquired: UInt32
+    public var contended: Bool
+
+    public comptime static func make(stamp: UInt64, holderId: UInt32) -> WwCtx {
+        WwCtx(stamp: stamp, holderId: holderId, acquired: 0, contended: false)
+    }
+
+    public comptime static func empty() -> WwCtx {
+        WwCtx(stamp: 0, holderId: 0, acquired: 0, contended: false)
+    }
+}
+
+public struct WwLockCore {
+    public var locked: Bool
+    public var ownerStamp: UInt64
+    public var ownerId: UInt32
+    public var bugIgnoreWound: Bool // ONLY for check/ planted-bug models
+
+    public comptime static func empty() -> WwLockCore {
+        WwLockCore(locked: false, ownerStamp: 0, ownerId: 0, bugIgnoreWound: false)
+    }
+}
+
+// Returns:
+//   OK       - lock acquired
+//   EALREADY - already held by this ctx
+//   EBUSY    - held by a younger ticket; caller should wait
+//   EDEADLK  - held by an older ticket; caller MUST unwind held locks and retry
+public func wwLockCoreTry(_ lk: inout WwLockCore, _ ctx: inout WwCtx) -> errno.Errno {
+    if !lk.locked {
+        lk.locked = true
+        lk.ownerStamp = ctx.stamp
+        lk.ownerId = ctx.holderId
+        ctx.acquired = ctx.acquired &+ 1
+        return errno.OK
+    }
+    if lk.ownerId == ctx.holderId && lk.ownerStamp == ctx.stamp {
+        return errno.EALREADY
+    }
+    if !lk.bugIgnoreWound && ctx.acquired > 0 && lk.ownerStamp < ctx.stamp {
+        ctx.contended = true
+        return errno.EDEADLK
+    }
+    errno.EBUSY
+}
+
+public func wwLockCoreUnlock(_ lk: inout WwLockCore, _ ctx: inout WwCtx) {
+    if lk.locked && lk.ownerId == ctx.holderId && lk.ownerStamp == ctx.stamp {
+        lk.locked = false
+        lk.ownerStamp = 0
+        lk.ownerId = 0
+        if ctx.acquired > 0 {
+            ctx.acquired = ctx.acquired &- 1
+        }
+    }
+}
+
+// MARK: - VirtIO GPU 2D/3D/Venus Wire Constants & Response Parser
+
+public const VIRTIO_GPU_F_VIRGL: UInt64        = 1 << 0
+public const VIRTIO_GPU_F_EDID: UInt64         = 1 << 1
+public const VIRTIO_GPU_F_RESOURCE_UUID: UInt64 = 1 << 2
+public const VIRTIO_GPU_F_RESOURCE_BLOB: UInt64 = 1 << 3
+public const VIRTIO_GPU_F_CONTEXT_INIT: UInt64 = 1 << 4
+
+public const VIRTIO_GPU_CMD_GET_DISPLAY_INFO: UInt32      = 0x0100
+public const VIRTIO_GPU_CMD_RESOURCE_CREATE_2D: UInt32    = 0x0101
+public const VIRTIO_GPU_CMD_RESOURCE_UNREF: UInt32        = 0x0102
+public const VIRTIO_GPU_CMD_SET_SCANOUT: UInt32           = 0x0103
+public const VIRTIO_GPU_CMD_RESOURCE_FLUSH: UInt32        = 0x0104
+public const VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D: UInt32   = 0x0105
+public const VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING: UInt32 = 0x0106
+public const VIRTIO_GPU_CMD_GET_CAPSET_INFO: UInt32       = 0x0108
+public const VIRTIO_GPU_CMD_GET_EDID: UInt32              = 0x010a
+
+public const VIRTIO_GPU_RESP_OK_NODATA: UInt32            = 0x1100
+public const VIRTIO_GPU_RESP_OK_DISPLAY_INFO: UInt32      = 0x1101
+public const VIRTIO_GPU_RESP_OK_CAPSET_INFO: UInt32       = 0x1102
+public const VIRTIO_GPU_RESP_OK_EDID: UInt32              = 0x1104
+public const VIRTIO_GPU_RESP_ERR_UNSPEC: UInt32           = 0x1200
+
+public const VIRTIO_GPU_FLAG_FENCE: UInt32                = 1 << 0
+public const VIRTIO_GPU_CTRL_HDR_SIZE: Int                = 24
+public const VIRTIO_GPU_MAX_SCANOUTS: Int                 = 16
+
+public struct VirtioGpuCtrlHdr {
+    public var cmdType: UInt32
+    public var flags: UInt32
+    public var fenceId: UInt64
+    public var ctxId: UInt32
+    public var ringIdx: UInt8
+
+    public comptime static func empty() -> VirtioGpuCtrlHdr {
+        VirtioGpuCtrlHdr(cmdType: 0, flags: 0, fenceId: 0, ctxId: 0, ringIdx: 0)
+    }
+}
+
+public struct VirtioGpuDisplayMode {
+    public var enabled: Bool
+    public var width: UInt32
+    public var height: UInt32
+    public var flags: UInt32
+
+    public comptime static func empty() -> VirtioGpuDisplayMode {
+        VirtioGpuDisplayMode(enabled: false, width: 0, height: 0, flags: 0)
+    }
+}
+
+func rdLE32(_ s: Span[UInt8], off: Int) -> UInt32 {
+    let b0 = (s.get(off) ?? 0).to[UInt32]()
+    let b1 = (s.get(off &+ 1) ?? 0).to[UInt32]()
+    let b2 = (s.get(off &+ 2) ?? 0).to[UInt32]()
+    let b3 = (s.get(off &+ 3) ?? 0).to[UInt32]()
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+func rdLE64(_ s: Span[UInt8], off: Int) -> UInt64 {
+    let lo = rdLE32(s, off: off).to[UInt64]()
+    let hi = rdLE32(s, off: off &+ 4).to[UInt64]()
+    lo | (hi << 32)
+}
+
+public func virtioGpuParseCtrlHdr(_ data: Span[UInt8]) throws(errno.Errno) -> VirtioGpuCtrlHdr {
+    if data.count < VIRTIO_GPU_CTRL_HDR_SIZE {
+        throw errno.EINVAL
+    }
+    VirtioGpuCtrlHdr(
+        cmdType: rdLE32(data, off: 0),
+        flags: rdLE32(data, off: 4),
+        fenceId: rdLE64(data, off: 8),
+        ctxId: rdLE32(data, off: 16),
+        ringIdx: data.get(20) ?? 0
+    )
+}
+
+// Parses `virtio_gpu_resp_display_info` (24-byte hdr + 16 * 24-byte display_one = 408 bytes)
+// and returns the first enabled valid scanout mode (or falls back to scanout 0 if valid).
+public func virtioGpuParseDisplayInfo(_ data: Span[UInt8]) throws(errno.Errno) -> VirtioGpuDisplayMode {
+    let hdr = try virtioGpuParseCtrlHdr(data)
+    if hdr.cmdType != VIRTIO_GPU_RESP_OK_DISPLAY_INFO {
+        throw errno.EIO
+    }
+    if data.count < VIRTIO_GPU_CTRL_HDR_SIZE &+ 24 {
+        throw errno.EINVAL
+    }
+    var count = (data.count &- VIRTIO_GPU_CTRL_HDR_SIZE) / 24
+    if count > VIRTIO_GPU_MAX_SCANOUTS { count = VIRTIO_GPU_MAX_SCANOUTS }
+    var i: Int = 0
+    while i < count {
+        let off = VIRTIO_GPU_CTRL_HDR_SIZE &+ i * 24
+        let w = rdLE32(data, off: off &+ 8)
+        let h = rdLE32(data, off: off &+ 12)
+        let en = rdLE32(data, off: off &+ 16)
+        let fl = rdLE32(data, off: off &+ 20)
+        if en != 0 && w >= 64 && h >= 64 && w <= 16384 && h <= 16384 {
+            return VirtioGpuDisplayMode(enabled: true, width: w, height: h, flags: fl)
+        }
+        i = i &+ 1
+    }
+    throw errno.ENOENT
+}

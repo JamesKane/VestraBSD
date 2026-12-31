@@ -15,6 +15,7 @@ foundation = { path = "../../foundation" }
 lease_core = { path = "../../lib/lease" }
 input_lib  = { path = "../../lib/input" }
 sound_lib  = { path = "../../lib/sound" }
+accel_lib  = { path = "../../lib/accel" }
 machine    = { path = "../../machine" }
 core       = { path = "../../core" }
 
@@ -25,7 +26,10 @@ core       = { path = "../../core" }
 "drivers.pci_types"    = ["src/pci_types.vst"]
 "drivers.input_core"   = ["src/input_core.vst"]
 "drivers.sound_core"   = ["src/sound_core.vst"]
+"drivers.accel_core"   = ["src/accel_core.vst"]
+"drivers.fwfb"         = ["src/fwfb.vst"]
 "drivers.virtio_blk"   = ["src/virtio_blk.vst"]
+"drivers.virtio_gpu"   = ["src/virtio_gpu.vst"]
 "drivers.virtio_net"   = ["src/virtio_net.vst"]
 "drivers.virtio_rng"   = ["src/virtio_rng.vst"]
 "drivers.virtio_input" = ["src/virtio_input.vst"]

@@ -2137,3 +2137,177 @@ extension SoundVchanDmaUnbindModel: engine.Model {
         true
     }
 }
+
+// =========================================================================
+// Model 26 (Track G2): Fence Completer Abandonment / No-Freeze Guarantee
+// =========================================================================
+// Actor 0 (producer holding FenceCompleter) fails/abandons mid-submission.
+// Actor 1 (compositor/engine waiting on fence) MUST observe FENCE_FAILED(ECANCELED)
+// and wake cleanly without hanging. Planted bug skips failing the fence on abandon.
+
+public struct FenceAbandonNofreezeModel {
+    public let bugSkipAbandonFail: Bool
+}
+
+extension FenceAbandonNofreezeModel: engine.Model {
+    public func initWorld(_ w: inout engine.WorldState) {
+        w.actorCount = 2
+        w.actors[0].cpu = 0 // Producer holding FenceCompleter
+        w.actors[1].cpu = 1 // Compositor waiting on fence
+        let _ = engine.wordAlloc(&w, initial: 0) // 0: fenceState (0=PENDING, 1=SIGNALLED, 2=FAILED)
+        let _ = engine.wordAlloc(&w, initial: 0) // 1: fenceErr (0=OK, 85=ECANCELED)
+        let _ = engine.wordAlloc(&w, initial: 0) // 2: waiterDone
+        let _ = engine.wordAlloc(&w, initial: 0) // 3: producerDone
+        let _ = engine.wordAlloc(&w, initial: 0) // 4: waiterSpins
+    }
+
+    public func stepActor(_ w: inout engine.WorldState, actorId: Int) -> UInt8 {
+        let pc = w.actors[actorId].pc
+        let cpu = w.actors[actorId].cpu
+        if actorId == 0 {
+            if pc == 0 {
+                // Producer encounters error before signalling; linear completer cancels/fails fence.
+                if !self.bugSkipAbandonFail {
+                    engine.wordStore(&w, cpu: cpu, 1, value: 85, mo: engine.MO_RELAXED) // ECANCELED
+                    engine.wordStore(&w, cpu: cpu, 0, value: 2, mo: engine.MO_RELEASE)  // FENCE_FAILED
+                }
+                w.actors[0].pc = 1
+                return engine.STEP_CONT
+            } else {
+                engine.wordStore(&w, cpu: cpu, 3, value: 1, mo: engine.MO_RELEASE)
+                return engine.STEP_DONE
+            }
+        } else {
+            // Waiter polls fence state until non-pending; bounded by 4 spins after producerDone
+            // to detect permanent compositor hang.
+            let st = engine.wordLoad(&w, cpu: cpu, 0, mo: engine.MO_ACQUIRE)
+            if st != 0 {
+                let err = engine.wordLoad(&w, cpu: cpu, 1, mo: engine.MO_RELAXED)
+                if st == 2 && err == 85 {
+                    engine.wordStore(&w, cpu: cpu, 2, value: 1, mo: engine.MO_RELEASE)
+                }
+                return engine.STEP_DONE
+            }
+            if engine.wordLoad(&w, cpu: cpu, 3, mo: engine.MO_ACQUIRE) != 0 {
+                let sp = engine.wordLoad(&w, cpu: cpu, 4, mo: engine.MO_RELAXED)
+                if sp >= 2 {
+                    // Producer exited leaving fence PENDING forever -> compositor hang!
+                    return engine.STEP_DONE
+                }
+                engine.wordStore(&w, cpu: cpu, 4, value: sp &+ 1, mo: engine.MO_RELAXED)
+            }
+            engine.STEP_CONT
+        }
+    }
+
+    public func checkInvariant(_ w: engine.WorldState, atEnd: Bool) -> Bool {
+        if atEnd {
+            if engine.wordPeek(w, 0) != 2 || engine.wordPeek(w, 1) != 85 || engine.wordPeek(w, 2) != 1 {
+                return false
+            }
+        }
+        true
+    }
+}
+
+// =========================================================================
+// Model 27 (Track G2): Wound/Wait Multi-Buffer Locking Deadlock-Freedom
+// =========================================================================
+// Actor 0 (stamp=1, older) acquires {BufA, BufB}.
+// Actor 1 (stamp=2, younger) acquires {BufB, BufA}.
+// Under wound/wait, Actor 1 gets EDEADLK when trying BufA while holding BufB,
+// unwinds BufB, and retries after Actor 0 completes -> zero deadlocks.
+// Planted bug ignores the wound (returns EBUSY instead of EDEADLK) -> AB-BA deadlock!
+
+public struct WwMutexDeadlockFreeModel {
+    public let bugIgnoreWound: Bool
+}
+
+extension WwMutexDeadlockFreeModel: engine.Model {
+    public func initWorld(_ w: inout engine.WorldState) {
+        w.actorCount = 2
+        w.actors[0].cpu = 0 // Older ticket (stamp=1): acquires A then B
+        w.actors[1].cpu = 1 // Younger ticket (stamp=2): acquires B then A
+        let _ = engine.wordAlloc(&w, initial: 0) // 0: ownerA (0=free, 1=A0, 2=A1)
+        let _ = engine.wordAlloc(&w, initial: 0) // 1: ownerB (0=free, 1=A0, 2=A1)
+        let _ = engine.wordAlloc(&w, initial: 0) // 2: actor0Done
+        let _ = engine.wordAlloc(&w, initial: 0) // 3: actor1Done
+        let _ = engine.wordAlloc(&w, initial: 0) // 4: deadlockCount
+    }
+
+    public func stepActor(_ w: inout engine.WorldState, actorId: Int) -> UInt8 {
+        let pc = w.actors[actorId].pc
+        let cpu = w.actors[actorId].cpu
+        if actorId == 0 {
+            if pc == 0 {
+                // Acquire A
+                if engine.wordLoad(&w, cpu: cpu, 0, mo: engine.MO_SEQ_CST) == 0 {
+                    engine.wordStore(&w, cpu: cpu, 0, value: 1, mo: engine.MO_SEQ_CST)
+                    w.actors[0].pc = 1
+                }
+                return engine.STEP_CONT
+            } else if pc == 1 {
+                // Acquire B (older ticket waits if held by younger ticket 2)
+                if engine.wordLoad(&w, cpu: cpu, 1, mo: engine.MO_SEQ_CST) == 0 {
+                    engine.wordStore(&w, cpu: cpu, 1, value: 1, mo: engine.MO_SEQ_CST)
+                    w.actors[0].pc = 2
+                    return engine.STEP_CONT
+                }
+                let dl = engine.wordLoad(&w, cpu: cpu, 4, mo: engine.MO_SEQ_CST)
+                if dl >= 4 { return engine.STEP_DONE }
+                engine.wordStore(&w, cpu: cpu, 4, value: dl &+ 1, mo: engine.MO_SEQ_CST)
+                return engine.STEP_CONT
+            } else {
+                // Release B then A and finish
+                engine.wordStore(&w, cpu: cpu, 1, value: 0, mo: engine.MO_SEQ_CST)
+                engine.wordStore(&w, cpu: cpu, 0, value: 0, mo: engine.MO_SEQ_CST)
+                engine.wordStore(&w, cpu: cpu, 2, value: 1, mo: engine.MO_SEQ_CST)
+                return engine.STEP_DONE
+            }
+        } else {
+            if pc == 0 {
+                // Acquire B
+                if engine.wordLoad(&w, cpu: cpu, 1, mo: engine.MO_SEQ_CST) == 0 {
+                    engine.wordStore(&w, cpu: cpu, 1, value: 2, mo: engine.MO_SEQ_CST)
+                    w.actors[1].pc = 1
+                }
+                return engine.STEP_CONT
+            } else if pc == 1 {
+                // Try A: if held by older ticket 1 -> WOUND (EDEADLK): unwind B and retry!
+                let oa = engine.wordLoad(&w, cpu: cpu, 0, mo: engine.MO_SEQ_CST)
+                if oa == 0 {
+                    engine.wordStore(&w, cpu: cpu, 0, value: 2, mo: engine.MO_SEQ_CST)
+                    w.actors[1].pc = 2
+                    return engine.STEP_CONT
+                }
+                if oa == 1 && !self.bugIgnoreWound {
+                    // Unwind B and retry from pc=0 (or acquire A first)
+                    engine.wordStore(&w, cpu: cpu, 1, value: 0, mo: engine.MO_SEQ_CST)
+                    w.actors[1].pc = 0
+                    return engine.STEP_CONT
+                }
+                let dl = engine.wordLoad(&w, cpu: cpu, 4, mo: engine.MO_SEQ_CST)
+                if dl >= 4 { return engine.STEP_DONE }
+                engine.wordStore(&w, cpu: cpu, 4, value: dl &+ 1, mo: engine.MO_SEQ_CST)
+                return engine.STEP_CONT
+            } else {
+                // Release A then B and finish
+                engine.wordStore(&w, cpu: cpu, 0, value: 0, mo: engine.MO_SEQ_CST)
+                engine.wordStore(&w, cpu: cpu, 1, value: 0, mo: engine.MO_SEQ_CST)
+                engine.wordStore(&w, cpu: cpu, 3, value: 1, mo: engine.MO_SEQ_CST)
+                return engine.STEP_DONE
+            }
+        }
+    }
+
+    public func checkInvariant(_ w: engine.WorldState, atEnd: Bool) -> Bool {
+        if atEnd {
+            if engine.wordPeek(w, 2) != 1 || engine.wordPeek(w, 3) != 1
+                || engine.wordPeek(w, 0) != 0 || engine.wordPeek(w, 1) != 0
+            {
+                return false
+            }
+        }
+        true
+    }
+}

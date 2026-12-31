@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: BSD-2-Clause
+# Copyright (c) 2026, James R Kane
+#
+# Native host unit tests & 50,000-iteration fuzzer for Track G1-G2 zero-unsafe
+# `packages/lib/accel` (docs/lld/drm-core.md, docs/lld/drm-buffers.md).
+
+[package]
+name = "host_g"
+targets = ["x86_64-linux", "aarch64-macos"]
+
+[dependencies]
+foundation = { path = "../../packages/foundation" }
+accel_lib  = { path = "../../packages/lib/accel" }
+std        = { toolchain = true }
+
+[modules]
+"host_g" = ["src/main.vst"]
+
+[[image]]
+name = "test_g"
+kind = "program"
+main = "host_g.main"
+panic = "abort"

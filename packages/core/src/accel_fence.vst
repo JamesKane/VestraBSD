@@ -1,0 +1,636 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Layer 3 Zero-Unsafe Engine Fences, Linear Single-Use Completers, Fence-Signalling
+// Capability Context (@without(Sleepable)), and Wound/Wait Multi-Buffer Mutexes
+// (Track G2, docs/lld/drm-buffers.md).
+
+module core.accel_fence
+forbid RawMemory, Mmio, Asm, Extern
+
+import accel_lib
+import core.exec_sched
+import foundation.errno
+import foundation.sync
+
+public const FENCE_NONE: UInt32 = 0
+public const WW_MUTEX_NONE: UInt32 = 0
+
+const MAX_FENCES: Int = 256
+const MAX_WW_MUTEXES: Int = 256
+const WCHAN_FENCE_BASE: UInt64 = 0x464e_4345_0000_0000
+const WCHAN_WW_BASE: UInt64    = 0x5757_4d58_0000_0000
+
+// Compile-time fence-signalling capability: only obtainable via `withFenceSignalCtx`,
+// whose closure row carries ONLY `using FenceSignalCtx` (no `exec_sched.Sleepable`),
+// so any call to a `using Sleepable` lock or wait inside a fence-signalling path is a
+// compile error.
+public capability struct FenceSignalCtx {
+    private let token: Unit
+}
+
+public func withFenceSignalCtx[R: Escapable](
+    _ body: sink nonescaping linear () using FenceSignalCtx -> R
+) -> R {
+    with FenceSignalCtx = FenceSignalCtx(token: ()) {
+        body()
+    }
+}
+
+// Single-use linear fence completer: Vestra's linearity checker forbids dropping
+// an unconsumed FenceCompleter along any return or throw path.
+public linear struct FenceCompleter {
+    private let fenceId: UInt32
+
+    public sink func signal() using FenceSignalCtx {
+        let FenceCompleter(fenceId: id) = self
+        completeFenceInternal(id, failed: false, err: errno.OK)
+    }
+
+    public sink func fail(err: errno.Errno) using FenceSignalCtx {
+        let FenceCompleter(fenceId: id) = self
+        completeFenceInternal(id, failed: true, err: err)
+    }
+
+    public sink func cancel() using FenceSignalCtx {
+        let FenceCompleter(fenceId: id) = self
+        completeFenceInternal(id, failed: true, err: errno.ECANCELED)
+    }
+}
+
+public struct FenceLeafInfo {
+    public var driverName: [32]UInt8
+    public var timelineName: [32]UInt8
+    public var status: Int32
+    public var timestampNs: UInt64
+
+    public comptime static func empty() -> FenceLeafInfo {
+        FenceLeafInfo(driverName: [0; 32], timelineName: [0; 32], status: 0, timestampNs: 0)
+    }
+}
+
+struct FenceSlot {
+    var inUse: Bool
+    var refs: UInt32
+    var driverName: [32]UInt8
+    var timelineName: [32]UInt8
+    var core: accel_lib.FenceCore
+    var mergeA: UInt32
+    var mergeB: UInt32
+
+    comptime static func empty() -> FenceSlot {
+        FenceSlot(
+            inUse: false,
+            refs: 0,
+            driverName: [0; 32],
+            timelineName: [0; 32],
+            core: accel_lib.FenceCore.empty(),
+            mergeA: FENCE_NONE,
+            mergeB: FENCE_NONE
+        )
+    }
+}
+
+struct FenceTable {
+    var slots: [256]FenceSlot
+    var nextSeq: UInt64
+    var activeCount: UInt32
+    var ioNotifyCb: (fn() -> Unit)?
+
+    comptime static func empty() -> FenceTable {
+        FenceTable(
+            slots: [FenceSlot.empty(); 256],
+            nextSeq: 1,
+            activeCount: 0,
+            ioNotifyCb: nil
+        )
+    }
+}
+
+struct WwMutexSlot {
+    var inUse: Bool
+    var core: accel_lib.WwLockCore
+
+    comptime static func empty() -> WwMutexSlot {
+        WwMutexSlot(inUse: false, core: accel_lib.WwLockCore.empty())
+    }
+}
+
+struct WwTable {
+    var slots: [256]WwMutexSlot
+    var nextStamp: UInt64
+
+    comptime static func empty() -> WwTable {
+        WwTable(slots: [WwMutexSlot.empty(); 256], nextStamp: 1)
+    }
+}
+
+static gFences: sync.SpinLock[FenceTable] = sync.SpinLock[FenceTable].make(FenceTable.empty())
+static gWwTable: sync.SpinLock[WwTable] = sync.SpinLock[WwTable].make(WwTable.empty())
+
+func copyName32(_ dst: inout [32]UInt8, _ s: Str) {
+    let sp = s.bytes()
+    var i: Int = 0
+    while i < 31 && i < sp.count {
+        dst[i] = sp.get(i) ?? 0
+        i = i &+ 1
+    }
+    while i < 32 {
+        dst[i] = 0
+        i = i &+ 1
+    }
+}
+
+func validFence(_ id: UInt32) -> Bool {
+    id >= 1 && id.to[Int]() <= MAX_FENCES
+}
+
+public func fenceNowNs() -> UInt64 {
+    let f = exec_sched.ticksFreq()
+    let t = exec_sched.ticksNow()
+    if f == 0 {
+        return t &* 1000
+    }
+    let sec = t / f
+    let rem = t % f
+    sec &* 1_000_000_000 &+ (rem &* 1_000_000_000) / f
+}
+
+public func fenceSetIoNotifyCb(_ cb: fn() -> Unit) {
+    gFences.withLock({ tbl => tbl.ioNotifyCb = cb })
+}
+
+public func fenceActiveCount() -> UInt32 {
+    gFences.withLock({ tbl => tbl.activeCount })
+}
+
+func fenceAllocInternal(
+    driverName: Str,
+    timelineName: Str,
+    contextId: UInt32,
+    initialRefs: UInt32,
+    mergeA: UInt32,
+    mergeB: UInt32
+) throws(errno.Errno) -> UInt32 {
+    let id: UInt32 = gFences.withLock({ tbl =>
+        var i: Int = 0
+        while i < MAX_FENCES {
+            if !tbl.slots[i].inUse {
+                let seq = tbl.nextSeq
+                tbl.nextSeq = seq &+ 1
+                tbl.slots[i] = FenceSlot.empty()
+                tbl.slots[i].inUse = true
+                tbl.slots[i].refs = initialRefs
+                copyName32(&tbl.slots[i].driverName, driverName)
+                copyName32(&tbl.slots[i].timelineName, timelineName)
+                tbl.slots[i].core = accel_lib.FenceCore.make(contextId: contextId, seqno: seq)
+                tbl.slots[i].mergeA = mergeA
+                tbl.slots[i].mergeB = mergeB
+                tbl.activeCount = tbl.activeCount &+ 1
+                return (i &+ 1).toWrapping[UInt32]()
+            }
+            i = i &+ 1
+        }
+        FENCE_NONE
+    })
+    if id == FENCE_NONE {
+        throw errno.ENOMEM
+    }
+    id
+}
+
+public func fenceCreate(
+    driverName: Str,
+    timelineName: Str,
+    contextId: UInt32
+) throws(errno.Errno) -> (UInt32, FenceCompleter) {
+    // refs = 2: 1 for caller, 1 for linear FenceCompleter
+    let id = try fenceAllocInternal(
+        driverName: driverName,
+        timelineName: timelineName,
+        contextId: contextId,
+        initialRefs: 2,
+        mergeA: FENCE_NONE,
+        mergeB: FENCE_NONE
+    )
+    (id, FenceCompleter(fenceId: id))
+}
+
+public func fenceCreateSignalled(driverName: Str) throws(errno.Errno) -> UInt32 {
+    let (id, comp) = try fenceCreate(driverName: driverName, timelineName: "signalled", contextId: 0)
+    withFenceSignalCtx({
+        comp.signal()
+    })
+    id
+}
+
+// Placeholder fence for exported empty DRM syncobjs; must be completed via
+// `fenceCompletePlaceholder` when signaled or when the syncobj is destroyed.
+public func fenceCreatePlaceholder(
+    driverName: Str,
+    timelineName: Str,
+    contextId: UInt32
+) throws(errno.Errno) -> UInt32 {
+    try fenceAllocInternal(
+        driverName: driverName,
+        timelineName: timelineName,
+        contextId: contextId,
+        initialRefs: 1,
+        mergeA: FENCE_NONE,
+        mergeB: FENCE_NONE
+    )
+}
+
+public func fenceCompletePlaceholder(_ id: UInt32, err: errno.Errno) {
+    if !validFence(id) { return }
+    let now = fenceNowNs()
+    let (completed, notify): (Bool, (fn() -> Unit)?) = gFences.withLock({ tbl =>
+        let idx = (id &- 1).to[Int]()
+        if !tbl.slots[idx].inUse { return (false, nil) }
+        let ok = if err.isErr() {
+            accel_lib.fenceCoreFail(&tbl.slots[idx].core, err: err, nowNs: now)
+        } else {
+            accel_lib.fenceCoreSignal(&tbl.slots[idx].core, nowNs: now)
+        }
+        (ok, tbl.ioNotifyCb)
+    })
+    if completed {
+        exec_sched.wchanWakeAll(key: WCHAN_FENCE_BASE | id.to[UInt64]())
+        if let cb = notify {
+            cb()
+        }
+    }
+}
+
+public func fenceMerge(name: Str, a: UInt32, b: UInt32) throws(errno.Errno) -> UInt32 {
+    if !validFence(a) || !validFence(b) {
+        throw errno.EINVAL
+    }
+    fenceRetain(a)
+    fenceRetain(b)
+    let idOpt: UInt32? = try? fenceAllocInternal(
+        driverName: name,
+        timelineName: "merged",
+        contextId: 0,
+        initialRefs: 1,
+        mergeA: a,
+        mergeB: b
+    )
+    if let id = idOpt {
+        return id
+    }
+    fenceRelease(a)
+    fenceRelease(b)
+    throw errno.ENOMEM
+}
+
+public func fenceRetain(_ id: UInt32) {
+    if !validFence(id) { return }
+    gFences.withLock({ tbl =>
+        let idx = (id &- 1).to[Int]()
+        if tbl.slots[idx].inUse {
+            tbl.slots[idx].refs = tbl.slots[idx].refs &+ 1
+        }
+    })
+}
+
+public func fenceRelease(_ id: UInt32) {
+    if !validFence(id) { return }
+    var stack: [16]UInt32 = [0; 16]
+    var sp: Int = 1
+    stack[0] = id
+
+    while sp > 0 {
+        sp = sp &- 1
+        let cur = stack[sp]
+        if !validFence(cur) { continue }
+        let (ma, mb): (UInt32, UInt32) = gFences.withLock({ tbl =>
+            let idx = (cur &- 1).to[Int]()
+            if !tbl.slots[idx].inUse {
+                return (FENCE_NONE, FENCE_NONE)
+            }
+            if tbl.slots[idx].refs > 1 {
+                tbl.slots[idx].refs = tbl.slots[idx].refs &- 1
+                return (FENCE_NONE, FENCE_NONE)
+            }
+            let a = tbl.slots[idx].mergeA
+            let b = tbl.slots[idx].mergeB
+            tbl.slots[idx] = FenceSlot.empty()
+            if tbl.activeCount > 0 {
+                tbl.activeCount = tbl.activeCount &- 1
+            }
+            (a, b)
+        })
+        if ma != FENCE_NONE && sp < 16 {
+            stack[sp] = ma
+            sp = sp &+ 1
+        }
+        if mb != FENCE_NONE && sp < 16 {
+            stack[sp] = mb
+            sp = sp &+ 1
+        }
+    }
+}
+
+func completeFenceInternal(_ id: UInt32, failed: Bool, err: errno.Errno) {
+    if !validFence(id) { return }
+    let now = fenceNowNs()
+    let (completed, notify): (Bool, (fn() -> Unit)?) = gFences.withLock({ tbl =>
+        let idx = (id &- 1).to[Int]()
+        if !tbl.slots[idx].inUse {
+            return (false, nil)
+        }
+        let ok = if failed {
+            accel_lib.fenceCoreFail(&tbl.slots[idx].core, err: err, nowNs: now)
+        } else {
+            accel_lib.fenceCoreSignal(&tbl.slots[idx].core, nowNs: now)
+        }
+        (ok, tbl.ioNotifyCb)
+    })
+    if completed {
+        exec_sched.wchanWakeAll(key: WCHAN_FENCE_BASE | id.to[UInt64]())
+        if let cb = notify {
+            cb()
+        }
+    }
+    fenceRelease(id)
+}
+
+func fenceStateDepth(_ id: UInt32, depth: Int) -> UInt8 {
+    if !validFence(id) || depth > 8 {
+        return accel_lib.FENCE_FAILED
+    }
+    let (inUse, st, ma, mb): (Bool, UInt8, UInt32, UInt32) = gFences.withLock({ tbl =>
+        let idx = (id &- 1).to[Int]()
+        if !tbl.slots[idx].inUse {
+            return (false, accel_lib.FENCE_FAILED, FENCE_NONE, FENCE_NONE)
+        }
+        (true, tbl.slots[idx].core.state, tbl.slots[idx].mergeA, tbl.slots[idx].mergeB)
+    })
+    if !inUse {
+        return accel_lib.FENCE_FAILED
+    }
+    if ma != FENCE_NONE && mb != FENCE_NONE {
+        let sa = fenceStateDepth(ma, depth: depth &+ 1)
+        let sb = fenceStateDepth(mb, depth: depth &+ 1)
+        if sa == accel_lib.FENCE_FAILED || sb == accel_lib.FENCE_FAILED {
+            return accel_lib.FENCE_FAILED
+        }
+        if sa == accel_lib.FENCE_SIGNALLED && sb == accel_lib.FENCE_SIGNALLED {
+            return accel_lib.FENCE_SIGNALLED
+        }
+        return accel_lib.FENCE_PENDING
+    }
+    st
+}
+
+public func fenceGetState(_ id: UInt32) -> UInt8 {
+    fenceStateDepth(id, depth: 0)
+}
+
+func fenceErrorDepth(_ id: UInt32, depth: Int) -> errno.Errno {
+    if !validFence(id) || depth > 8 {
+        return errno.EIO
+    }
+    let (inUse, ec, ma, mb): (Bool, Int32, UInt32, UInt32) = gFences.withLock({ tbl =>
+        let idx = (id &- 1).to[Int]()
+        if !tbl.slots[idx].inUse {
+            return (false, errno.EIO.code, FENCE_NONE, FENCE_NONE)
+        }
+        (true, tbl.slots[idx].core.errorCode, tbl.slots[idx].mergeA, tbl.slots[idx].mergeB)
+    })
+    if !inUse { return errno.EIO }
+    if ma != FENCE_NONE && mb != FENCE_NONE {
+        let ea = fenceErrorDepth(ma, depth: depth &+ 1)
+        if ea.isErr() { return ea }
+        return fenceErrorDepth(mb, depth: depth &+ 1)
+    }
+    if ec != 0 { errno.Errno(code: ec) } else { errno.OK }
+}
+
+public func fenceGetError(_ id: UInt32) -> errno.Errno {
+    fenceErrorDepth(id, depth: 0)
+}
+
+public func fenceGetTimestampNs(_ id: UInt32) -> UInt64 {
+    if !validFence(id) { return 0 }
+    gFences.withLock({ tbl =>
+        let idx = (id &- 1).to[Int]()
+        if tbl.slots[idx].inUse { tbl.slots[idx].core.timestampNs } else { 0 }
+    })
+}
+
+public func fenceIsDone(_ id: UInt32) -> Bool {
+    fenceGetState(id) != accel_lib.FENCE_PENDING
+}
+
+public func fenceGetDriverName(_ id: UInt32) -> [32]UInt8 {
+    if !validFence(id) { return [0; 32] }
+    gFences.withLock({ tbl =>
+        let idx = (id &- 1).to[Int]()
+        if tbl.slots[idx].inUse { copy tbl.slots[idx].driverName } else { [0; 32] }
+    })
+}
+
+func countLeavesDepth(_ id: UInt32, depth: Int) -> UInt32 {
+    if !validFence(id) || depth >= 8 { return 1 }
+    let (ma, mb): (UInt32, UInt32) = gFences.withLock({ tbl =>
+        let idx = (id &- 1).to[Int]()
+        if !tbl.slots[idx].inUse { return (FENCE_NONE, FENCE_NONE) }
+        (tbl.slots[idx].mergeA, tbl.slots[idx].mergeB)
+    })
+    if ma == FENCE_NONE && mb == FENCE_NONE { return 1 }
+    var n: UInt32 = 0
+    if ma != FENCE_NONE { n = n &+ countLeavesDepth(ma, depth: depth &+ 1) }
+    if mb != FENCE_NONE { n = n &+ countLeavesDepth(mb, depth: depth &+ 1) }
+    if n > 0 { n } else { 1 }
+}
+
+public func fenceCountLeaves(_ id: UInt32) -> UInt32 {
+    countLeavesDepth(id, depth: 0)
+}
+
+func collectLeavesDepth(
+    _ id: UInt32,
+    depth: Int,
+    out: inout MutSpan[FenceLeafInfo],
+    cap: Int,
+    idx: inout Int
+) {
+    if idx >= cap || !validFence(id) { return }
+    let (ma, mb, dname, tname, st, ec, ts): (UInt32, UInt32, [32]UInt8, [32]UInt8, UInt8, Int32, UInt64) = gFences.withLock({ tbl =>
+        let slotIdx = (id &- 1).to[Int]()
+        if !tbl.slots[slotIdx].inUse {
+            return (FENCE_NONE, FENCE_NONE, [0; 32], [0; 32], accel_lib.FENCE_FAILED, errno.EIO.code, 0)
+        }
+        (
+            tbl.slots[slotIdx].mergeA,
+            tbl.slots[slotIdx].mergeB,
+            copy tbl.slots[slotIdx].driverName,
+            copy tbl.slots[slotIdx].timelineName,
+            tbl.slots[slotIdx].core.state,
+            tbl.slots[slotIdx].core.errorCode,
+            tbl.slots[slotIdx].core.timestampNs
+        )
+    })
+    if depth >= 8 || (ma == FENCE_NONE && mb == FENCE_NONE) {
+        let status: Int32 = if st == accel_lib.FENCE_PENDING {
+            0
+        } else if st == accel_lib.FENCE_SIGNALLED {
+            1
+        } else {
+            let code = if ec != 0 { ec } else { errno.EIO.code }
+            0 &- code
+        }
+        out[idx] = FenceLeafInfo(
+            driverName: copy dname,
+            timelineName: copy tname,
+            status: status,
+            timestampNs: ts
+        )
+        idx = idx &+ 1
+        return
+    }
+    if ma != FENCE_NONE { collectLeavesDepth(ma, depth: depth &+ 1, out: &out, cap: cap, idx: &idx) }
+    if mb != FENCE_NONE { collectLeavesDepth(mb, depth: depth &+ 1, out: &out, cap: cap, idx: &idx) }
+}
+
+public func fenceCollectLeaves(
+    _ id: UInt32,
+    out: inout MutSpan[FenceLeafInfo],
+    maxLeaves: Int
+) -> Int {
+    let cap = if maxLeaves < out.count { maxLeaves } else { out.count }
+    var idx: Int = 0
+    collectLeavesDepth(id, depth: 0, out: &out, cap: cap, idx: &idx)
+    idx
+}
+
+func fenceWaitDepth(_ id: UInt32, timeoutNs: UInt64, depth: Int) using exec_sched.Sleepable throws(errno.Errno) {
+    if !validFence(id) || depth > 8 {
+        throw errno.EINVAL
+    }
+    let (ma, mb): (UInt32, UInt32) = gFences.withLock({ tbl =>
+        let idx = (id &- 1).to[Int]()
+        if !tbl.slots[idx].inUse { return (FENCE_NONE, FENCE_NONE) }
+        (tbl.slots[idx].mergeA, tbl.slots[idx].mergeB)
+    })
+    if ma != FENCE_NONE && mb != FENCE_NONE {
+        try fenceWaitDepth(ma, timeoutNs: timeoutNs, depth: depth &+ 1)
+        try fenceWaitDepth(mb, timeoutNs: timeoutNs, depth: depth &+ 1)
+        return
+    }
+
+    let st0 = fenceGetState(id)
+    if st0 == accel_lib.FENCE_SIGNALLED { return }
+    if st0 == accel_lib.FENCE_FAILED {
+        let fe = fenceGetError(id)
+        throw if fe.isErr() { fe } else { errno.EIO }
+    }
+    if timeoutNs == 0 {
+        throw errno.ETIMEDOUT
+    }
+
+    let freq = exec_sched.ticksFreq()
+    let delta: UInt64 = if freq > 0 {
+        let sec = timeoutNs / 1_000_000_000
+        let rem = timeoutNs % 1_000_000_000
+        let d = sec &* freq &+ (rem &* freq) / 1_000_000_000
+        if d == 0 { 1 } else { d }
+    } else {
+        let d = timeoutNs / 1000
+        if d == 0 { 1 } else { d }
+    }
+    let deadline = exec_sched.ticksNow() &+ delta
+
+    while fenceGetState(id) == accel_lib.FENCE_PENDING {
+        if exec_sched.ticksNow() >= deadline {
+            throw errno.ETIMEDOUT
+        }
+        let _ = exec_sched.wchanSleepTicks(key: WCHAN_FENCE_BASE | id.to[UInt64](), deadlineTicks: deadline)
+    }
+
+    if fenceGetState(id) == accel_lib.FENCE_FAILED {
+        let fe = fenceGetError(id)
+        throw if fe.isErr() { fe } else { errno.EIO }
+    }
+}
+
+public func fenceWaitNs(_ id: UInt32, timeoutNs: UInt64) using exec_sched.Sleepable throws(errno.Errno) {
+    try fenceWaitDepth(id, timeoutNs: timeoutNs, depth: 0)
+}
+
+public func fenceWaitMs(_ id: UInt32, timeoutMs: UInt64) using exec_sched.Sleepable throws(errno.Errno) {
+    let (ns, ovf) = timeoutMs.multiplyingChecked(1_000_000)
+    let useNs: UInt64 = if ovf { 0x7fff_ffff_ffff_ffff } else { ns }
+    try fenceWaitDepth(id, timeoutNs: useNs, depth: 0)
+}
+
+// MARK: - Wound/Wait Multi-Buffer Mutex
+
+public func wwAcquireInit() -> accel_lib.WwCtx {
+    let stamp = gWwTable.withLock({ tbl =>
+        let s = tbl.nextStamp
+        tbl.nextStamp = s &+ 1
+        s
+    })
+    let tid = exec_sched.currentThreadSlot().to[UInt32]() &+ 1
+    accel_lib.WwCtx.make(stamp: stamp, holderId: tid)
+}
+
+public func wwMutexAlloc() -> UInt32 {
+    gWwTable.withLock({ tbl =>
+        var i: Int = 0
+        while i < MAX_WW_MUTEXES {
+            if !tbl.slots[i].inUse {
+                tbl.slots[i] = WwMutexSlot(inUse: true, core: accel_lib.WwLockCore.empty())
+                return (i &+ 1).toWrapping[UInt32]()
+            }
+            i = i &+ 1
+        }
+        WW_MUTEX_NONE
+    })
+}
+
+public func wwMutexFree(_ id: UInt32) {
+    if id == WW_MUTEX_NONE || id.to[Int]() > MAX_WW_MUTEXES { return }
+    gWwTable.withLock({ tbl =>
+        tbl.slots[(id &- 1).to[Int]()] = WwMutexSlot.empty()
+    })
+}
+
+public func wwMutexLock(
+    _ id: UInt32,
+    ctx: inout accel_lib.WwCtx
+) using exec_sched.Sleepable throws(errno.Errno) {
+    if id == WW_MUTEX_NONE || id.to[Int]() > MAX_WW_MUTEXES {
+        throw errno.EINVAL
+    }
+    let idx = (id &- 1).to[Int]()
+    while true {
+        let res: errno.Errno = gWwTable.withLock({ tbl =>
+            if !tbl.slots[idx].inUse {
+                return errno.EINVAL
+            }
+            accel_lib.wwLockCoreTry(&tbl.slots[idx].core, &ctx)
+        })
+        if res == errno.OK {
+            return
+        }
+        if res != errno.EBUSY {
+            throw res
+        }
+        exec_sched.wchanSleep(key: WCHAN_WW_BASE | id.to[UInt64](), timeoutMs: 2)
+    }
+}
+
+public func wwMutexUnlock(_ id: UInt32, ctx: inout accel_lib.WwCtx) {
+    if id == WW_MUTEX_NONE || id.to[Int]() > MAX_WW_MUTEXES { return }
+    let idx = (id &- 1).to[Int]()
+    gWwTable.withLock({ tbl =>
+        if tbl.slots[idx].inUse {
+            accel_lib.wwLockCoreUnlock(&tbl.slots[idx].core, &ctx)
+        }
+    })
+    exec_sched.wchanWakeAll(key: WCHAN_WW_BASE | id.to[UInt64]())
+}

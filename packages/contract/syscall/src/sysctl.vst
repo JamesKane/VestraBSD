@@ -22,6 +22,7 @@ import core.kld
 import core.mem_frames
 import core.mem_iommu
 import core.mem_vmspace
+import drivers.accel_core
 import drivers.input_core
 import drivers.nvme
 import drivers.pci
@@ -182,10 +183,29 @@ const HW_VB_SOUND_UNBIND_REM: Int32 = 256
 const HW_SND_DEFAULT_UNIT: Int32 = 260
 const HW_SND_VERBOSE: Int32 = 261
 const HW_SND_MAXAUTOVCHANS: Int32 = 262
+const HW_DRI_COUNT: Int32 = 270
+const HW_DRI_VT_MASTER: Int32 = 271
+const HW_DRI_ACTIVE_DMABUFS: Int32 = 272
+const HW_DRI_ACTIVE_FENCES: Int32 = 273
+const HW_DRI_HANDOFFS: Int32 = 274
+const HW_DRI_CPU_COPY_BYTES: Int32 = 275
+const HW_DRI_DISP_FLIPS: Int32 = 276
+const HW_DRI_GPU_FRAMES: Int32 = 277
+const HW_DRI_FWFB_HANDOVER: Int32 = 278
+const HW_DRI_UNBIND_REM: Int32 = 279
+const HW_DRI_ENGINES: Int32 = 280
+const HW_DRI_0_NAME: Int32 = 281
+const HW_DRI_0_BUSID: Int32 = 282
+const HW_DRI_0_MODESET: Int32 = 283
+const HW_DRI_1_NAME: Int32 = 284
+const HW_DRI_1_BUSID: Int32 = 285
+const HW_DRI_1_MODESET: Int32 = 286
 
 // CTL_DEBUG sub-OIDs
 const DEBUG_VB_INPUT_UNBIND: Int32 = 200
 const DEBUG_VB_SOUND_UNBIND: Int32 = 201
+const DEBUG_VB_DRM_UNBIND: Int32 = 202
+const DEBUG_VB_DRM_HANDOVER: Int32 = 203
 
 // CTL_VM sub-OIDs
 const VM_TOTAL: Int32 = 1
@@ -889,8 +909,27 @@ func nameToOid(_ name: Span[UInt8], _ len: Int, out: inout [4]Int32) -> Int {
     if nameEquals(name, len, "hw.snd.default_unit") { out[0] = CTL_HW; out[1] = HW_SND_DEFAULT_UNIT; return 2 }
     if nameEquals(name, len, "hw.snd.verbose") { out[0] = CTL_HW; out[1] = HW_SND_VERBOSE; return 2 }
     if nameEquals(name, len, "hw.snd.maxautovchans") { out[0] = CTL_HW; out[1] = HW_SND_MAXAUTOVCHANS; return 2 }
+    if nameEquals(name, len, "hw.dri.count") { out[0] = CTL_HW; out[1] = HW_DRI_COUNT; return 2 }
+    if nameEquals(name, len, "hw.dri.vt_master") { out[0] = CTL_HW; out[1] = HW_DRI_VT_MASTER; return 2 }
+    if nameEquals(name, len, "hw.dri.active_dmabufs") { out[0] = CTL_HW; out[1] = HW_DRI_ACTIVE_DMABUFS; return 2 }
+    if nameEquals(name, len, "hw.dri.active_fences") { out[0] = CTL_HW; out[1] = HW_DRI_ACTIVE_FENCES; return 2 }
+    if nameEquals(name, len, "hw.dri.zero_copy_handoffs") { out[0] = CTL_HW; out[1] = HW_DRI_HANDOFFS; return 2 }
+    if nameEquals(name, len, "hw.dri.cpu_copy_bytes") { out[0] = CTL_HW; out[1] = HW_DRI_CPU_COPY_BYTES; return 2 }
+    if nameEquals(name, len, "hw.dri.disp_flips") { out[0] = CTL_HW; out[1] = HW_DRI_DISP_FLIPS; return 2 }
+    if nameEquals(name, len, "hw.dri.gpu_frames") { out[0] = CTL_HW; out[1] = HW_DRI_GPU_FRAMES; return 2 }
+    if nameEquals(name, len, "hw.dri.fwfb_handed_over") { out[0] = CTL_HW; out[1] = HW_DRI_FWFB_HANDOVER; return 2 }
+    if nameEquals(name, len, "hw.dri.last_unbind_ledger_rem") { out[0] = CTL_HW; out[1] = HW_DRI_UNBIND_REM; return 2 }
+    if nameEquals(name, len, "hw.dri.engines") { out[0] = CTL_HW; out[1] = HW_DRI_ENGINES; return 2 }
+    if nameEquals(name, len, "hw.dri.0.name") { out[0] = CTL_HW; out[1] = HW_DRI_0_NAME; return 2 }
+    if nameEquals(name, len, "hw.dri.0.busid") { out[0] = CTL_HW; out[1] = HW_DRI_0_BUSID; return 2 }
+    if nameEquals(name, len, "hw.dri.0.modesetting") { out[0] = CTL_HW; out[1] = HW_DRI_0_MODESET; return 2 }
+    if nameEquals(name, len, "hw.dri.1.name") { out[0] = CTL_HW; out[1] = HW_DRI_1_NAME; return 2 }
+    if nameEquals(name, len, "hw.dri.1.busid") { out[0] = CTL_HW; out[1] = HW_DRI_1_BUSID; return 2 }
+    if nameEquals(name, len, "hw.dri.1.modesetting") { out[0] = CTL_HW; out[1] = HW_DRI_1_MODESET; return 2 }
     if nameEquals(name, len, "debug.vb.input.unbind") { out[0] = CTL_DEBUG; out[1] = DEBUG_VB_INPUT_UNBIND; return 2 }
     if nameEquals(name, len, "debug.vb.sound.unbind") { out[0] = CTL_DEBUG; out[1] = DEBUG_VB_SOUND_UNBIND; return 2 }
+    if nameEquals(name, len, "debug.vb.drm.unbind") { out[0] = CTL_DEBUG; out[1] = DEBUG_VB_DRM_UNBIND; return 2 }
+    if nameEquals(name, len, "debug.vb.drm.handover") { out[0] = CTL_DEBUG; out[1] = DEBUG_VB_DRM_HANDOVER; return 2 }
 
     if nameEquals(name, len, "vm.vmtotal") { out[0] = CTL_VM; out[1] = VM_TOTAL; return 2 }
     if nameEquals(name, len, "vm.loadavg") { out[0] = CTL_VM; out[1] = VM_LOADAVG; return 2 }
@@ -1013,9 +1052,28 @@ func dispatchMib(
                 if t1 == HW_SND_DEFAULT_UNIT { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "hw.snd.default_unit"); return }
                 if t1 == HW_SND_VERBOSE { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "hw.snd.verbose"); return }
                 if t1 == HW_SND_MAXAUTOVCHANS { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "hw.snd.maxautovchans"); return }
+                if t1 == HW_DRI_COUNT { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "hw.dri.count"); return }
+                if t1 == HW_DRI_VT_MASTER { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "hw.dri.vt_master"); return }
+                if t1 == HW_DRI_ACTIVE_DMABUFS { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "hw.dri.active_dmabufs"); return }
+                if t1 == HW_DRI_ACTIVE_FENCES { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "hw.dri.active_fences"); return }
+                if t1 == HW_DRI_HANDOFFS { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "hw.dri.zero_copy_handoffs"); return }
+                if t1 == HW_DRI_CPU_COPY_BYTES { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "hw.dri.cpu_copy_bytes"); return }
+                if t1 == HW_DRI_DISP_FLIPS { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "hw.dri.disp_flips"); return }
+                if t1 == HW_DRI_GPU_FRAMES { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "hw.dri.gpu_frames"); return }
+                if t1 == HW_DRI_FWFB_HANDOVER { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "hw.dri.fwfb_handed_over"); return }
+                if t1 == HW_DRI_UNBIND_REM { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "hw.dri.last_unbind_ledger_rem"); return }
+                if t1 == HW_DRI_ENGINES { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "hw.dri.engines"); return }
+                if t1 == HW_DRI_0_NAME { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "hw.dri.0.name"); return }
+                if t1 == HW_DRI_0_BUSID { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "hw.dri.0.busid"); return }
+                if t1 == HW_DRI_0_MODESET { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "hw.dri.0.modesetting"); return }
+                if t1 == HW_DRI_1_NAME { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "hw.dri.1.name"); return }
+                if t1 == HW_DRI_1_BUSID { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "hw.dri.1.busid"); return }
+                if t1 == HW_DRI_1_MODESET { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "hw.dri.1.modesetting"); return }
             } else if t0 == CTL_DEBUG {
                 if t1 == DEBUG_VB_INPUT_UNBIND { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "debug.vb.input.unbind"); return }
                 if t1 == DEBUG_VB_SOUND_UNBIND { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "debug.vb.sound.unbind"); return }
+                if t1 == DEBUG_VB_DRM_UNBIND { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "debug.vb.drm.unbind"); return }
+                if t1 == DEBUG_VB_DRM_HANDOVER { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "debug.vb.drm.handover"); return }
             } else if t0 == CTL_NET {
                 if t1 == NET_TCP_CC_ALGO { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "net.inet.tcp.cc.algorithm"); return }
                 if t1 == NET_TCP_CC_AVAIL { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "net.inet.tcp.cc.available"); return }
@@ -1082,12 +1140,14 @@ func dispatchMib(
             var isU64 = false
             if t0 == CTL_KERN && (t1 == KERN_OSTYPE || t1 == KERN_OSRELEASE || t1 == KERN_VERSION || t1 == KERN_HOSTNAME || t1 == KERN_GEOM || t1 == KERN_BOOTFILE || t1 == KERN_CONSOLE || t1 == KERN_HOSTUUID || t1 == KERN_VM_GUEST || t1 == KERN_MODULE_PATH || t1 == KERN_MSGBUF || t1 == KERN_SCHED_NAME || t1 == KERN_VB_FOREIGN_MODS) {
                 isStr = true
-            } else if t0 == CTL_HW && (t1 == HW_MACHINE || t1 == HW_MACHINE_ARCH || t1 == HW_MODEL || t1 == HW_IOMMU_BACKEND) {
+            } else if t0 == CTL_HW && (t1 == HW_MACHINE || t1 == HW_MACHINE_ARCH || t1 == HW_MODEL || t1 == HW_IOMMU_BACKEND || t1 == HW_DRI_ENGINES || t1 == HW_DRI_0_NAME || t1 == HW_DRI_0_BUSID || t1 == HW_DRI_1_NAME || t1 == HW_DRI_1_BUSID) {
+                isStr = true
+            } else if t0 == CTL_DEBUG && (t1 == DEBUG_VB_DRM_UNBIND || t1 == DEBUG_VB_DRM_HANDOVER) {
                 isStr = true
             } else if t0 == CTL_USER {
                 isStr = true
             } else if (t0 == CTL_KERN && (t1 == KERN_USRSTACK || t1 == KERN_PS_STRINGS || t1 == KERN_HOSTID || t1 == KERN_SCHED_STEALS || t1 == KERN_SCHED_MIGRATIONS || t1 == KERN_VB_MOD_TOTAL_LOADS || t1 == KERN_VB_MOD_TOTAL_UNLOADS || t1 == KERN_VB_MOD_ABI_REJECTIONS || t1 == KERN_VB_MOD_LAST_LEDGER_REM || t1 == KERN_VB_MOD_ABI_HASH))
-                || (t0 == CTL_HW && (t1 == HW_PHYSMEM || t1 == HW_USERMEM || t1 == HW_AVAILPAGES || t1 == HW_IOMMU_MAPPED_PAGES || t1 == HW_IOMMU_UNMAPPED_PAGES || t1 == HW_IOMMU_IOTLB_FLUSHES || t1 == HW_USB_KBD_KEYS || t1 == HW_VB_INPUT_EVENTS || t1 == HW_VB_SOUND_PLAYED || t1 == HW_VB_SOUND_CAPTURED))
+                || (t0 == CTL_HW && (t1 == HW_PHYSMEM || t1 == HW_USERMEM || t1 == HW_AVAILPAGES || t1 == HW_IOMMU_MAPPED_PAGES || t1 == HW_IOMMU_UNMAPPED_PAGES || t1 == HW_IOMMU_IOTLB_FLUSHES || t1 == HW_USB_KBD_KEYS || t1 == HW_VB_INPUT_EVENTS || t1 == HW_VB_SOUND_PLAYED || t1 == HW_VB_SOUND_CAPTURED || t1 == HW_DRI_HANDOFFS || t1 == HW_DRI_CPU_COPY_BYTES || t1 == HW_DRI_DISP_FLIPS || t1 == HW_DRI_GPU_FRAMES))
                 || (t0 == CTL_VFS && t1 == VFS_BUFSPACE)
             {
                 isU64 = true
@@ -1096,7 +1156,7 @@ func dispatchMib(
             let isWr = (t0 == CTL_KERN && (t1 == KERN_HOSTNAME || t1 == KERN_HOSTID || t1 == KERN_MODULE_PATH || t1 == KERN_VB_NVME_UNBIND || t1 == KERN_VB_XHCI_UNBIND))
                 || (t0 == CTL_NET && (t1 == NET_TCP_CC_ALGO || t1 == NET_VTNET_UNBIND))
                 || (t0 == CTL_HW && (t1 == HW_SND_DEFAULT_UNIT || t1 == HW_SND_VERBOSE))
-                || (t0 == CTL_DEBUG && (t1 == DEBUG_VB_INPUT_UNBIND || t1 == DEBUG_VB_SOUND_UNBIND))
+                || (t0 == CTL_DEBUG && (t1 == DEBUG_VB_INPUT_UNBIND || t1 == DEBUG_VB_SOUND_UNBIND || t1 == DEBUG_VB_DRM_UNBIND || t1 == DEBUG_VB_DRM_HANDOVER))
             let flags: UInt32 = 0x8000_0000 | (if isWr { 0x4000_0000 } else { 0 })
             let kind: UInt32 = (if isStr { 3 } else if isU64 { 4 } else { 2 }) | flags
             fbuf[0] = (kind & 0xff).toWrapping[UInt8]()
@@ -1446,6 +1506,39 @@ func dispatchMib(
             try writeOutU32(oldp: oldp, oldlenp: oldlenp, val: sound_svc.soundSvcMaxAutoVchans())
             return
         }
+        if sub >= HW_DRI_COUNT && sub <= HW_DRI_1_MODESET {
+            let tel = accel_core.accelGetTelemetry()
+            if sub == HW_DRI_COUNT { try writeOutU32(oldp: oldp, oldlenp: oldlenp, val: tel.drmCount); return }
+            if sub == HW_DRI_VT_MASTER { try writeOutU32(oldp: oldp, oldlenp: oldlenp, val: if tel.vtMasterActive { 1 } else { 0 }); return }
+            if sub == HW_DRI_ACTIVE_DMABUFS { try writeOutU32(oldp: oldp, oldlenp: oldlenp, val: tel.activeDmabufs); return }
+            if sub == HW_DRI_ACTIVE_FENCES { try writeOutU32(oldp: oldp, oldlenp: oldlenp, val: tel.activeFences); return }
+            if sub == HW_DRI_HANDOFFS { try writeOutU64(oldp: oldp, oldlenp: oldlenp, val: tel.zeroCopyHandoffs); return }
+            if sub == HW_DRI_CPU_COPY_BYTES { try writeOutU64(oldp: oldp, oldlenp: oldlenp, val: tel.cpuCopyBytes); return }
+            if sub == HW_DRI_DISP_FLIPS { try writeOutU64(oldp: oldp, oldlenp: oldlenp, val: tel.dispFlips); return }
+            if sub == HW_DRI_GPU_FRAMES { try writeOutU64(oldp: oldp, oldlenp: oldlenp, val: tel.gpuFrames); return }
+            if sub == HW_DRI_FWFB_HANDOVER { try writeOutU32(oldp: oldp, oldlenp: oldlenp, val: if tel.fwfbHandedOver { 1 } else { 0 }); return }
+            if sub == HW_DRI_UNBIND_REM { try writeOutU32(oldp: oldp, oldlenp: oldlenp, val: tel.lastUnbindLedgerRem); return }
+            if sub == HW_DRI_ENGINES {
+                var ebuf: [256]UInt8 = [0; 256]
+                var eSp = ebuf.mutSpan()
+                let elen = accel_core.accelFormatEngines(out: &eSp)
+                ebuf[if elen < 255 { elen } else { 255 }] = 0
+                try writeOutBytes(oldp: oldp, oldlenp: oldlenp, data: ebuf.span(), dataLen: elen &+ 1)
+                return
+            }
+            let slot: Int = if sub <= HW_DRI_0_MODESET { 0 } else { 1 }
+            let d = if let dev = accel_core.accelDrmGetSlot(slot) { dev } else { throw errno.ENOENT }
+            if sub == HW_DRI_0_NAME || sub == HW_DRI_1_NAME {
+                try writeOutBytes(oldp: oldp, oldlenp: oldlenp, data: d.name.span(), dataLen: d.nameLen &+ 1)
+                return
+            }
+            if sub == HW_DRI_0_BUSID || sub == HW_DRI_1_BUSID {
+                try writeOutBytes(oldp: oldp, oldlenp: oldlenp, data: d.busid.span(), dataLen: d.busidLen &+ 1)
+                return
+            }
+            try writeOutU32(oldp: oldp, oldlenp: oldlenp, val: if d.hasCard { 1 } else { 0 })
+            return
+        }
     }
 
     if top == CTL_DEBUG {
@@ -1475,6 +1568,31 @@ func dispatchMib(
                 throw errno.ENOENT
             }
             try writeOutU32(oldp: oldp, oldlenp: oldlenp, val: sound_core.soundGetStats().lastUnbindLedgerRem)
+            return
+        }
+        if sub == DEBUG_VB_DRM_UNBIND {
+            if newp != 0 && newlen > 0 {
+                var nbuf: [32]UInt8 = [0; 32]
+                var nSp = nbuf.mutSpan()
+                var clen = newlen.to[Int]()
+                if clen > 31 { clen = 31 }
+                if !uaccess.archCopyIn(newp, dst: &nSp, len: clen) { throw errno.EFAULT }
+                while clen > 0 && (nbuf[clen &- 1] == 0 || nbuf[clen &- 1] == b'\n') {
+                    clen = clen &- 1
+                }
+                let rem = try accel_core.accelForceUnbind(engineName: nbuf.span(), nameLen: clen)
+                if oldp != 0 { try writeOutU32(oldp: oldp, oldlenp: oldlenp, val: rem) }
+                return
+            }
+            try writeOutU32(oldp: oldp, oldlenp: oldlenp, val: accel_core.accelGetTelemetry().lastUnbindLedgerRem)
+            return
+        }
+        if sub == DEBUG_VB_DRM_HANDOVER {
+            if newp != 0 && newlen > 0 {
+                let _ = accel_core.accelDrmHandoverFwfb(newOwner: "virtio_gpu")
+            }
+            let ho: UInt32 = if accel_core.accelGetTelemetry().fwfbHandedOver { 1 } else { 0 }
+            if oldp != 0 { try writeOutU32(oldp: oldp, oldlenp: oldlenp, val: ho) }
             return
         }
     }

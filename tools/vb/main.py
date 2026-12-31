@@ -24,6 +24,7 @@ from commands import (
     cmd_compare,
     cmd_disktest,
     cmd_doctor,
+    cmd_drmtest,
     cmd_dump,
     cmd_fmt,
     cmd_interactive,
@@ -67,6 +68,7 @@ def print_help() -> None:
         "  ./vb metaltest [isa...]          Run M6 first-metal NVMe, e1000e, xHCI(ukbd0+da0), SDHCI & IOMMU suite\n"
         "  ./vb modtest [isa...]            Run Track K1 native .ko module preload, ABI, dep & 4-thread unload suite\n"
         "  ./vb avtest [isa...]             Run Track H input/evdev, USB HID, virtio-sound, HDA & USB audio suite\n"
+        "  ./vb drmtest [isa...]            Run Track G1-G2 DRM core, simpledrm, dma-buf, sync_file & virtio-gpu suite\n"
         "  ./vb bench [isa...]              Run interleaved VestraBSD vs Stock FreeBSD NVMe benchmarks (M6)\n"
         "  ./vb metalimg [isa...]           Build flashable UEFI GPT metal images (amd64, arm64, riscv64)\n"
         "  ./vb measure [--local] [isa...]  Trace stock FreeBSD contract with DTrace in QEMU (M0.4)\n"
@@ -97,6 +99,7 @@ COMMANDS: Dict[str, Callable[[WorkspaceEnv, Sequence[str]], int]] = {
     "metaltest": cmd_metaltest,
     "modtest": cmd_modtest,
     "avtest": cmd_avtest,
+    "drmtest": cmd_drmtest,
     "bench": cmd_bench,
     "metalimg": cmd_metalimg,
     "measure": cmd_measure,

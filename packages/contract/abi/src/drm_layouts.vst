@@ -1,0 +1,312 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Zero-unsafe FreeBSD / DRM / dma-buf / sync_file / virtio-gpu UAPI constants
+// and @repr(C) payload definitions with comptime layout verification
+// (Track G1-G2, docs/lld/drm-core.md, docs/lld/drm-buffers.md).
+
+module abi.drm
+forbid RawMemory, Mmio, Asm, Extern
+
+// Ioctl group bytes (FreeBSD <sys/ioccom.h>)
+public const DRM_IOCTL_BASE: UInt8    = 0x64 // 'd'
+public const DMABUF_IOCTL_BASE: UInt8 = 0x62 // 'b'
+public const SYNC_IOCTL_BASE: UInt8   = 0x3e // '>'
+
+// Standard DRM ioctl command numbers (nr = cmd & 0xff)
+public const DRM_NR_VERSION: UInt8             = 0x00
+public const DRM_NR_GET_CAP: UInt8             = 0x0c
+public const DRM_NR_SET_MASTER: UInt8          = 0x1e
+public const DRM_NR_DROP_MASTER: UInt8         = 0x1f
+public const DRM_NR_PRIME_HANDLE_TO_FD: UInt8  = 0x2d
+public const DRM_NR_PRIME_FD_TO_HANDLE: UInt8  = 0x2e
+public const DRM_NR_MODE_GETRESOURCES: UInt8   = 0xa0
+public const DRM_NR_MODE_GETCRTC: UInt8        = 0xa1
+public const DRM_NR_MODE_GETCONNECTOR: UInt8   = 0xa7
+public const DRM_NR_MODE_RMFB: UInt8           = 0xaf
+public const DRM_NR_MODE_CREATE_DUMB: UInt8    = 0xb2
+public const DRM_NR_MODE_MAP_DUMB: UInt8       = 0xb3
+public const DRM_NR_MODE_DESTROY_DUMB: UInt8   = 0xb4
+public const DRM_NR_MODE_ADDFB2: UInt8         = 0xb8
+public const DRM_NR_MODE_ATOMIC: UInt8         = 0xbc
+public const DRM_NR_SYNCOBJ_CREATE: UInt8      = 0xbf
+public const DRM_NR_SYNCOBJ_DESTROY: UInt8     = 0xc0
+public const DRM_NR_SYNCOBJ_HANDLE_TO_FD: UInt8 = 0xc1
+public const DRM_NR_SYNCOBJ_FD_TO_HANDLE: UInt8 = 0xc2
+public const DRM_NR_SYNCOBJ_WAIT: UInt8        = 0xc3
+public const DRM_NR_SYNCOBJ_RESET: UInt8       = 0xc4
+public const DRM_NR_SYNCOBJ_SIGNAL: UInt8      = 0xc5
+public const DRM_NR_SYNCOBJ_TIMELINE_WAIT: UInt8   = 0xca
+public const DRM_NR_SYNCOBJ_QUERY: UInt8       = 0xcb
+public const DRM_NR_SYNCOBJ_TRANSFER: UInt8    = 0xcc
+public const DRM_NR_SYNCOBJ_TIMELINE_SIGNAL: UInt8 = 0xcd
+
+// Driver-private command range (0x40..0x9f)
+public const DRM_COMMAND_BASE: UInt8           = 0x40
+public const DRM_COMMAND_END: UInt8            = 0xa0
+public const DRM_NR_VIRTGPU_GETPARAM: UInt8    = 0x43
+public const DRM_NR_GPU_SUBMIT: UInt8          = 0x5f
+
+// dma-buf ('b') and sync_file ('>') ioctl command numbers
+public const DMABUF_NR_SYNC: UInt8             = 0x00
+public const SYNC_NR_MERGE: UInt8              = 0x03
+public const SYNC_NR_FILE_INFO: UInt8          = 0x04
+
+// DRM_IOCTL_GET_CAP capability IDs (drm/drm.h)
+public const DRM_CAP_DUMB_BUFFER: UInt64       = 0x01
+public const DRM_CAP_PRIME: UInt64             = 0x05
+public const DRM_CAP_SYNCOBJ: UInt64           = 0x13
+public const DRM_CAP_SYNCOBJ_TIMELINE: UInt64  = 0x14
+public const DRM_CAP_ATOMIC: UInt64            = 0x15
+
+// DRM_CAP_PRIME bits
+public const DRM_PRIME_CAP_IMPORT: UInt64      = 0x01
+public const DRM_PRIME_CAP_EXPORT: UInt64      = 0x02
+
+// VIRTGPU_GETPARAM parameter IDs
+public const VIRTGPU_PARAM_3D_FEATURES: UInt64      = 1
+public const VIRTGPU_PARAM_CAPSET_QUERY_FIX: UInt64 = 2
+public const VIRTGPU_PARAM_RESOURCE_BLOB: UInt64    = 3
+public const VIRTGPU_PARAM_HOST_VISIBLE: UInt64     = 4
+public const VIRTGPU_PARAM_CROSS_DEVICE: UInt64     = 5
+public const VIRTGPU_PARAM_CONTEXT_INIT: UInt64     = 6
+
+// DMA_BUF_IOCTL_SYNC flags
+public const DMA_BUF_SYNC_READ: UInt64         = 1 << 0
+public const DMA_BUF_SYNC_WRITE: UInt64        = 1 << 1
+public const DMA_BUF_SYNC_START: UInt64        = 0 << 2
+public const DMA_BUF_SYNC_END: UInt64          = 1 << 2
+
+// @repr(C) UAPI payload layouts (64-bit LP64 FreeBSD / libdrm compatible)
+
+@repr(C)
+public struct DrmVersion {
+    public var versionMajor: Int32
+    public var versionMinor: Int32
+    public var versionPatchlevel: Int32
+    public var pad0: UInt32
+    public var nameLen: UInt64
+    public var nameUa: UInt64
+    public var dateLen: UInt64
+    public var dateUa: UInt64
+    public var descLen: UInt64
+    public var descUa: UInt64
+}
+
+@repr(C)
+public struct DrmGetCap {
+    public var cap: UInt64
+    public var value: UInt64
+}
+
+@repr(C)
+public struct DrmModeCreateDumb {
+    public var height: UInt32
+    public var width: UInt32
+    public var bpp: UInt32
+    public var flags: UInt32
+    public var handle: UInt32
+    public var pitch: UInt32
+    public var size: UInt64
+}
+
+@repr(C)
+public struct DrmModeMapDumb {
+    public var handle: UInt32
+    public var pad: UInt32
+    public var offset: UInt64
+}
+
+@repr(C)
+public struct DrmModeDestroyDumb {
+    public var handle: UInt32
+}
+
+@repr(C)
+public struct DrmPrimeHandle {
+    public var handle: UInt32
+    public var flags: UInt32
+    public var fd: Int32
+}
+
+@repr(C)
+public struct DrmModeFbCmd2 {
+    public var fbId: UInt32
+    public var width: UInt32
+    public var height: UInt32
+    public var pixelFormat: UInt32
+    public var flags: UInt32
+    public var handles: [4]UInt32
+    public var pitches: [4]UInt32
+    public var offsets: [4]UInt32
+    public var pad0: UInt32
+    public var modifier: [4]UInt64
+}
+
+@repr(C)
+public struct DrmModeRes {
+    public var countFbs: UInt32
+    public var countCrtcs: UInt32
+    public var countConnectors: UInt32
+    public var countEncoders: UInt32
+    public var minWidth: UInt32
+    public var maxWidth: UInt32
+    public var minHeight: UInt32
+    public var maxHeight: UInt32
+    public var crtcId: UInt32
+    public var connectorId: UInt32
+    public var encoderId: UInt32
+    public var modeW: UInt32
+    public var modeH: UInt32
+    public var refreshMhz: UInt32
+}
+
+@repr(C)
+public struct DrmModeAtomic {
+    public var flags: UInt32      // bit 0 = TEST_ONLY, bit 1 = ALLOW_MODESET
+    public var crtcId: UInt32
+    public var fbId: UInt32
+    public var srcW: UInt32
+    public var srcH: UInt32
+    public var crtcW: UInt32
+    public var crtcH: UInt32
+    public var inFenceFd: Int32   // optional sync_file FD (-1 if none)
+    public var outFenceFd: Int32  // [out] newly installed vblank sync_file FD
+    public var pad: UInt32
+}
+
+@repr(C)
+public struct DrmSyncobjCreate {
+    public var handle: UInt32
+    public var flags: UInt32      // bit 0 = CREATE_SIGNALED
+}
+
+@repr(C)
+public struct DrmSyncobjHandle {
+    public var handle: UInt32
+    public var flags: UInt32
+    public var fd: Int32
+    public var pad: UInt32
+}
+
+@repr(C)
+public struct DrmSyncobjWait {
+    public var handlesUa: UInt64
+    public var timeoutNsec: Int64
+    public var countHandles: UInt32
+    public var flags: UInt32
+    public var firstSignaled: UInt32
+    public var pad: UInt32
+}
+
+@repr(C)
+public struct DrmSyncobjTimelineWait {
+    public var handlesUa: UInt64
+    public var pointsUa: UInt64
+    public var timeoutNsec: Int64
+    public var countHandles: UInt32
+    public var flags: UInt32
+    public var firstSignaled: UInt32
+    public var pad: UInt32
+}
+
+@repr(C)
+public struct DrmSyncobjArray {
+    public var handlesUa: UInt64
+    public var countHandles: UInt32
+    public var pad: UInt32
+}
+
+@repr(C)
+public struct DrmSyncobjTimelineArray {
+    public var handlesUa: UInt64
+    public var pointsUa: UInt64
+    public var countHandles: UInt32
+    public var flags: UInt32
+}
+
+@repr(C)
+public struct DrmSyncobjTransfer {
+    public var srcHandle: UInt32
+    public var dstHandle: UInt32
+    public var srcPoint: UInt64
+    public var dstPoint: UInt64
+    public var flags: UInt32
+    public var pad: UInt32
+}
+
+@repr(C)
+public struct DrmGpuSubmit {
+    public var vmId: UInt32
+    public var srcHandle: UInt32
+    public var dstHandle: UInt32
+    public var frameSeq: UInt32
+    public var opFlags: UInt32
+    public var inSyncFd: Int32
+    public var outSyncFd: Int32
+    public var appliedQosTier: UInt32
+    public var appliedFreqKhz: UInt32
+    public var pad: UInt32
+}
+
+@repr(C)
+public struct VirtgpuGetparam {
+    public var param: UInt64
+    public var value: UInt64
+}
+
+@repr(C)
+public struct DmabufSync {
+    public var flags: UInt64
+}
+
+@repr(C)
+public struct SyncMergeData {
+    public var name: [32]UInt8
+    public var fd2: Int32
+    public var fence: Int32
+    public var flags: UInt32
+    public var pad: UInt32
+}
+
+@repr(C)
+public struct SyncFileInfo {
+    public var name: [32]UInt8
+    public var status: Int32
+    public var flags: UInt32
+    public var numFences: UInt32
+    public var pad: UInt32
+    public var syncFenceInfo: UInt64
+}
+
+@repr(C)
+public struct SyncFenceInfo {
+    public var objName: [32]UInt8
+    public var driverName: [32]UInt8
+    public var status: Int32
+    public var flags: UInt32
+    public var timestampNs: UInt64
+}
+
+comptime {
+    assert(Type.of(DrmVersion).size == 64, "DrmVersion size mismatch")
+    assert(Type.of(DrmGetCap).size == 16, "DrmGetCap size mismatch")
+    assert(Type.of(DrmModeCreateDumb).size == 32, "DrmModeCreateDumb size mismatch")
+    assert(Type.of(DrmModeMapDumb).size == 16, "DrmModeMapDumb size mismatch")
+    assert(Type.of(DrmPrimeHandle).size == 12, "DrmPrimeHandle size mismatch")
+    assert(Type.of(DrmModeFbCmd2).size == 104, "DrmModeFbCmd2 size mismatch")
+    assert(Type.of(DrmModeRes).size == 56, "DrmModeRes size mismatch")
+    assert(Type.of(DrmModeAtomic).size == 40, "DrmModeAtomic size mismatch")
+    assert(Type.of(DrmSyncobjCreate).size == 8, "DrmSyncobjCreate size mismatch")
+    assert(Type.of(DrmSyncobjHandle).size == 16, "DrmSyncobjHandle size mismatch")
+    assert(Type.of(DrmSyncobjWait).size == 32, "DrmSyncobjWait size mismatch")
+    assert(Type.of(DrmSyncobjTimelineWait).size == 40, "DrmSyncobjTimelineWait size mismatch")
+    assert(Type.of(DrmSyncobjArray).size == 16, "DrmSyncobjArray size mismatch")
+    assert(Type.of(DrmSyncobjTimelineArray).size == 24, "DrmSyncobjTimelineArray size mismatch")
+    assert(Type.of(DrmSyncobjTransfer).size == 32, "DrmSyncobjTransfer size mismatch")
+    assert(Type.of(VirtgpuGetparam).size == 16, "VirtgpuGetparam size mismatch")
+    assert(Type.of(DmabufSync).size == 8, "DmabufSync size mismatch")
+    assert(Type.of(SyncMergeData).size == 48, "SyncMergeData size mismatch")
+    assert(Type.of(SyncFileInfo).size == 56, "SyncFileInfo size mismatch")
+    assert(Type.of(SyncFenceInfo).size == 80, "SyncFenceInfo size mismatch")
+}

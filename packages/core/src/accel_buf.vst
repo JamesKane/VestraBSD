@@ -1,0 +1,383 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Layer 3 Zero-Unsafe Unified Engine Buffer (EngineBuffer): shared backing for
+// DRM GEM handles, PRIME dma-buf FDs, and zero-copy cross-process / cross-engine
+// sharing via core.mem_vmobj (Track G2, docs/lld/drm-buffers.md).
+
+module core.accel_buf
+forbid RawMemory, Mmio, Asm, Extern
+
+import accel_lib
+import core.accel_fence
+import core.exec_sched
+import core.mem_vmobj
+import foundation.errno
+import foundation.sync
+
+public const BUF_NONE: UInt32 = 0
+
+public const BUF_BACKING_SYSTEM: UInt8       = 0
+public const BUF_BACKING_CONTIGUOUS: UInt8   = 1
+public const BUF_BACKING_DEVICE_LOCAL: UInt8 = 2
+public const BUF_BACKING_IMPORTED: UInt8     = 3
+
+const MAX_BUFFERS: Int = 128
+const MAX_SHARED_FENCES: Int = 4
+const MAX_BUF_BYTES: UInt64 = 64 * 1024 * 1024
+
+public struct BufMeta {
+    public var id: UInt64
+    public var backing: UInt8
+    public var size: UInt64
+    public var width: UInt32
+    public var height: UInt32
+    public var pitch: UInt32
+    public var fourcc: UInt32
+    public var vmObjId: UInt32
+    public var handoffCount: UInt64
+
+    public comptime static func empty() -> BufMeta {
+        BufMeta(
+            id: 0,
+            backing: BUF_BACKING_SYSTEM,
+            size: 0,
+            width: 0,
+            height: 0,
+            pitch: 0,
+            fourcc: 0,
+            vmObjId: mem_vmobj.VM_OBJ_NONE,
+            handoffCount: 0
+        )
+    }
+}
+
+struct BufSlot {
+    var inUse: Bool
+    var refs: UInt32
+    var uid: UInt64
+    var backing: UInt8
+    var size: UInt64
+    var width: UInt32
+    var height: UInt32
+    var pitch: UInt32
+    var fourcc: UInt32
+    var coherent: Bool
+    var vmObjId: UInt32
+    var resvWwId: UInt32
+    var exclFenceId: UInt32
+    var sharedFences: [4]UInt32
+    var handoffCount: UInt64
+    var lastFrameSeq: UInt32
+    var lastCrc32: UInt32
+
+    comptime static func empty() -> BufSlot {
+        BufSlot(
+            inUse: false,
+            refs: 0,
+            uid: 0,
+            backing: BUF_BACKING_SYSTEM,
+            size: 0,
+            width: 0,
+            height: 0,
+            pitch: 0,
+            fourcc: 0,
+            coherent: true,
+            vmObjId: mem_vmobj.VM_OBJ_NONE,
+            resvWwId: accel_fence.WW_MUTEX_NONE,
+            exclFenceId: accel_fence.FENCE_NONE,
+            sharedFences: [0; 4],
+            handoffCount: 0,
+            lastFrameSeq: 0,
+            lastCrc32: 0
+        )
+    }
+}
+
+struct BufferTable {
+    var slots: [128]BufSlot
+    var nextUid: UInt64
+    var activeCount: UInt32
+    var totalHandoffs: UInt64
+    var totalCpuCopyBytes: UInt64
+
+    comptime static func empty() -> BufferTable {
+        BufferTable(
+            slots: [BufSlot.empty(); 128],
+            nextUid: 1,
+            activeCount: 0,
+            totalHandoffs: 0,
+            totalCpuCopyBytes: 0
+        )
+    }
+}
+
+static gBuffers: sync.SpinLock[BufferTable] = sync.SpinLock[BufferTable].make(BufferTable.empty())
+
+func validBuf(_ id: UInt32) -> Bool {
+    id >= 1 && id.to[Int]() <= MAX_BUFFERS
+}
+
+public func bufCreate(
+    backing: UInt8,
+    size: UInt64,
+    width: UInt32,
+    height: UInt32,
+    pitch: UInt32,
+    fourcc: UInt32
+) throws(errno.Errno) -> UInt32 {
+    if size == 0 || size > MAX_BUF_BYTES {
+        throw errno.EINVAL
+    }
+    let alignedSz = (size &+ 4095) & ~4095
+    let vmo = mem_vmobj.vmObjCreate(initialBytes: alignedSz, backing: mem_vmobj.VM_OBJ_NONE)
+    if vmo == mem_vmobj.VM_OBJ_NONE {
+        throw errno.ENOMEM
+    }
+    // Engine buffers are shared zero-copy across GEM/dma-buf/processes.
+    mem_vmobj.vmObjMarkShared(vmo)
+    let wwId = accel_fence.wwMutexAlloc()
+    if wwId == accel_fence.WW_MUTEX_NONE {
+        mem_vmobj.vmObjRelease(vmo)
+        throw errno.ENOMEM
+    }
+
+    let id: UInt32 = gBuffers.withLock({ tbl =>
+        var i: Int = 0
+        while i < MAX_BUFFERS {
+            if !tbl.slots[i].inUse {
+                let uid = tbl.nextUid
+                tbl.nextUid = uid &+ 1
+                tbl.slots[i] = BufSlot.empty()
+                tbl.slots[i].inUse = true
+                tbl.slots[i].refs = 1
+                tbl.slots[i].uid = uid
+                tbl.slots[i].backing = backing
+                tbl.slots[i].size = alignedSz
+                tbl.slots[i].width = width
+                tbl.slots[i].height = height
+                tbl.slots[i].pitch = pitch
+                tbl.slots[i].fourcc = fourcc
+                tbl.slots[i].coherent = true
+                tbl.slots[i].vmObjId = vmo
+                tbl.slots[i].resvWwId = wwId
+                tbl.activeCount = tbl.activeCount &+ 1
+                return (i &+ 1).toWrapping[UInt32]()
+            }
+            i = i &+ 1
+        }
+        BUF_NONE
+    })
+    if id == BUF_NONE {
+        accel_fence.wwMutexFree(wwId)
+        mem_vmobj.vmObjRelease(vmo)
+        throw errno.ENOMEM
+    }
+    id
+}
+
+public func bufRetain(_ id: UInt32) {
+    if !validBuf(id) { return }
+    gBuffers.withLock({ tbl =>
+        let idx = (id &- 1).to[Int]()
+        if tbl.slots[idx].inUse {
+            tbl.slots[idx].refs = tbl.slots[idx].refs &+ 1
+        }
+    })
+}
+
+public func bufRelease(_ id: UInt32) {
+    if !validBuf(id) { return }
+    let (dropped, vmo, wwId, ef, sfs): (Bool, UInt32, UInt32, UInt32, [4]UInt32) = gBuffers.withLock({ tbl =>
+        let idx = (id &- 1).to[Int]()
+        if !tbl.slots[idx].inUse {
+            return (false, mem_vmobj.VM_OBJ_NONE, accel_fence.WW_MUTEX_NONE, accel_fence.FENCE_NONE, [0; 4])
+        }
+        if tbl.slots[idx].refs > 1 {
+            tbl.slots[idx].refs = tbl.slots[idx].refs &- 1
+            return (false, mem_vmobj.VM_OBJ_NONE, accel_fence.WW_MUTEX_NONE, accel_fence.FENCE_NONE, [0; 4])
+        }
+        let v = tbl.slots[idx].vmObjId
+        let w = tbl.slots[idx].resvWwId
+        let e = tbl.slots[idx].exclFenceId
+        let sf = copy tbl.slots[idx].sharedFences
+        tbl.slots[idx] = BufSlot.empty()
+        if tbl.activeCount > 0 {
+            tbl.activeCount = tbl.activeCount &- 1
+        }
+        (true, v, w, e, sf)
+    })
+    if !dropped { return }
+    if ef != accel_fence.FENCE_NONE {
+        accel_fence.fenceRelease(ef)
+    }
+    var i: Int = 0
+    while i < MAX_SHARED_FENCES {
+        if sfs[i] != accel_fence.FENCE_NONE {
+            accel_fence.fenceRelease(sfs[i])
+        }
+        i = i &+ 1
+    }
+    if wwId != accel_fence.WW_MUTEX_NONE {
+        accel_fence.wwMutexFree(wwId)
+    }
+    if vmo != mem_vmobj.VM_OBJ_NONE {
+        mem_vmobj.vmObjRelease(vmo)
+    }
+}
+
+public func bufGetSize(_ id: UInt32) -> UInt64 {
+    if !validBuf(id) { return 0 }
+    gBuffers.withLock({ tbl =>
+        let idx = (id &- 1).to[Int]()
+        if tbl.slots[idx].inUse { tbl.slots[idx].size } else { 0 }
+    })
+}
+
+public func bufGetVmObj(_ id: UInt32) -> UInt32 {
+    if !validBuf(id) { return mem_vmobj.VM_OBJ_NONE }
+    gBuffers.withLock({ tbl =>
+        let idx = (id &- 1).to[Int]()
+        if tbl.slots[idx].inUse { tbl.slots[idx].vmObjId } else { mem_vmobj.VM_OBJ_NONE }
+    })
+}
+
+public func bufGetMeta(_ id: UInt32) -> BufMeta? {
+    if !validBuf(id) { return nil }
+    gBuffers.withLock({ tbl =>
+        let idx = (id &- 1).to[Int]()
+        if !tbl.slots[idx].inUse { return nil }
+        BufMeta(
+            id: tbl.slots[idx].uid,
+            backing: tbl.slots[idx].backing,
+            size: tbl.slots[idx].size,
+            width: tbl.slots[idx].width,
+            height: tbl.slots[idx].height,
+            pitch: tbl.slots[idx].pitch,
+            fourcc: tbl.slots[idx].fourcc,
+            vmObjId: tbl.slots[idx].vmObjId,
+            handoffCount: tbl.slots[idx].handoffCount
+        )
+    })
+}
+
+public func bufSyncForCpu(_ id: UInt32) {
+    let _ = id
+    atomicFence(.seqCst)
+}
+
+public func bufSyncForDevice(_ id: UInt32) {
+    let _ = id
+    atomicFence(.seqCst)
+}
+
+public func bufSetExclFence(_ id: UInt32, fenceId: UInt32) {
+    if !validBuf(id) { return }
+    if fenceId != accel_fence.FENCE_NONE {
+        accel_fence.fenceRetain(fenceId)
+    }
+    let old: UInt32 = gBuffers.withLock({ tbl =>
+        let idx = (id &- 1).to[Int]()
+        if !tbl.slots[idx].inUse {
+            return fenceId
+        }
+        let prev = tbl.slots[idx].exclFenceId
+        tbl.slots[idx].exclFenceId = fenceId
+        prev
+    })
+    if old != accel_fence.FENCE_NONE {
+        accel_fence.fenceRelease(old)
+    }
+}
+
+public func bufGetExclFence(_ id: UInt32) -> UInt32 {
+    if !validBuf(id) { return accel_fence.FENCE_NONE }
+    let fid: UInt32 = gBuffers.withLock({ tbl =>
+        let idx = (id &- 1).to[Int]()
+        if tbl.slots[idx].inUse { tbl.slots[idx].exclFenceId } else { accel_fence.FENCE_NONE }
+    })
+    if fid != accel_fence.FENCE_NONE {
+        accel_fence.fenceRetain(fid)
+    }
+    fid
+}
+
+public func bufRecordHandoff(_ id: UInt32, frameSeq: UInt32, crc32: UInt32) {
+    if !validBuf(id) { return }
+    gBuffers.withLock({ tbl =>
+        let idx = (id &- 1).to[Int]()
+        if tbl.slots[idx].inUse {
+            tbl.slots[idx].handoffCount = tbl.slots[idx].handoffCount &+ 1
+            tbl.slots[idx].lastFrameSeq = frameSeq
+            tbl.slots[idx].lastCrc32 = crc32
+            tbl.totalHandoffs = tbl.totalHandoffs &+ 1
+        }
+    })
+}
+
+public func bufRead(
+    _ id: UInt32,
+    offset: UInt64,
+    dst: inout MutSpan[UInt8],
+    len: Int
+) throws(errno.Errno) -> Int {
+    if !validBuf(id) || len < 0 { throw errno.EINVAL }
+    let (vmo, sz): (UInt32, UInt64) = gBuffers.withLock({ tbl =>
+        let idx = (id &- 1).to[Int]()
+        if tbl.slots[idx].inUse { (tbl.slots[idx].vmObjId, tbl.slots[idx].size) } else { (mem_vmobj.VM_OBJ_NONE, 0) }
+    })
+    if vmo == mem_vmobj.VM_OBJ_NONE || offset > sz || len.to[UInt64]() > sz &- offset {
+        throw errno.EINVAL
+    }
+    mem_vmobj.vmObjRead(vmo, offset: offset, dst: &dst, len: len)
+}
+
+public func bufWrite(
+    _ id: UInt32,
+    offset: UInt64,
+    src: Span[UInt8],
+    len: Int
+) throws(errno.Errno) -> Int {
+    if !validBuf(id) || len < 0 { throw errno.EINVAL }
+    let (vmo, sz): (UInt32, UInt64) = gBuffers.withLock({ tbl =>
+        let idx = (id &- 1).to[Int]()
+        if tbl.slots[idx].inUse { (tbl.slots[idx].vmObjId, tbl.slots[idx].size) } else { (mem_vmobj.VM_OBJ_NONE, 0) }
+    })
+    if vmo == mem_vmobj.VM_OBJ_NONE || offset > sz || len.to[UInt64]() > sz &- offset {
+        throw errno.EINVAL
+    }
+    mem_vmobj.vmObjWrite(vmo, offset: offset, src: src, len: len)
+}
+
+public func bufLockResv(
+    _ id: UInt32,
+    ctx: inout accel_lib.WwCtx
+) using exec_sched.Sleepable throws(errno.Errno) {
+    if !validBuf(id) { throw errno.EINVAL }
+    let wwId: UInt32 = gBuffers.withLock({ tbl =>
+        let idx = (id &- 1).to[Int]()
+        if tbl.slots[idx].inUse { tbl.slots[idx].resvWwId } else { accel_fence.WW_MUTEX_NONE }
+    })
+    try accel_fence.wwMutexLock(wwId, ctx: &ctx)
+}
+
+public func bufUnlockResv(_ id: UInt32, ctx: inout accel_lib.WwCtx) {
+    if !validBuf(id) { return }
+    let wwId: UInt32 = gBuffers.withLock({ tbl =>
+        let idx = (id &- 1).to[Int]()
+        if tbl.slots[idx].inUse { tbl.slots[idx].resvWwId } else { accel_fence.WW_MUTEX_NONE }
+    })
+    accel_fence.wwMutexUnlock(wwId, ctx: &ctx)
+}
+
+public func bufActiveCount() -> UInt32 {
+    gBuffers.withLock({ tbl => tbl.activeCount })
+}
+
+public func bufTotalHandoffs() -> UInt64 {
+    gBuffers.withLock({ tbl => tbl.totalHandoffs })
+}
+
+public func bufTotalCpuCopyBytes() -> UInt64 {
+    gBuffers.withLock({ tbl => tbl.totalCpuCopyBytes })
+}
