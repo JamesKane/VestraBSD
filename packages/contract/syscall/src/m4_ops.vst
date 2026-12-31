@@ -12,6 +12,7 @@ import abi.m4
 import arch.trap
 import arch.uaccess
 import contract_syscall.io_ops
+import contract_syscall.m5_net_ops
 import core.exec_sched
 import core.mem_vmobj
 import foundation.errno
@@ -19,8 +20,11 @@ import auth
 import proc.table
 import signals
 import svc_event.event
+import svc_net.bpf
 import svc_net.ipc
 import svc_net.socket
+import svc_net.transport
+import tcplib
 import vfs.fd
 import vfs.pty
 import vfs.tty
@@ -90,6 +94,8 @@ public func m4OnFileClose(kind: UInt8, fileId: UInt32, auxId: UInt32) {
         if auxId != mem_vmobj.VM_OBJ_NONE {
             mem_vmobj.vmObjRelease(auxId)
         }
+    } else if kind == fd.FILE_BPF {
+        bpf.bpfClose(auxId)
     }
 }
 
@@ -494,6 +500,12 @@ public func sysSocketpair(domain: UInt32, stypeRaw: UInt32, proto: UInt32, svPtr
 
 public func sysBind(fdNum: Int, addrPtr: UInt64, addrLen: Int) using exec_sched.Sleepable throws(errno.Errno) {
     let (sid, _) = try lookupSockFd(fdNum)
+    let iid = socket.sockGetInetId(sid)
+    if iid != 0 {
+        let (_, iaddr) = try m5_net_ops.parseInetSockAddr(addrPtr: addrPtr, addrLen: addrLen)
+        try transport.inetBind(iid, addr: iaddr)
+        return
+    }
     var path: [104]UInt8 = [0; 104]
     var plen: Int = 0
     var addr4: UInt32 = 0
@@ -501,31 +513,57 @@ public func sysBind(fdNum: Int, addrPtr: UInt64, addrLen: Int) using exec_sched.
     let fam = try parseSockAddr(addrPtr: addrPtr, addrLen: addrLen, outPath: &path, outPathLen: &plen, outAddr4: &addr4, outPort: &port)
     if fam == socket.AF_UNIX {
         try socket.sockBindUnix(sid, path: path.span(), pathLen: plen)
-        // Also materialize filesystem node so unlink(path)/stat(path) work cleanly!
         let _ = do {
             let _ = try vnode.vfsCreateReg(startDir: table.procGetCwd(), path: path.span(), pathLen: plen, mode: 0o777, excl: false)
             true
         } catch _ { false }
         return
     }
-    if fam == socket.AF_INET {
-        try socket.sockBindInet4(sid, addr4: addr4, port: port)
-        return
-    }
-    if fam == socket.AF_NETLINK || fam == socket.AF_INET6 {
-        return
-    }
 }
 
 public func sysListen(fdNum: Int, backlog: Int) throws(errno.Errno) {
-    let _ = backlog
     let (sid, _) = try lookupSockFd(fdNum)
+    let iid = socket.sockGetInetId(sid)
+    if iid != 0 {
+        try transport.inetListen(iid, backlog: backlog)
+        return
+    }
     try socket.sockListen(sid)
 }
 
 public func sysAccept(fdNum: Int, addrPtr: UInt64, addrLenPtr: UInt64, flags: UInt32) using exec_sched.Sleepable throws(errno.Errno) -> UInt64 {
     let (sid, f) = try lookupSockFd(fdNum)
     let nb = (f.flags & fd.O_NONBLOCK) != 0
+    let iid = socket.sockGetInetId(sid)
+    if iid != 0 {
+        let (childIid, peerAddr) = try transport.inetAccept(iid, nonblock: nb)
+        let cred = table.procGetCred()
+        let dom: UInt8 = if peerAddr.isV6 { socket.AF_INET6 } else { socket.AF_INET }
+        let childSid = do {
+            try socket.sockWrapInetChild(inetId: childIid, domain: dom, sockType: socket.SOCK_STREAM, pid: table.procGetPid(), uid: cred.euid, gid: cred.egid)
+        } catch let e {
+            transport.inetClose(childIid)
+            throw e
+        }
+        var cFlags = fd.O_RDWR
+        if (flags & socket.SOCK_NONBLOCK) != 0 { cFlags = cFlags | fd.O_NONBLOCK }
+        let cfid = do {
+            try fd.fileAllocAux(kind: fd.FILE_SOCKET, vnodeId: vnode.VNODE_NONE, pipeId: 0, auxId: childSid, flags: cFlags)
+        } catch let e {
+            socket.sockClose(childSid)
+            throw e
+        }
+        socket.sockSetFileId(childSid, cfid)
+        let cfd = do {
+            try table.procFdAlloc(minFd: 0, fileId: cfid, cloexec: (flags & socket.SOCK_CLOEXEC) != 0)
+        } catch let e {
+            fd.fileRelease(cfid)
+            throw e
+        }
+        try m5_net_ops.copyOutInetSockAddr(saPtr: addrPtr, lenPtr: addrLenPtr, addr: peerAddr)
+        return cfd.to[UInt64]()
+    }
+
     let childSid = try socket.sockAccept(sid, nonblock: nb, hasPendingSig: table.procHasPendingSig)
     var cFlags = fd.O_RDWR
     if (flags & socket.SOCK_NONBLOCK) != 0 { cFlags = cFlags | fd.O_NONBLOCK }
@@ -552,8 +590,14 @@ public func sysAccept(fdNum: Int, addrPtr: UInt64, addrLenPtr: UInt64, flags: UI
     cfd.to[UInt64]()
 }
 
-public func sysConnect(fdNum: Int, addrPtr: UInt64, addrLen: Int) throws(errno.Errno) {
-    let (sid, _) = try lookupSockFd(fdNum)
+public func sysConnect(fdNum: Int, addrPtr: UInt64, addrLen: Int) using exec_sched.Sleepable throws(errno.Errno) {
+    let (sid, f) = try lookupSockFd(fdNum)
+    let iid = socket.sockGetInetId(sid)
+    if iid != 0 {
+        let (_, iaddr) = try m5_net_ops.parseInetSockAddr(addrPtr: addrPtr, addrLen: addrLen)
+        try transport.inetConnect(iid, dst: iaddr, nonblock: (f.flags & fd.O_NONBLOCK) != 0)
+        return
+    }
     var path: [104]UInt8 = [0; 104]
     var plen: Int = 0
     var addr4: UInt32 = 0
@@ -564,15 +608,27 @@ public func sysConnect(fdNum: Int, addrPtr: UInt64, addrLen: Int) throws(errno.E
         try socket.sockConnectUnix(sid, path: path.span(), pathLen: plen, pid: table.procGetPid(), uid: cred.euid, gid: cred.egid)
         return
     }
-    if fam == socket.AF_INET {
-        try socket.sockConnectInet4(sid, addr4: addr4, port: port)
-        return
-    }
 }
 
 public func sysSendto(fdNum: Int, bufPtr: UInt64, len: Int, flags: UInt32, toPtr: UInt64, toLen: Int) using exec_sched.Sleepable throws(errno.Errno) -> UInt64 {
     let (sid, f) = try lookupSockFd(fdNum)
     let nb = (f.flags & fd.O_NONBLOCK) != 0 || (flags & socket.MSG_DONTWAIT) != 0
+    let iid = socket.sockGetInetId(sid)
+    if iid != 0 {
+        var dstOpt: transport.InetAddr? = nil
+        if toPtr != 0 && toLen >= 2 {
+            let (_, ia) = try m5_net_ops.parseInetSockAddr(addrPtr: toPtr, addrLen: toLen)
+            dstOpt = ia
+        }
+        let sendLen = if len > 1536 { 1536 } else if len < 0 { 0 } else { len }
+        var kbuf: [1536]UInt8 = [0; 1536]
+        if sendLen > 0 {
+            var kSpan = kbuf.mutSpan()
+            if !uaccess.archCopyIn(bufPtr, dst: &kSpan, len: sendLen) { throw errno.EFAULT }
+        }
+        let sent = try transport.inetSendTo(iid, data: kbuf.span(), len: sendLen, dstOpt: dstOpt, nonblock: nb)
+        return sent.to[UInt64]()
+    }
     var path: [104]UInt8 = [0; 104]
     var plen: Int = 0
     var addr4: UInt32 = 0
@@ -609,6 +665,18 @@ public func sysSendto(fdNum: Int, bufPtr: UInt64, len: Int, flags: UInt32, toPtr
 
 public func sysRecvfrom(fdNum: Int, bufPtr: UInt64, len: Int, flags: UInt32, fromPtr: UInt64, fromLenPtr: UInt64) using exec_sched.Sleepable throws(errno.Errno) -> UInt64 {
     let (sid, f) = try lookupSockFd(fdNum)
+    let iid = socket.sockGetInetId(sid)
+    if iid != 0 {
+        let want = if len > 1536 { 1536 } else if len < 0 { 0 } else { len }
+        var kbuf: [1536]UInt8 = [0; 1536]
+        var kSpan = kbuf.mutSpan()
+        let nb = (f.flags & fd.O_NONBLOCK) != 0 || (flags & socket.MSG_DONTWAIT) != 0
+        let peek = (flags & socket.MSG_PEEK) != 0
+        let (got, meta) = try transport.inetRecvFrom(iid, dst: &kSpan, cap: want, peek: peek, nonblock: nb)
+        if got > 0 && !uaccess.archCopyOut(bufPtr, src: kbuf.span(), len: got) { throw errno.EFAULT }
+        try m5_net_ops.copyOutInetSockAddr(saPtr: fromPtr, lenPtr: fromLenPtr, addr: meta.src)
+        return got.to[UInt64]()
+    }
     let want = if len > 512 { 512 } else if len < 0 { 0 } else { len }
     var kbuf: [512]UInt8 = [0; 512]
     var kSpan = kbuf.mutSpan()
@@ -660,6 +728,39 @@ public func sysSendmsg(fdNum: Int, msgPtr: UInt64, flags: UInt32) using exec_sch
     let iovLen = getU32(mbuf.span(), 24).toWrapping[Int32]().to[Int]()
     let ctrlPtr = getU64(mbuf.span(), 32)
     let ctrlLen = getU32(mbuf.span(), 40).to[Int]()
+
+    let iid = socket.sockGetInetId(sid)
+    if iid != 0 {
+        var dstOpt: transport.InetAddr? = nil
+        if namePtr != 0 && nameLen >= 2 {
+            let (_, ia) = try m5_net_ops.parseInetSockAddr(addrPtr: namePtr, addrLen: nameLen)
+            dstOpt = ia
+        }
+        var ibuf: [1536]UInt8 = [0; 1536]
+        var total: Int = 0
+        var ii: Int = 0
+        while ii < iovLen && ii < 16 && total < 1536 {
+            let base = if let b = uaccess.archCopyInU64(iovPtr &+ (ii * 16).to[UInt64]()) { b } else { throw errno.EFAULT }
+            let ilen = if let l = uaccess.archCopyInU64(iovPtr &+ (ii * 16 &+ 8).to[UInt64]()) { l.to[Int]() } else { throw errno.EFAULT }
+            if ilen > 0 {
+                let chunk = if ilen < 1536 &- total { ilen } else { 1536 &- total }
+                var tmp: [512]UInt8 = [0; 512]
+                var done: Int = 0
+                while done < chunk {
+                    let step = if chunk &- done < 512 { chunk &- done } else { 512 }
+                    var tSp = tmp.mutSpan()
+                    if !uaccess.archCopyIn(base &+ done.to[UInt64](), dst: &tSp, len: step) { throw errno.EFAULT }
+                    var k: Int = 0
+                    while k < step { ibuf[total &+ done &+ k] = tmp[k]; k = k &+ 1 }
+                    done = done &+ step
+                }
+                total = total &+ chunk
+            }
+            ii = ii &+ 1
+        }
+        let sent = try transport.inetSendTo(iid, data: ibuf.span(), len: total, dstOpt: dstOpt, nonblock: nb)
+        return sent.to[UInt64]()
+    }
 
     var path: [104]UInt8 = [0; 104]
     var plen: Int = 0
@@ -750,10 +851,77 @@ public func sysRecvmsg(fdNum: Int, msgPtr: UInt64, flags: UInt32) using exec_sch
     var mbuf: [48]UInt8 = [0; 48]
     var mSpan = mbuf.mutSpan()
     if !uaccess.archCopyIn(msgPtr, dst: &mSpan, len: 48) { throw errno.EFAULT }
+    let namePtr = getU64(mbuf.span(), 0)
+    let nameCap = getU32(mbuf.span(), 8).to[Int]()
     let iovPtr = getU64(mbuf.span(), 16)
     let iovLen = getU32(mbuf.span(), 24).toWrapping[Int32]().to[Int]()
     let ctrlPtr = getU64(mbuf.span(), 32)
     let ctrlCap = getU32(mbuf.span(), 40).to[Int]()
+
+    let iid = socket.sockGetInetId(sid)
+    if iid != 0 {
+        var maxCap: Int = 0
+        var ii: Int = 0
+        while ii < iovLen && ii < 16 {
+            let ilen = (uaccess.archCopyInU64(iovPtr &+ (ii * 16 &+ 8).to[UInt64]()) ?? 0).to[Int]()
+            maxCap = maxCap &+ ilen
+            ii = ii &+ 1
+        }
+        if maxCap > 1536 { maxCap = 1536 }
+        var ibuf: [1536]UInt8 = [0; 1536]
+        var iSp = ibuf.mutSpan()
+        let nb = (f.flags & fd.O_NONBLOCK) != 0 || (flags & socket.MSG_DONTWAIT) != 0
+        let peek = (flags & socket.MSG_PEEK) != 0
+        let (got, meta) = try transport.inetRecvFrom(iid, dst: &iSp, cap: maxCap, peek: peek, nonblock: nb)
+
+        var copied: Int = 0
+        ii = 0
+        while ii < iovLen && ii < 16 && copied < got {
+            let base = if let b = uaccess.archCopyInU64(iovPtr &+ (ii * 16).to[UInt64]()) { b } else { throw errno.EFAULT }
+            let ilen = if let l = uaccess.archCopyInU64(iovPtr &+ (ii * 16 &+ 8).to[UInt64]()) { l.to[Int]() } else { throw errno.EFAULT }
+            if ilen > 0 {
+                let chunk = if ilen < got &- copied { ilen } else { got &- copied }
+                let sub = ibuf.span().slice(from: copied, to: copied &+ chunk) ?? ibuf.span()
+                if !uaccess.archCopyOut(base, src: sub, len: chunk) { throw errno.EFAULT }
+                copied = copied &+ chunk
+            }
+            ii = ii &+ 1
+        }
+        if namePtr != 0 && nameCap > 0 {
+            try m5_net_ops.copyOutInetSockAddr(saPtr: namePtr, lenPtr: msgPtr &+ 8, addr: meta.src)
+        }
+        // Emit IPV6_PKTINFO (46) & IPV6_HOPLIMIT (47) cmsg when requested (ping6!)
+        var outCtrlLen: UInt32 = 0
+        if (meta.hasPktInfo || meta.hasHopLimit) && ctrlPtr != 0 && ctrlCap >= 24 {
+            var cbuf: [256]UInt8 = [0; 256]
+            var cpos: Int = 0
+            if meta.hasPktInfo && cpos &+ 40 <= ctrlCap {
+                // CMSG_LEN(20) = 36, CMSG_SPACE(20) = 40; level = IPPROTO_IPV6(41), type = IPV6_PKTINFO(46)
+                putU32(&cbuf, cpos, 36)
+                putU32(&cbuf, cpos &+ 4, 41)
+                putU32(&cbuf, cpos &+ 8, 46)
+                var k: Int = 0
+                while k < 16 { cbuf[cpos &+ 16 &+ k] = meta.dst6[k]; k = k &+ 1 }
+                putU32(&cbuf, cpos &+ 32, meta.ifIndex)
+                cpos = cpos &+ 40
+            }
+            if meta.hasHopLimit && cpos &+ 24 <= ctrlCap {
+                // CMSG_LEN(4) = 20, CMSG_SPACE(4) = 24; level = 41, type = IPV6_HOPLIMIT(47)
+                putU32(&cbuf, cpos, 20)
+                putU32(&cbuf, cpos &+ 4, 41)
+                putU32(&cbuf, cpos &+ 8, 47)
+                putU32(&cbuf, cpos &+ 16, meta.hopLimit.to[UInt32]())
+                cpos = cpos &+ 24
+            }
+            if cpos > 0 {
+                let _ = uaccess.archCopyOut(ctrlPtr, src: cbuf.span(), len: cpos)
+                outCtrlLen = cpos.toWrapping[UInt32]()
+            }
+        }
+        let _ = uaccess.archCopyOutU32(msgPtr &+ 40, outCtrlLen)
+        let _ = uaccess.archCopyOutU32(msgPtr &+ 44, 0)
+        return got.to[UInt64]()
+    }
 
     var maxCap: Int = 0
     var i: Int = 0
@@ -858,8 +1026,14 @@ public func sysShutdown(fdNum: Int, how: Int32) throws(errno.Errno) {
 
 public func sysGetSockOrPeerName(fdNum: Int, isPeer: Bool, saPtr: UInt64, lenPtr: UInt64) throws(errno.Errno) {
     let (sid, _) = try lookupSockFd(fdNum)
-    let (dom, _, bAddr, bPort, pAddr, pPort) = socket.sockGetInfo(sid)
     if saPtr == 0 || lenPtr == 0 { throw errno.EFAULT }
+    let iid = socket.sockGetInetId(sid)
+    if iid != 0 {
+        let a = if isPeer { try transport.inetGetPeerName(iid) } else { try transport.inetGetSockName(iid) }
+        try m5_net_ops.copyOutInetSockAddr(saPtr: saPtr, lenPtr: lenPtr, addr: a)
+        return
+    }
+    let (dom, _, bAddr, bPort, pAddr, pPort) = socket.sockGetInfo(sid)
     var buf: [32]UInt8 = [0; 32]
     var outLen: Int = 2
     if dom == socket.AF_INET {
@@ -886,8 +1060,58 @@ public func sysGetSockOrPeerName(fdNum: Int, isPeer: Bool, saPtr: UInt64, lenPtr
     let _ = uaccess.archCopyOutU32(lenPtr, outLen.toWrapping[UInt32]())
 }
 
+public func sysSetsockopt(fdNum: Int, level: Int32, optname: Int32, valPtr: UInt64, valLen: Int) throws(errno.Errno) {
+    let (sid, _) = try lookupSockFd(fdNum)
+    let iid = socket.sockGetInetId(sid)
+    if iid == 0 { return }
+    if level == 6 && optname == 64 && valPtr != 0 && valLen > 0 { // TCP_CONGESTION
+        var nbuf: [32]UInt8 = [0; 32]
+        let cl = if valLen > 31 { 31 } else { valLen }
+        var sp = nbuf.mutSpan()
+        if !uaccess.archCopyIn(valPtr, dst: &sp, len: cl) { throw errno.EFAULT }
+        if nbuf[0] == b'n' && nbuf[1] == b'e' && nbuf[2] == b'w' {
+            try transport.inetSetTcpCongestion(iid, algo: .newreno)
+            return
+        }
+        if nbuf[0] == b'c' && nbuf[1] == b'u' && nbuf[2] == b'b' {
+            try transport.inetSetTcpCongestion(iid, algo: .cubic)
+            return
+        }
+        throw errno.ENOENT
+    }
+    if level == socket.SOL_SOCKET && (optname == 0x1006 || optname == 0x1005) && valPtr != 0 && valLen >= 16 {
+        // SO_RCVTIMEO / SO_SNDTIMEO: struct timeval (sec u64, usec u64)
+        let sec = uaccess.archCopyInU64(valPtr) ?? 0
+        let usec = uaccess.archCopyInU64(valPtr &+ 8) ?? 0
+        transport.inetSetTimeoMs(iid, isRcv: optname == 0x1006, ms: sec * 1000 &+ usec / 1000)
+        return
+    }
+    if valPtr != 0 && valLen >= 4 {
+        let v = (uaccess.archCopyInU32(valPtr) ?? 0).toWrapping[Int32]()
+        try transport.inetSetOptInt(iid, level: level, opt: optname, val: v)
+    }
+}
+
 public func sysGetsockopt(fdNum: Int, level: Int32, optname: Int32, valPtr: UInt64, lenPtr: UInt64) throws(errno.Errno) {
     let (sid, _) = try lookupSockFd(fdNum)
+    let iid = socket.sockGetInetId(sid)
+    if iid != 0 {
+        if level == 6 && optname == 64 { // TCP_CONGESTION
+            let s: Str = if transport.inetGetTcpCongestion(iid) == .newreno { "newreno" } else { "cubic" }
+            var ob: [16]UInt8 = [0; 16]
+            var k: Int = 0
+            for b in s.bytes() { ob[k] = b; k = k &+ 1 }
+            ob[k] = 0
+            let need = k &+ 1
+            if valPtr != 0 { let _ = uaccess.archCopyOut(valPtr, src: ob.span(), len: need) }
+            if lenPtr != 0 { let _ = uaccess.archCopyOutU32(lenPtr, need.toWrapping[UInt32]()) }
+            return
+        }
+        let v = try transport.inetGetOptInt(iid, level: level, opt: optname)
+        if valPtr != 0 { let _ = uaccess.archCopyOutU32(valPtr, v.toWrapping[UInt32]()) }
+        if lenPtr != 0 { let _ = uaccess.archCopyOutU32(lenPtr, 4) }
+        return
+    }
     if level == socket.SOL_LOCAL && optname == socket.LOCAL_PEERCRED {
         let (pid, uid, gid) = try socket.sockGetPeerCred(sid)
         var xbuf: [256]UInt8 = [0; 256]

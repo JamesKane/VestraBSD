@@ -12,7 +12,10 @@ forbid RawMemory, Mmio, Asm, Extern
 import core.exec_sched
 import foundation.errno
 import foundation.sync
+import netparse
 import svc_event.event
+import svc_net.netstack
+import svc_net.transport
 import vfs.fd
 
 public const AF_UNIX: UInt8 = 1
@@ -57,11 +60,17 @@ const NLMSG_DONE: UInt16 = 3
 const NLM_F_MULTI: UInt16 = 2
 const NLM_F_ACK: UInt16 = 4
 const RTM_NEWLINK: UInt16 = 16
+const RTM_DELLINK: UInt16 = 17
 const RTM_GETLINK: UInt16 = 18
 const RTM_NEWADDR: UInt16 = 20
+const RTM_DELADDR: UInt16 = 21
 const RTM_GETADDR: UInt16 = 22
 const RTM_NEWROUTE: UInt16 = 24
+const RTM_DELROUTE: UInt16 = 25
 const RTM_GETROUTE: UInt16 = 26
+const RTM_NEWNEIGH: UInt16 = 28
+const RTM_DELNEIGH: UInt16 = 29
+const RTM_GETNEIGH: UInt16 = 30
 
 // Loopback IFF_* flags (FreeBSD net/if.h)
 public const IFF_UP: UInt32 = 0x1
@@ -122,6 +131,7 @@ struct SockSlot {
     var inUse: Bool
     var serial: UInt64
     var fileId: UInt32
+    var inetId: UInt32
     var domain: UInt8
     var sockType: UInt8
     var proto: UInt8
@@ -154,6 +164,7 @@ struct SockSlot {
             inUse: false,
             serial: 0,
             fileId: fd.FILE_NONE,
+            inetId: 0,
             domain: 0,
             sockType: 0,
             proto: 0,
@@ -259,6 +270,10 @@ public func sockCreate(
     if domain != AF_UNIX && domain != AF_INET && domain != AF_INET6 && domain != AF_ROUTE && domain != AF_NETLINK {
         throw errno.EAFNOSUPPORT
     }
+    var inetId: UInt32 = 0
+    if domain == AF_INET || domain == AF_INET6 {
+        inetId = try transport.inetCreate(domain: domain, sockType: sockType, proto: proto, ownerPid: pid, ownerUid: uid)
+    }
     let id: UInt32 = gNet.withLock({ tbl =>
         var i: Int = 0
         while i < MAX_SOCKETS {
@@ -267,9 +282,46 @@ public func sockCreate(
                 tbl.socks[i].inUse = true
                 tbl.socks[i].serial = tbl.nextSerial
                 tbl.nextSerial = tbl.nextSerial &+ 1
+                tbl.socks[i].inetId = inetId
                 tbl.socks[i].domain = domain
                 tbl.socks[i].sockType = sockType
                 tbl.socks[i].proto = proto
+                tbl.socks[i].ownerPid = pid
+                tbl.socks[i].ownerUid = uid
+                tbl.socks[i].ownerGid = gid
+                return (i &+ 1).toWrapping[UInt32]()
+            }
+            i = i &+ 1
+        }
+        0
+    })
+    if id == 0 {
+        if inetId != 0 { transport.inetClose(inetId) }
+        throw errno.ENOBUFS
+    }
+    id
+}
+
+public func sockWrapInetChild(
+    inetId: UInt32,
+    domain: UInt8,
+    sockType: UInt8,
+    pid: UInt32,
+    uid: UInt32,
+    gid: UInt32
+) throws(errno.Errno) -> UInt32 {
+    let id: UInt32 = gNet.withLock({ tbl =>
+        var i: Int = 0
+        while i < MAX_SOCKETS {
+            if !tbl.socks[i].inUse {
+                tbl.socks[i] = SockSlot.empty()
+                tbl.socks[i].inUse = true
+                tbl.socks[i].serial = tbl.nextSerial
+                tbl.nextSerial = tbl.nextSerial &+ 1
+                tbl.socks[i].inetId = inetId
+                tbl.socks[i].domain = domain
+                tbl.socks[i].sockType = sockType
+                tbl.socks[i].state = ST_CONNECTED
                 tbl.socks[i].ownerPid = pid
                 tbl.socks[i].ownerUid = uid
                 tbl.socks[i].ownerGid = gid
@@ -283,12 +335,26 @@ public func sockCreate(
     id
 }
 
+public func sockGetInetId(_ sockId: UInt32) -> UInt32 {
+    if !validSock(sockId) { return 0 }
+    let idx = (sockId &- 1).to[Int]()
+    gNet.withLock({ tbl =>
+        if tbl.socks[idx].inUse { tbl.socks[idx].inetId } else { 0 }
+    })
+}
+
 public func sockSetFileId(_ sockId: UInt32, _ fileId: UInt32) {
     if !validSock(sockId) { return }
     let idx = (sockId &- 1).to[Int]()
-    gNet.withLock({ tbl =>
-        if tbl.socks[idx].inUse { tbl.socks[idx].fileId = fileId }
+    let iid: UInt32 = gNet.withLock({ tbl =>
+        if tbl.socks[idx].inUse {
+            tbl.socks[idx].fileId = fileId
+            tbl.socks[idx].inetId
+        } else { 0 }
     })
+    if iid != 0 {
+        transport.inetSetFileId(iid, fileId: fileId)
+    }
 }
 
 public func sockCreatePair(
@@ -586,131 +652,642 @@ func appendNla(_ buf: inout [512]UInt8, pos: inout Int, nlaType: UInt16, data: S
     pos = pos &+ aligned
 }
 
-func handleNetlinkSendLocked(_ tbl: inout NetTable, sockIdx: Int, req: Span[UInt8], len: Int, pid: UInt32) {
-    if len < 16 { return }
-    let msgType = (req.get(4) ?? 0).to[UInt16]() | ((req.get(5) ?? 0).to[UInt16]() << 8)
-    let flags = (req.get(6) ?? 0).to[UInt16]() | ((req.get(7) ?? 0).to[UInt16]() << 8)
-    let seq = (req.get(8) ?? 0).to[UInt32]() | ((req.get(9) ?? 0).to[UInt32]() << 8)
-        | ((req.get(10) ?? 0).to[UInt32]() << 16) | ((req.get(11) ?? 0).to[UInt32]() << 24)
-
+func enqueueSimpleReply(_ sockId: UInt32, _ data: Span[UInt8], _ len: Int) {
+    if !validSock(sockId) || len <= 0 { return }
+    let idx = (sockId &- 1).to[Int]()
     let emptyPath: [104]UInt8 = [0; 104]
     let noRights: [1]UInt32 = [fd.FILE_NONE; 1]
+    gNet.withLock({ tbl =>
+        if tbl.socks[idx].inUse {
+            let _ = enqueueMsgLocked(&tbl, dstIdx: idx, payload: data, len: len, senderPath: emptyPath, senderPathLen: 0, senderAddr4: 0, senderPort: 0, rights: noRights.span(), nrights: 0, pid: 0, uid: 0, gid: 0)
+        }
+    })
+}
 
+func emitNetlinkDone(_ sockId: UInt32, seq: UInt32, pid: UInt32) {
     var rep: [512]UInt8 = [0; 512]
-    var pos: Int = 0
+    putU32(&rep, 0, 20)
+    putU16(&rep, 4, NLMSG_DONE)
+    putU16(&rep, 6, NLM_F_MULTI)
+    putU32(&rep, 8, seq)
+    putU32(&rep, 12, pid)
+    putU32(&rep, 16, 0)
+    enqueueSimpleReply(sockId, rep.span(), 20)
+}
+
+func emitNetlinkAck(_ sockId: UInt32, req: Span[UInt8], seq: UInt32, pid: UInt32, errCode: Int32) {
+    var rep: [512]UInt8 = [0; 512]
+    putU32(&rep, 0, 36)
+    putU16(&rep, 4, NLMSG_ERROR)
+    putU16(&rep, 6, 0)
+    putU32(&rep, 8, seq)
+    putU32(&rep, 12, pid)
+    putU32(&rep, 16, (0 &- errCode).toWrapping[UInt32]())
+    var i: Int = 0
+    while i < 16 {
+        rep[20 &+ i] = req.get(i) ?? 0
+        i = i &+ 1
+    }
+    enqueueSimpleReply(sockId, rep.span(), 36)
+}
+
+func handleNetlinkSend(_ sockId: UInt32, req: Span[UInt8], len: Int, pid: UInt32) {
+    if len < 16 { return }
+    let msgType = netparse.le16Read(req, 4)
+    let flags = netparse.le16Read(req, 6)
+    let seq = netparse.le32Read(req, 8)
 
     if msgType == RTM_GETLINK {
-        // Emit RTM_NEWLINK for lo0 (index 1)
-        let msgStart = pos
-        putU16(&rep, pos &+ 4, RTM_NEWLINK)
-        putU16(&rep, pos &+ 6, NLM_F_MULTI)
-        putU32(&rep, pos &+ 8, seq)
-        putU32(&rep, pos &+ 12, pid)
-        pos = pos &+ 16
-        // struct ifinfomsg (16 bytes): family=0, type=ARPHRD_LOOPBACK(772=0x304), index=1, flags=lo0.flags
-        rep[pos] = 0
-        rep[pos &+ 1] = 0
-        putU16(&rep, pos &+ 2, 772)
-        putU32(&rep, pos &+ 4, 1)
-        putU32(&rep, pos &+ 8, tbl.lo0.flags)
-        putU32(&rep, pos &+ 12, 0)
-        pos = pos &+ 16
-        // IFLA_IFNAME (3) = "lo0\0"
-        let nm: [4]UInt8 = [b'l', b'o', b'0', 0]
-        appendNla(&rep, pos: &pos, nlaType: 3, data: nm.span(), dlen: 4)
-        // IFLA_MTU (4) = lo0.mtu
-        var mtuBuf: [4]UInt8 = [0; 4]
-        mtuBuf[0] = (tbl.lo0.mtu & 0xff).toWrapping[UInt8]()
-        mtuBuf[1] = ((tbl.lo0.mtu >> 8) & 0xff).toWrapping[UInt8]()
-        mtuBuf[2] = ((tbl.lo0.mtu >> 16) & 0xff).toWrapping[UInt8]()
-        mtuBuf[3] = ((tbl.lo0.mtu >> 24) & 0xff).toWrapping[UInt8]()
-        appendNla(&rep, pos: &pos, nlaType: 4, data: mtuBuf.span(), dlen: 4)
-        // IFLA_OPERSTATE (16) = IF_OPER_UNKNOWN(0) or UP(6)
-        let op: [1]UInt8 = [6]
-        appendNla(&rep, pos: &pos, nlaType: 16, data: op.span(), dlen: 1)
-        putU32(&rep, msgStart, (pos &- msgStart).toWrapping[UInt32]())
-
-        // Append NLMSG_DONE
-        let doneStart = pos
-        putU32(&rep, doneStart, 20)
-        putU16(&rep, doneStart &+ 4, NLMSG_DONE)
-        putU16(&rep, doneStart &+ 6, NLM_F_MULTI)
-        putU32(&rep, doneStart &+ 8, seq)
-        putU32(&rep, doneStart &+ 12, pid)
-        putU32(&rep, doneStart &+ 16, 0)
-        pos = doneStart &+ 20
-        let _ = enqueueMsgLocked(&tbl, dstIdx: sockIdx, payload: rep.span(), len: pos, senderPath: emptyPath, senderPathLen: 0, senderAddr4: 0, senderPort: 0, rights: noRights.span(), nrights: 0, pid: 0, uid: 0, gid: 0)
+        let isDump = (flags & 0x0300) != 0 // NLM_F_DUMP = NLM_F_ROOT | NLM_F_MATCH
+        var reqIfIdx: UInt32 = if len >= 24 { netparse.le32Read(req, 20) } else { 0 }
+        var reqName: [16]UInt8 = [0; 16]
+        var reqNameLen: Int = 0
+        var nlaPos: Int = 32
+        while nlaPos &+ 4 <= len {
+            let nlen = netparse.le16Read(req, nlaPos).to[Int]()
+            let ntype = netparse.le16Read(req, nlaPos &+ 2) & 0x3fff
+            if nlen < 4 || nlaPos &+ nlen > len { break }
+            if ntype == 3 && nlen > 4 { // IFLA_IFNAME
+                var k: Int = 0
+                while k < nlen &- 4 && k < 15 {
+                    let ch = req.get(nlaPos &+ 4 &+ k) ?? 0
+                    if ch == 0 { break }
+                    reqName[k] = ch
+                    k = k &+ 1
+                }
+                reqNameLen = k
+            }
+            nlaPos = nlaPos &+ ((nlen &+ 3) & ~3)
+        }
+        if !isDump && reqIfIdx == 0 && reqNameLen > 0 {
+            if let found = netstack.netIfGetByName(reqName.span(), len: reqNameLen) {
+                reqIfIdx = found.ifIndex
+            } else {
+                emitNetlinkAck(sockId, req: req, seq: seq, pid: pid, errCode: errno.ENODEV.code)
+                return
+            }
+        }
+        var matched = false
+        var idx: UInt32 = 1
+        while idx <= netstack.MAX_NETIFS.to[UInt32]() {
+            if let nif = netstack.netIfGetByIndex(idx) {
+                if isDump || reqIfIdx == 0 || nif.ifIndex == reqIfIdx {
+                    matched = true
+                    var rep: [512]UInt8 = [0; 512]
+                    var pos: Int = 16
+                    putU16(&rep, 4, RTM_NEWLINK)
+                    putU16(&rep, 6, if isDump { NLM_F_MULTI } else { 0 })
+                    putU32(&rep, 8, seq)
+                    putU32(&rep, 12, pid)
+                    rep[pos] = 0
+                    rep[pos &+ 1] = 0
+                    putU16(&rep, pos &+ 2, if nif.isLoopback { 24 } else { 6 }) // FreeBSD IFT_LOOP(24) / IFT_ETHER(6)
+                    putU32(&rep, pos &+ 4, nif.ifIndex)
+                    putU32(&rep, pos &+ 8, nif.flags)
+                    putU32(&rep, pos &+ 12, 0)
+                    pos = pos &+ 16
+                    var nm: [17]UInt8 = [0; 17]
+                    var k: Int = 0
+                    while k < nif.nameLen && k < 16 { nm[k] = nif.name[k]; k = k &+ 1 }
+                    nm[k] = 0
+                    appendNla(&rep, pos: &pos, nlaType: 3, data: nm.span(), dlen: k &+ 1)
+                    var mtuBuf: [4]UInt8 = [0; 4]
+                    mtuBuf[0] = (nif.mtu & 0xff).toWrapping[UInt8]()
+                    mtuBuf[1] = ((nif.mtu >> 8) & 0xff).toWrapping[UInt8]()
+                    mtuBuf[2] = ((nif.mtu >> 16) & 0xff).toWrapping[UInt8]()
+                    mtuBuf[3] = ((nif.mtu >> 24) & 0xff).toWrapping[UInt8]()
+                    appendNla(&rep, pos: &pos, nlaType: 4, data: mtuBuf.span(), dlen: 4)
+                    if !nif.isLoopback {
+                        appendNla(&rep, pos: &pos, nlaType: 1, data: nif.mac.span(), dlen: 6)
+                        let bcast: [6]UInt8 = [0xff, 0xff, 0xff, 0xff, 0xff, 0xff]
+                        appendNla(&rep, pos: &pos, nlaType: 2, data: bcast.span(), dlen: 6)
+                    }
+                    let oper: [1]UInt8 = [if (nif.flags & netstack.IFF_UP) != 0 { 6 } else { 2 }]
+                    appendNla(&rep, pos: &pos, nlaType: 16, data: oper.span(), dlen: 1)
+                    putU32(&rep, 0, pos.toWrapping[UInt32]())
+                    enqueueSimpleReply(sockId, rep.span(), pos)
+                    if !isDump { return }
+                }
+            }
+            idx = idx &+ 1
+        }
+        if !isDump && !matched {
+            emitNetlinkAck(sockId, req: req, seq: seq, pid: pid, errCode: errno.ENODEV.code)
+            return
+        }
+        emitNetlinkDone(sockId, seq: seq, pid: pid)
         return
     }
 
     if msgType == RTM_GETADDR {
-        // Emit RTM_NEWADDR for 127.0.0.1/8 on ifindex 1
-        let msgStart = pos
-        putU16(&rep, pos &+ 4, RTM_NEWADDR)
-        putU16(&rep, pos &+ 6, NLM_F_MULTI)
-        putU32(&rep, pos &+ 8, seq)
-        putU32(&rep, pos &+ 12, pid)
-        pos = pos &+ 16
-        // struct ifaddrmsg (8 bytes): family=AF_INET(2), prefixlen=8, flags=0x80(PERMANENT), scope=254(HOST), index=1
-        rep[pos] = AF_INET
-        rep[pos &+ 1] = 8
-        rep[pos &+ 2] = 0x80
-        rep[pos &+ 3] = 254
-        putU32(&rep, pos &+ 4, 1)
-        pos = pos &+ 8
-        let ip4: [4]UInt8 = [
-            ((tbl.lo0.addr4 >> 24) & 0xff).toWrapping[UInt8](),
-            ((tbl.lo0.addr4 >> 16) & 0xff).toWrapping[UInt8](),
-            ((tbl.lo0.addr4 >> 8) & 0xff).toWrapping[UInt8](),
-            (tbl.lo0.addr4 & 0xff).toWrapping[UInt8](),
-        ]
-        // IFA_ADDRESS (1) and IFA_LOCAL (2)
-        appendNla(&rep, pos: &pos, nlaType: 1, data: ip4.span(), dlen: 4)
-        appendNla(&rep, pos: &pos, nlaType: 2, data: ip4.span(), dlen: 4)
-        let lbl: [4]UInt8 = [b'l', b'o', b'0', 0]
-        appendNla(&rep, pos: &pos, nlaType: 3, data: lbl.span(), dlen: 4)
-        putU32(&rep, msgStart, (pos &- msgStart).toWrapping[UInt32]())
-
-        // Append NLMSG_DONE
-        let doneStart = pos
-        putU32(&rep, doneStart, 20)
-        putU16(&rep, doneStart &+ 4, NLMSG_DONE)
-        putU16(&rep, doneStart &+ 6, NLM_F_MULTI)
-        putU32(&rep, doneStart &+ 8, seq)
-        putU32(&rep, doneStart &+ 12, pid)
-        putU32(&rep, doneStart &+ 16, 0)
-        pos = doneStart &+ 20
-        let _ = enqueueMsgLocked(&tbl, dstIdx: sockIdx, payload: rep.span(), len: pos, senderPath: emptyPath, senderPathLen: 0, senderAddr4: 0, senderPort: 0, rights: noRights.span(), nrights: 0, pid: 0, uid: 0, gid: 0)
+        let reqFam = if len > 16 { req.get(16) ?? 0 } else { 0 }
+        let reqIfIdx = if len >= 24 { netparse.le32Read(req, 20) } else { 0 }
+        var idx: UInt32 = 1
+        while idx <= netstack.MAX_NETIFS.to[UInt32]() {
+            if let nif = netstack.netIfGetByIndex(idx) {
+                if reqIfIdx != 0 && nif.ifIndex != reqIfIdx {
+                    idx = idx &+ 1
+                    continue
+                }
+                var nm: [17]UInt8 = [0; 17]
+                var k: Int = 0
+                while k < nif.nameLen && k < 16 { nm[k] = nif.name[k]; k = k &+ 1 }
+                nm[k] = 0
+                if reqFam == 0 || reqFam == AF_INET {
+                    var a: Int = 0
+                    while a < netstack.MAX_IF_ADDR4 {
+                        if nif.addr4[a].inUse {
+                            var rep: [512]UInt8 = [0; 512]
+                            var pos: Int = 16
+                            putU16(&rep, 4, RTM_NEWADDR)
+                            putU16(&rep, 6, NLM_F_MULTI)
+                            putU32(&rep, 8, seq)
+                            putU32(&rep, 12, pid)
+                            rep[pos] = AF_INET
+                            rep[pos &+ 1] = netstack.maskToPrefixLen4(nif.addr4[a].mask)
+                            rep[pos &+ 2] = 0x80
+                            rep[pos &+ 3] = if nif.isLoopback { 254 } else { 0 }
+                            putU32(&rep, pos &+ 4, nif.ifIndex)
+                            pos = pos &+ 8
+                            let ip = nif.addr4[a].addr
+                            let ip4: [4]UInt8 = [((ip >> 24) & 0xff).toWrapping[UInt8](), ((ip >> 16) & 0xff).toWrapping[UInt8](), ((ip >> 8) & 0xff).toWrapping[UInt8](), (ip & 0xff).toWrapping[UInt8]()]
+                            appendNla(&rep, pos: &pos, nlaType: 1, data: ip4.span(), dlen: 4)
+                            appendNla(&rep, pos: &pos, nlaType: 2, data: ip4.span(), dlen: 4)
+                            if !nif.isLoopback {
+                                let bc = nif.addr4[a].broadcast
+                                let bc4: [4]UInt8 = [((bc >> 24) & 0xff).toWrapping[UInt8](), ((bc >> 16) & 0xff).toWrapping[UInt8](), ((bc >> 8) & 0xff).toWrapping[UInt8](), (bc & 0xff).toWrapping[UInt8]()]
+                                appendNla(&rep, pos: &pos, nlaType: 4, data: bc4.span(), dlen: 4)
+                            }
+                            appendNla(&rep, pos: &pos, nlaType: 3, data: nm.span(), dlen: k &+ 1)
+                            putU32(&rep, 0, pos.toWrapping[UInt32]())
+                            enqueueSimpleReply(sockId, rep.span(), pos)
+                        }
+                        a = a &+ 1
+                    }
+                }
+                if reqFam == 0 || reqFam == AF_INET6 {
+                    var a6: Int = 0
+                    while a6 < netstack.MAX_IF_ADDR6 {
+                        if nif.addr6[a6].inUse {
+                            var rep: [512]UInt8 = [0; 512]
+                            var pos: Int = 16
+                            putU16(&rep, 4, RTM_NEWADDR)
+                            putU16(&rep, 6, NLM_F_MULTI)
+                            putU32(&rep, 8, seq)
+                            putU32(&rep, 12, pid)
+                            rep[pos] = AF_INET6
+                            rep[pos &+ 1] = nif.addr6[a6].prefixLen
+                            rep[pos &+ 2] = 0x80
+                            rep[pos &+ 3] = if nif.isLoopback { 254 } else if netparse.ip6IsLinkLocal(nif.addr6[a6].addr) { 253 } else { 0 }
+                            putU32(&rep, pos &+ 4, nif.ifIndex)
+                            pos = pos &+ 8
+                            appendNla(&rep, pos: &pos, nlaType: 1, data: nif.addr6[a6].addr.span(), dlen: 16)
+                            putU32(&rep, 0, pos.toWrapping[UInt32]())
+                            enqueueSimpleReply(sockId, rep.span(), pos)
+                        }
+                        a6 = a6 &+ 1
+                    }
+                }
+            }
+            idx = idx &+ 1
+        }
+        emitNetlinkDone(sockId, seq: seq, pid: pid)
         return
     }
 
     if msgType == RTM_GETROUTE {
-        let doneStart = 0
-        putU32(&rep, doneStart, 20)
-        putU16(&rep, doneStart &+ 4, NLMSG_DONE)
-        putU16(&rep, doneStart &+ 6, NLM_F_MULTI)
-        putU32(&rep, doneStart &+ 8, seq)
-        putU32(&rep, doneStart &+ 12, pid)
-        putU32(&rep, doneStart &+ 16, 0)
-        let _ = enqueueMsgLocked(&tbl, dstIdx: sockIdx, payload: rep.span(), len: 20, senderPath: emptyPath, senderPathLen: 0, senderAddr4: 0, senderPort: 0, rights: noRights.span(), nrights: 0, pid: 0, uid: 0, gid: 0)
+        let isDump = (flags & 0x0300) != 0
+        let reqFam = if len > 16 { req.get(16) ?? 0 } else { 0 }
+        if !isDump {
+            let dstLen = if len > 17 { req.get(17) ?? 0 } else { 0 }
+            let rtmFlags = if len >= 28 { netparse.le32Read(req, 24) } else { 0 }
+            let exact = (rtmFlags & 0x0200) != 0 || dstLen == 0 // RTM_F_PREFIX or default
+            var dst4: UInt32 = 0
+            var dst6: [16]UInt8 = [0; 16]
+            var nlaPos: Int = 28
+            while nlaPos &+ 4 <= len {
+                let nlen = netparse.le16Read(req, nlaPos).to[Int]()
+                let ntype = netparse.le16Read(req, nlaPos &+ 2) & 0x3fff
+                if nlen < 4 || nlaPos &+ nlen > len { break }
+                if ntype == 1 && reqFam == AF_INET && nlen >= 8 { dst4 = netparse.be32Read(req, nlaPos &+ 4) }
+                else if ntype == 1 && reqFam == AF_INET6 && nlen >= 20 {
+                    var k: Int = 0
+                    while k < 16 { dst6[k] = req.get(nlaPos &+ 4 &+ k) ?? 0; k = k &+ 1 }
+                }
+                nlaPos = nlaPos &+ ((nlen &+ 3) & ~3)
+            }
+            if reqFam == AF_INET {
+                if let rt = netstack.netRouteLookup4Exact(dst: dst4, prefixLen: dstLen, exact: exact) {
+                    var rep: [512]UInt8 = [0; 512]
+                    var pos: Int = 16
+                    putU16(&rep, 4, RTM_NEWROUTE)
+                    putU16(&rep, 6, 0)
+                    putU32(&rep, 8, seq)
+                    putU32(&rep, 12, pid)
+                    rep[pos] = AF_INET
+                    rep[pos &+ 1] = rt.prefixLen
+                    rep[pos &+ 4] = 254
+                    rep[pos &+ 5] = 2
+                    rep[pos &+ 6] = if rt.gateway != 0 { 0 } else { 253 }
+                    rep[pos &+ 7] = 1
+                    putU32(&rep, pos &+ 8, 0)
+                    pos = pos &+ 12
+                    let d = rt.dst
+                    let db: [4]UInt8 = [((d >> 24) & 0xff).toWrapping[UInt8](), ((d >> 16) & 0xff).toWrapping[UInt8](), ((d >> 8) & 0xff).toWrapping[UInt8](), (d & 0xff).toWrapping[UInt8]()]
+                    appendNla(&rep, pos: &pos, nlaType: 1, data: db.span(), dlen: 4)
+                    if rt.gateway != 0 {
+                        let g = rt.gateway
+                        let gb: [4]UInt8 = [((g >> 24) & 0xff).toWrapping[UInt8](), ((g >> 16) & 0xff).toWrapping[UInt8](), ((g >> 8) & 0xff).toWrapping[UInt8](), (g & 0xff).toWrapping[UInt8]()]
+                        appendNla(&rep, pos: &pos, nlaType: 5, data: gb.span(), dlen: 4)
+                    }
+                    var oif: [4]UInt8 = [0; 4]
+                    oif[0] = (rt.ifIndex & 0xff).toWrapping[UInt8]()
+                    oif[1] = ((rt.ifIndex >> 8) & 0xff).toWrapping[UInt8]()
+                    appendNla(&rep, pos: &pos, nlaType: 4, data: oif.span(), dlen: 4)
+                    putU32(&rep, 0, pos.toWrapping[UInt32]())
+                    enqueueSimpleReply(sockId, rep.span(), pos)
+                    return
+                }
+                emitNetlinkAck(sockId, req: req, seq: seq, pid: pid, errCode: errno.ESRCH.code)
+                return
+            }
+            if reqFam == AF_INET6 {
+                if let rt = netstack.netRouteLookup6Exact(dst: dst6, prefixLen: dstLen, exact: exact) {
+                    var rep: [512]UInt8 = [0; 512]
+                    var pos: Int = 16
+                    putU16(&rep, 4, RTM_NEWROUTE)
+                    putU16(&rep, 6, 0)
+                    putU32(&rep, 8, seq)
+                    putU32(&rep, 12, pid)
+                    rep[pos] = AF_INET6
+                    rep[pos &+ 1] = rt.prefixLen
+                    rep[pos &+ 4] = 254
+                    rep[pos &+ 5] = 2
+                    rep[pos &+ 6] = 0
+                    rep[pos &+ 7] = 1
+                    putU32(&rep, pos &+ 8, 0)
+                    pos = pos &+ 12
+                    appendNla(&rep, pos: &pos, nlaType: 1, data: rt.dst.span(), dlen: 16)
+                    if !netparse.ip6IsZero(rt.gateway) {
+                        appendNla(&rep, pos: &pos, nlaType: 5, data: rt.gateway.span(), dlen: 16)
+                    }
+                    var oif: [4]UInt8 = [0; 4]
+                    oif[0] = (rt.ifIndex & 0xff).toWrapping[UInt8]()
+                    appendNla(&rep, pos: &pos, nlaType: 4, data: oif.span(), dlen: 4)
+                    putU32(&rep, 0, pos.toWrapping[UInt32]())
+                    enqueueSimpleReply(sockId, rep.span(), pos)
+                    return
+                }
+                emitNetlinkAck(sockId, req: req, seq: seq, pid: pid, errCode: errno.ESRCH.code)
+                return
+            }
+            emitNetlinkAck(sockId, req: req, seq: seq, pid: pid, errCode: errno.ESRCH.code)
+            return
+        }
+        if reqFam == 0 || reqFam == AF_INET {
+            var r: Int = 0
+            while r < netstack.MAX_ROUTES4 {
+                if let rt = netstack.netRoute4At(r) {
+                    var rep: [512]UInt8 = [0; 512]
+                    var pos: Int = 16
+                    putU16(&rep, 4, RTM_NEWROUTE)
+                    putU16(&rep, 6, NLM_F_MULTI)
+                    putU32(&rep, 8, seq)
+                    putU32(&rep, 12, pid)
+                    // struct rtmsg (12 bytes)
+                    rep[pos] = AF_INET
+                    rep[pos &+ 1] = rt.prefixLen
+                    rep[pos &+ 2] = 0
+                    rep[pos &+ 3] = 0
+                    rep[pos &+ 4] = 254 // RT_TABLE_MAIN
+                    rep[pos &+ 5] = 2   // RTPROT_KERNEL
+                    rep[pos &+ 6] = if rt.gateway != 0 { 0 } else { 253 }
+                    rep[pos &+ 7] = 1   // RTN_UNICAST
+                    putU32(&rep, pos &+ 8, 0)
+                    pos = pos &+ 12
+                    let d = rt.dst
+                    let db: [4]UInt8 = [((d >> 24) & 0xff).toWrapping[UInt8](), ((d >> 16) & 0xff).toWrapping[UInt8](), ((d >> 8) & 0xff).toWrapping[UInt8](), (d & 0xff).toWrapping[UInt8]()]
+                    appendNla(&rep, pos: &pos, nlaType: 1, data: db.span(), dlen: 4)
+                    if rt.gateway != 0 {
+                        let g = rt.gateway
+                        let gb: [4]UInt8 = [((g >> 24) & 0xff).toWrapping[UInt8](), ((g >> 16) & 0xff).toWrapping[UInt8](), ((g >> 8) & 0xff).toWrapping[UInt8](), (g & 0xff).toWrapping[UInt8]()]
+                        appendNla(&rep, pos: &pos, nlaType: 5, data: gb.span(), dlen: 4)
+                    }
+                    var oif: [4]UInt8 = [0; 4]
+                    oif[0] = (rt.ifIndex & 0xff).toWrapping[UInt8]()
+                    oif[1] = ((rt.ifIndex >> 8) & 0xff).toWrapping[UInt8]()
+                    appendNla(&rep, pos: &pos, nlaType: 4, data: oif.span(), dlen: 4)
+                    putU32(&rep, 0, pos.toWrapping[UInt32]())
+                    enqueueSimpleReply(sockId, rep.span(), pos)
+                }
+                r = r &+ 1
+            }
+        }
+        if reqFam == 0 || reqFam == AF_INET6 {
+            var r6: Int = 0
+            while r6 < netstack.MAX_ROUTES6 {
+                if let rt = netstack.netRoute6At(r6) {
+                    var rep: [512]UInt8 = [0; 512]
+                    var pos: Int = 16
+                    putU16(&rep, 4, RTM_NEWROUTE)
+                    putU16(&rep, 6, NLM_F_MULTI)
+                    putU32(&rep, 8, seq)
+                    putU32(&rep, 12, pid)
+                    rep[pos] = AF_INET6
+                    rep[pos &+ 1] = rt.prefixLen
+                    rep[pos &+ 4] = 254
+                    rep[pos &+ 5] = 2
+                    rep[pos &+ 6] = 0
+                    rep[pos &+ 7] = 1
+                    putU32(&rep, pos &+ 8, 0)
+                    pos = pos &+ 12
+                    appendNla(&rep, pos: &pos, nlaType: 1, data: rt.dst.span(), dlen: 16)
+                    if !netparse.ip6IsZero(rt.gateway) {
+                        appendNla(&rep, pos: &pos, nlaType: 5, data: rt.gateway.span(), dlen: 16)
+                    }
+                    var oif: [4]UInt8 = [0; 4]
+                    oif[0] = (rt.ifIndex & 0xff).toWrapping[UInt8]()
+                    appendNla(&rep, pos: &pos, nlaType: 4, data: oif.span(), dlen: 4)
+                    putU32(&rep, 0, pos.toWrapping[UInt32]())
+                    enqueueSimpleReply(sockId, rep.span(), pos)
+                }
+                r6 = r6 &+ 1
+            }
+        }
+        emitNetlinkDone(sockId, seq: seq, pid: pid)
         return
     }
 
-    // For RTM_NEWLINK / RTM_NEWADDR / RTM_NEWROUTE or any ACK-requested message, emit NLMSG_ERROR (error=0)
-    if (flags & NLM_F_ACK) != 0 || msgType == RTM_NEWLINK || msgType == RTM_NEWADDR || msgType == RTM_NEWROUTE {
-        putU32(&rep, 0, 36)
-        putU16(&rep, 4, NLMSG_ERROR)
-        putU16(&rep, 6, 0)
-        putU32(&rep, 8, seq)
-        putU32(&rep, 12, pid)
-        putU32(&rep, 16, 0) // error = 0 (ACK)
-        var i: Int = 0
-        while i < 16 {
-            rep[20 &+ i] = req.get(i) ?? 0
-            i = i &+ 1
+    if msgType == RTM_GETNEIGH {
+        let reqFam = if len > 16 { req.get(16) ?? 0 } else { 0 }
+        if reqFam == 0 || reqFam == AF_INET {
+            var n4: Int = 0
+            while n4 < netstack.MAX_NEIGH4 {
+                if let nb = netstack.netNeigh4At(n4) {
+                    var rep: [512]UInt8 = [0; 512]
+                    var pos: Int = 16
+                    putU16(&rep, 4, RTM_NEWNEIGH)
+                    putU16(&rep, 6, NLM_F_MULTI)
+                    putU32(&rep, 8, seq)
+                    putU32(&rep, 12, pid)
+                    // struct ndmsg (12 bytes): family, pad, ifindex(4), state(2)=NUD_REACHABLE(2), flags, type
+                    rep[pos] = AF_INET
+                    putU32(&rep, pos &+ 4, nb.ifIndex)
+                    putU16(&rep, pos &+ 8, 2)
+                    pos = pos &+ 12
+                    let ip = nb.ip
+                    let ip4: [4]UInt8 = [((ip >> 24) & 0xff).toWrapping[UInt8](), ((ip >> 16) & 0xff).toWrapping[UInt8](), ((ip >> 8) & 0xff).toWrapping[UInt8](), (ip & 0xff).toWrapping[UInt8]()]
+                    appendNla(&rep, pos: &pos, nlaType: 1, data: ip4.span(), dlen: 4)
+                    appendNla(&rep, pos: &pos, nlaType: 2, data: nb.mac.span(), dlen: 6)
+                    putU32(&rep, 0, pos.toWrapping[UInt32]())
+                    enqueueSimpleReply(sockId, rep.span(), pos)
+                }
+                n4 = n4 &+ 1
+            }
         }
-        let _ = enqueueMsgLocked(&tbl, dstIdx: sockIdx, payload: rep.span(), len: 36, senderPath: emptyPath, senderPathLen: 0, senderAddr4: 0, senderPort: 0, rights: noRights.span(), nrights: 0, pid: 0, uid: 0, gid: 0)
+        if reqFam == 0 || reqFam == AF_INET6 {
+            var n6: Int = 0
+            while n6 < netstack.MAX_NEIGH6 {
+                if let nb = netstack.netNeigh6At(n6) {
+                    var rep: [512]UInt8 = [0; 512]
+                    var pos: Int = 16
+                    putU16(&rep, 4, RTM_NEWNEIGH)
+                    putU16(&rep, 6, NLM_F_MULTI)
+                    putU32(&rep, 8, seq)
+                    putU32(&rep, 12, pid)
+                    rep[pos] = AF_INET6
+                    putU32(&rep, pos &+ 4, nb.ifIndex)
+                    putU16(&rep, pos &+ 8, 2)
+                    pos = pos &+ 12
+                    appendNla(&rep, pos: &pos, nlaType: 1, data: nb.ip.span(), dlen: 16)
+                    appendNla(&rep, pos: &pos, nlaType: 2, data: nb.mac.span(), dlen: 6)
+                    putU32(&rep, 0, pos.toWrapping[UInt32]())
+                    enqueueSimpleReply(sockId, rep.span(), pos)
+                }
+                n6 = n6 &+ 1
+            }
+        }
+        emitNetlinkDone(sockId, seq: seq, pid: pid)
+        return
     }
+
+    // Mutating Netlink operations: RTM_NEWLINK, RTM_NEWADDR, RTM_DELADDR, RTM_NEWROUTE, RTM_DELROUTE
+    var errCode: Int32 = 0
+    if msgType == RTM_NEWLINK && len >= 32 {
+        let ifIndex = netparse.le32Read(req, 20)
+        let ifFlags = netparse.le32Read(req, 24)
+        let change = netparse.le32Read(req, 28)
+        if ifIndex != 0 && change != 0 {
+            if let cur = netstack.netIfGetByIndex(ifIndex) {
+                let merged = (cur.flags & ~change) | (ifFlags & change)
+                let _ = do { try netstack.netIfSetFlags(ifIndex, flags: merged); true } catch _ { false }
+            }
+        }
+    } else if (msgType == RTM_NEWADDR || msgType == RTM_DELADDR) && len >= 24 {
+        let fam = req.get(16) ?? 0
+        let plen = req.get(17) ?? 0
+        let ifIndex = netparse.le32Read(req, 20)
+        var nlaPos: Int = 24
+        var addr4: UInt32 = 0
+        var bcast4: UInt32 = 0
+        var addr6: [16]UInt8 = [0; 16]
+        var hasAddr = false
+        while nlaPos &+ 4 <= len {
+            let nlen = netparse.le16Read(req, nlaPos).to[Int]()
+            let ntype = netparse.le16Read(req, nlaPos &+ 2) & 0x3fff
+            if nlen < 4 || nlaPos &+ nlen > len { break }
+            if (ntype == 1 || ntype == 2) && fam == AF_INET && nlen >= 8 {
+                addr4 = netparse.be32Read(req, nlaPos &+ 4)
+                hasAddr = true
+            } else if ntype == 4 && fam == AF_INET && nlen >= 8 {
+                bcast4 = netparse.be32Read(req, nlaPos &+ 4)
+            } else if (ntype == 1 || ntype == 2) && fam == AF_INET6 && nlen >= 20 {
+                var k: Int = 0
+                while k < 16 { addr6[k] = req.get(nlaPos &+ 4 &+ k) ?? 0; k = k &+ 1 }
+                hasAddr = true
+            }
+            nlaPos = nlaPos &+ ((nlen &+ 3) & ~3)
+        }
+        if hasAddr && ifIndex != 0 {
+            if fam == AF_INET {
+                let mask = netstack.prefixLenToMask4(plen)
+                if msgType == RTM_NEWADDR {
+                    let _ = do { try netstack.netIfAddAddr4(ifIndex, addr: addr4, mask: mask, bcast: bcast4); true } catch _ { false }
+                } else {
+                    let _ = do { try netstack.netIfDelAddr4(ifIndex, addr: addr4); true } catch _ { false }
+                }
+            } else if fam == AF_INET6 {
+                if msgType == RTM_NEWADDR {
+                    let _ = do { try netstack.netIfAddAddr6(ifIndex, addr: addr6, prefixLen: plen, flags: 0); true } catch _ { false }
+                } else {
+                    let _ = do { try netstack.netIfDelAddr6(ifIndex, addr: addr6); true } catch _ { false }
+                }
+            }
+        }
+    } else if (msgType == RTM_NEWROUTE || msgType == RTM_DELROUTE) && len >= 28 {
+        let fam = req.get(16) ?? 0
+        let dstLen = req.get(17) ?? 0
+        var nlaPos: Int = 28
+        var dst4: UInt32 = 0
+        var gw4: UInt32 = 0
+        var dst6: [16]UInt8 = [0; 16]
+        var gw6: [16]UInt8 = [0; 16]
+        var oif: UInt32 = 0
+        while nlaPos &+ 4 <= len {
+            let nlen = netparse.le16Read(req, nlaPos).to[Int]()
+            let ntype = netparse.le16Read(req, nlaPos &+ 2) & 0x3fff
+            if nlen < 4 || nlaPos &+ nlen > len { break }
+            if ntype == 1 && fam == AF_INET && nlen >= 8 { dst4 = netparse.be32Read(req, nlaPos &+ 4) }
+            else if ntype == 5 && fam == AF_INET && nlen >= 8 { gw4 = netparse.be32Read(req, nlaPos &+ 4) }
+            else if ntype == 1 && fam == AF_INET6 && nlen >= 20 {
+                var k: Int = 0
+                while k < 16 { dst6[k] = req.get(nlaPos &+ 4 &+ k) ?? 0; k = k &+ 1 }
+            } else if ntype == 5 && fam == AF_INET6 && nlen >= 20 {
+                var k: Int = 0
+                while k < 16 { gw6[k] = req.get(nlaPos &+ 4 &+ k) ?? 0; k = k &+ 1 }
+            } else if ntype == 4 && nlen >= 8 {
+                oif = netparse.le32Read(req, nlaPos &+ 4)
+            }
+            nlaPos = nlaPos &+ ((nlen &+ 3) & ~3)
+        }
+        if fam == AF_INET {
+            let mask = netstack.prefixLenToMask4(dstLen)
+            if msgType == RTM_NEWROUTE {
+                let rfl: UInt32 = if gw4 != 0 { netstack.RTF_GATEWAY } else { 0 }
+                netstack.netRouteAdd4(dst: dst4, mask: mask, gw: gw4, ifIndex: oif, flags: rfl)
+            } else {
+                let _ = netstack.netRouteDel4(dst: dst4, mask: mask)
+            }
+        } else if fam == AF_INET6 {
+            if msgType == RTM_NEWROUTE {
+                let rfl: UInt32 = if !netparse.ip6IsZero(gw6) { netstack.RTF_GATEWAY } else { 0 }
+                netstack.netRouteAdd6(dst: dst6, prefixLen: dstLen, gw: gw6, ifIndex: oif, flags: rfl)
+            } else {
+                let _ = netstack.netRouteDel6(dst: dst6, prefixLen: dstLen)
+            }
+        }
+    }
+
+    if (flags & NLM_F_ACK) != 0 || msgType == RTM_NEWLINK || msgType == RTM_NEWADDR || msgType == RTM_DELADDR || msgType == RTM_NEWROUTE || msgType == RTM_DELROUTE {
+        emitNetlinkAck(sockId, req: req, seq: seq, pid: pid, errCode: errCode)
+    }
+}
+
+func saRoundup8(_ saLen: Int) -> Int {
+    if saLen <= 0 { 8 } else { (saLen &+ 7) & ~7 }
+}
+
+func handleRouteSend(_ sockId: UInt32, req: Span[UInt8], len: Int, pid: UInt32) {
+    // FreeBSD struct rt_msghdr is 152 bytes (RTM_VERSION = 5)
+    if len < 152 { return }
+    let rtmType = req.get(3) ?? 0
+    let rtmIndex = netparse.le16Read(req, 4).to[UInt32]()
+    let rtmFlags = netparse.le32Read(req, 8)
+    let rtmAddrs = netparse.le32Read(req, 12)
+
+    var pos: Int = 152
+    var fam: UInt8 = 0
+    var dst4: UInt32 = 0
+    var gw4: UInt32 = 0
+    var mask4: UInt32 = 0
+    var hasMask4 = false
+    var dst6: [16]UInt8 = [0; 16]
+    var gw6: [16]UInt8 = [0; 16]
+    var plen6: UInt8 = 0
+    var hasMask6 = false
+    var outIf: UInt32 = rtmIndex
+
+    var bit: UInt32 = 1
+    while bit <= 0x80 && pos &+ 2 <= len {
+        if (rtmAddrs & bit) != 0 {
+            let salen = (req.get(pos) ?? 0).to[Int]()
+            let safam = req.get(pos &+ 1) ?? 0
+            if bit == 1 {
+                fam = safam
+                if safam == AF_INET && pos &+ 8 <= len { dst4 = netparse.be32Read(req, pos &+ 4) }
+                else if safam == AF_INET6 && pos &+ 24 <= len {
+                    var k: Int = 0
+                    while k < 16 { dst6[k] = req.get(pos &+ 8 &+ k) ?? 0; k = k &+ 1 }
+                }
+            } else if bit == 2 {
+                if safam == AF_INET && pos &+ 8 <= len { gw4 = netparse.be32Read(req, pos &+ 4) }
+                else if safam == AF_INET6 && pos &+ 24 <= len {
+                    var k: Int = 0
+                    while k < 16 { gw6[k] = req.get(pos &+ 8 &+ k) ?? 0; k = k &+ 1 }
+                    // FreeBSD embeds link-local scope ID in bytes 2..3 of fe80:: gateway!
+                    if gw6[0] == 0xfe && (gw6[1] & 0xc0) == 0x80 {
+                        let emb = (gw6[2].to[UInt32]() << 8) | gw6[3].to[UInt32]()
+                        if emb != 0 && outIf == 0 { outIf = emb }
+                        gw6[2] = 0
+                        gw6[3] = 0
+                    }
+                    if pos &+ 28 <= len && outIf == 0 {
+                        let sc = netparse.le32Read(req, pos &+ 24)
+                        if sc != 0 { outIf = sc }
+                    }
+                }
+            } else if bit == 4 {
+                if fam == AF_INET {
+                    hasMask4 = true
+                    if salen >= 8 && pos &+ 8 <= len {
+                        mask4 = netparse.be32Read(req, pos &+ 4)
+                    } else if salen > 4 {
+                        var m: UInt32 = 0
+                        var bi: Int = 4
+                        while bi < salen && bi < 8 && pos &+ bi < len {
+                            m = m | ((req.get(pos &+ bi) ?? 0).to[UInt32]() << ((7 &- bi) * 8).to[UInt32]())
+                            bi = bi &+ 1
+                        }
+                        mask4 = m
+                    } else {
+                        mask4 = 0
+                    }
+                } else if fam == AF_INET6 {
+                    hasMask6 = true
+                    var bits: UInt8 = 0
+                    var bi: Int = 8
+                    while bi < salen && bi < 24 && pos &+ bi < len {
+                        var v = req.get(pos &+ bi) ?? 0
+                        while (v & 0x80) != 0 { bits = bits &+ 1; v = v << 1 }
+                        bi = bi &+ 1
+                    }
+                    plen6 = bits
+                }
+            }
+            pos = pos &+ saRoundup8(salen)
+        }
+        bit = bit << 1
+    }
+
+    if fam == AF_INET {
+        if !hasMask4 {
+            mask4 = if (rtmFlags & netstack.RTF_HOST) != 0 { 0xffff_ffff } else if dst4 == 0 { 0 } else { 0xffff_ffff }
+        }
+        if rtmType == 1 || rtmType == 3 { // RTM_ADD / RTM_CHANGE
+            netstack.netRouteAdd4(dst: dst4, mask: mask4, gw: gw4, ifIndex: outIf, flags: rtmFlags)
+        } else if rtmType == 2 { // RTM_DELETE
+            let _ = netstack.netRouteDel4(dst: dst4, mask: mask4)
+        }
+    } else if fam == AF_INET6 {
+        if !hasMask6 {
+            plen6 = if (rtmFlags & netstack.RTF_HOST) != 0 { 128 } else if netparse.ip6IsZero(dst6) { 0 } else { 128 }
+        }
+        if rtmType == 1 || rtmType == 3 {
+            netstack.netRouteAdd6(dst: dst6, prefixLen: plen6, gw: gw6, ifIndex: outIf, flags: rtmFlags)
+        } else if rtmType == 2 {
+            let _ = netstack.netRouteDel6(dst: dst6, prefixLen: plen6)
+        }
+    }
+
+    // Echo routing message back with RTF_DONE (0x40) and rtm_pid filled
+    var rep: [512]UInt8 = [0; 512]
+    let clen = if len > 512 { 512 } else { len }
+    var i: Int = 0
+    while i < clen { rep[i] = req.get(i) ?? 0; i = i &+ 1 }
+    putU32(&rep, 8, rtmFlags | 0x40) // RTF_DONE
+    putU32(&rep, 16, pid)
+    putU32(&rep, 24, 0) // rtm_errno = 0
+    enqueueSimpleReply(sockId, rep.span(), clen)
 }
 
 public func sockSend(
@@ -743,19 +1320,28 @@ public func sockSend(
         ri = ri &+ 1
     }
 
+    // Dispatch AF_NETLINK and AF_ROUTE outside gNet lock (strict lock order: never hold gNet over gStack!).
+    let domCheck: UInt8 = gNet.withLock({ tbl =>
+        if tbl.socks[idx].inUse { tbl.socks[idx].domain } else { 0 }
+    })
+    if domCheck == AF_NETLINK {
+        handleNetlinkSend(sockId, req: payload, len: sendLen, pid: pid)
+        exec_sched.wchanWakeAll(key: WCHAN_SOCK_BASE | sockId.to[UInt64]())
+        event.eventWakeAll()
+        return sendLen
+    }
+    if domCheck == AF_ROUTE {
+        handleRouteSend(sockId, req: payload, len: sendLen, pid: pid)
+        exec_sched.wchanWakeAll(key: WCHAN_SOCK_BASE | sockId.to[UInt64]())
+        event.eventWakeAll()
+        return sendLen
+    }
+
     while true {
         let (err, targetSockId, waitId): (errno.Errno, UInt32, UInt32) = gNet.withLock({ tbl =>
             if !tbl.socks[idx].inUse { return (errno.EBADF, 0, 0) }
             if tbl.socks[idx].shutWr { return (errno.EPIPE, 0, 0) }
             let dom = tbl.socks[idx].domain
-
-            if dom == AF_NETLINK {
-                handleNetlinkSendLocked(&tbl, sockIdx: idx, req: payload, len: sendLen, pid: pid)
-                return (errno.OK, sockId, 0)
-            }
-            if dom == AF_ROUTE {
-                return (errno.OK, 0, 0)
-            }
 
             if dom == AF_INET || dom == AF_INET6 {
                 let tPort = if dstPort != 0 { dstPort } else { tbl.socks[idx].peerPort }
@@ -983,6 +1569,12 @@ public func sockRecv(
 
 public func sockShutdown(_ sockId: UInt32, how: Int32) throws(errno.Errno) {
     if !validSock(sockId) { throw errno.EBADF }
+    let iid = sockGetInetId(sockId)
+    if iid != 0 {
+        try transport.inetShutdown(iid, how: how)
+        event.eventWakeAll()
+        return
+    }
     let idx = (sockId &- 1).to[Int]()
     let peerId: UInt32 = gNet.withLock({ tbl =>
         if !tbl.socks[idx].inUse { return 0 }
@@ -1144,10 +1736,12 @@ public func sockClose(_ sockId: UInt32) {
     var discard: [32]UInt32 = [fd.FILE_NONE; 32]
     var nDiscard: Int = 0
     var peerId: UInt32 = 0
+    var inetId: UInt32 = 0
     var runGc = false
 
     gNet.withLock({ tbl =>
         if !tbl.socks[idx].inUse { return }
+        inetId = tbl.socks[idx].inetId
         peerId = tbl.socks[idx].peerId
         if peerId != 0 && validSock(peerId) {
             let pidx = (peerId &- 1).to[Int]()
@@ -1185,6 +1779,9 @@ public func sockClose(_ sockId: UInt32) {
         fd.fileRelease(discard[d])
         d = d &+ 1
     }
+    if inetId != 0 {
+        transport.inetClose(inetId)
+    }
     if peerId != 0 {
         exec_sched.wchanWakeAll(key: WCHAN_SOCK_BASE | peerId.to[UInt64]())
     }
@@ -1198,6 +1795,10 @@ public func sockClose(_ sockId: UInt32) {
 
 public func sockPollFlags(_ sockId: UInt32) -> UInt16 {
     if !validSock(sockId) { return event.POLLNVAL }
+    let iid = sockGetInetId(sockId)
+    if iid != 0 {
+        return transport.inetPollFlags(iid)
+    }
     let idx = (sockId &- 1).to[Int]()
     gNet.withLock({ tbl =>
         if !tbl.socks[idx].inUse { return event.POLLNVAL }
@@ -1266,14 +1867,27 @@ public func sockGetInfo(_ sockId: UInt32) -> (UInt8, UInt8, UInt32, UInt16, UInt
 }
 
 public func sockGetLo0() -> Lo0State {
+    if let lo = netstack.netIfGetByIndex(1) {
+        var st = Lo0State.initial()
+        st.flags = lo.flags
+        st.mtu = lo.mtu
+        if lo.addr4[0].inUse {
+            st.addr4 = lo.addr4[0].addr
+            st.mask4 = lo.addr4[0].mask
+            st.hasAddr4 = true
+        }
+        return st
+    }
     gNet.withLock({ tbl => tbl.lo0 })
 }
 
 public func sockSetLo0Flags(_ flags: UInt32) {
+    let _ = do { try netstack.netIfSetFlags(1, flags: flags); true } catch _ { false }
     gNet.withLock({ tbl => tbl.lo0.flags = (flags & ~IFF_LOOPBACK) | IFF_LOOPBACK })
 }
 
 public func sockSetLo0Addr4(_ addr4: UInt32, _ mask4: UInt32) {
+    let _ = do { try netstack.netIfAddAddr4(1, addr: addr4, mask: mask4, bcast: 0); true } catch _ { false }
     gNet.withLock({ tbl =>
         tbl.lo0.addr4 = addr4
         tbl.lo0.mask4 = mask4
@@ -1282,6 +1896,7 @@ public func sockSetLo0Addr4(_ addr4: UInt32, _ mask4: UInt32) {
 }
 
 public func sockSetLo0Mtu(_ mtu: UInt32) {
+    let _ = do { try netstack.netIfSetMtu(1, mtu: mtu); true } catch _ { false }
     gNet.withLock({ tbl =>
         if mtu >= 68 && mtu <= 65536 { tbl.lo0.mtu = mtu }
     })

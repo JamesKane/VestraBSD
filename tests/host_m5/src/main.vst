@@ -1,0 +1,415 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Host tests & 100,000-iteration fuzzer for M5 zero-unsafe netparse, classic
+// BPF VM, and RFC 9293 tcplib (NewReno & CUBIC under 5% loss + 5% reorder).
+
+module host_m5
+
+import netparse
+import netparse.bpf
+import std.io
+import tcplib
+
+@extern("C") @symbol("vb_platform_irq_save") public func hostIrqSave() -> UInt64 { 0x200 }
+@extern("C") @symbol("vb_platform_irq_restore") public func hostIrqRestore(_ s: UInt64) { let _ = s }
+@extern("C") @symbol("vb_platform_cpu_relax") public func hostCpuRelax() {}
+@extern("C") @symbol("vb_platform_lock_check_acquire") public func hostLockAcq(_ r: UInt8) { let _ = r }
+@extern("C") @symbol("vb_platform_lock_check_release") public func hostLockRel(_ r: UInt8) { let _ = r }
+@extern("C") @symbol("vb_platform_post_irq_enable") public func hostPostIrq() {}
+@extern("C") @symbol("vb_platform_log_write") public func hostLogWrite(_ buf: Ptr[UInt8], _ len: UInt) {
+    let _ = buf
+    let _ = len
+}
+
+func fail(_ msg: Str) -> Bool {
+    io.printError("FAIL: ")
+    io.printError(msg)
+    false
+}
+
+func testNetparseRoundTrips() -> Bool {
+    // 1. Ethernet II + 802.1Q VLAN
+    var buf: [256]UInt8 = [0; 256]
+    var sp = buf.mutSpan()
+    let ethIn = netparse.EthHdr(
+        dst: [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff],
+        src: [0x52, 0x54, 0x00, 0x12, 0x34, 0x56],
+        ethertype: netparse.ETH_TYPE_IPV4,
+        hasVlan: true,
+        vlanTci: 0x0064,
+        hdrLen: netparse.ETH_VLAN_HLEN
+    )
+    let ok1: Bool = do {
+        let w = try netparse.writeEth(&sp, 0, ethIn)
+        if w != 18 { return false }
+        let out = try netparse.parseEth(buf.span(), 64)
+        out.hasVlan && out.vlanTci == 0x0064 && out.ethertype == netparse.ETH_TYPE_IPV4 && out.hdrLen == 18 && netparse.macEqual(out.src, ethIn.src)
+    } catch _ { false }
+    if !ok1 { return fail("eth+vlan round-trip") }
+
+    // 2. ARP round-trip
+    let arpIn = netparse.ArpHdr(
+        htype: netparse.ARP_HTYPE_ETH,
+        ptype: netparse.ETH_TYPE_IPV4,
+        hlen: 6,
+        plen: 4,
+        oper: netparse.ARP_OP_REQUEST,
+        sha: [0x52, 0x54, 0x00, 0x12, 0x34, 0x56],
+        spa: 0x0a00_020f,
+        tha: [0; 6],
+        tpa: 0x0a00_0202
+    )
+    let ok2: Bool = do {
+        var sp2 = buf.mutSpan()
+        let w = try netparse.writeArp(&sp2, 0, arpIn)
+        if w != 28 { return false }
+        let out = try netparse.parseArp(buf.span(), 0, 28)
+        out.oper == netparse.ARP_OP_REQUEST && out.spa == 0x0a00_020f && out.tpa == 0x0a00_0202
+    } catch _ { false }
+    if !ok2 { return fail("arp round-trip") }
+
+    // 3. IPv4 + ICMPv4 Echo + odd-length checksum
+    var ip4Buf: [128]UInt8 = [0; 128]
+    let icmpLen = 13 // odd length!
+    ip4Buf[28] = 0x41; ip4Buf[29] = 0x42; ip4Buf[30] = 0x43; ip4Buf[31] = 0x44; ip4Buf[32] = 0x45
+    var ip4Sp = ip4Buf.mutSpan()
+    let ok3: Bool = do {
+        let iph = netparse.Ipv4Hdr(version: 4, ihl: 5, dscpEcn: 0, totalLen: (20 &+ icmpLen).to[UInt16](), id: 42, flagsFrag: 0x4000, ttl: 64, proto: netparse.IPPROTO_ICMP, checksum: 0, src: 0x0a00_020f, dst: 0x0a00_0202, hdrLen: 20)
+        let _ = try netparse.writeIpv4(&ip4Sp, 0, iph)
+        let ich = netparse.Icmp4Hdr(msgType: netparse.ICMP4_ECHO_REQUEST, code: 0, checksum: 0, id: 0x1234, seq: 7)
+        let _ = try netparse.writeIcmp4(&ip4Sp, 20, icmpLen, ich)
+        let pIp = try netparse.parseIpv4(ip4Buf.span(), 0, 20 &+ icmpLen, checkCksum: true)
+        let pIc = try netparse.parseIcmp4(ip4Buf.span(), 20, icmpLen, checkCksum: true)
+        pIp.src == 0x0a00_020f && pIp.dst == 0x0a00_0202 && pIc.id == 0x1234 && pIc.seq == 7
+    } catch _ { false }
+    if !ok3 { return fail("ipv4+icmp4 odd-length checksum") }
+
+    // 4. IPv6 + ICMPv6 + EUI-64 + SLAAC + TCPv6 with options (MSS, WScale, SACK, TS)
+    let mac: [6]UInt8 = [0x52, 0x54, 0x00, 0x11, 0x22, 0x33]
+    let ll = netparse.makeEui64LinkLocal(mac)
+    if ll[0] != 0xfe || ll[1] != 0x80 || ll[8] != 0x50 || ll[11] != 0xff || ll[12] != 0xfe || ll[15] != 0x33 {
+        return fail("eui64 link-local")
+    }
+    var pfx: [16]UInt8 = [0; 16]
+    pfx[0] = 0xfd; pfx[2] = 0x56; pfx[3] = 0x42
+    let slaac = netparse.makeSlaacAddr(prefix: pfx, mac: mac)
+    if slaac[0] != 0xfd || slaac[3] != 0x42 || slaac[15] != 0x33 {
+        return fail("slaac addr")
+    }
+
+    var tcpBuf: [128]UInt8 = [0; 128]
+    var tcpSp = tcpBuf.mutSpan()
+    var th = netparse.TcpHdr.empty()
+    th.srcPort = 49152
+    th.dstPort = 80
+    th.seq = 0x1122_3344
+    th.ack = 0x5566_7788
+    th.flags = netparse.TCP_ACK
+    th.window = 4096
+    th.opts.hasMss = true
+    th.opts.mss = 1440
+    th.opts.hasWscale = true
+    th.opts.wscale = 4
+    th.opts.hasSackPerm = true
+    th.opts.hasTs = true
+    th.opts.tsVal = 1000
+    th.opts.tsEcr = 900
+    th.opts.sackCount = 1
+    th.opts.sacks[0] = netparse.TcpSackBlock(left: 100, right: 200)
+    let ok4: Bool = do {
+        let hl = try netparse.writeTcp6(&tcpSp, 0, src6: slaac, dst6: ll, th, payloadLen: 0)
+        if netparse.inetCksumPseudo6(src: slaac, dst: ll, nextHdr: netparse.IPPROTO_TCP, l4: tcpBuf.span(), l4Off: 0, l4Len: hl) != 0 {
+            return false
+        }
+        let parsed = try netparse.parseTcp(tcpBuf.span(), 0, hl)
+        parsed.srcPort == 49152 && parsed.dstPort == 80 && parsed.opts.hasMss && parsed.opts.mss == 1440
+            && parsed.opts.hasTs && parsed.opts.tsVal == 1000 && parsed.opts.sackCount == 1
+            && parsed.opts.sacks[0].left == 100 && parsed.opts.sacks[0].right == 200
+    } catch _ { false }
+    if !ok4 { return fail("tcp6 options + checksum") }
+    true
+}
+
+func testBpfVm() -> Bool {
+    // Valid filter: accept IPv4 (ethertype == 0x0800) frames up to 1500 bytes, reject others.
+    let prog: [4]bpf.BpfInsn = [
+        bpf.BpfInsn.make(code: bpf.BPF_LD | bpf.BPF_H | bpf.BPF_ABS, jt: 0, jf: 0, k: 12),
+        bpf.BpfInsn.make(code: bpf.BPF_JMP | bpf.BPF_JEQ | bpf.BPF_K, jt: 0, jf: 1, k: 0x0800),
+        bpf.BpfInsn.make(code: bpf.BPF_RET | bpf.BPF_K, jt: 0, jf: 0, k: 1500),
+        bpf.BpfInsn.make(code: bpf.BPF_RET | bpf.BPF_K, jt: 0, jf: 0, k: 0),
+    ]
+    let validOk: Bool = do { try bpf.bpfValidate(prog.span(), count: 4); true } catch _ { false }
+    if !validOk { return fail("bpf valid program rejected") }
+
+    var ipFrame: [64]UInt8 = [0; 64]
+    ipFrame[12] = 0x08; ipFrame[13] = 0x00
+    if bpf.bpfEval(prog.span(), count: 4, pkt: ipFrame.span(), pktLen: 64, wireLen: 64) != 1500 {
+        return fail("bpf should accept ipv4")
+    }
+    ipFrame[12] = 0x08; ipFrame[13] = 0x06
+    if bpf.bpfEval(prog.span(), count: 4, pkt: ipFrame.span(), pktLen: 64, wireLen: 64) != 0 {
+        return fail("bpf should reject arp")
+    }
+
+    // Negative validator checks: div-by-zero, OOB jump, missing RET
+    let badDiv: [2]bpf.BpfInsn = [
+        bpf.BpfInsn.make(code: bpf.BPF_ALU | bpf.BPF_DIV | bpf.BPF_K, jt: 0, jf: 0, k: 0),
+        bpf.BpfInsn.make(code: bpf.BPF_RET | bpf.BPF_K, jt: 0, jf: 0, k: 0),
+    ]
+    let rejDiv: Bool = do { try bpf.bpfValidate(badDiv.span(), count: 2); false } catch _ { true }
+    if !rejDiv { return fail("bpf validator missed div-by-zero") }
+
+    let badJmp: [2]bpf.BpfInsn = [
+        bpf.BpfInsn.make(code: bpf.BPF_JMP | bpf.BPF_JA, jt: 0, jf: 0, k: 10),
+        bpf.BpfInsn.make(code: bpf.BPF_RET | bpf.BPF_K, jt: 0, jf: 0, k: 0),
+    ]
+    let rejJmp: Bool = do { try bpf.bpfValidate(badJmp.span(), count: 2); false } catch _ { true }
+    if !rejJmp { return fail("bpf validator missed OOB jump") }
+
+    let noRet: [1]bpf.BpfInsn = [
+        bpf.BpfInsn.make(code: bpf.BPF_LD | bpf.BPF_IMM, jt: 0, jf: 0, k: 1),
+    ]
+    let rejRet: Bool = do { try bpf.bpfValidate(noRet.span(), count: 1); false } catch _ { true }
+    if !rejRet { return fail("bpf validator missed missing RET") }
+    true
+}
+
+// Simulated packet-in-flight queue with deterministic 5% loss + 5% reordering
+struct SimPkt {
+    var inUse: Bool
+    var toServer: Bool
+    var deliverMs: UInt64
+    var hdr: netparse.TcpHdr
+    var len: Int
+    var data: [1500]UInt8
+
+    comptime static func empty() -> SimPkt {
+        SimPkt(inUse: false, toServer: false, deliverMs: 0, hdr: netparse.TcpHdr.empty(), len: 0, data: [0; 1500])
+    }
+}
+
+struct SimLink {
+    var pkts: [64]SimPkt
+    var rng: UInt64
+    var dropped: Int
+    var reordered: Int
+
+    comptime static func initial(_ seed: UInt64) -> SimLink {
+        SimLink(pkts: [SimPkt.empty(); 64], rng: seed, dropped: 0, reordered: 0)
+    }
+
+    inout func nextRand() -> UInt64 {
+        var x = self.rng
+        x = x ^ (x << 13)
+        x = x ^ (x >> 7)
+        x = x ^ (x << 17)
+        self.rng = x
+        x
+    }
+
+    inout func enqueueBatch(_ src: tcplib.TcpConn, batch: tcplib.TcpEmitBatch, toServer: Bool, nowMs: UInt64, impair: Bool) {
+        var i: Int = 0
+        while i < batch.count {
+            let d = copy batch.segs[i]
+            let r = self.nextRand() % 100
+            if impair && r < 5 {
+                self.dropped = self.dropped &+ 1
+                i = i &+ 1
+                continue
+            }
+            var delay: UInt64 = 10
+            if impair && r >= 5 && r < 10 {
+                delay = 45 // out-of-order delay!
+                self.reordered = self.reordered &+ 1
+            }
+            var slot: Int = -1
+            var k: Int = 0
+            while k < 64 {
+                if !self.pkts[k].inUse { slot = k; break }
+                k = k &+ 1
+            }
+            if slot >= 0 {
+                self.pkts[slot].inUse = true
+                self.pkts[slot].toServer = toServer
+                self.pkts[slot].deliverMs = nowMs &+ delay
+                self.pkts[slot].hdr = copy d.hdr
+                let plen = d.payloadLen.to[Int]()
+                self.pkts[slot].len = plen
+                if plen > 0 {
+                    var dsp = self.pkts[slot].data.mutSpan()
+                    let _ = tcplib.tcpEmitReadPayload(src, d, dst: &dsp, dstOff: 0)
+                }
+            }
+            i = i &+ 1
+        }
+    }
+}
+
+func runTcpTransferTest(algo: tcplib.TcpCcAlgo, seed: UInt64) -> Bool {
+    var cli = tcplib.TcpConn.empty()
+    var srv = tcplib.TcpConn.empty()
+    tcplib.tcpConnReset(&cli, localPort: 50000, remotePort: 8080, isIpv6: false, algo: algo)
+    tcplib.tcpConnReset(&srv, localPort: 8080, remotePort: 50000, isIpv6: false, algo: algo)
+    srv.state = .listen
+
+    var link = SimLink.initial(seed)
+    var nowMs: UInt64 = 100
+    var batch = tcplib.TcpEmitBatch.empty()
+
+    // 1. Handshake
+    tcplib.tcpConnect(&cli, iss: 0x1000_0000, nowMs: nowMs, batch: &batch)
+    link.enqueueBatch(cli, batch: batch, toServer: true, nowMs: nowMs, impair: false)
+
+    let totalBytes: Int = 262144 // 256 KiB under 5% loss + 5% reorder!
+    var sentTotal: Int = 0
+    var recvTotal: Int = 0
+    var txChunk: [4096]UInt8 = [0; 4096]
+    var rxChunk: [4096]UInt8 = [0; 4096]
+    var sentFin = false
+
+    var step: Int = 0
+    while step < 20000 {
+        nowMs = nowMs &+ 10
+        step = step &+ 1
+
+        // Deliver ready segments
+        var k: Int = 0
+        while k < 64 {
+            if link.pkts[k].inUse && link.pkts[k].deliverMs <= nowMs {
+                link.pkts[k].inUse = false
+                let hdr = copy link.pkts[k].hdr
+                let plen = link.pkts[k].len
+                if link.pkts[k].toServer {
+                    if srv.state == .listen && (hdr.flags & netparse.TCP_SYN) != 0 {
+                        tcplib.tcpAcceptSyn(&srv, synHdr: hdr, iss: 0x2000_0000, nowMs: nowMs, batch: &batch)
+                    } else {
+                        tcplib.tcpInput(&srv, seg: hdr, payload: link.pkts[k].data.span(), payloadOff: 0, payloadLen: plen, nowMs: nowMs, batch: &batch)
+                    }
+                    link.enqueueBatch(srv, batch: batch, toServer: false, nowMs: nowMs, impair: true)
+                } else {
+                    tcplib.tcpInput(&cli, seg: hdr, payload: link.pkts[k].data.span(), payloadOff: 0, payloadLen: plen, nowMs: nowMs, batch: &batch)
+                    link.enqueueBatch(cli, batch: batch, toServer: true, nowMs: nowMs, impair: true)
+                }
+            }
+            k = k &+ 1
+        }
+
+        // Feed client payload once established
+        if cli.state == .established && sentTotal < totalBytes {
+            let want = if totalBytes &- sentTotal < 4096 { totalBytes &- sentTotal } else { 4096 }
+            var j: Int = 0
+            while j < want {
+                txChunk[j] = ((sentTotal &+ j) &* 31 &+ 7).toWrapping[UInt8]()
+                j = j &+ 1
+            }
+            let n: Int = do {
+                try tcplib.tcpSend(&cli, data: txChunk.span(), len: want, nowMs: nowMs, batch: &batch)
+            } catch _ { 0 }
+            if n > 0 {
+                sentTotal = sentTotal &+ n
+                link.enqueueBatch(cli, batch: batch, toServer: true, nowMs: nowMs, impair: true)
+            }
+        } else if cli.state == .established && sentTotal == totalBytes && !sentFin {
+            sentFin = true
+            tcplib.tcpShutdownWr(&cli, nowMs: nowMs, batch: &batch)
+            link.enqueueBatch(cli, batch: batch, toServer: true, nowMs: nowMs, impair: true)
+        }
+
+        // Drain server receive buffer and verify every single byte!
+        while srv.rcvBufLen > 0 {
+            var rxSp = rxChunk.mutSpan()
+            let got = tcplib.tcpRecv(&srv, dst: &rxSp, cap: 4096, peek: false)
+            var j: Int = 0
+            while j < got {
+                let expect = ((recvTotal &+ j) &* 31 &+ 7).toWrapping[UInt8]()
+                if rxChunk[j] != expect {
+                    return fail("tcp payload byte mismatch")
+                }
+                j = j &+ 1
+            }
+            recvTotal = recvTotal &+ got
+        }
+
+        // Close server side once peer FIN seen and all bytes drained
+        if srv.state == .closeWait && srv.rcvBufLen == 0 {
+            tcplib.tcpShutdownWr(&srv, nowMs: nowMs, batch: &batch)
+            link.enqueueBatch(srv, batch: batch, toServer: false, nowMs: nowMs, impair: true)
+        }
+
+        // Periodic 10 ms TCP ticks
+        tcplib.tcpTick(&cli, nowMs: nowMs, batch: &batch)
+        link.enqueueBatch(cli, batch: batch, toServer: true, nowMs: nowMs, impair: true)
+        tcplib.tcpTick(&srv, nowMs: nowMs, batch: &batch)
+        link.enqueueBatch(srv, batch: batch, toServer: false, nowMs: nowMs, impair: true)
+
+        if recvTotal == totalBytes && srv.state == .closed && (cli.state == .timeWait || cli.state == .closed) {
+            if link.dropped == 0 || link.reordered == 0 {
+                return fail("impairment link did not inject loss+reorder")
+            }
+            return true
+        }
+    }
+    fail("tcp transfer timed out under loss+reorder")
+}
+
+func testParserFuzz100k() -> Bool {
+    var rng: UInt64 = 0x5642_4d35_cafe_babe
+    var buf: [256]UInt8 = [0; 256]
+    var insns: [16]bpf.BpfInsn = [bpf.BpfInsn.empty(); 16]
+    let z6: [16]UInt8 = [0; 16]
+
+    var it: Int = 0
+    while it < 100000 {
+        rng = rng ^ (rng << 13)
+        rng = rng ^ (rng >> 7)
+        rng = rng ^ (rng << 17)
+        let len = (rng % 200).to[Int]()
+        var i: Int = 0
+        while i < len {
+            rng = rng &* 6364136223846793005 &+ 1442695040888963407
+            buf[i] = ((rng >> 32) & 0xff).toWrapping[UInt8]()
+            i = i &+ 1
+        }
+        let sp = buf.span()
+        let _ = do { let _ = try netparse.parseEth(sp, len); true } catch _ { false }
+        let _ = do { let _ = try netparse.parseArp(sp, 0, len); true } catch _ { false }
+        let _ = do { let _ = try netparse.parseIpv4(sp, 0, len, checkCksum: true); true } catch _ { false }
+        let _ = do { let _ = try netparse.parseIcmp4(sp, 0, len, checkCksum: true); true } catch _ { false }
+        let _ = do { let _ = try netparse.parseIpv6(sp, 0, len); true } catch _ { false }
+        let _ = do { let _ = try netparse.parseIcmp6(sp, 0, len, src6: z6, dst6: z6, checkCksum: true); true } catch _ { false }
+        let _ = netparse.parseNdpOpts(sp, 0, len)
+        let _ = do { let _ = try netparse.parseUdp(sp, 0, len); true } catch _ { false }
+        let _ = do { let _ = try netparse.parseTcp(sp, 0, len); true } catch _ { false }
+
+        if (it % 10) == 0 && len >= 8 {
+            let icnt = if (len / 8) > 16 { 16 } else { len / 8 }
+            var j: Int = 0
+            while j < icnt {
+                insns[j] = bpf.BpfInsn(
+                    code: netparse.le16Read(sp, j * 8),
+                    jt: buf[j * 8 &+ 2],
+                    jf: buf[j * 8 &+ 3],
+                    k: netparse.le32Read(sp, j * 8 &+ 4)
+                )
+                j = j &+ 1
+            }
+            let ok: Bool = do { try bpf.bpfValidate(insns.span(), count: icnt); true } catch _ { false }
+            if ok {
+                let _ = bpf.bpfEval(insns.span(), count: icnt, pkt: sp, pktLen: len, wireLen: len)
+            }
+        }
+        it = it &+ 1
+    }
+    true
+}
+
+public func main() -> Int32 {
+    if !testNetparseRoundTrips() { return 1 }
+    if !testBpfVm() { return 2 }
+    if !runTcpTransferTest(algo: .newreno, seed: 0x1111_2222_3333_4444) { return 3 }
+    if !runTcpTransferTest(algo: .cubic, seed: 0x5555_6666_7777_8888) { return 4 }
+    if !testParserFuzz100k() { return 5 }
+    io.print("VB_HOST_M5_OK (netparse + BPF VM + TCP NewReno/CUBIC 5% loss+reorder + 100k fuzz)")
+    0
+}

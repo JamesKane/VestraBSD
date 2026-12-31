@@ -1,0 +1,1867 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Layer 5 Zero-Unsafe Instance-Based Network Stack (`struct NetStack`):
+// interfaces (lo0 + L4 virtio-net), IPv4/IPv6 addresses & SLAAC, longest-prefix
+// FIB routing, ARP/NDP neighbour caches with pending Packet queues, ICMPv4/v6
+// Echo & NDP/RA handling, and raw L2 TX/RX with BPF tap
+// (docs/lld/interfaces-and-routes.md).
+
+module svc_net.netstack
+forbid RawMemory, Mmio, Asm, Extern
+
+import core.exec_sched
+import drivers.net
+import foundation.errno
+import foundation.log
+import foundation.sync
+import foundation.types
+import lease_core
+import netparse
+import svc_net.bpf
+import svc_net.packet
+
+public const MAX_NETIFS: Int = 8
+public const MAX_IF_ADDR4: Int = 8
+public const MAX_IF_ADDR6: Int = 8
+public const MAX_ROUTES4: Int = 64
+public const MAX_ROUTES6: Int = 64
+public const MAX_NEIGH4: Int = 64
+public const MAX_NEIGH6: Int = 64
+public const MAX_NEIGH_PENDING: Int = 4
+
+// FreeBSD IFF_* interface flags (net/if.h)
+public const IFF_UP: UInt32 = 0x1
+public const IFF_BROADCAST: UInt32 = 0x2
+public const IFF_LOOPBACK: UInt32 = 0x8
+public const IFF_RUNNING: UInt32 = 0x40
+public const IFF_NOARP: UInt32 = 0x80
+public const IFF_PROMISC: UInt32 = 0x100
+public const IFF_SIMPLEX: UInt32 = 0x800
+public const IFF_MULTICAST: UInt32 = 0x8000
+public const IFF_DRV_RUNNING: UInt32 = 0x40
+
+// FreeBSD RTF_* route flags (net/route.h)
+public const RTF_UP: UInt32 = 0x1
+public const RTF_GATEWAY: UInt32 = 0x2
+public const RTF_HOST: UInt32 = 0x4
+public const RTF_LLINFO: UInt32 = 0x400
+public const RTF_STATIC: UInt32 = 0x800
+public const RTF_LOCAL: UInt32 = 0x200000
+
+// Neighbour states
+public const NEIGH_EMPTY: UInt8 = 0
+public const NEIGH_INCOMPLETE: UInt8 = 1
+public const NEIGH_REACHABLE: UInt8 = 2
+public const NEIGH_STALE: UInt8 = 3
+
+public struct IfAddr4 {
+    public var inUse: Bool
+    public var addr: UInt32       // host byte order (e.g. 0x0a00020f = 10.0.2.15)
+    public var mask: UInt32       // host byte order (e.g. 0xffffff00)
+    public var broadcast: UInt32
+
+    public comptime static func empty() -> IfAddr4 {
+        IfAddr4(inUse: false, addr: 0, mask: 0, broadcast: 0)
+    }
+}
+
+public struct IfAddr6 {
+    public var inUse: Bool
+    public var addr: [16]UInt8
+    public var prefixLen: UInt8
+    public var flags: UInt32      // IN6_IFF_* (e.g. autoconf)
+
+    public comptime static func empty() -> IfAddr6 {
+        IfAddr6(inUse: false, addr: [0; 16], prefixLen: 0, flags: 0)
+    }
+}
+
+public struct IfStats {
+    public var rxPackets: UInt64
+    public var rxBytes: UInt64
+    public var txPackets: UInt64
+    public var txBytes: UInt64
+    public var rxErrors: UInt64
+    public var txErrors: UInt64
+
+    public comptime static func empty() -> IfStats {
+        IfStats(rxPackets: 0, rxBytes: 0, txPackets: 0, txBytes: 0, rxErrors: 0, txErrors: 0)
+    }
+}
+
+public struct NetIf {
+    public var inUse: Bool
+    public var ifIndex: UInt32
+    public var name: [16]UInt8
+    public var nameLen: Int
+    public var isLoopback: Bool
+    public var flags: UInt32
+    public var mtu: UInt32
+    public var mac: [6]UInt8
+    public var nicDevId: UInt32
+    public var addr4: [8]IfAddr4
+    public var addr6: [8]IfAddr6
+    public var stats: IfStats
+
+    public comptime static func empty() -> NetIf {
+        NetIf(
+            inUse: false,
+            ifIndex: 0,
+            name: [0; 16],
+            nameLen: 0,
+            isLoopback: false,
+            flags: 0,
+            mtu: 1500,
+            mac: [0; 6],
+            nicDevId: 0,
+            addr4: [IfAddr4.empty(); 8],
+            addr6: [IfAddr6.empty(); 8],
+            stats: IfStats.empty()
+        )
+    }
+}
+
+public struct Route4 {
+    public var inUse: Bool
+    public var dst: UInt32
+    public var mask: UInt32
+    public var prefixLen: UInt8
+    public var gateway: UInt32
+    public var ifIndex: UInt32
+    public var flags: UInt32
+
+    public comptime static func empty() -> Route4 {
+        Route4(inUse: false, dst: 0, mask: 0, prefixLen: 0, gateway: 0, ifIndex: 0, flags: 0)
+    }
+}
+
+public struct Route6 {
+    public var inUse: Bool
+    public var dst: [16]UInt8
+    public var prefixLen: UInt8
+    public var gateway: [16]UInt8
+    public var ifIndex: UInt32
+    public var flags: UInt32
+
+    public comptime static func empty() -> Route6 {
+        Route6(inUse: false, dst: [0; 16], prefixLen: 0, gateway: [0; 16], ifIndex: 0, flags: 0)
+    }
+}
+
+public struct Neigh4 {
+    public var state: UInt8
+    public var ip: UInt32
+    public var mac: [6]UInt8
+    public var ifIndex: UInt32
+    public var expiresMs: UInt64
+    public var pendingCount: Int
+    public var pendingSlots: [4]UInt32
+
+    public comptime static func empty() -> Neigh4 {
+        Neigh4(state: NEIGH_EMPTY, ip: 0, mac: [0; 6], ifIndex: 0, expiresMs: 0, pendingCount: 0, pendingSlots: [0; 4])
+    }
+}
+
+public struct Neigh6 {
+    public var state: UInt8
+    public var ip: [16]UInt8
+    public var mac: [6]UInt8
+    public var ifIndex: UInt32
+    public var expiresMs: UInt64
+    public var pendingCount: Int
+    public var pendingSlots: [4]UInt32
+
+    public comptime static func empty() -> Neigh6 {
+        Neigh6(state: NEIGH_EMPTY, ip: [0; 16], mac: [0; 6], ifIndex: 0, expiresMs: 0, pendingCount: 0, pendingSlots: [0; 4])
+    }
+}
+
+// Explicit VNET-ready network stack instance (zero global protocol assumptions).
+public struct NetStack {
+    public var initialized: Bool
+    public var ip4IdSeq: UInt16
+    public var ifs: [8]NetIf
+    public var routes4: [64]Route4
+    public var routes6: [64]Route6
+    public var neigh4: [64]Neigh4
+    public var neigh6: [64]Neigh6
+
+    public comptime static func empty() -> NetStack {
+        NetStack(
+            initialized: false,
+            ip4IdSeq: 1,
+            ifs: [NetIf.empty(); 8],
+            routes4: [Route4.empty(); 64],
+            routes6: [Route6.empty(); 64],
+            neigh4: [Neigh4.empty(); 64],
+            neigh6: [Neigh6.empty(); 64]
+        )
+    }
+}
+
+// Transport RX dispatch hooks registered by svc_net.transport
+struct TransportRxHooks {
+    var onIpv4: (fn(UInt32, netparse.Ipv4Hdr, Span[UInt8], Int, Int) -> Unit)?
+    var onIpv6: (fn(UInt32, netparse.Ipv6Hdr, Span[UInt8], Int, Int) -> Unit)?
+
+    comptime static func empty() -> TransportRxHooks {
+        TransportRxHooks(onIpv4: nil, onIpv6: nil)
+    }
+}
+
+static gStack: sync.SpinLock[NetStack] = sync.SpinLock[NetStack].make(NetStack.empty())
+static gRxHooks: sync.SpinLock[TransportRxHooks] = sync.SpinLock[TransportRxHooks].make(TransportRxHooks.empty())
+
+public func netNowMs() -> UInt64 {
+    let freq = exec_sched.ticksFreq()
+    if freq == 0 { return 0 }
+    (exec_sched.ticksNow() * 1000) / freq
+}
+
+public func netRegisterTransportHooks(
+    onIpv4: fn(UInt32, netparse.Ipv4Hdr, Span[UInt8], Int, Int) -> Unit,
+    onIpv6: fn(UInt32, netparse.Ipv6Hdr, Span[UInt8], Int, Int) -> Unit
+) {
+    gRxHooks.withLock({ h =>
+        h.onIpv4 = onIpv4
+        h.onIpv6 = onIpv6
+    })
+}
+
+// MARK: - Helpers
+
+public func maskToPrefixLen4(_ mask: UInt32) -> UInt8 {
+    var m = mask
+    var c: UInt8 = 0
+    while (m & 0x8000_0000) != 0 {
+        c = c &+ 1
+        m = m << 1
+    }
+    c
+}
+
+public func prefixLenToMask4(_ plen: UInt8) -> UInt32 {
+    if plen == 0 { return 0 }
+    if plen >= 32 { return 0xffff_ffff }
+    0xffff_ffff << (32 &- plen.to[UInt32]())
+}
+
+func namesEqual(_ a: [16]UInt8, _ alen: Int, _ b: Span[UInt8], _ blen: Int) -> Bool {
+    if alen != blen || alen <= 0 { return false }
+    var i: Int = 0
+    while i < alen {
+        if a[i] != (b.get(i) ?? 0) { return false }
+        i = i &+ 1
+    }
+    true
+}
+
+func findIfByIndexLocked(_ ns: NetStack, _ ifIndex: UInt32) -> Int {
+    if ifIndex == 0 || ifIndex.to[Int]() > MAX_NETIFS { return -1 }
+    let idx = (ifIndex &- 1).to[Int]()
+    if ns.ifs[idx].inUse { idx } else { -1 }
+}
+
+func findIfByNameLocked(_ ns: NetStack, _ name: Span[UInt8], _ len: Int) -> Int {
+    var i: Int = 0
+    while i < MAX_NETIFS {
+        if ns.ifs[i].inUse && namesEqual(ns.ifs[i].name, ns.ifs[i].nameLen, name, len) {
+            return i
+        }
+        i = i &+ 1
+    }
+    -1
+}
+
+func findIfByNicLocked(_ ns: NetStack, _ nicDevId: UInt32) -> Int {
+    var i: Int = 0
+    while i < MAX_NETIFS {
+        if ns.ifs[i].inUse && ns.ifs[i].nicDevId == nicDevId {
+            return i
+        }
+        i = i &+ 1
+    }
+    -1
+}
+
+func isLocalAddr4Locked(_ ns: NetStack, _ ip: UInt32) -> Bool {
+    if (ip & 0xff00_0000) == 0x7f00_0000 { return true }
+    var i: Int = 0
+    while i < MAX_NETIFS {
+        if ns.ifs[i].inUse {
+            var a: Int = 0
+            while a < MAX_IF_ADDR4 {
+                if ns.ifs[i].addr4[a].inUse && ns.ifs[i].addr4[a].addr == ip {
+                    return true
+                }
+                a = a &+ 1
+            }
+        }
+        i = i &+ 1
+    }
+    false
+}
+
+func isLocalAddr6Locked(_ ns: NetStack, _ ip: [16]UInt8) -> Bool {
+    if netparse.ip6IsLoopback(ip) { return true }
+    var i: Int = 0
+    while i < MAX_NETIFS {
+        if ns.ifs[i].inUse {
+            var a: Int = 0
+            while a < MAX_IF_ADDR6 {
+                if ns.ifs[i].addr6[a].inUse && netparse.ip6Equal(ns.ifs[i].addr6[a].addr, ip) {
+                    return true
+                }
+                a = a &+ 1
+            }
+        }
+        i = i &+ 1
+    }
+    false
+}
+
+func addRoute4Locked(_ ns: inout NetStack, dst: UInt32, mask: UInt32, gw: UInt32, ifIndex: UInt32, flags: UInt32) {
+    let netDst = dst & mask
+    let plen = maskToPrefixLen4(mask)
+    var freeIdx: Int = -1
+    var i: Int = 0
+    while i < MAX_ROUTES4 {
+        if ns.routes4[i].inUse {
+            if ns.routes4[i].dst == netDst && ns.routes4[i].mask == mask {
+                ns.routes4[i].gateway = gw
+                ns.routes4[i].ifIndex = ifIndex
+                ns.routes4[i].flags = flags | RTF_UP
+                return
+            }
+        } else if freeIdx < 0 {
+            freeIdx = i
+        }
+        i = i &+ 1
+    }
+    if freeIdx >= 0 {
+        ns.routes4[freeIdx] = Route4(
+            inUse: true,
+            dst: netDst,
+            mask: mask,
+            prefixLen: plen,
+            gateway: gw,
+            ifIndex: ifIndex,
+            flags: flags | RTF_UP
+        )
+    }
+}
+
+func delRoute4Locked(_ ns: inout NetStack, dst: UInt32, mask: UInt32) -> Bool {
+    let netDst = dst & mask
+    var i: Int = 0
+    while i < MAX_ROUTES4 {
+        if ns.routes4[i].inUse && ns.routes4[i].dst == netDst && ns.routes4[i].mask == mask {
+            ns.routes4[i] = Route4.empty()
+            return true
+        }
+        i = i &+ 1
+    }
+    false
+}
+
+func maskIp6(_ ip: [16]UInt8, prefixLen: UInt8) -> [16]UInt8 {
+    var out: [16]UInt8 = [0; 16]
+    let bits = if prefixLen > 128 { 128 } else { prefixLen.to[Int]() }
+    let fullBytes = bits / 8
+    let remBits = bits % 8
+    var i: Int = 0
+    while i < fullBytes {
+        out[i] = ip[i]
+        i = i &+ 1
+    }
+    if remBits > 0 && fullBytes < 16 {
+        let mask: UInt8 = (0xff << (8 &- remBits)).toWrapping[UInt8]()
+        out[fullBytes] = ip[fullBytes] & mask
+    }
+    out
+}
+
+func addRoute6Locked(_ ns: inout NetStack, dst: [16]UInt8, prefixLen: UInt8, gw: [16]UInt8, ifIndex: UInt32, flags: UInt32) {
+    let netDst = maskIp6(dst, prefixLen: prefixLen)
+    var freeIdx: Int = -1
+    var i: Int = 0
+    while i < MAX_ROUTES6 {
+        if ns.routes6[i].inUse {
+            if ns.routes6[i].prefixLen == prefixLen && netparse.ip6Equal(ns.routes6[i].dst, netDst) {
+                ns.routes6[i].gateway = gw
+                ns.routes6[i].ifIndex = ifIndex
+                ns.routes6[i].flags = flags | RTF_UP
+                return
+            }
+        } else if freeIdx < 0 {
+            freeIdx = i
+        }
+        i = i &+ 1
+    }
+    if freeIdx >= 0 {
+        ns.routes6[freeIdx] = Route6(
+            inUse: true,
+            dst: netDst,
+            prefixLen: prefixLen,
+            gateway: gw,
+            ifIndex: ifIndex,
+            flags: flags | RTF_UP
+        )
+    }
+}
+
+func delRoute6Locked(_ ns: inout NetStack, dst: [16]UInt8, prefixLen: UInt8) -> Bool {
+    let netDst = maskIp6(dst, prefixLen: prefixLen)
+    var i: Int = 0
+    while i < MAX_ROUTES6 {
+        if ns.routes6[i].inUse && ns.routes6[i].prefixLen == prefixLen && netparse.ip6Equal(ns.routes6[i].dst, netDst) {
+            ns.routes6[i] = Route6.empty()
+            return true
+        }
+        i = i &+ 1
+    }
+    false
+}
+
+func addAddr4Locked(_ ns: inout NetStack, ifIdx: Int, addr: UInt32, mask: UInt32, bcast: UInt32) {
+    var freeIdx: Int = -1
+    var i: Int = 0
+    while i < MAX_IF_ADDR4 {
+        if ns.ifs[ifIdx].addr4[i].inUse {
+            if ns.ifs[ifIdx].addr4[i].addr == addr {
+                ns.ifs[ifIdx].addr4[i].mask = mask
+                ns.ifs[ifIdx].addr4[i].broadcast = bcast
+                addRoute4Locked(&ns, dst: addr & mask, mask: mask, gw: 0, ifIndex: ns.ifs[ifIdx].ifIndex, flags: 0)
+                addRoute4Locked(&ns, dst: addr, mask: 0xffff_ffff, gw: 0, ifIndex: 1, flags: RTF_HOST | RTF_LOCAL)
+                return
+            }
+        } else if freeIdx < 0 {
+            freeIdx = i
+        }
+        i = i &+ 1
+    }
+    if freeIdx >= 0 {
+        ns.ifs[ifIdx].addr4[freeIdx] = IfAddr4(inUse: true, addr: addr, mask: mask, broadcast: bcast)
+        addRoute4Locked(&ns, dst: addr & mask, mask: mask, gw: 0, ifIndex: ns.ifs[ifIdx].ifIndex, flags: 0)
+        addRoute4Locked(&ns, dst: addr, mask: 0xffff_ffff, gw: 0, ifIndex: 1, flags: RTF_HOST | RTF_LOCAL)
+    }
+}
+
+func addAddr6Locked(_ ns: inout NetStack, ifIdx: Int, addr: [16]UInt8, prefixLen: UInt8, flags: UInt32) {
+    var freeIdx: Int = -1
+    var i: Int = 0
+    while i < MAX_IF_ADDR6 {
+        if ns.ifs[ifIdx].addr6[i].inUse {
+            if netparse.ip6Equal(ns.ifs[ifIdx].addr6[i].addr, addr) {
+                ns.ifs[ifIdx].addr6[i].prefixLen = prefixLen
+                ns.ifs[ifIdx].addr6[i].flags = flags
+                addRoute6Locked(&ns, dst: addr, prefixLen: prefixLen, gw: [0; 16], ifIndex: ns.ifs[ifIdx].ifIndex, flags: 0)
+                return
+            }
+        } else if freeIdx < 0 {
+            freeIdx = i
+        }
+        i = i &+ 1
+    }
+    if freeIdx >= 0 {
+        ns.ifs[ifIdx].addr6[freeIdx] = IfAddr6(inUse: true, addr: addr, prefixLen: prefixLen, flags: flags)
+        addRoute6Locked(&ns, dst: addr, prefixLen: prefixLen, gw: [0; 16], ifIndex: ns.ifs[ifIdx].ifIndex, flags: 0)
+        addRoute6Locked(&ns, dst: addr, prefixLen: 128, gw: [0; 16], ifIndex: 1, flags: RTF_HOST | RTF_LOCAL)
+    }
+}
+
+// MARK: - Bootstrap & L4 NIC Attach/Detach
+
+public func netStackInit() {
+    gStack.withLock({ ns =>
+        if ns.initialized { return }
+        ns.initialized = true
+
+        // Interface 1: lo0
+        var lo = NetIf.empty()
+        lo.inUse = true
+        lo.ifIndex = 1
+        lo.name[0] = b'l'
+        lo.name[1] = b'o'
+        lo.name[2] = b'0'
+        lo.nameLen = 3
+        lo.isLoopback = true
+        lo.flags = IFF_UP | IFF_LOOPBACK | IFF_RUNNING | IFF_MULTICAST
+        lo.mtu = 16384
+        ns.ifs[0] = lo
+
+        addAddr4Locked(&ns, ifIdx: 0, addr: 0x7f00_0001, mask: 0xff00_0000, bcast: 0x7fff_ffff)
+        addAddr6Locked(&ns, ifIdx: 0, addr: netparse.ip6Loopback(), prefixLen: 128, flags: 0)
+        var fe80Lo: [16]UInt8 = [0; 16]
+        fe80Lo[0] = 0xfe
+        fe80Lo[1] = 0x80
+        fe80Lo[15] = 1
+        addAddr6Locked(&ns, ifIdx: 0, addr: fe80Lo, prefixLen: 64, flags: 0)
+    })
+
+    // Start dedicated lo0-rx worker thread so loopback TX->RX never recurses on syscall stacks!
+    let spawnLo: Bool = gLoQ.withLock({ q =>
+        if q.workerStarted { return false }
+        q.workerStarted = true
+        true
+    })
+    if spawnLo {
+        let _ = do {
+            let _ = try exec_sched.threadSpawn(
+                name: "lo0-rx",
+                entry: lo0RxWorker,
+                arg: 0,
+                priority: 18,
+                cpuBinding: types.CPU_NONE,
+                joinable: false
+            )
+            true
+        } catch _ { false }
+    }
+
+    // Wire L4 NIC attach/detach/RX hooks (automatically attaches any NIC already found by PCI!)
+    net.netSetHooks(onAttach: onNicAttach, onDetach: onNicDetach, onRx: onNicRx)
+}
+
+func onNicAttach(_ nicDevId: UInt32) {
+    let info = if let d = net.netGetInfo(nicDevId) { d } else { return }
+    let ll = netparse.makeEui64LinkLocal(info.mac)
+    let ifIndex: UInt32 = gStack.withLock({ ns =>
+        var slot: Int = -1
+        var i: Int = 1 // slot 0 is lo0
+        while i < MAX_NETIFS {
+            if !ns.ifs[i].inUse {
+                slot = i
+                break
+            }
+            i = i &+ 1
+        }
+        if slot < 0 { return 0 }
+        var nif = NetIf.empty()
+        nif.inUse = true
+        nif.ifIndex = (slot &+ 1).toWrapping[UInt32]()
+        nif.name = info.name
+        nif.nameLen = info.nameLen
+        nif.isLoopback = false
+        nif.flags = IFF_BROADCAST | IFF_SIMPLEX | IFF_MULTICAST | IFF_RUNNING
+        nif.mtu = info.mtu
+        nif.mac = info.mac
+        nif.nicDevId = nicDevId
+        let outIfIdx = nif.ifIndex
+        ns.ifs[slot] = nif
+        // Pre-install EUI-64 link-local fe80:: address
+        addAddr6Locked(&ns, ifIdx: slot, addr: ll, prefixLen: 64, flags: 0)
+        outIfIdx
+    })
+    if ifIndex != 0 {
+        var lb = log.LogBuf.empty()
+        lb.appendStr("  netstack: attached if")
+        lb.appendDec(ifIndex.to[UInt64]())
+        lb.appendStr(" (vtnet")
+        lb.appendDec(info.unit.to[UInt64]())
+        lb.appendStr(")")
+        lb.flush()
+    }
+}
+
+func onNicDetach(_ nicDevId: UInt32) {
+    // Drain & free any pending neighbour packets for this interface outside gStack!
+    var dropSlots: [32]UInt32 = [0; 32]
+    var dropCount: Int = 0
+
+    gStack.withLock({ ns =>
+        let idx = findIfByNicLocked(ns, nicDevId)
+        if idx < 0 { return }
+        let ifIndex = ns.ifs[idx].ifIndex
+        ns.ifs[idx].flags = ns.ifs[idx].flags & ~(IFF_UP | IFF_RUNNING)
+        ns.ifs[idx].nicDevId = 0
+
+        var n4: Int = 0
+        while n4 < MAX_NEIGH4 {
+            if ns.neigh4[n4].state != NEIGH_EMPTY && ns.neigh4[n4].ifIndex == ifIndex {
+                var p: Int = 0
+                while p < ns.neigh4[n4].pendingCount && dropCount < 32 {
+                    dropSlots[dropCount] = ns.neigh4[n4].pendingSlots[p]
+                    dropCount = dropCount &+ 1
+                    p = p &+ 1
+                }
+                ns.neigh4[n4] = Neigh4.empty()
+            }
+            n4 = n4 &+ 1
+        }
+        var n6: Int = 0
+        while n6 < MAX_NEIGH6 {
+            if ns.neigh6[n6].state != NEIGH_EMPTY && ns.neigh6[n6].ifIndex == ifIndex {
+                var p: Int = 0
+                while p < ns.neigh6[n6].pendingCount && dropCount < 32 {
+                    dropSlots[dropCount] = ns.neigh6[n6].pendingSlots[p]
+                    dropCount = dropCount &+ 1
+                    p = p &+ 1
+                }
+                ns.neigh6[n6] = Neigh6.empty()
+            }
+            n6 = n6 &+ 1
+        }
+    })
+
+    var di: Int = 0
+    while di < dropCount {
+        if dropSlots[di] != 0 {
+            packet.pktPoolFree(dropSlots[di])
+        }
+        di = di &+ 1
+    }
+}
+
+// MARK: - Asynchronous Loopback RX Queue (eliminates TX->RX stack recursion)
+
+const WCHAN_LO_RX: UInt64 = 0x5642_4c4f_3052_5800
+const MAX_LO_Q: Int = 64
+
+struct LoQueue {
+    var head: Int
+    var tail: Int
+    var count: Int
+    var ifIndices: [64]UInt32
+    var slots: [64]UInt32
+    var workerStarted: Bool
+
+    comptime static func empty() -> LoQueue {
+        LoQueue(
+            head: 0,
+            tail: 0,
+            count: 0,
+            ifIndices: [0; 64],
+            slots: [0; 64],
+            workerStarted: false
+        )
+    }
+}
+
+static gLoQ: sync.SpinLock[LoQueue] = sync.SpinLock[LoQueue].make(LoQueue.empty())
+
+func lo0RxWorker(_ arg: UInt64) using exec_sched.Sleepable {
+    let _ = arg
+    var frame: [1600]UInt8 = [0; 1600]
+    while true {
+        let (hasItem, ifIdx, slotId): (Bool, UInt32, UInt32) = gLoQ.withLock({ q =>
+            if q.count <= 0 { return (false, 0, 0) }
+            let h = q.head
+            let ii = q.ifIndices[h]
+            let sl = q.slots[h]
+            q.ifIndices[h] = 0
+            q.slots[h] = 0
+            q.head = (h &+ 1) % MAX_LO_Q
+            q.count = q.count &- 1
+            (true, ii, sl)
+        })
+        if !hasItem {
+            exec_sched.wchanSleep(key: WCHAN_LO_RX, timeoutMs: 20)
+            continue
+        }
+        if slotId != 0 {
+            let pkt = packet.pktFromSlot(slotId)
+            var fsp = frame.mutSpan()
+            let flen = packet.pktCopyOut(pkt, off: 0, dst: &fsp, cap: 1600)
+            pkt.release()
+            if flen > 0 {
+                processL2Frame(ifIndex: ifIdx, frame: frame.span(), len: flen, alreadyTappedBpf: true)
+            }
+        }
+    }
+}
+
+// MARK: - Low-Level L2 Transmit Helper (with BPF TX tap)
+
+func transmitL2(ifIndex: UInt32, frame: Span[UInt8], len: Int) {
+    if ifIndex == 0 || len <= 0 || len > frame.count { return }
+    let (valid, isLo, nicId): (Bool, Bool, UInt32) = gStack.withLock({ ns =>
+        let idx = findIfByIndexLocked(ns, ifIndex)
+        if idx < 0 { return (false, false, 0) }
+        ns.ifs[idx].stats.txPackets = ns.ifs[idx].stats.txPackets &+ 1
+        ns.ifs[idx].stats.txBytes = ns.ifs[idx].stats.txBytes &+ len.to[UInt64]()
+        (true, ns.ifs[idx].isLoopback, ns.ifs[idx].nicDevId)
+    })
+    if !valid { return }
+
+    bpf.bpfTap(ifIndex: ifIndex, isTx: true, frame: frame, len: len)
+
+    if isLo {
+        let slotId: UInt32 = do {
+            let pkt = try packet.pktAllocFromBytes(frame, len: len, headroom: 0)
+            pkt.intoSlot()
+        } catch _ { 0 }
+        if slotId == 0 { return }
+        let queued: Bool = gLoQ.withLock({ q =>
+            if q.count >= MAX_LO_Q { return false }
+            let t = q.tail
+            q.ifIndices[t] = ifIndex
+            q.slots[t] = slotId
+            q.tail = (t &+ 1) % MAX_LO_Q
+            q.count = q.count &+ 1
+            true
+        })
+        if !queued {
+            packet.pktPoolFree(slotId)
+            return
+        }
+        exec_sched.wchanWakeAll(key: WCHAN_LO_RX)
+        return
+    }
+    if nicId != 0 {
+        let _ = do {
+            try net.netTransmit(nicId, frame, len)
+            true
+        } catch _ {
+            gStack.withLock({ ns =>
+                let idx = findIfByIndexLocked(ns, ifIndex)
+                if idx >= 0 { ns.ifs[idx].stats.txErrors = ns.ifs[idx].stats.txErrors &+ 1 }
+            })
+            false
+        }
+    }
+}
+
+// Raw L2 write from /dev/bpf (e.g. dhclient sending raw Ethernet DHCPDISCOVER/REQUEST!)
+public func netSendRawL2(ifIndex: UInt32, hdrCmplt: Bool, frame: Span[UInt8], len: Int) throws(errno.Errno) {
+    if len < netparse.ETH_HLEN || len > 1600 || len > frame.count { throw errno.EINVAL }
+    var buf: [1600]UInt8 = [0; 1600]
+    var i: Int = 0
+    while i < len {
+        buf[i] = frame.get(i) ?? 0
+        i = i &+ 1
+    }
+    if !hdrCmplt {
+        let (ok, mac): (Bool, [6]UInt8) = gStack.withLock({ ns =>
+            let idx = findIfByIndexLocked(ns, ifIndex)
+            if idx < 0 { return (false, [0; 6]) }
+            (true, ns.ifs[idx].mac)
+        })
+        if !ok { throw errno.ENXIO }
+        var m: Int = 0
+        while m < 6 {
+            buf[6 &+ m] = mac[m]
+            m = m &+ 1
+        }
+    }
+    transmitL2(ifIndex: ifIndex, frame: buf.span(), len: len)
+}
+
+// MARK: - ARP & NDP Control Frame Generators
+
+func sendArpFrame(ifIndex: UInt32, oper: UInt16, targetIp: UInt32, targetMac: [6]UInt8, ethDst: [6]UInt8) {
+    let (ok, srcMac, srcIp): (Bool, [6]UInt8, UInt32) = gStack.withLock({ ns =>
+        let idx = findIfByIndexLocked(ns, ifIndex)
+        if idx < 0 { return (false, [0; 6], 0) }
+        var sip: UInt32 = 0
+        var a: Int = 0
+        while a < MAX_IF_ADDR4 {
+            if ns.ifs[idx].addr4[a].inUse {
+                sip = ns.ifs[idx].addr4[a].addr
+                break
+            }
+            a = a &+ 1
+        }
+        (true, ns.ifs[idx].mac, sip)
+    })
+    if !ok { return }
+
+    var frame: [64]UInt8 = [0; 64]
+    var sp = frame.mutSpan()
+    let eth = netparse.EthHdr(dst: ethDst, src: srcMac, ethertype: netparse.ETH_TYPE_ARP, hasVlan: false, vlanTci: 0, hdrLen: netparse.ETH_HLEN)
+    let arp = netparse.ArpHdr(
+        htype: netparse.ARP_HTYPE_ETH,
+        ptype: netparse.ETH_TYPE_IPV4,
+        hlen: 6,
+        plen: 4,
+        oper: oper,
+        sha: srcMac,
+        spa: srcIp,
+        tha: targetMac,
+        tpa: targetIp
+    )
+    let _ = do {
+        let off = try netparse.writeEth(&sp, 0, eth)
+        let _ = try netparse.writeArp(&sp, off, arp)
+        true
+    } catch _ { false }
+    transmitL2(ifIndex: ifIndex, frame: frame.span(), len: 60)
+}
+
+func pickSrcIp6Locked(_ ns: NetStack, ifIdx: Int, dst6: [16]UInt8) -> [16]UInt8 {
+    let wantLinkLocal = netparse.ip6IsLinkLocal(dst6) || netparse.ip6IsMulticast(dst6)
+    var fallback: [16]UInt8 = [0; 16]
+    var hasFallback = false
+    var i: Int = 0
+    while i < MAX_IF_ADDR6 {
+        if ns.ifs[ifIdx].addr6[i].inUse {
+            let a = ns.ifs[ifIdx].addr6[i].addr
+            let isLL = netparse.ip6IsLinkLocal(a)
+            if wantLinkLocal && isLL { return a }
+            if !wantLinkLocal && !isLL { return a }
+            if !hasFallback {
+                fallback = a
+                hasFallback = true
+            }
+        }
+        i = i &+ 1
+    }
+    fallback
+}
+
+public func netSendRouterSolicit(ifIndex: UInt32) {
+    let (ok, srcMac, srcIp6): (Bool, [6]UInt8, [16]UInt8) = gStack.withLock({ ns =>
+        let idx = findIfByIndexLocked(ns, ifIndex)
+        if idx < 0 || ns.ifs[idx].isLoopback { return (false, [0; 6], [0; 16]) }
+        (true, ns.ifs[idx].mac, pickSrcIp6Locked(ns, ifIdx: idx, dst6: netparse.ip6AllRouters()))
+    })
+    if !ok || netparse.ip6IsZero(srcIp6) { return }
+
+    let dst6 = netparse.ip6AllRouters()
+    let dstMac = netparse.makeMcastMac6(dst6)
+    // RS = 8-byte ICMPv6 header + 8-byte Src LLADDR option = 16 bytes
+    let icmpLen = 16
+    var frame: [128]UInt8 = [0; 128]
+    var sp = frame.mutSpan()
+    let eth = netparse.EthHdr(dst: dstMac, src: srcMac, ethertype: netparse.ETH_TYPE_IPV6, hasVlan: false, vlanTci: 0, hdrLen: netparse.ETH_HLEN)
+    let ip6 = netparse.Ipv6Hdr(version: 6, trafficClass: 0, flowLabel: 0, payloadLen: icmpLen.to[UInt16](), nextHdr: netparse.IPPROTO_ICMPV6, hopLimit: 255, src: srcIp6, dst: dst6)
+    let _ = do {
+        let off1 = try netparse.writeEth(&sp, 0, eth)
+        let off2 = off1 &+ (try netparse.writeIpv6(&sp, off1, ip6))
+        sp[off2 &+ 8] = netparse.NDP_OPT_SRC_LLADDR
+        sp[off2 &+ 9] = 1
+        var m: Int = 0
+        while m < 6 { sp[off2 &+ 10 &+ m] = srcMac[m]; m = m &+ 1 }
+        let icmp = netparse.Icmp6Hdr(msgType: netparse.ICMP6_ROUTER_SOLICIT, code: 0, checksum: 0, rest: 0)
+        let _ = try netparse.writeIcmp6(&sp, off2, icmpLen, src6: srcIp6, dst6: dst6, icmp)
+        true
+    } catch _ { false }
+    transmitL2(ifIndex: ifIndex, frame: frame.span(), len: netparse.ETH_HLEN &+ netparse.IPV6_HLEN &+ icmpLen)
+}
+
+func sendNeighborSolicit(ifIndex: UInt32, target6: [16]UInt8) {
+    let (ok, srcMac, srcIp6): (Bool, [6]UInt8, [16]UInt8) = gStack.withLock({ ns =>
+        let idx = findIfByIndexLocked(ns, ifIndex)
+        if idx < 0 || ns.ifs[idx].isLoopback { return (false, [0; 6], [0; 16]) }
+        (true, ns.ifs[idx].mac, pickSrcIp6Locked(ns, ifIdx: idx, dst6: target6))
+    })
+    if !ok || netparse.ip6IsZero(srcIp6) { return }
+
+    let dst6 = netparse.makeSolicitedNodeMcast(target6)
+    let dstMac = netparse.makeMcastMac6(dst6)
+    // NS = 8-byte ICMPv6 + 16-byte target + 8-byte Src LLADDR = 32 bytes
+    let icmpLen = 32
+    var frame: [128]UInt8 = [0; 128]
+    var sp = frame.mutSpan()
+    let eth = netparse.EthHdr(dst: dstMac, src: srcMac, ethertype: netparse.ETH_TYPE_IPV6, hasVlan: false, vlanTci: 0, hdrLen: netparse.ETH_HLEN)
+    let ip6 = netparse.Ipv6Hdr(version: 6, trafficClass: 0, flowLabel: 0, payloadLen: icmpLen.to[UInt16](), nextHdr: netparse.IPPROTO_ICMPV6, hopLimit: 255, src: srcIp6, dst: dst6)
+    let _ = do {
+        let off1 = try netparse.writeEth(&sp, 0, eth)
+        let off2 = off1 &+ (try netparse.writeIpv6(&sp, off1, ip6))
+        var i: Int = 0
+        while i < 16 { sp[off2 &+ 8 &+ i] = target6[i]; i = i &+ 1 }
+        sp[off2 &+ 24] = netparse.NDP_OPT_SRC_LLADDR
+        sp[off2 &+ 25] = 1
+        var m: Int = 0
+        while m < 6 { sp[off2 &+ 26 &+ m] = srcMac[m]; m = m &+ 1 }
+        let icmp = netparse.Icmp6Hdr(msgType: netparse.ICMP6_NEIGHBOR_SOLICIT, code: 0, checksum: 0, rest: 0)
+        let _ = try netparse.writeIcmp6(&sp, off2, icmpLen, src6: srcIp6, dst6: dst6, icmp)
+        true
+    } catch _ { false }
+    transmitL2(ifIndex: ifIndex, frame: frame.span(), len: netparse.ETH_HLEN &+ netparse.IPV6_HLEN &+ icmpLen)
+}
+
+func sendNeighborAdvert(ifIndex: UInt32, dstMac: [6]UInt8, dst6: [16]UInt8, target6: [16]UInt8, solicited: Bool) {
+    let (ok, srcMac): (Bool, [6]UInt8) = gStack.withLock({ ns =>
+        let idx = findIfByIndexLocked(ns, ifIndex)
+        if idx < 0 { return (false, [0; 6]) }
+        (true, ns.ifs[idx].mac)
+    })
+    if !ok { return }
+
+    let icmpLen = 32
+    var frame: [128]UInt8 = [0; 128]
+    var sp = frame.mutSpan()
+    let eth = netparse.EthHdr(dst: dstMac, src: srcMac, ethertype: netparse.ETH_TYPE_IPV6, hasVlan: false, vlanTci: 0, hdrLen: netparse.ETH_HLEN)
+    let ip6 = netparse.Ipv6Hdr(version: 6, trafficClass: 0, flowLabel: 0, payloadLen: icmpLen.to[UInt16](), nextHdr: netparse.IPPROTO_ICMPV6, hopLimit: 255, src: target6, dst: dst6)
+    let flags: UInt32 = if solicited { 0x6000_0000 } else { 0x2000_0000 } // S + O or O
+    let _ = do {
+        let off1 = try netparse.writeEth(&sp, 0, eth)
+        let off2 = off1 &+ (try netparse.writeIpv6(&sp, off1, ip6))
+        var i: Int = 0
+        while i < 16 { sp[off2 &+ 8 &+ i] = target6[i]; i = i &+ 1 }
+        sp[off2 &+ 24] = netparse.NDP_OPT_TGT_LLADDR
+        sp[off2 &+ 25] = 1
+        var m: Int = 0
+        while m < 6 { sp[off2 &+ 26 &+ m] = srcMac[m]; m = m &+ 1 }
+        let icmp = netparse.Icmp6Hdr(msgType: netparse.ICMP6_NEIGHBOR_ADVERT, code: 0, checksum: 0, rest: flags)
+        let _ = try netparse.writeIcmp6(&sp, off2, icmpLen, src6: target6, dst6: dst6, icmp)
+        true
+    } catch _ { false }
+    transmitL2(ifIndex: ifIndex, frame: frame.span(), len: netparse.ETH_HLEN &+ netparse.IPV6_HLEN &+ icmpLen)
+}
+
+// MARK: - Neighbour Cache Update & Pending Queue Flush
+
+func updateNeigh4(ifIndex: UInt32, ip: UInt32, mac: [6]UInt8) {
+    if ip == 0 { return }
+    let now = netNowMs()
+    var flushSlots: [4]UInt32 = [0; 4]
+    var flushCount: Int = 0
+    var srcMac: [6]UInt8 = [0; 6]
+
+    gStack.withLock({ ns =>
+        let idx = findIfByIndexLocked(ns, ifIndex)
+        if idx >= 0 { srcMac = ns.ifs[idx].mac }
+        var slot: Int = -1
+        var freeSlot: Int = -1
+        var i: Int = 0
+        while i < MAX_NEIGH4 {
+            if ns.neigh4[i].state != NEIGH_EMPTY && ns.neigh4[i].ip == ip && ns.neigh4[i].ifIndex == ifIndex {
+                slot = i
+                break
+            } else if ns.neigh4[i].state == NEIGH_EMPTY && freeSlot < 0 {
+                freeSlot = i
+            }
+            i = i &+ 1
+        }
+        if slot < 0 { slot = if freeSlot >= 0 { freeSlot } else { 0 } }
+        if ns.neigh4[slot].state != NEIGH_EMPTY && ns.neigh4[slot].ip == ip {
+            var p: Int = 0
+            while p < ns.neigh4[slot].pendingCount && p < MAX_NEIGH_PENDING {
+                flushSlots[p] = ns.neigh4[slot].pendingSlots[p]
+                ns.neigh4[slot].pendingSlots[p] = 0
+                p = p &+ 1
+            }
+            flushCount = p
+            ns.neigh4[slot].pendingCount = 0
+        }
+        ns.neigh4[slot].state = NEIGH_REACHABLE
+        ns.neigh4[slot].ip = ip
+        ns.neigh4[slot].mac = mac
+        ns.neigh4[slot].ifIndex = ifIndex
+        ns.neigh4[slot].expiresMs = now &+ 300_000
+    })
+
+    // Flush queued IPv4 packets outside gStack lock!
+    var fi: Int = 0
+    while fi < flushCount {
+        let pkt = packet.pktFromSlot(flushSlots[fi])
+        let plen = packet.pktLen(pkt)
+        if plen > 0 && plen &+ netparse.ETH_HLEN <= 1600 {
+            var frame: [1600]UInt8 = [0; 1600]
+            var fsp = frame.mutSpan()
+            let eth = netparse.EthHdr(dst: mac, src: srcMac, ethertype: netparse.ETH_TYPE_IPV4, hasVlan: false, vlanTci: 0, hdrLen: netparse.ETH_HLEN)
+            let ok: Bool = do {
+                let _ = try netparse.writeEth(&fsp, 0, eth)
+                true
+            } catch _ { false }
+            if ok {
+                var payBuf: [1586]UInt8 = [0; 1586]
+                var psp = payBuf.mutSpan()
+                let got = packet.pktCopyOut(pkt, off: 0, dst: &psp, cap: plen)
+                var j: Int = 0
+                while j < got { frame[netparse.ETH_HLEN &+ j] = payBuf[j]; j = j &+ 1 }
+                transmitL2(ifIndex: ifIndex, frame: frame.span(), len: netparse.ETH_HLEN &+ got)
+            }
+        }
+        pkt.release()
+        fi = fi &+ 1
+    }
+}
+
+func updateNeigh6(ifIndex: UInt32, ip6: [16]UInt8, mac: [6]UInt8) {
+    if netparse.ip6IsZero(ip6) { return }
+    let now = netNowMs()
+    var flushSlots: [4]UInt32 = [0; 4]
+    var flushCount: Int = 0
+    var srcMac: [6]UInt8 = [0; 6]
+
+    gStack.withLock({ ns =>
+        let idx = findIfByIndexLocked(ns, ifIndex)
+        if idx >= 0 { srcMac = ns.ifs[idx].mac }
+        var slot: Int = -1
+        var freeSlot: Int = -1
+        var i: Int = 0
+        while i < MAX_NEIGH6 {
+            if ns.neigh6[i].state != NEIGH_EMPTY && ns.neigh6[i].ifIndex == ifIndex && netparse.ip6Equal(ns.neigh6[i].ip, ip6) {
+                slot = i
+                break
+            } else if ns.neigh6[i].state == NEIGH_EMPTY && freeSlot < 0 {
+                freeSlot = i
+            }
+            i = i &+ 1
+        }
+        if slot < 0 { slot = if freeSlot >= 0 { freeSlot } else { 0 } }
+        if ns.neigh6[slot].state != NEIGH_EMPTY && netparse.ip6Equal(ns.neigh6[slot].ip, ip6) {
+            var p: Int = 0
+            while p < ns.neigh6[slot].pendingCount && p < MAX_NEIGH_PENDING {
+                flushSlots[p] = ns.neigh6[slot].pendingSlots[p]
+                ns.neigh6[slot].pendingSlots[p] = 0
+                p = p &+ 1
+            }
+            flushCount = p
+            ns.neigh6[slot].pendingCount = 0
+        }
+        ns.neigh6[slot].state = NEIGH_REACHABLE
+        ns.neigh6[slot].ip = ip6
+        ns.neigh6[slot].mac = mac
+        ns.neigh6[slot].ifIndex = ifIndex
+        ns.neigh6[slot].expiresMs = now &+ 300_000
+    })
+
+    var fi: Int = 0
+    while fi < flushCount {
+        let pkt = packet.pktFromSlot(flushSlots[fi])
+        let plen = packet.pktLen(pkt)
+        if plen > 0 && plen &+ netparse.ETH_HLEN <= 1600 {
+            var frame: [1600]UInt8 = [0; 1600]
+            var fsp = frame.mutSpan()
+            let eth = netparse.EthHdr(dst: mac, src: srcMac, ethertype: netparse.ETH_TYPE_IPV6, hasVlan: false, vlanTci: 0, hdrLen: netparse.ETH_HLEN)
+            let ok: Bool = do {
+                let _ = try netparse.writeEth(&fsp, 0, eth)
+                true
+            } catch _ { false }
+            if ok {
+                var payBuf: [1586]UInt8 = [0; 1586]
+                var psp = payBuf.mutSpan()
+                let got = packet.pktCopyOut(pkt, off: 0, dst: &psp, cap: plen)
+                var j: Int = 0
+                while j < got { frame[netparse.ETH_HLEN &+ j] = payBuf[j]; j = j &+ 1 }
+                transmitL2(ifIndex: ifIndex, frame: frame.span(), len: netparse.ETH_HLEN &+ got)
+            }
+        }
+        pkt.release()
+        fi = fi &+ 1
+    }
+}
+
+// MARK: - L3 IPv4 & IPv6 Output Paths
+
+public func netSelectSrcIp4(dst: UInt32) -> (UInt32, UInt32, UInt32) {
+    // Returns (ifIndex, srcIp, nextHopIp)
+    gStack.withLock({ ns =>
+        if (dst & 0xff00_0000) == 0x7f00_0000 || isLocalAddr4Locked(ns, dst) {
+            let src: UInt32 = if (dst & 0xff00_0000) == 0x7f00_0000 { 0x7f00_0001 } else { dst }
+            return (1, src, dst)
+        }
+        // Longest-prefix match in IPv4 FIB
+        var bestIdx: Int = -1
+        var bestPlen: Int = -1
+        var i: Int = 0
+        while i < MAX_ROUTES4 {
+            if ns.routes4[i].inUse {
+                if (dst & ns.routes4[i].mask) == ns.routes4[i].dst {
+                    let pl = ns.routes4[i].prefixLen.to[Int]()
+                    if pl > bestPlen {
+                        bestPlen = pl
+                        bestIdx = i
+                    }
+                }
+            }
+            i = i &+ 1
+        }
+        if bestIdx < 0 {
+            // Broadcast fallback on first non-loopback UP interface (for DHCP / raw broadcast)
+            if dst == 0xffff_ffff {
+                var k: Int = 1
+                while k < MAX_NETIFS {
+                    if ns.ifs[k].inUse && (ns.ifs[k].flags & IFF_UP) != 0 {
+                        var sip: UInt32 = 0
+                        if ns.ifs[k].addr4[0].inUse { sip = ns.ifs[k].addr4[0].addr }
+                        return (ns.ifs[k].ifIndex, sip, dst)
+                    }
+                    k = k &+ 1
+                }
+            }
+            return (0, 0, 0)
+        }
+        let r = ns.routes4[bestIdx]
+        let ifIdx = findIfByIndexLocked(ns, r.ifIndex)
+        if ifIdx < 0 { return (0, 0, 0) }
+        var sip: UInt32 = 0
+        var a: Int = 0
+        while a < MAX_IF_ADDR4 {
+            if ns.ifs[ifIdx].addr4[a].inUse {
+                sip = ns.ifs[ifIdx].addr4[a].addr
+                break
+            }
+            a = a &+ 1
+        }
+        let nh: UInt32 = if r.gateway != 0 { r.gateway } else { dst }
+        (r.ifIndex, sip, nh)
+    })
+}
+
+public func netSelectSrcIp6(dst6: [16]UInt8) -> (UInt32, [16]UInt8, [16]UInt8) {
+    gStack.withLock({ ns =>
+        if netparse.ip6IsLoopback(dst6) || isLocalAddr6Locked(ns, dst6) {
+            return (1, dst6, dst6)
+        }
+        var bestIdx: Int = -1
+        var bestPlen: Int = -1
+        var i: Int = 0
+        while i < MAX_ROUTES6 {
+            if ns.routes6[i].inUse && netparse.ip6PrefixMatch(dst6, ns.routes6[i].dst, prefixLen: ns.routes6[i].prefixLen) {
+                let pl = ns.routes6[i].prefixLen.to[Int]()
+                if pl > bestPlen {
+                    bestPlen = pl
+                    bestIdx = i
+                }
+            }
+            i = i &+ 1
+        }
+        if bestIdx < 0 {
+            // Link-local or multicast fallback on first non-loopback UP interface
+            if netparse.ip6IsLinkLocal(dst6) || netparse.ip6IsMulticast(dst6) {
+                var k: Int = 1
+                while k < MAX_NETIFS {
+                    if ns.ifs[k].inUse && (ns.ifs[k].flags & IFF_UP) != 0 {
+                        let s = pickSrcIp6Locked(ns, ifIdx: k, dst6: dst6)
+                        return (ns.ifs[k].ifIndex, s, dst6)
+                    }
+                    k = k &+ 1
+                }
+            }
+            return (0, [0; 16], [0; 16])
+        }
+        let r = ns.routes6[bestIdx]
+        let ifIdx = findIfByIndexLocked(ns, r.ifIndex)
+        if ifIdx < 0 { return (0, [0; 16], [0; 16]) }
+        let s = pickSrcIp6Locked(ns, ifIdx: ifIdx, dst6: dst6)
+        let nh = if netparse.ip6IsZero(r.gateway) { dst6 } else { r.gateway }
+        (r.ifIndex, s, nh)
+    })
+}
+
+public func netSendIp4(
+    srcOverride: UInt32,
+    dst: UInt32,
+    proto: UInt8,
+    ttl: UInt8,
+    payload: Span[UInt8],
+    payloadLen: Int
+) throws(errno.Errno) {
+    if payloadLen < 0 || payloadLen &+ netparse.IPV4_HLEN_MIN &+ netparse.ETH_HLEN > 1600 || payloadLen > payload.count {
+        throw errno.EMSGSIZE
+    }
+    let (ifIndex, routeSrc, nextHop) = netSelectSrcIp4(dst: dst)
+    if ifIndex == 0 { throw errno.ENETUNREACH }
+    let srcIp = if srcOverride != 0 { srcOverride } else { routeSrc }
+
+    let totalLen = netparse.IPV4_HLEN_MIN &+ payloadLen
+    var ipBuf: [1586]UInt8 = [0; 1586]
+    var ipSp = ipBuf.mutSpan()
+    let ipId: UInt16 = gStack.withLock({ ns =>
+        let id = ns.ip4IdSeq
+        ns.ip4IdSeq = ns.ip4IdSeq &+ 1
+        id
+    })
+    let hdr = netparse.Ipv4Hdr(
+        version: 4,
+        ihl: 5,
+        dscpEcn: 0,
+        totalLen: totalLen.toWrapping[UInt16](),
+        id: ipId,
+        flagsFrag: 0x4000,
+        ttl: if ttl == 0 { 64 } else { ttl },
+        proto: proto,
+        checksum: 0,
+        src: srcIp,
+        dst: dst,
+        hdrLen: 20
+    )
+    let _ = try netparse.writeIpv4(&ipSp, 0, hdr)
+    var i: Int = 0
+    while i < payloadLen {
+        ipBuf[netparse.IPV4_HLEN_MIN &+ i] = payload.get(i) ?? 0
+        i = i &+ 1
+    }
+    try netSendIp4Packet(ifIndex: ifIndex, nextHop: nextHop, dstIp: dst, ipBytes: ipBuf.span(), ipLen: totalLen)
+}
+
+// Sends a pre-built IPv4 packet (also used by IP_HDRINCL raw sockets).
+public func netSendIp4Packet(
+    ifIndex: UInt32,
+    nextHop: UInt32,
+    dstIp: UInt32,
+    ipBytes: Span[UInt8],
+    ipLen: Int
+) throws(errno.Errno) {
+    if ipLen < netparse.IPV4_HLEN_MIN || ipLen &+ netparse.ETH_HLEN > 1600 { throw errno.EMSGSIZE }
+    let now = netNowMs()
+
+    // Check loopback, broadcast, multicast, or resolved ARP cache under gStack
+    let (valid, isLo, srcMac, resolved, dstMac): (Bool, Bool, [6]UInt8, Bool, [6]UInt8) = gStack.withLock({ ns =>
+        let idx = findIfByIndexLocked(ns, ifIndex)
+        if idx < 0 { return (false, false, [0; 6], false, [0; 6]) }
+        if ns.ifs[idx].isLoopback {
+            return (true, true, [0; 6], true, [0; 6])
+        }
+        let smac = ns.ifs[idx].mac
+        if dstIp == 0xffff_ffff {
+            return (true, false, smac, true, [0xff, 0xff, 0xff, 0xff, 0xff, 0xff])
+        }
+        if (dstIp & 0xf000_0000) == 0xe000_0000 {
+            let mm: [6]UInt8 = [0x01, 0x00, 0x5e, ((dstIp >> 16) & 0x7f).toWrapping[UInt8](), ((dstIp >> 8) & 0xff).toWrapping[UInt8](), (dstIp & 0xff).toWrapping[UInt8]()]
+            return (true, false, smac, true, mm)
+        }
+        var j: Int = 0
+        while j < MAX_NEIGH4 {
+            if ns.neigh4[j].state == NEIGH_REACHABLE && ns.neigh4[j].ifIndex == ifIndex && ns.neigh4[j].ip == nextHop {
+                return (true, false, smac, true, ns.neigh4[j].mac)
+            }
+            j = j &+ 1
+        }
+        (true, false, smac, false, [0; 6])
+    })
+    if !valid { throw errno.ENETUNREACH }
+
+    if resolved {
+        var frame: [1600]UInt8 = [0; 1600]
+        var fsp = frame.mutSpan()
+        let eth = netparse.EthHdr(dst: dstMac, src: srcMac, ethertype: netparse.ETH_TYPE_IPV4, hasVlan: false, vlanTci: 0, hdrLen: netparse.ETH_HLEN)
+        let _ = try netparse.writeEth(&fsp, 0, eth)
+        var k: Int = 0
+        while k < ipLen { frame[netparse.ETH_HLEN &+ k] = ipBytes.get(k) ?? 0; k = k &+ 1 }
+        transmitL2(ifIndex: ifIndex, frame: frame.span(), len: netparse.ETH_HLEN &+ ipLen)
+        return
+    }
+
+    // Queue affine Packet in ARP pending table & send ARP Request!
+    let pkt = try packet.pktAllocFromBytes(ipBytes, len: ipLen, headroom: 64)
+    let slotId = pkt.intoSlot()
+    var evicted: UInt32 = 0
+
+    gStack.withLock({ ns =>
+        var slot: Int = -1
+        var freeSlot: Int = -1
+        var j: Int = 0
+        while j < MAX_NEIGH4 {
+            if ns.neigh4[j].state != NEIGH_EMPTY && ns.neigh4[j].ifIndex == ifIndex && ns.neigh4[j].ip == nextHop {
+                slot = j
+                break
+            } else if ns.neigh4[j].state == NEIGH_EMPTY && freeSlot < 0 {
+                freeSlot = j
+            }
+            j = j &+ 1
+        }
+        if slot < 0 {
+            slot = if freeSlot >= 0 { freeSlot } else { 0 }
+            ns.neigh4[slot] = Neigh4.empty()
+            ns.neigh4[slot].state = NEIGH_INCOMPLETE
+            ns.neigh4[slot].ip = nextHop
+            ns.neigh4[slot].ifIndex = ifIndex
+            ns.neigh4[slot].expiresMs = now &+ 15_000
+        }
+        if ns.neigh4[slot].pendingCount >= MAX_NEIGH_PENDING {
+            evicted = ns.neigh4[slot].pendingSlots[0]
+            var p: Int = 0
+            while p &+ 1 < MAX_NEIGH_PENDING {
+                ns.neigh4[slot].pendingSlots[p] = ns.neigh4[slot].pendingSlots[p &+ 1]
+                p = p &+ 1
+            }
+            ns.neigh4[slot].pendingSlots[MAX_NEIGH_PENDING &- 1] = slotId
+        } else {
+            let pc = ns.neigh4[slot].pendingCount
+            ns.neigh4[slot].pendingSlots[pc] = slotId
+            ns.neigh4[slot].pendingCount = pc &+ 1
+        }
+    })
+    if evicted != 0 { packet.pktPoolFree(evicted) }
+    sendArpFrame(
+        ifIndex: ifIndex,
+        oper: netparse.ARP_OP_REQUEST,
+        targetIp: nextHop,
+        targetMac: [0; 6],
+        ethDst: [0xff, 0xff, 0xff, 0xff, 0xff, 0xff]
+    )
+}
+
+public func netSendIp6(
+    srcOverride: [16]UInt8,
+    dst6: [16]UInt8,
+    nextHdr: UInt8,
+    hopLimit: UInt8,
+    payload: Span[UInt8],
+    payloadLen: Int
+) throws(errno.Errno) {
+    if payloadLen < 0 || payloadLen &+ netparse.IPV6_HLEN &+ netparse.ETH_HLEN > 1600 || payloadLen > payload.count {
+        throw errno.EMSGSIZE
+    }
+    let (ifIndex, routeSrc, nextHop) = netSelectSrcIp6(dst6: dst6)
+    if ifIndex == 0 { throw errno.ENETUNREACH }
+    let srcIp = if !netparse.ip6IsZero(srcOverride) { srcOverride } else { routeSrc }
+
+    let ipLen = netparse.IPV6_HLEN &+ payloadLen
+    var ipBuf: [1586]UInt8 = [0; 1586]
+    var ipSp = ipBuf.mutSpan()
+    let hdr = netparse.Ipv6Hdr(
+        version: 6,
+        trafficClass: 0,
+        flowLabel: 0,
+        payloadLen: payloadLen.toWrapping[UInt16](),
+        nextHdr: nextHdr,
+        hopLimit: if hopLimit == 0 { 64 } else { hopLimit },
+        src: srcIp,
+        dst: dst6
+    )
+    let _ = try netparse.writeIpv6(&ipSp, 0, hdr)
+    var i: Int = 0
+    while i < payloadLen {
+        ipBuf[netparse.IPV6_HLEN &+ i] = payload.get(i) ?? 0
+        i = i &+ 1
+    }
+
+    let now = netNowMs()
+    let (valid, srcMac, resolved, dstMac): (Bool, [6]UInt8, Bool, [6]UInt8) = gStack.withLock({ ns =>
+        let idx = findIfByIndexLocked(ns, ifIndex)
+        if idx < 0 { return (false, [0; 6], false, [0; 6]) }
+        if ns.ifs[idx].isLoopback {
+            return (true, [0; 6], true, [0; 6])
+        }
+        let smac = ns.ifs[idx].mac
+        if netparse.ip6IsMulticast(dst6) {
+            return (true, smac, true, netparse.makeMcastMac6(dst6))
+        }
+        var j: Int = 0
+        while j < MAX_NEIGH6 {
+            if ns.neigh6[j].state == NEIGH_REACHABLE && ns.neigh6[j].ifIndex == ifIndex && netparse.ip6Equal(ns.neigh6[j].ip, nextHop) {
+                return (true, smac, true, ns.neigh6[j].mac)
+            }
+            j = j &+ 1
+        }
+        (true, smac, false, [0; 6])
+    })
+    if !valid { throw errno.ENETUNREACH }
+
+    if resolved {
+        var frame: [1600]UInt8 = [0; 1600]
+        var fsp = frame.mutSpan()
+        let eth = netparse.EthHdr(dst: dstMac, src: srcMac, ethertype: netparse.ETH_TYPE_IPV6, hasVlan: false, vlanTci: 0, hdrLen: netparse.ETH_HLEN)
+        let _ = try netparse.writeEth(&fsp, 0, eth)
+        var k: Int = 0
+        while k < ipLen { frame[netparse.ETH_HLEN &+ k] = ipBuf[k]; k = k &+ 1 }
+        transmitL2(ifIndex: ifIndex, frame: frame.span(), len: netparse.ETH_HLEN &+ ipLen)
+        return
+    }
+
+    let pkt = try packet.pktAllocFromBytes(ipBuf.span(), len: ipLen, headroom: 64)
+    let slotId = pkt.intoSlot()
+    var evicted: UInt32 = 0
+
+    gStack.withLock({ ns =>
+        var slot: Int = -1
+        var freeSlot: Int = -1
+        var j: Int = 0
+        while j < MAX_NEIGH6 {
+            if ns.neigh6[j].state != NEIGH_EMPTY && ns.neigh6[j].ifIndex == ifIndex && netparse.ip6Equal(ns.neigh6[j].ip, nextHop) {
+                slot = j
+                break
+            } else if ns.neigh6[j].state == NEIGH_EMPTY && freeSlot < 0 {
+                freeSlot = j
+            }
+            j = j &+ 1
+        }
+        if slot < 0 {
+            slot = if freeSlot >= 0 { freeSlot } else { 0 }
+            ns.neigh6[slot] = Neigh6.empty()
+            ns.neigh6[slot].state = NEIGH_INCOMPLETE
+            ns.neigh6[slot].ip = nextHop
+            ns.neigh6[slot].ifIndex = ifIndex
+            ns.neigh6[slot].expiresMs = now &+ 15_000
+        }
+        if ns.neigh6[slot].pendingCount >= MAX_NEIGH_PENDING {
+            evicted = ns.neigh6[slot].pendingSlots[0]
+            var p: Int = 0
+            while p &+ 1 < MAX_NEIGH_PENDING {
+                ns.neigh6[slot].pendingSlots[p] = ns.neigh6[slot].pendingSlots[p &+ 1]
+                p = p &+ 1
+            }
+            ns.neigh6[slot].pendingSlots[MAX_NEIGH_PENDING &- 1] = slotId
+        } else {
+            let pc = ns.neigh6[slot].pendingCount
+            ns.neigh6[slot].pendingSlots[pc] = slotId
+            ns.neigh6[slot].pendingCount = pc &+ 1
+        }
+    })
+    if evicted != 0 { packet.pktPoolFree(evicted) }
+    sendNeighborSolicit(ifIndex: ifIndex, target6: nextHop)
+}
+
+// MARK: - L2 / L3 Inbound Processing
+
+func onNicRx(_ nicDevId: UInt32, frame: Span[UInt8], len: Int) {
+    let ifIndex: UInt32 = gStack.withLock({ ns =>
+        let idx = findIfByNicLocked(ns, nicDevId)
+        if idx < 0 { return 0 }
+        ns.ifs[idx].stats.rxPackets = ns.ifs[idx].stats.rxPackets &+ 1
+        ns.ifs[idx].stats.rxBytes = ns.ifs[idx].stats.rxBytes &+ len.to[UInt64]()
+        ns.ifs[idx].ifIndex
+    })
+    if ifIndex == 0 { return }
+    processL2Frame(ifIndex: ifIndex, frame: frame, len: len, alreadyTappedBpf: false)
+}
+
+func processL2Frame(ifIndex: UInt32, frame: Span[UInt8], len: Int, alreadyTappedBpf: Bool) {
+    if !alreadyTappedBpf {
+        bpf.bpfTap(ifIndex: ifIndex, isTx: false, frame: frame, len: len)
+    }
+    let eth: netparse.EthHdr = do {
+        try netparse.parseEth(frame, len)
+    } catch _ {
+        return
+    }
+    let payOff = eth.hdrLen
+    let payLen = len &- payOff
+
+    if eth.ethertype == netparse.ETH_TYPE_ARP {
+        let arp: netparse.ArpHdr = do {
+            try netparse.parseArp(frame, payOff, payLen)
+        } catch _ { return }
+        if arp.spa != 0 {
+            updateNeigh4(ifIndex: ifIndex, ip: arp.spa, mac: arp.sha)
+        }
+        if arp.oper == netparse.ARP_OP_REQUEST {
+            let isMine: Bool = gStack.withLock({ ns =>
+                let idx = findIfByIndexLocked(ns, ifIndex)
+                if idx < 0 { return false }
+                var a: Int = 0
+                while a < MAX_IF_ADDR4 {
+                    if ns.ifs[idx].addr4[a].inUse && ns.ifs[idx].addr4[a].addr == arp.tpa {
+                        return true
+                    }
+                    a = a &+ 1
+                }
+                false
+            })
+            if isMine {
+                sendArpFrame(ifIndex: ifIndex, oper: netparse.ARP_OP_REPLY, targetIp: arp.spa, targetMac: arp.sha, ethDst: arp.sha)
+            }
+        }
+        return
+    }
+
+    if eth.ethertype == netparse.ETH_TYPE_IPV4 {
+        let ip4: netparse.Ipv4Hdr = do {
+            try netparse.parseIpv4(frame, payOff, payLen, checkCksum: true)
+        } catch _ { return }
+        // Learn sender MAC for on-link unicast traffic
+        if !netparse.macIsBroadcast(eth.src) && !netparse.macIsMulticast(eth.src) && ip4.src != 0 && ifIndex > 1 {
+            updateNeigh4(ifIndex: ifIndex, ip: ip4.src, mac: eth.src)
+        }
+        let l4Off = payOff &+ ip4.hdrLen
+        let l4Len = ip4.totalLen.to[Int]() &- ip4.hdrLen
+
+        // Auto-reply to ICMPv4 Echo Request for our address
+        if ip4.proto == netparse.IPPROTO_ICMP && l4Len >= netparse.ICMP4_HLEN {
+            let icmpOpt: netparse.Icmp4Hdr? = do {
+                try netparse.parseIcmp4(frame, l4Off, l4Len, checkCksum: true)
+            } catch _ { nil }
+            if let icmp = icmpOpt {
+                if icmp.msgType == netparse.ICMP4_ECHO_REQUEST {
+                    let mine: Bool = gStack.withLock({ ns => isLocalAddr4Locked(ns, ip4.dst) })
+                    if mine && l4Len <= 1500 {
+                        var replyBuf: [1500]UInt8 = [0; 1500]
+                        var j: Int = 8
+                        while j < l4Len {
+                            replyBuf[j] = frame.get(l4Off &+ j) ?? 0
+                            j = j &+ 1
+                        }
+                        var rsp = replyBuf.mutSpan()
+                        let rHdr = netparse.Icmp4Hdr(msgType: netparse.ICMP4_ECHO_REPLY, code: 0, checksum: 0, id: icmp.id, seq: icmp.seq)
+                        let _ = do {
+                            let _ = try netparse.writeIcmp4(&rsp, 0, l4Len, rHdr)
+                            try netSendIp4(srcOverride: ip4.dst, dst: ip4.src, proto: netparse.IPPROTO_ICMP, ttl: 64, payload: replyBuf.span(), payloadLen: l4Len)
+                            true
+                        } catch _ { false }
+                    }
+                }
+            }
+        }
+
+        let hook = gRxHooks.withLock({ h => h.onIpv4 })
+        if let f = hook {
+            f(ifIndex, ip4, frame, l4Off, l4Len)
+        }
+        return
+    }
+
+    if eth.ethertype == netparse.ETH_TYPE_IPV6 {
+        let ip6: netparse.Ipv6Hdr = do {
+            try netparse.parseIpv6(frame, payOff, payLen)
+        } catch _ { return }
+        let l4Off = payOff &+ netparse.IPV6_HLEN
+        let l4Len = ip6.payloadLen.to[Int]()
+
+        if ip6.nextHdr == netparse.IPPROTO_ICMPV6 && l4Len >= netparse.ICMP6_HLEN {
+            let icmp6Opt: netparse.Icmp6Hdr? = do {
+                try netparse.parseIcmp6(frame, l4Off, l4Len, src6: ip6.src, dst6: ip6.dst, checkCksum: true)
+            } catch _ { nil }
+            if let ic6 = icmp6Opt {
+                if ic6.msgType == netparse.ICMP6_NEIGHBOR_SOLICIT && l4Len >= 24 {
+                    var target: [16]UInt8 = [0; 16]
+                    var i: Int = 0
+                    while i < 16 { target[i] = frame.get(l4Off &+ 8 &+ i) ?? 0; i = i &+ 1 }
+                    let opts = netparse.parseNdpOpts(frame, l4Off &+ 24, l4Len &- 24)
+                    if opts.hasSrcMac && !netparse.ip6IsZero(ip6.src) {
+                        updateNeigh6(ifIndex: ifIndex, ip6: ip6.src, mac: opts.srcMac)
+                    }
+                    let mine: Bool = gStack.withLock({ ns => isLocalAddr6Locked(ns, target) })
+                    if mine {
+                        let replyDst = if netparse.ip6IsZero(ip6.src) { netparse.ip6AllNodes() } else { ip6.src }
+                        let replyMac = if opts.hasSrcMac { opts.srcMac } else { eth.src }
+                        sendNeighborAdvert(ifIndex: ifIndex, dstMac: replyMac, dst6: replyDst, target6: target, solicited: !netparse.ip6IsZero(ip6.src))
+                    }
+                } else if ic6.msgType == netparse.ICMP6_NEIGHBOR_ADVERT && l4Len >= 24 {
+                    var target: [16]UInt8 = [0; 16]
+                    var i: Int = 0
+                    while i < 16 { target[i] = frame.get(l4Off &+ 8 &+ i) ?? 0; i = i &+ 1 }
+                    let opts = netparse.parseNdpOpts(frame, l4Off &+ 24, l4Len &- 24)
+                    let mac = if opts.hasTgtMac { opts.tgtMac } else { eth.src }
+                    updateNeigh6(ifIndex: ifIndex, ip6: target, mac: mac)
+                } else if ic6.msgType == netparse.ICMP6_ROUTER_ADVERT && l4Len >= 16 {
+                    let opts = netparse.parseNdpOpts(frame, l4Off &+ 16, l4Len &- 16)
+                    let rMac = if opts.hasSrcMac { opts.srcMac } else { eth.src }
+                    updateNeigh6(ifIndex: ifIndex, ip6: ip6.src, mac: rMac)
+                    // Autonomous SLAAC prefix + default route ::/0 via router link-local
+                    gStack.withLock({ ns =>
+                        let idx = findIfByIndexLocked(ns, ifIndex)
+                        if idx >= 0 && !ns.ifs[idx].isLoopback {
+                            if opts.prefix.valid && opts.prefix.prefixLen == 64 && (opts.prefix.flags & 0x40) != 0 {
+                                let slaac = netparse.makeSlaacAddr(prefix: opts.prefix.prefix, mac: ns.ifs[idx].mac)
+                                addAddr6Locked(&ns, ifIdx: idx, addr: slaac, prefixLen: 64, flags: 0x0040) // IN6_IFF_AUTOCONF
+                            }
+                            addRoute6Locked(&ns, dst: [0; 16], prefixLen: 0, gw: ip6.src, ifIndex: ifIndex, flags: RTF_GATEWAY)
+                        }
+                    })
+                } else if ic6.msgType == netparse.ICMP6_ECHO_REQUEST {
+                    let mine: Bool = gStack.withLock({ ns => isLocalAddr6Locked(ns, ip6.dst) })
+                    if mine && l4Len <= 1500 {
+                        var replyBuf: [1500]UInt8 = [0; 1500]
+                        var j: Int = 8
+                        while j < l4Len {
+                            replyBuf[j] = frame.get(l4Off &+ j) ?? 0
+                            j = j &+ 1
+                        }
+                        var rsp = replyBuf.mutSpan()
+                        let rHdr = netparse.Icmp6Hdr(msgType: netparse.ICMP6_ECHO_REPLY, code: 0, checksum: 0, rest: ic6.rest)
+                        let _ = do {
+                            let _ = try netparse.writeIcmp6(&rsp, 0, l4Len, src6: ip6.dst, dst6: ip6.src, rHdr)
+                            try netSendIp6(srcOverride: ip6.dst, dst6: ip6.src, nextHdr: netparse.IPPROTO_ICMPV6, hopLimit: 64, payload: replyBuf.span(), payloadLen: l4Len)
+                            true
+                        } catch _ { false }
+                    }
+                }
+            }
+        }
+
+        let hook = gRxHooks.withLock({ h => h.onIpv6 })
+        if let f = hook {
+            f(ifIndex, ip6, frame, l4Off, l4Len)
+        }
+    }
+}
+
+// MARK: - Control-Plane API (SIOC*, AF_NETLINK, AF_ROUTE, sysctl projections)
+
+public func netIfCount() -> Int {
+    gStack.withLock({ ns =>
+        var c: Int = 0
+        var i: Int = 0
+        while i < MAX_NETIFS {
+            if ns.ifs[i].inUse { c = c &+ 1 }
+            i = i &+ 1
+        }
+        c
+    })
+}
+
+public func netIfGetByIndex(_ ifIndex: UInt32) -> NetIf? {
+    gStack.withLock({ ns =>
+        let idx = findIfByIndexLocked(ns, ifIndex)
+        if idx >= 0 { copy ns.ifs[idx] } else { nil }
+    })
+}
+
+public func netIfGetByName(_ name: Span[UInt8], len: Int) -> NetIf? {
+    gStack.withLock({ ns =>
+        let idx = findIfByNameLocked(ns, name, len)
+        if idx >= 0 { copy ns.ifs[idx] } else { nil }
+    })
+}
+
+public func netIfSetFlags(_ ifIndex: UInt32, flags: UInt32) throws(errno.Errno) {
+    let (found, becameUp, isLo): (Bool, Bool, Bool) = gStack.withLock({ ns =>
+        let idx = findIfByIndexLocked(ns, ifIndex)
+        if idx < 0 { return (false, false, false) }
+        let wasUp = (ns.ifs[idx].flags & IFF_UP) != 0
+        let fixed = ns.ifs[idx].flags & (IFF_LOOPBACK | IFF_BROADCAST | IFF_SIMPLEX | IFF_MULTICAST | IFF_RUNNING)
+        ns.ifs[idx].flags = fixed | (flags & (IFF_UP | IFF_PROMISC | IFF_NOARP))
+        let nowUp = (ns.ifs[idx].flags & IFF_UP) != 0
+        (true, !wasUp && nowUp, ns.ifs[idx].isLoopback)
+    })
+    if !found { throw errno.ENXIO }
+    if becameUp && !isLo {
+        netSendRouterSolicit(ifIndex: ifIndex)
+    }
+}
+
+public func netIfSetMtu(_ ifIndex: UInt32, mtu: UInt32) throws(errno.Errno) {
+    if mtu < 68 || mtu > 65536 { throw errno.EINVAL }
+    let ok: Bool = gStack.withLock({ ns =>
+        let idx = findIfByIndexLocked(ns, ifIndex)
+        if idx < 0 { return false }
+        ns.ifs[idx].mtu = mtu
+        true
+    })
+    if !ok { throw errno.ENXIO }
+}
+
+public func netIfAddAddr4(_ ifIndex: UInt32, addr: UInt32, mask: UInt32, bcast: UInt32) throws(errno.Errno) {
+    let effMask = if mask == 0 { 0xffff_ff00 } else { mask }
+    let effBcast = if bcast == 0 { (addr & effMask) | ~effMask } else { bcast }
+    let ok: Bool = gStack.withLock({ ns =>
+        let idx = findIfByIndexLocked(ns, ifIndex)
+        if idx < 0 { return false }
+        addAddr4Locked(&ns, ifIdx: idx, addr: addr, mask: effMask, bcast: effBcast)
+        ns.ifs[idx].flags = ns.ifs[idx].flags | IFF_UP
+        true
+    })
+    if !ok { throw errno.ENXIO }
+}
+
+public func netIfDelAddr4(_ ifIndex: UInt32, addr: UInt32) throws(errno.Errno) {
+    let ok: Bool = gStack.withLock({ ns =>
+        let idx = findIfByIndexLocked(ns, ifIndex)
+        if idx < 0 { return false }
+        var i: Int = 0
+        while i < MAX_IF_ADDR4 {
+            if ns.ifs[idx].addr4[i].inUse && (addr == 0 || ns.ifs[idx].addr4[i].addr == addr) {
+                let m = ns.ifs[idx].addr4[i].mask
+                let a = ns.ifs[idx].addr4[i].addr
+                ns.ifs[idx].addr4[i] = IfAddr4.empty()
+                let _ = delRoute4Locked(&ns, dst: a, mask: 0xffff_ffff)
+                let _ = delRoute4Locked(&ns, dst: a & m, mask: m)
+                return true
+            }
+            i = i &+ 1
+        }
+        false
+    })
+    if !ok { throw errno.EADDRNOTAVAIL }
+}
+
+public func netIfAddAddr6(_ ifIndex: UInt32, addr: [16]UInt8, prefixLen: UInt8, flags: UInt32) throws(errno.Errno) {
+    let ok: Bool = gStack.withLock({ ns =>
+        let idx = findIfByIndexLocked(ns, ifIndex)
+        if idx < 0 { return false }
+        addAddr6Locked(&ns, ifIdx: idx, addr: addr, prefixLen: prefixLen, flags: flags)
+        ns.ifs[idx].flags = ns.ifs[idx].flags | IFF_UP
+        true
+    })
+    if !ok { throw errno.ENXIO }
+}
+
+public func netIfDelAddr6(_ ifIndex: UInt32, addr: [16]UInt8) throws(errno.Errno) {
+    let ok: Bool = gStack.withLock({ ns =>
+        let idx = findIfByIndexLocked(ns, ifIndex)
+        if idx < 0 { return false }
+        var i: Int = 0
+        while i < MAX_IF_ADDR6 {
+            if ns.ifs[idx].addr6[i].inUse && netparse.ip6Equal(ns.ifs[idx].addr6[i].addr, addr) {
+                ns.ifs[idx].addr6[i] = IfAddr6.empty()
+                return true
+            }
+            i = i &+ 1
+        }
+        false
+    })
+    if !ok { throw errno.EADDRNOTAVAIL }
+}
+
+public func netRouteAdd4(dst: UInt32, mask: UInt32, gw: UInt32, ifIndex: UInt32, flags: UInt32) {
+    gStack.withLock({ ns =>
+        var outIf = ifIndex
+        if outIf == 0 && gw != 0 {
+            // Pick interface whose subnet contains gw, else first non-lo0 interface
+            var i: Int = 0
+            while i < MAX_NETIFS {
+                if ns.ifs[i].inUse {
+                    var a: Int = 0
+                    while a < MAX_IF_ADDR4 {
+                        if ns.ifs[i].addr4[a].inUse && (gw & ns.ifs[i].addr4[a].mask) == (ns.ifs[i].addr4[a].addr & ns.ifs[i].addr4[a].mask) {
+                            outIf = ns.ifs[i].ifIndex
+                            break
+                        }
+                        a = a &+ 1
+                    }
+                }
+                if outIf != 0 { break }
+                i = i &+ 1
+            }
+        }
+        if outIf == 0 { outIf = if ns.ifs[1].inUse { 2 } else { 1 } }
+        addRoute4Locked(&ns, dst: dst, mask: mask, gw: gw, ifIndex: outIf, flags: flags | RTF_STATIC)
+    })
+}
+
+public func netRouteDel4(dst: UInt32, mask: UInt32) -> Bool {
+    gStack.withLock({ ns => delRoute4Locked(&ns, dst: dst, mask: mask) })
+}
+
+public func netRouteAdd6(dst: [16]UInt8, prefixLen: UInt8, gw: [16]UInt8, ifIndex: UInt32, flags: UInt32) {
+    gStack.withLock({ ns =>
+        var outIf = ifIndex
+        if outIf == 0 { outIf = if ns.ifs[1].inUse { 2 } else { 1 } }
+        addRoute6Locked(&ns, dst: dst, prefixLen: prefixLen, gw: gw, ifIndex: outIf, flags: flags | RTF_STATIC)
+    })
+}
+
+public func netRouteDel6(dst: [16]UInt8, prefixLen: UInt8) -> Bool {
+    gStack.withLock({ ns => delRoute6Locked(&ns, dst: dst, prefixLen: prefixLen) })
+}
+
+public func netRoute4At(_ idx: Int) -> Route4? {
+    if idx < 0 || idx >= MAX_ROUTES4 { return nil }
+    gStack.withLock({ ns => if ns.routes4[idx].inUse { ns.routes4[idx] } else { nil } })
+}
+
+public func netRouteLookup4Exact(dst: UInt32, prefixLen: UInt8, exact: Bool) -> Route4? {
+    let wantMask = prefixLenToMask4(prefixLen)
+    let wantDst = dst & wantMask
+    gStack.withLock({ ns =>
+        var bestIdx: Int = -1
+        var bestMask: UInt32 = 0
+        var i: Int = 0
+        while i < MAX_ROUTES4 {
+            if ns.routes4[i].inUse {
+                if exact {
+                    if ns.routes4[i].dst == wantDst && ns.routes4[i].mask == wantMask {
+                        return ns.routes4[i]
+                    }
+                } else {
+                    if (dst & ns.routes4[i].mask) == ns.routes4[i].dst {
+                        if bestIdx < 0 || ns.routes4[i].mask >= bestMask {
+                            bestIdx = i
+                            bestMask = ns.routes4[i].mask
+                        }
+                    }
+                }
+            }
+            i = i &+ 1
+        }
+        if bestIdx >= 0 { ns.routes4[bestIdx] } else { nil }
+    })
+}
+
+public func netRouteLookup6Exact(dst: [16]UInt8, prefixLen: UInt8, exact: Bool) -> Route6? {
+    gStack.withLock({ ns =>
+        var bestIdx: Int = -1
+        var bestPlen: Int = -1
+        var i: Int = 0
+        while i < MAX_ROUTES6 {
+            if ns.routes6[i].inUse {
+                if exact {
+                    if ns.routes6[i].prefixLen == prefixLen && netparse.ip6Equal(maskIp6(dst, prefixLen: prefixLen), ns.routes6[i].dst) {
+                        return ns.routes6[i]
+                    }
+                } else {
+                    if netparse.ip6Equal(maskIp6(dst, prefixLen: ns.routes6[i].prefixLen), ns.routes6[i].dst) {
+                        let pl = ns.routes6[i].prefixLen.to[Int]()
+                        if bestIdx < 0 || pl >= bestPlen {
+                            bestIdx = i
+                            bestPlen = pl
+                        }
+                    }
+                }
+            }
+            i = i &+ 1
+        }
+        if bestIdx >= 0 { ns.routes6[bestIdx] } else { nil }
+    })
+}
+
+public func netRoute6At(_ idx: Int) -> Route6? {
+    if idx < 0 || idx >= MAX_ROUTES6 { return nil }
+    gStack.withLock({ ns => if ns.routes6[idx].inUse { ns.routes6[idx] } else { nil } })
+}
+
+public func netNeigh4At(_ idx: Int) -> Neigh4? {
+    if idx < 0 || idx >= MAX_NEIGH4 { return nil }
+    gStack.withLock({ ns => if ns.neigh4[idx].state == NEIGH_REACHABLE { ns.neigh4[idx] } else { nil } })
+}
+
+public func netNeigh6At(_ idx: Int) -> Neigh6? {
+    if idx < 0 || idx >= MAX_NEIGH6 { return nil }
+    gStack.withLock({ ns => if ns.neigh6[idx].state == NEIGH_REACHABLE { ns.neigh6[idx] } else { nil } })
+}
+
+public func netIsLocalIp4(_ ip: UInt32) -> Bool {
+    gStack.withLock({ ns => isLocalAddr4Locked(ns, ip) })
+}
+
+public func netIsLocalIp6(_ ip: [16]UInt8) -> Bool {
+    gStack.withLock({ ns => isLocalAddr6Locked(ns, ip) })
+}
+
+// Periodic neighbour expiry cleanup (called from TCP/net timer thread)
+public func netStackTick() {
+    let now = netNowMs()
+    var dropSlots: [16]UInt32 = [0; 16]
+    var dropCount: Int = 0
+
+    gStack.withLock({ ns =>
+        var i: Int = 0
+        while i < MAX_NEIGH4 {
+            if ns.neigh4[i].state != NEIGH_EMPTY && now >= ns.neigh4[i].expiresMs {
+                var p: Int = 0
+                while p < ns.neigh4[i].pendingCount && dropCount < 16 {
+                    dropSlots[dropCount] = ns.neigh4[i].pendingSlots[p]
+                    dropCount = dropCount &+ 1
+                    p = p &+ 1
+                }
+                ns.neigh4[i] = Neigh4.empty()
+            }
+            i = i &+ 1
+        }
+        var j: Int = 0
+        while j < MAX_NEIGH6 {
+            if ns.neigh6[j].state != NEIGH_EMPTY && now >= ns.neigh6[j].expiresMs {
+                var p: Int = 0
+                while p < ns.neigh6[j].pendingCount && dropCount < 16 {
+                    dropSlots[dropCount] = ns.neigh6[j].pendingSlots[p]
+                    dropCount = dropCount &+ 1
+                    p = p &+ 1
+                }
+                ns.neigh6[j] = Neigh6.empty()
+            }
+            j = j &+ 1
+        }
+    })
+
+    var di: Int = 0
+    while di < dropCount {
+        if dropSlots[di] != 0 { packet.pktPoolFree(dropSlots[di]) }
+        di = di &+ 1
+    }
+}
+
+// Forces a full 10-step lease unbind on vtnet0 (M5 exit test gate).
+public func netForceUnbindVtnet0() -> lease_core.EndingReport {
+    let nicId: UInt32 = gStack.withLock({ ns =>
+        var i: Int = 1
+        while i < MAX_NETIFS {
+            if ns.ifs[i].inUse && ns.ifs[i].nicDevId != 0 {
+                return ns.ifs[i].nicDevId
+            }
+            i = i &+ 1
+        }
+        0
+    })
+    if nicId == 0 {
+        return lease_core.EndingReport(finalState: .ended, isolated: true, leakedGrants: 0, stepsMask: 0)
+    }
+    net.netForceUnbind(nicId)
+}

@@ -1,0 +1,272 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Zero-unsafe verified Classic BPF instruction validator and interpreter VM
+// (FreeBSD sys/net/bpf.h ABI, docs/lld/packets.md).
+
+module netparse.bpf
+forbid RawMemory, Mmio, Asm, Extern
+
+import foundation.errno
+import netparse
+
+public const BPF_MAXINSNS: Int = 512
+public const BPF_MEMWORDS: Int = 16
+
+// Instruction classes (bits 0..2)
+public const BPF_LD: UInt16 = 0x00
+public const BPF_LDX: UInt16 = 0x01
+public const BPF_ST: UInt16 = 0x02
+public const BPF_STX: UInt16 = 0x03
+public const BPF_ALU: UInt16 = 0x04
+public const BPF_JMP: UInt16 = 0x05
+public const BPF_RET: UInt16 = 0x06
+public const BPF_MISC: UInt16 = 0x07
+
+// Load sizes (bits 3..4)
+public const BPF_W: UInt16 = 0x00
+public const BPF_H: UInt16 = 0x08
+public const BPF_B: UInt16 = 0x10
+
+// Load modes (bits 5..7)
+public const BPF_IMM: UInt16 = 0x00
+public const BPF_ABS: UInt16 = 0x20
+public const BPF_IND: UInt16 = 0x40
+public const BPF_MEM: UInt16 = 0x60
+public const BPF_LEN: UInt16 = 0x80
+public const BPF_MSH: UInt16 = 0xa0
+
+// ALU ops (bits 4..7)
+public const BPF_ADD: UInt16 = 0x00
+public const BPF_SUB: UInt16 = 0x10
+public const BPF_MUL: UInt16 = 0x20
+public const BPF_DIV: UInt16 = 0x30
+public const BPF_OR: UInt16 = 0x40
+public const BPF_AND: UInt16 = 0x50
+public const BPF_LSH: UInt16 = 0x60
+public const BPF_RSH: UInt16 = 0x70
+public const BPF_NEG: UInt16 = 0x80
+public const BPF_MOD: UInt16 = 0x90
+public const BPF_XOR: UInt16 = 0xa0
+
+// JMP ops (bits 4..7)
+public const BPF_JA: UInt16 = 0x00
+public const BPF_JEQ: UInt16 = 0x10
+public const BPF_JGT: UInt16 = 0x20
+public const BPF_JGE: UInt16 = 0x30
+public const BPF_JSET: UInt16 = 0x40
+
+// Source operand (bit 3)
+public const BPF_K: UInt16 = 0x00
+public const BPF_X: UInt16 = 0x08
+
+// Return value source (bits 3..4)
+public const BPF_A: UInt16 = 0x10
+
+// MISC ops (bits 3..7)
+public const BPF_TAX: UInt16 = 0x00
+public const BPF_TXA: UInt16 = 0x80
+
+public struct BpfInsn {
+    public var code: UInt16
+    public var jt: UInt8
+    public var jf: UInt8
+    public var k: UInt32
+
+    public comptime static func empty() -> BpfInsn {
+        BpfInsn(code: 0, jt: 0, jf: 0, k: 0)
+    }
+
+    public comptime static func make(code: UInt16, jt: UInt8, jf: UInt8, k: UInt32) -> BpfInsn {
+        BpfInsn(code: code, jt: jt, jf: jf, k: k)
+    }
+}
+
+public func bpfValidate(_ prog: Span[BpfInsn], count: Int) throws(errno.Errno) {
+    if count <= 0 || count > BPF_MAXINSNS || count > prog.count {
+        throw errno.EINVAL
+    }
+    var i: Int = 0
+    while i < count {
+        let insn = prog.get(i) ?? BpfInsn.empty()
+        let cls = insn.code & 0x07
+        if cls == BPF_LD || cls == BPF_LDX {
+            let mode = insn.code & 0xe0
+            let sz = insn.code & 0x18
+            if mode == BPF_MEM {
+                if insn.k >= BPF_MEMWORDS.to[UInt32]() { throw errno.EINVAL }
+            } else if mode == BPF_IMM || mode == BPF_LEN {
+                // valid
+            } else if mode == BPF_ABS || mode == BPF_IND {
+                if sz != BPF_W && sz != BPF_H && sz != BPF_B { throw errno.EINVAL }
+            } else if mode == BPF_MSH && cls == BPF_LDX && sz == BPF_B {
+                // valid IP header length helper
+            } else {
+                throw errno.EINVAL
+            }
+        } else if cls == BPF_ST || cls == BPF_STX {
+            if insn.k >= BPF_MEMWORDS.to[UInt32]() { throw errno.EINVAL }
+        } else if cls == BPF_ALU {
+            let op = insn.code & 0xf0
+            let src = insn.code & 0x08
+            if op != BPF_ADD && op != BPF_SUB && op != BPF_MUL && op != BPF_DIV
+                && op != BPF_OR && op != BPF_AND && op != BPF_LSH && op != BPF_RSH
+                && op != BPF_NEG && op != BPF_MOD && op != BPF_XOR
+            {
+                throw errno.EINVAL
+            }
+            if (op == BPF_DIV || op == BPF_MOD) && src == BPF_K && insn.k == 0 {
+                throw errno.EINVAL
+            }
+        } else if cls == BPF_JMP {
+            let op = insn.code & 0xf0
+            if op == BPF_JA {
+                let target = i.to[UInt64]() &+ 1 &+ insn.k.to[UInt64]()
+                if target >= count.to[UInt64]() { throw errno.EINVAL }
+            } else if op == BPF_JEQ || op == BPF_JGT || op == BPF_JGE || op == BPF_JSET {
+                let t1 = i &+ 1 &+ insn.jt.to[Int]()
+                let t2 = i &+ 1 &+ insn.jf.to[Int]()
+                if t1 >= count || t2 >= count { throw errno.EINVAL }
+            } else {
+                throw errno.EINVAL
+            }
+        } else if cls == BPF_RET {
+            let rval = insn.code & 0x18
+            if rval != BPF_K && rval != BPF_A && rval != BPF_X {
+                throw errno.EINVAL
+            }
+        } else if cls == BPF_MISC {
+            let mop = insn.code & 0xf8
+            if mop != BPF_TAX && mop != BPF_TXA {
+                throw errno.EINVAL
+            }
+        } else {
+            throw errno.EINVAL
+        }
+        i = i &+ 1
+    }
+    let last = prog.get(count &- 1) ?? BpfInsn.empty()
+    if (last.code & 0x07) != BPF_RET {
+        throw errno.EINVAL
+    }
+}
+
+public func bpfEval(
+    _ prog: Span[BpfInsn],
+    count: Int,
+    pkt: Span[UInt8],
+    pktLen: Int,
+    wireLen: Int
+) -> UInt32 {
+    if count <= 0 || count > prog.count || pktLen < 0 || pktLen > pkt.count {
+        return 0
+    }
+    var a: UInt32 = 0
+    var x: UInt32 = 0
+    var mem: [16]UInt32 = [0; 16]
+    var pc: Int = 0
+    var steps: Int = 0
+    while pc < count && steps < BPF_MAXINSNS {
+        steps = steps &+ 1
+        let insn = prog.get(pc) ?? BpfInsn.empty()
+        let cls = insn.code & 0x07
+        pc = pc &+ 1
+
+        if cls == BPF_RET {
+            let rval = insn.code & 0x18
+            if rval == BPF_K { return insn.k }
+            if rval == BPF_A { return a }
+            return x
+        } else if cls == BPF_LD {
+            let mode = insn.code & 0xe0
+            let sz = insn.code & 0x18
+            if mode == BPF_IMM {
+                a = insn.k
+            } else if mode == BPF_LEN {
+                a = wireLen.toWrapping[UInt32]()
+            } else if mode == BPF_MEM {
+                let idx = (insn.k & 0xf).to[Int]()
+                a = mem[idx]
+            } else if mode == BPF_ABS || mode == BPF_IND {
+                let off64: UInt64 = if mode == BPF_ABS {
+                    insn.k.to[UInt64]()
+                } else {
+                    (x &+ insn.k).to[UInt64]()
+                }
+                let need: UInt64 = if sz == BPF_W { 4 } else if sz == BPF_H { 2 } else { 1 }
+                if off64 &+ need > pktLen.to[UInt64]() { return 0 }
+                let off = off64.to[Int]()
+                if sz == BPF_W {
+                    a = netparse.be32Read(pkt, off)
+                } else if sz == BPF_H {
+                    a = netparse.be16Read(pkt, off).to[UInt32]()
+                } else {
+                    a = (pkt.get(off) ?? 0).to[UInt32]()
+                }
+            }
+        } else if cls == BPF_LDX {
+            let mode = insn.code & 0xe0
+            if mode == BPF_IMM {
+                x = insn.k
+            } else if mode == BPF_LEN {
+                x = wireLen.toWrapping[UInt32]()
+            } else if mode == BPF_MEM {
+                let idx = (insn.k & 0xf).to[Int]()
+                x = mem[idx]
+            } else if mode == BPF_MSH {
+                let off64 = insn.k.to[UInt64]()
+                if off64 >= pktLen.to[UInt64]() { return 0 }
+                let b = pkt.get(off64.to[Int]()) ?? 0
+                x = ((b & 0x0f).to[UInt32]()) << 2
+            }
+        } else if cls == BPF_ST {
+            mem[(insn.k & 0xf).to[Int]()] = a
+        } else if cls == BPF_STX {
+            mem[(insn.k & 0xf).to[Int]()] = x
+        } else if cls == BPF_ALU {
+            let op = insn.code & 0xf0
+            let rhs: UInt32 = if (insn.code & 0x08) == BPF_X { x } else { insn.k }
+            if op == BPF_ADD { a = a &+ rhs }
+            else if op == BPF_SUB { a = a &- rhs }
+            else if op == BPF_MUL { a = a &* rhs }
+            else if op == BPF_DIV {
+                if rhs == 0 { return 0 }
+                a = a / rhs
+            } else if op == BPF_MOD {
+                if rhs == 0 { return 0 }
+                a = a % rhs
+            } else if op == BPF_OR { a = a | rhs }
+            else if op == BPF_AND { a = a & rhs }
+            else if op == BPF_XOR { a = a ^ rhs }
+            else if op == BPF_LSH { a = a << (rhs & 31) }
+            else if op == BPF_RSH { a = a >> (rhs & 31) }
+            else if op == BPF_NEG { a = 0 &- a }
+        } else if cls == BPF_JMP {
+            let op = insn.code & 0xf0
+            if op == BPF_JA {
+                let next64 = pc.to[UInt64]() &+ insn.k.to[UInt64]()
+                if next64 >= count.to[UInt64]() { return 0 }
+                pc = next64.to[Int]()
+            } else {
+                let rhs: UInt32 = if (insn.code & 0x08) == BPF_X { x } else { insn.k }
+                let cond: Bool = if op == BPF_JEQ {
+                    a == rhs
+                } else if op == BPF_JGT {
+                    a > rhs
+                } else if op == BPF_JGE {
+                    a >= rhs
+                } else if op == BPF_JSET {
+                    (a & rhs) != 0
+                } else {
+                    false
+                }
+                pc = pc &+ (if cond { insn.jt.to[Int]() } else { insn.jf.to[Int]() })
+            }
+        } else if cls == BPF_MISC {
+            let mop = insn.code & 0xf8
+            if mop == BPF_TAX { x = a }
+            else if mop == BPF_TXA { a = x }
+        }
+    }
+    0
+}

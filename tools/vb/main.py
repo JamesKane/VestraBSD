@@ -27,6 +27,7 @@ from commands import (
     cmd_interactive,
     cmd_measure,
     cmd_multiuser,
+    cmd_nettest,
     cmd_oracle,
     cmd_probe,
     cmd_retro,
@@ -57,6 +58,7 @@ def print_help() -> None:
         "  ./vb interactive [isa...]        Run interactive typed /rescue/sh TTY session in QEMU (M2)\n"
         "  ./vb disktest [isa...]           Run M3 storage, unbind, UFS2/ESP round-trip & power-cut suite\n"
         "  ./vb multiuser [isa...]          Run M4 multi-user stock image login:, tools, M4 suite & oracle parity\n"
+        "  ./vb nettest [isa...]            Run M5 network mirror, pkg, tcpdump, vtnet0 unbind & dual-VM TCP\n"
         "  ./vb measure [--local] [isa...]  Trace stock FreeBSD contract with DTrace in QEMU (M0.4)\n"
         "  ./vb dump <file>                 Decode a VestraBSD structured crash dump (M1)\n"
         "  ./vb test                        Run checks, compiler probes, and host tests\n"
@@ -81,6 +83,7 @@ COMMANDS: Dict[str, Callable[[WorkspaceEnv, Sequence[str]], int]] = {
     "interactive": cmd_interactive,
     "disktest": cmd_disktest,
     "multiuser": cmd_multiuser,
+    "nettest": cmd_nettest,
     "measure": cmd_measure,
     "dump": cmd_dump,
     "test": cmd_test,

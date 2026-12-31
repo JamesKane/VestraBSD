@@ -1,0 +1,1400 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Zero-unsafe RFC 9293 TCP protocol engine with integer-only NewReno (RFC 6582)
+// and CUBIC (RFC 9438) congestion control, MSS/WScale/Timestamps/SACK options,
+// 64 KiB send/recv rings, 16-slot OOO reassembly, Karn/Jacobson RTO, and
+// zero-window probing (docs/lld/tcp.md).
+
+module tcplib
+forbid RawMemory, Mmio, Asm, Extern
+
+import foundation.errno
+import netparse
+
+public const TCP_RING_SIZE: Int = 65536
+public const TCP_RING_MASK: Int = 65535
+public const TCP_OOO_SLOTS: Int = 16
+public const TCP_OOO_MAX_DATA: Int = 1536
+public const TCP_MAX_BATCH: Int = 8
+
+public const TCP_DEFAULT_MSS_V4: UInt16 = 1460
+public const TCP_DEFAULT_MSS_V6: UInt16 = 1440
+public const TCP_DEFAULT_WSCALE: UInt8 = 4
+public const TCP_RTO_INIT_MS: UInt32 = 500
+public const TCP_RTO_MIN_MS: UInt32 = 200
+public const TCP_RTO_MAX_MS: UInt32 = 60000
+public const TCP_DELACK_MS: UInt32 = 40
+public const TCP_TIMEWAIT_MS: UInt32 = 4000
+public const TCP_MAX_RETRIES: UInt8 = 12
+
+public enum TcpState: UInt8 {
+    case closed = 0
+    case listen = 1
+    case synSent = 2
+    case synReceived = 3
+    case established = 4
+    case finWait1 = 5
+    case finWait2 = 6
+    case closeWait = 7
+    case closing = 8
+    case lastAck = 9
+    case timeWait = 10
+}
+derive(Eq) for TcpState
+
+public enum TcpCcAlgo: UInt8 {
+    case cubic = 0
+    case newreno = 1
+}
+derive(Eq) for TcpCcAlgo
+
+public struct TcpCcState {
+    public var algo: TcpCcAlgo
+    public var cwnd: UInt32
+    public var ssthresh: UInt32
+    public var wMax: UInt32
+    public var epochStartMs: UInt64
+    public var originPoint: UInt32
+    public var kMs: UInt32
+    public var tcpEst: UInt32
+    public var dupAcks: UInt32
+    public var inRecovery: Bool
+    public var recoverSeq: UInt32
+
+    public comptime static func initial(_ algo: TcpCcAlgo, mss: UInt32) -> TcpCcState {
+        TcpCcState(
+            algo: algo,
+            cwnd: mss * 10,
+            ssthresh: 65536,
+            wMax: 0,
+            epochStartMs: 0,
+            originPoint: 0,
+            kMs: 0,
+            tcpEst: mss * 10,
+            dupAcks: 0,
+            inRecovery: false,
+            recoverSeq: 0
+        )
+    }
+}
+
+public struct TcpOooSlot {
+    public var inUse: Bool
+    public var seq: UInt32
+    public var len: UInt16
+    public var hasFin: Bool
+    public var data: [1536]UInt8
+
+    public comptime static func empty() -> TcpOooSlot {
+        TcpOooSlot(inUse: false, seq: 0, len: 0, hasFin: false, data: [0; 1536])
+    }
+}
+
+public struct TcpOutDesc {
+    public var hdr: netparse.TcpHdr
+    public var payloadStartSeq: UInt32
+    public var payloadLen: UInt16
+
+    public comptime static func empty() -> TcpOutDesc {
+        TcpOutDesc(hdr: netparse.TcpHdr.empty(), payloadStartSeq: 0, payloadLen: 0)
+    }
+}
+
+public struct TcpEmitBatch {
+    public var count: Int
+    public var segs: [8]TcpOutDesc
+
+    public comptime static func empty() -> TcpEmitBatch {
+        TcpEmitBatch(count: 0, segs: [TcpOutDesc.empty(); 8])
+    }
+
+    public inout func clear() {
+        self.count = 0
+    }
+
+    public inout func push(_ seg: sink TcpOutDesc) -> Bool {
+        if self.count >= TCP_MAX_BATCH { return false }
+        self.segs[self.count] = seg
+        self.count = self.count &+ 1
+        true
+    }
+}
+
+public struct TcpConn {
+    public var state: TcpState
+    public var localPort: UInt16
+    public var remotePort: UInt16
+    public var isIpv6: Bool
+    public var nodelay: Bool
+
+    // Sequence numbers
+    public var iss: UInt32
+    public var sndUna: UInt32
+    public var sndNxt: UInt32
+    public var sndMax: UInt32
+    public var sndWnd: UInt32
+    public var sndWl1: UInt32
+    public var sndWl2: UInt32
+
+    public var irs: UInt32
+    public var rcvNxt: UInt32
+    public var rcvWnd: UInt32
+    public var rcvAdv: UInt32
+
+    // Negotiated options
+    public var mss: UInt16
+    public var peerMss: UInt16
+    public var wscaleOk: Bool
+    public var sndWscale: UInt8
+    public var rcvWscale: UInt8
+    public var sackOk: Bool
+    public var tsOk: Bool
+    public var tsRecent: UInt32
+    public var lastAckSent: UInt32
+
+    // FIN bookkeeping
+    public var finQueued: Bool
+    public var finSeq: UInt32
+    public var finSent: Bool
+    public var finAcked: Bool
+    public var peerFinSeen: Bool
+
+    // Timers & RTT (all in milliseconds)
+    public var srttMs: UInt32
+    public var rttvarMs: UInt32
+    public var rtoMs: UInt32
+    public var rtoDeadlineMs: UInt64
+    public var rtoActive: Bool
+    public var retries: UInt8
+    public var delackDeadlineMs: UInt64
+    public var delackPending: Bool
+    public var unackedSegs: UInt8
+    public var persistDeadlineMs: UInt64
+    public var persistActive: Bool
+    public var timeWaitDeadlineMs: UInt64
+    public var rttSampleActive: Bool
+    public var rttSampleSeq: UInt32
+    public var rttSampleStartMs: UInt64
+
+    // Congestion control
+    public var cc: TcpCcState
+
+    // Status / error reporting
+    public var lastError: Int32
+    public var rxNotify: Bool
+    public var txNotify: Bool
+    public var stateChanged: Bool
+
+    // Circular send buffer: stores bytes [sndBufBaseSeq .. sndBufBaseSeq + sndBufLen)
+    public var sndBufBaseSeq: UInt32
+    public var sndBufHead: Int
+    public var sndBufLen: Int
+    public var sndBuf: [65536]UInt8
+
+    // Circular receive buffer: stores contiguous unread bytes ready for recv()
+    public var rcvBufHead: Int
+    public var rcvBufLen: Int
+    public var rcvBuf: [65536]UInt8
+
+    // Out-of-order reassembly slots
+    public var ooo: [16]TcpOooSlot
+
+    public comptime static func empty() -> TcpConn {
+        TcpConn(
+            state: .closed,
+            localPort: 0,
+            remotePort: 0,
+            isIpv6: false,
+            nodelay: false,
+            iss: 0,
+            sndUna: 0,
+            sndNxt: 0,
+            sndMax: 0,
+            sndWnd: 65535,
+            sndWl1: 0,
+            sndWl2: 0,
+            irs: 0,
+            rcvNxt: 0,
+            rcvWnd: 65535,
+            rcvAdv: 0,
+            mss: TCP_DEFAULT_MSS_V4,
+            peerMss: 536,
+            wscaleOk: false,
+            sndWscale: 0,
+            rcvWscale: TCP_DEFAULT_WSCALE,
+            sackOk: false,
+            tsOk: false,
+            tsRecent: 0,
+            lastAckSent: 0,
+            finQueued: false,
+            finSeq: 0,
+            finSent: false,
+            finAcked: false,
+            peerFinSeen: false,
+            srttMs: 0,
+            rttvarMs: 0,
+            rtoMs: TCP_RTO_INIT_MS,
+            rtoDeadlineMs: 0,
+            rtoActive: false,
+            retries: 0,
+            delackDeadlineMs: 0,
+            delackPending: false,
+            unackedSegs: 0,
+            persistDeadlineMs: 0,
+            persistActive: false,
+            timeWaitDeadlineMs: 0,
+            rttSampleActive: false,
+            rttSampleSeq: 0,
+            rttSampleStartMs: 0,
+            cc: TcpCcState.initial(.cubic, mss: 1460),
+            lastError: 0,
+            rxNotify: false,
+            txNotify: false,
+            stateChanged: false,
+            sndBufBaseSeq: 0,
+            sndBufHead: 0,
+            sndBufLen: 0,
+            sndBuf: [0; 65536],
+            rcvBufHead: 0,
+            rcvBufLen: 0,
+            rcvBuf: [0; 65536],
+            ooo: [TcpOooSlot.empty(); 16]
+        )
+    }
+}
+
+// MARK: - Modular 32-bit Sequence Arithmetic
+
+public func seqDiff(_ a: UInt32, _ b: UInt32) -> Int32 {
+    (a &- b).toWrapping[Int32]()
+}
+
+public func seqLt(_ a: UInt32, _ b: UInt32) -> Bool {
+    seqDiff(a, b) < 0
+}
+
+public func seqLe(_ a: UInt32, _ b: UInt32) -> Bool {
+    seqDiff(a, b) <= 0
+}
+
+public func seqGt(_ a: UInt32, _ b: UInt32) -> Bool {
+    seqDiff(a, b) > 0
+}
+
+public func seqGe(_ a: UInt32, _ b: UInt32) -> Bool {
+    seqDiff(a, b) >= 0
+}
+
+// Integer cube root floor(cbrt(n)) for CUBIC K calculation (zero floating point).
+public func icbrt(_ n: UInt64) -> UInt32 {
+    if n == 0 { return 0 }
+    var lo: UInt64 = 1
+    var hi: UInt64 = 2097152 // cbrt(2^63) ~ 2^21
+    while lo <= hi {
+        let mid = lo &+ ((hi &- lo) >> 1)
+        let sq = mid * mid
+        if sq > n / mid {
+            hi = mid &- 1
+        } else {
+            lo = mid &+ 1
+        }
+    }
+    hi.toWrapping[UInt32]()
+}
+
+// MARK: - Congestion Control (NewReno & CUBIC)
+
+func ccReset(_ cc: inout TcpCcState, algo: TcpCcAlgo, mss: UInt32) {
+    let m = if mss < 536 { 536 } else { mss }
+    cc.algo = algo
+    cc.cwnd = m * 10
+    cc.ssthresh = 65536
+    cc.wMax = 0
+    cc.epochStartMs = 0
+    cc.originPoint = 0
+    cc.kMs = 0
+    cc.tcpEst = cc.cwnd
+    cc.dupAcks = 0
+    cc.inRecovery = false
+    cc.recoverSeq = 0
+}
+
+func ccOnAck(_ cc: inout TcpCcState, ackedBytes: UInt32, nowMs: UInt64, mss: UInt32) {
+    if ackedBytes == 0 { return }
+    let m = if mss < 536 { 536 } else { mss }
+    let maxCwnd: UInt32 = 1024 * 1024
+
+    if cc.cwnd < cc.ssthresh {
+        // Slow start (shared by NewReno and CUBIC)
+        let inc = if ackedBytes < m { ackedBytes } else { m }
+        let next = cc.cwnd &+ inc
+        cc.cwnd = if next > maxCwnd { maxCwnd } else { next }
+        return
+    }
+
+    if cc.algo == .newreno {
+        var inc = (m.to[UInt64]() * ackedBytes.to[UInt64]()) / cc.cwnd.to[UInt64]()
+        if inc == 0 { inc = 1 }
+        let next = cc.cwnd.to[UInt64]() &+ inc
+        cc.cwnd = if next > maxCwnd.to[UInt64]() { maxCwnd } else { next.toWrapping[UInt32]() }
+        return
+    }
+
+    // RFC 9438 fixed-point integer CUBIC (C = 0.4, beta = 0.7)
+    if cc.epochStartMs == 0 {
+        cc.epochStartMs = nowMs
+        if cc.cwnd < cc.wMax {
+            // K = cbrt((wMax - cwnd) / (C * mss)) in seconds -> K_ms = cbrt(((wMax - cwnd) * 10^9) / (0.4 * mss))
+            // Use units of mss: deltaSegs = (wMax - cwnd) / m; K_ms = cbrt(deltaSegs * 2_500_000_000)
+            let delta = (cc.wMax &- cc.cwnd).to[UInt64]()
+            let num = (delta * 2_500_000_000) / m.to[UInt64]()
+            cc.kMs = icbrt(num)
+            cc.originPoint = cc.wMax
+        } else {
+            cc.kMs = 0
+            cc.originPoint = cc.cwnd
+        }
+        cc.tcpEst = cc.cwnd
+    }
+
+    let tMs: UInt64 = if nowMs >= cc.epochStartMs { nowMs &- cc.epochStartMs } else { 0 }
+    let kMs64 = cc.kMs.to[UInt64]()
+    let dtMs: UInt64 = if tMs >= kMs64 { tMs &- kMs64 } else { kMs64 &- tMs }
+    // Limit dtMs to 60s to avoid overflow in cube
+    let dtClamped: UInt64 = if dtMs > 60000 { 60000 } else { dtMs }
+    // W_cubic(t) = originPoint +/- (0.4 * mss * (dt_ms / 1000)^3)
+    //            = originPoint +/- (4 * mss * dt_ms^3) / 10_000_000_000
+    let dt2 = dtClamped * dtClamped
+    let dt3 = (dt2 / 1000) * dtClamped // scaled by 10^-3 -> divide by 10_000_000
+    let deltaBytes = (4 * m.to[UInt64]() * dt3) / 10_000_000
+
+    let wCubic: UInt64 = if tMs >= kMs64 {
+        cc.originPoint.to[UInt64]() &+ deltaBytes
+    } else if cc.originPoint.to[UInt64]() > deltaBytes {
+        cc.originPoint.to[UInt64]() &- deltaBytes
+    } else {
+        m.to[UInt64]() * 2
+    }
+
+    // TCP-friendly region: W_est += acked * mss / W_est
+    let estDiv = if cc.tcpEst > 0 { cc.tcpEst.to[UInt64]() } else { m.to[UInt64]() }
+    var estInc = (ackedBytes.to[UInt64]() * m.to[UInt64]()) / estDiv
+    if estInc == 0 { estInc = 1 }
+    let newEst = cc.tcpEst.to[UInt64]() &+ estInc
+    cc.tcpEst = if newEst > maxCwnd.to[UInt64]() { maxCwnd } else { newEst.toWrapping[UInt32]() }
+
+    let target: UInt64 = if wCubic > cc.tcpEst.to[UInt64]() { wCubic } else { cc.tcpEst.to[UInt64]() }
+    if target > cc.cwnd.to[UInt64]() {
+        // Gradual increase bounded to <= 1.5x per ACK
+        let diff = target &- cc.cwnd.to[UInt64]()
+        let capStep = m.to[UInt64]() * 2
+        let step = if diff > capStep { capStep } else { diff }
+        let next = cc.cwnd.to[UInt64]() &+ step
+        cc.cwnd = if next > maxCwnd.to[UInt64]() { maxCwnd } else { next.toWrapping[UInt32]() }
+    } else {
+        var inc = (m.to[UInt64]() * ackedBytes.to[UInt64]()) / (cc.cwnd.to[UInt64]() * 2)
+        if inc == 0 { inc = 1 }
+        let next = cc.cwnd.to[UInt64]() &+ inc
+        cc.cwnd = if next > maxCwnd.to[UInt64]() { maxCwnd } else { next.toWrapping[UInt32]() }
+    }
+}
+
+func ccOnLoss(_ cc: inout TcpCcState, flight: UInt32, mss: UInt32, isTimeout: Bool) {
+    let m = if mss < 536 { 536 } else { mss }
+    let minWin = m * 2
+    cc.epochStartMs = 0
+    let base = if flight > cc.cwnd { flight } else { cc.cwnd }
+
+    if cc.algo == .cubic {
+        // Fast convergence
+        if base < cc.wMax {
+            cc.wMax = ((base.to[UInt64]() * 85) / 100).toWrapping[UInt32]()
+        } else {
+            cc.wMax = base
+        }
+        let ssth = ((base.to[UInt64]() * 7) / 10).toWrapping[UInt32]()
+        cc.ssthresh = if ssth < minWin { minWin } else { ssth }
+    } else {
+        let ssth = base / 2
+        cc.ssthresh = if ssth < minWin { minWin } else { ssth }
+    }
+
+    if isTimeout {
+        cc.cwnd = m
+        cc.inRecovery = false
+        cc.dupAcks = 0
+    } else {
+        cc.cwnd = cc.ssthresh
+    }
+}
+
+// MARK: - Initialization & Helpers
+
+public func tcpConnReset(
+    _ c: inout TcpConn,
+    localPort: UInt16,
+    remotePort: UInt16,
+    isIpv6: Bool,
+    algo: TcpCcAlgo
+) {
+    c.state = .closed
+    c.localPort = localPort
+    c.remotePort = remotePort
+    c.isIpv6 = isIpv6
+    c.nodelay = false
+    c.iss = 0
+    c.sndUna = 0
+    c.sndNxt = 0
+    c.sndMax = 0
+    c.sndWnd = 65535
+    c.sndWl1 = 0
+    c.sndWl2 = 0
+    c.irs = 0
+    c.rcvNxt = 0
+    c.rcvWnd = TCP_RING_SIZE.to[UInt32]()
+    c.rcvAdv = 0
+    c.mss = if isIpv6 { TCP_DEFAULT_MSS_V6 } else { TCP_DEFAULT_MSS_V4 }
+    c.peerMss = c.mss
+    c.wscaleOk = false
+    c.sndWscale = 0
+    c.rcvWscale = TCP_DEFAULT_WSCALE
+    c.sackOk = false
+    c.tsOk = false
+    c.tsRecent = 0
+    c.lastAckSent = 0
+    c.finQueued = false
+    c.finSeq = 0
+    c.finSent = false
+    c.finAcked = false
+    c.peerFinSeen = false
+    c.srttMs = 0
+    c.rttvarMs = 0
+    c.rtoMs = TCP_RTO_INIT_MS
+    c.rtoDeadlineMs = 0
+    c.rtoActive = false
+    c.retries = 0
+    c.delackDeadlineMs = 0
+    c.delackPending = false
+    c.unackedSegs = 0
+    c.persistDeadlineMs = 0
+    c.persistActive = false
+    c.timeWaitDeadlineMs = 0
+    c.rttSampleActive = false
+    c.rttSampleSeq = 0
+    c.rttSampleStartMs = 0
+    ccReset(&c.cc, algo: algo, mss: c.mss.to[UInt32]())
+    c.lastError = 0
+    c.rxNotify = false
+    c.txNotify = false
+    c.stateChanged = false
+    c.sndBufBaseSeq = 0
+    c.sndBufHead = 0
+    c.sndBufLen = 0
+    c.rcvBufHead = 0
+    c.rcvBufLen = 0
+    var i: Int = 0
+    while i < TCP_OOO_SLOTS {
+        c.ooo[i].inUse = false
+        c.ooo[i].len = 0
+        c.ooo[i].hasFin = false
+        i = i &+ 1
+    }
+}
+
+public func tcpSetCcAlgo(_ c: inout TcpConn, _ algo: TcpCcAlgo) {
+    c.cc.algo = algo
+}
+
+func currentRcvWindow(_ c: TcpConn) -> UInt32 {
+    let free = if c.rcvBufLen < TCP_RING_SIZE { TCP_RING_SIZE &- c.rcvBufLen } else { 0 }
+    free.to[UInt32]()
+}
+
+func encodeAdvertisedWindow(_ c: TcpConn, isSyn: Bool) -> UInt16 {
+    let raw = currentRcvWindow(c)
+    let scaled: UInt32 = if isSyn || !c.wscaleOk {
+        raw
+    } else {
+        raw >> c.rcvWscale.to[UInt32]()
+    }
+    if scaled > 65535 { 65535 } else { scaled.toWrapping[UInt16]() }
+}
+
+func effectiveMss(_ c: TcpConn) -> UInt32 {
+    let m: UInt32 = if c.peerMss < c.mss { c.peerMss.to[UInt32]() } else { c.mss.to[UInt32]() }
+    // Account for 12-byte timestamp option when negotiated
+    let overhead: UInt32 = if c.tsOk { 12 } else { 0 }
+    let eff = if m > overhead &+ 64 { m &- overhead } else { 536 }
+    if eff > 1440 { 1440 } else { eff }
+}
+
+func buildSackBlocks(_ c: TcpConn, opts: inout netparse.TcpOpts) {
+    if !c.sackOk { return }
+    // Collect up to 4 disjoint OOO blocks sorted by sequence number
+    var usedMask: UInt16 = 0
+    var count: UInt8 = 0
+    while count < 4 {
+        var bestIdx: Int = -1
+        var bestSeq: UInt32 = 0
+        var i: Int = 0
+        while i < TCP_OOO_SLOTS {
+            if c.ooo[i].inUse && c.ooo[i].len > 0 && (usedMask & (1 << i.to[UInt16]())) == 0 {
+                if bestIdx < 0 || seqLt(c.ooo[i].seq, bestSeq) {
+                    bestIdx = i
+                    bestSeq = c.ooo[i].seq
+                }
+            }
+            i = i &+ 1
+        }
+        if bestIdx < 0 { break }
+        usedMask = usedMask | (1 << bestIdx.to[UInt16]())
+        let left = c.ooo[bestIdx].seq
+        let right = left &+ c.ooo[bestIdx].len.to[UInt32]()
+        if count > 0 {
+            let prev = (count &- 1).to[Int]()
+            if seqLe(left, opts.sacks[prev].right) {
+                if seqGt(right, opts.sacks[prev].right) {
+                    opts.sacks[prev].right = right
+                }
+                continue
+            }
+        }
+        opts.sacks[count.to[Int]()] = netparse.TcpSackBlock(left: left, right: right)
+        count = count &+ 1
+    }
+    opts.sackCount = count
+}
+
+func updateRtt(_ c: inout TcpConn, sampleMs: UInt32) {
+    let s = if sampleMs == 0 { 1 } else { sampleMs }
+    if c.srttMs == 0 {
+        c.srttMs = s
+        c.rttvarMs = if s / 2 == 0 { 1 } else { s / 2 }
+    } else {
+        let diff = if s >= c.srttMs { s &- c.srttMs } else { c.srttMs &- s }
+        c.rttvarMs = (3 * c.rttvarMs &+ diff) / 4
+        c.srttMs = (7 * c.srttMs &+ s) / 8
+    }
+    var rto = c.srttMs &+ (if 4 * c.rttvarMs < 50 { 50 } else { 4 * c.rttvarMs })
+    if rto < TCP_RTO_MIN_MS { rto = TCP_RTO_MIN_MS }
+    if rto > TCP_RTO_MAX_MS { rto = TCP_RTO_MAX_MS }
+    c.rtoMs = rto
+}
+
+func armRto(_ c: inout TcpConn, nowMs: UInt64) {
+    c.rtoActive = true
+    c.rtoDeadlineMs = nowMs &+ c.rtoMs.to[UInt64]()
+}
+
+func makeBaseSeg(_ c: TcpConn, flags: UInt8, seq: UInt32, nowMs: UInt64, includeSack: Bool) -> TcpOutDesc {
+    let isSyn = (flags & netparse.TCP_SYN) != 0
+    var h = netparse.TcpHdr.empty()
+    h.srcPort = c.localPort
+    h.dstPort = c.remotePort
+    h.seq = seq
+    h.ack = if (flags & netparse.TCP_ACK) != 0 { c.rcvNxt } else { 0 }
+    h.flags = flags
+    h.window = encodeAdvertisedWindow(c, isSyn: isSyn)
+    if isSyn {
+        h.opts.hasMss = true
+        h.opts.mss = c.mss
+        h.opts.hasSackPerm = true
+        h.opts.hasWscale = true
+        h.opts.wscale = c.rcvWscale
+        h.opts.hasTs = true
+        h.opts.tsVal = nowMs.toWrapping[UInt32]()
+        h.opts.tsEcr = if (flags & netparse.TCP_ACK) != 0 && c.tsOk { c.tsRecent } else { 0 }
+    } else {
+        if c.tsOk {
+            h.opts.hasTs = true
+            h.opts.tsVal = nowMs.toWrapping[UInt32]()
+            h.opts.tsEcr = c.tsRecent
+        }
+        if includeSack && (flags & netparse.TCP_ACK) != 0 {
+            buildSackBlocks(c, opts: &h.opts)
+        }
+    }
+    TcpOutDesc(hdr: h, payloadStartSeq: seq, payloadLen: 0)
+}
+
+public func tcpEmitReadPayload(_ c: TcpConn, _ desc: TcpOutDesc, dst: inout MutSpan[UInt8], dstOff: Int) -> Int {
+    let plen = desc.payloadLen.to[Int]()
+    if plen == 0 { return 0 }
+    let rel = seqDiff(desc.payloadStartSeq, c.sndBufBaseSeq)
+    if rel < 0 || rel.to[Int]() &+ plen > c.sndBufLen { return 0 }
+    var i: Int = 0
+    let startIdx = (c.sndBufHead &+ rel.to[Int]()) & TCP_RING_MASK
+    while i < plen && dstOff &+ i < dst.count {
+        dst[dstOff &+ i] = c.sndBuf[(startIdx &+ i) & TCP_RING_MASK]
+        i = i &+ 1
+    }
+    i
+}
+
+// MARK: - Output Engine (Data, FIN, Retransmit)
+
+func pushSendData(_ c: inout TcpConn, nowMs: UInt64, batch: inout TcpEmitBatch) {
+    if c.state != .established && c.state != .closeWait && c.state != .finWait1 && c.state != .closing && c.state != .lastAck {
+        return
+    }
+    let mss = effectiveMss(c)
+    let bufEndSeq = c.sndBufBaseSeq &+ c.sndBufLen.toWrapping[UInt32]()
+    let effWnd: UInt32 = if c.sndWnd < c.cc.cwnd { c.sndWnd } else { c.cc.cwnd }
+
+    while batch.count < TCP_MAX_BATCH {
+        let unsent = seqDiff(bufEndSeq, c.sndNxt)
+        if unsent <= 0 { break }
+        let flight = seqDiff(c.sndNxt, c.sndUna)
+        let flightU: UInt32 = if flight > 0 { flight.to[UInt32]() } else { 0 }
+
+        if c.sndWnd == 0 {
+            if !c.persistActive {
+                c.persistActive = true
+                c.persistDeadlineMs = nowMs &+ 500
+            }
+            break
+        }
+        c.persistActive = false
+
+        if flightU >= effWnd { break }
+        let availWnd = effWnd &- flightU
+        var segLen = if unsent.to[UInt32]() < availWnd { unsent.to[UInt32]() } else { availWnd }
+        if segLen > mss { segLen = mss }
+
+        // Nagle check: if sending < MSS while unacked data is in flight and !nodelay, wait
+        if !c.nodelay && segLen < mss && flightU > 0 && !c.finQueued {
+            break
+        }
+
+        let seq = c.sndNxt
+        let isLastByte = (seq &+ segLen) == bufEndSeq
+        var flags: UInt8 = netparse.TCP_ACK
+        if isLastByte { flags = flags | netparse.TCP_PSH }
+        var sendFin = false
+        if isLastByte && c.finQueued && !c.finSent {
+            flags = flags | netparse.TCP_FIN
+            sendFin = true
+        }
+
+        var desc = makeBaseSeg(c, flags: flags, seq: seq, nowMs: nowMs, includeSack: false)
+        desc.payloadStartSeq = seq
+        desc.payloadLen = segLen.toWrapping[UInt16]()
+        if !batch.push(desc) { break }
+
+        c.sndNxt = c.sndNxt &+ segLen
+        if sendFin {
+            c.finSent = true
+            c.finSeq = c.sndNxt
+            c.sndNxt = c.sndNxt &+ 1
+        }
+        if seqGt(c.sndNxt, c.sndMax) { c.sndMax = c.sndNxt }
+        c.delackPending = false
+        c.unackedSegs = 0
+        c.lastAckSent = c.rcvNxt
+
+        if !c.rtoActive {
+            armRto(&c, nowMs: nowMs)
+        }
+        if !c.rttSampleActive {
+            c.rttSampleActive = true
+            c.rttSampleSeq = c.sndNxt
+            c.rttSampleStartMs = nowMs
+        }
+    }
+
+    // Standalone FIN if all send buffer bytes are sent and FIN still pending
+    if c.finQueued && !c.finSent && seqGe(c.sndNxt, bufEndSeq) && batch.count < TCP_MAX_BATCH {
+        let desc = makeBaseSeg(c, flags: netparse.TCP_FIN | netparse.TCP_ACK, seq: c.sndNxt, nowMs: nowMs, includeSack: false)
+        if batch.push(desc) {
+            c.finSent = true
+            c.finSeq = c.sndNxt
+            c.sndNxt = c.sndNxt &+ 1
+            if seqGt(c.sndNxt, c.sndMax) { c.sndMax = c.sndNxt }
+            c.delackPending = false
+            c.unackedSegs = 0
+            c.lastAckSent = c.rcvNxt
+            if !c.rtoActive { armRto(&c, nowMs: nowMs) }
+        }
+    }
+}
+
+func emitRetransmit(_ c: inout TcpConn, nowMs: UInt64, batch: inout TcpEmitBatch) {
+    if batch.count >= TCP_MAX_BATCH { return }
+    if c.state == .synSent {
+        let desc = makeBaseSeg(c, flags: netparse.TCP_SYN, seq: c.iss, nowMs: nowMs, includeSack: false)
+        let _ = batch.push(desc)
+        return
+    }
+    if c.state == .synReceived {
+        let desc = makeBaseSeg(c, flags: netparse.TCP_SYN | netparse.TCP_ACK, seq: c.iss, nowMs: nowMs, includeSack: false)
+        let _ = batch.push(desc)
+        return
+    }
+    let mss = effectiveMss(c)
+    let bufEndSeq = c.sndBufBaseSeq &+ c.sndBufLen.toWrapping[UInt32]()
+    let avail = seqDiff(bufEndSeq, c.sndUna)
+    if avail > 0 {
+        let segLen = if avail.to[UInt32]() > mss { mss } else { avail.to[UInt32]() }
+        var flags: UInt8 = netparse.TCP_ACK | netparse.TCP_PSH
+        if c.finSent && (c.sndUna &+ segLen) == c.finSeq {
+            flags = flags | netparse.TCP_FIN
+        }
+        var desc = makeBaseSeg(c, flags: flags, seq: c.sndUna, nowMs: nowMs, includeSack: false)
+        desc.payloadStartSeq = c.sndUna
+        desc.payloadLen = segLen.toWrapping[UInt16]()
+        let _ = batch.push(desc)
+    } else if c.finSent && !c.finAcked {
+        let desc = makeBaseSeg(c, flags: netparse.TCP_FIN | netparse.TCP_ACK, seq: c.finSeq, nowMs: nowMs, includeSack: false)
+        let _ = batch.push(desc)
+    }
+}
+
+// MARK: - Receive Buffer & Out-of-Order Reassembly
+
+func appendRecvBytes(_ c: inout TcpConn, data: Span[UInt8], off: Int, len: Int) -> Int {
+    if len <= 0 { return 0 }
+    let free = TCP_RING_SIZE &- c.rcvBufLen
+    let n = if len < free { len } else { free }
+    let tail = (c.rcvBufHead &+ c.rcvBufLen) & TCP_RING_MASK
+    var i: Int = 0
+    while i < n {
+        c.rcvBuf[(tail &+ i) & TCP_RING_MASK] = data.get(off &+ i) ?? 0
+        i = i &+ 1
+    }
+    c.rcvBufLen = c.rcvBufLen &+ n
+    c.rcvNxt = c.rcvNxt &+ n.toWrapping[UInt32]()
+    if n > 0 { c.rxNotify = true }
+    n
+}
+
+func storeOooSegment(_ c: inout TcpConn, seq: UInt32, data: Span[UInt8], off: Int, len: Int, hasFin: Bool) {
+    if len <= 0 && !hasFin { return }
+    let clen = if len > TCP_OOO_MAX_DATA { TCP_OOO_MAX_DATA } else { len }
+    // Check for duplicate/overlap with existing slot
+    var emptyIdx: Int = -1
+    var farthestIdx: Int = -1
+    var farthestSeq: UInt32 = 0
+    var i: Int = 0
+    while i < TCP_OOO_SLOTS {
+        if c.ooo[i].inUse {
+            if c.ooo[i].seq == seq && c.ooo[i].len.to[Int]() >= clen {
+                if hasFin { c.ooo[i].hasFin = true }
+                return
+            }
+            if farthestIdx < 0 || seqGt(c.ooo[i].seq, farthestSeq) {
+                farthestIdx = i
+                farthestSeq = c.ooo[i].seq
+            }
+        } else if emptyIdx < 0 {
+            emptyIdx = i
+        }
+        i = i &+ 1
+    }
+    var idx = emptyIdx
+    if idx < 0 {
+        if farthestIdx >= 0 && seqLt(seq, farthestSeq) {
+            idx = farthestIdx
+        } else {
+            return
+        }
+    }
+    c.ooo[idx].inUse = true
+    c.ooo[idx].seq = seq
+    c.ooo[idx].len = clen.toWrapping[UInt16]()
+    c.ooo[idx].hasFin = hasFin
+    var j: Int = 0
+    while j < clen {
+        c.ooo[idx].data[j] = data.get(off &+ j) ?? 0
+        j = j &+ 1
+    }
+}
+
+func drainOoo(_ c: inout TcpConn) -> Bool {
+    var gotFin = false
+    var progress = true
+    while progress {
+        progress = false
+        var i: Int = 0
+        while i < TCP_OOO_SLOTS {
+            if c.ooo[i].inUse {
+                let sSeq = c.ooo[i].seq
+                let sLen = c.ooo[i].len.to[Int]()
+                let sEnd = sSeq &+ sLen.toWrapping[UInt32]()
+                if seqLe(sEnd, c.rcvNxt) {
+                    if c.ooo[i].hasFin && sEnd == c.rcvNxt {
+                        gotFin = true
+                    }
+                    c.ooo[i].inUse = false
+                    progress = true
+                } else if seqLe(sSeq, c.rcvNxt) && seqGt(sEnd, c.rcvNxt) {
+                    let trim = seqDiff(c.rcvNxt, sSeq).to[Int]()
+                    let take = sLen &- trim
+                    let free = TCP_RING_SIZE &- c.rcvBufLen
+                    if free > 0 {
+                        let n = if take < free { take } else { free }
+                        let tail = (c.rcvBufHead &+ c.rcvBufLen) & TCP_RING_MASK
+                        var j: Int = 0
+                        while j < n {
+                            c.rcvBuf[(tail &+ j) & TCP_RING_MASK] = c.ooo[i].data[trim &+ j]
+                            j = j &+ 1
+                        }
+                        c.rcvBufLen = c.rcvBufLen &+ n
+                        c.rcvNxt = c.rcvNxt &+ n.toWrapping[UInt32]()
+                        c.rxNotify = true
+                        if n == take {
+                            if c.ooo[i].hasFin { gotFin = true }
+                            c.ooo[i].inUse = false
+                        }
+                        progress = true
+                    }
+                }
+            }
+            i = i &+ 1
+        }
+    }
+    gotFin
+}
+
+// MARK: - Public Protocol Entry Points
+
+public func tcpConnect(_ c: inout TcpConn, iss: UInt32, nowMs: UInt64, batch: inout TcpEmitBatch) {
+    batch.clear()
+    c.iss = iss
+    c.sndUna = iss
+    c.sndNxt = iss &+ 1
+    c.sndMax = c.sndNxt
+    c.sndBufBaseSeq = iss &+ 1
+    c.sndBufHead = 0
+    c.sndBufLen = 0
+    c.state = .synSent
+    c.stateChanged = true
+    c.retries = 0
+    let desc = makeBaseSeg(c, flags: netparse.TCP_SYN, seq: iss, nowMs: nowMs, includeSack: false)
+    let _ = batch.push(desc)
+    armRto(&c, nowMs: nowMs)
+}
+
+public func tcpAcceptSyn(
+    _ c: inout TcpConn,
+    synHdr: netparse.TcpHdr,
+    iss: UInt32,
+    nowMs: UInt64,
+    batch: inout TcpEmitBatch
+) {
+    batch.clear()
+    c.irs = synHdr.seq
+    c.rcvNxt = synHdr.seq &+ 1
+    c.iss = iss
+    c.sndUna = iss
+    c.sndNxt = iss &+ 1
+    c.sndMax = c.sndNxt
+    c.sndBufBaseSeq = iss &+ 1
+    c.sndBufHead = 0
+    c.sndBufLen = 0
+    c.sndWnd = synHdr.window.to[UInt32]()
+    c.sndWl1 = synHdr.seq
+    c.sndWl2 = iss
+
+    if synHdr.opts.hasMss && synHdr.opts.mss >= 536 {
+        c.peerMss = synHdr.opts.mss
+    }
+    if synHdr.opts.hasWscale {
+        c.wscaleOk = true
+        c.sndWscale = synHdr.opts.wscale
+    }
+    if synHdr.opts.hasSackPerm {
+        c.sackOk = true
+    }
+    if synHdr.opts.hasTs {
+        c.tsOk = true
+        c.tsRecent = synHdr.opts.tsVal
+    }
+    ccReset(&c.cc, algo: c.cc.algo, mss: effectiveMss(c))
+
+    c.state = .synReceived
+    c.stateChanged = true
+    c.retries = 0
+    let desc = makeBaseSeg(c, flags: netparse.TCP_SYN | netparse.TCP_ACK, seq: iss, nowMs: nowMs, includeSack: false)
+    let _ = batch.push(desc)
+    armRto(&c, nowMs: nowMs)
+}
+
+public func tcpSend(
+    _ c: inout TcpConn,
+    data: Span[UInt8],
+    len: Int,
+    nowMs: UInt64,
+    batch: inout TcpEmitBatch
+) throws(errno.Errno) -> Int {
+    batch.clear()
+    if c.state == .closed || c.finQueued {
+        throw errno.EPIPE
+    }
+    if c.state != .established && c.state != .closeWait {
+        throw errno.ENOTCONN
+    }
+    if len <= 0 { return 0 }
+    let free = TCP_RING_SIZE &- c.sndBufLen
+    if free == 0 {
+        throw errno.EAGAIN
+    }
+    let n = if len < free { len } else { free }
+    let tail = (c.sndBufHead &+ c.sndBufLen) & TCP_RING_MASK
+    var i: Int = 0
+    while i < n {
+        c.sndBuf[(tail &+ i) & TCP_RING_MASK] = data.get(i) ?? 0
+        i = i &+ 1
+    }
+    c.sndBufLen = c.sndBufLen &+ n
+    pushSendData(&c, nowMs: nowMs, batch: &batch)
+    n
+}
+
+public func tcpPumpOutput(_ c: inout TcpConn, nowMs: UInt64, batch: inout TcpEmitBatch) {
+    batch.clear()
+    pushSendData(&c, nowMs: nowMs, batch: &batch)
+}
+
+public func tcpRecv(_ c: inout TcpConn, dst: inout MutSpan[UInt8], cap: Int, peek: Bool) -> Int {
+    if cap <= 0 || c.rcvBufLen == 0 { return 0 }
+    let n = if cap < c.rcvBufLen { cap } else { c.rcvBufLen }
+    let m = if n < dst.count { n } else { dst.count }
+    var i: Int = 0
+    while i < m {
+        dst[i] = c.rcvBuf[(c.rcvBufHead &+ i) & TCP_RING_MASK]
+        i = i &+ 1
+    }
+    if !peek {
+        c.rcvBufHead = (c.rcvBufHead &+ m) & TCP_RING_MASK
+        c.rcvBufLen = c.rcvBufLen &- m
+    }
+    m
+}
+
+public func tcpShutdownWr(_ c: inout TcpConn, nowMs: UInt64, batch: inout TcpEmitBatch) {
+    batch.clear()
+    if c.finQueued { return }
+    if c.state == .established {
+        c.finQueued = true
+        c.state = .finWait1
+        c.stateChanged = true
+        pushSendData(&c, nowMs: nowMs, batch: &batch)
+    } else if c.state == .closeWait {
+        c.finQueued = true
+        c.state = .lastAck
+        c.stateChanged = true
+        pushSendData(&c, nowMs: nowMs, batch: &batch)
+    } else if c.state == .synSent || c.state == .synReceived {
+        c.state = .closed
+        c.stateChanged = true
+    }
+}
+
+public func tcpAbort(_ c: inout TcpConn, nowMs: UInt64, batch: inout TcpEmitBatch) {
+    batch.clear()
+    if c.state != .closed && c.state != .listen {
+        let desc = makeBaseSeg(c, flags: netparse.TCP_RST | netparse.TCP_ACK, seq: c.sndNxt, nowMs: nowMs, includeSack: false)
+        let _ = batch.push(desc)
+    }
+    c.state = .closed
+    c.rtoActive = false
+    c.delackPending = false
+    c.persistActive = false
+    c.stateChanged = true
+}
+
+// MARK: - Inbound Segment Processing (RFC 9293)
+
+public func tcpInput(
+    _ c: inout TcpConn,
+    seg: netparse.TcpHdr,
+    payload: Span[UInt8],
+    payloadOff: Int,
+    payloadLen: Int,
+    nowMs: UInt64,
+    batch: inout TcpEmitBatch
+) {
+    batch.clear()
+    let hasSyn = (seg.flags & netparse.TCP_SYN) != 0
+    let hasAck = (seg.flags & netparse.TCP_ACK) != 0
+    let hasFin = (seg.flags & netparse.TCP_FIN) != 0
+    let hasRst = (seg.flags & netparse.TCP_RST) != 0
+
+    // 1. SYN_SENT handling
+    if c.state == .synSent {
+        if hasAck {
+            if seqLe(seg.ack, c.iss) || seqGt(seg.ack, c.sndNxt) {
+                if !hasRst {
+                    let rst = makeBaseSeg(c, flags: netparse.TCP_RST, seq: seg.ack, nowMs: nowMs, includeSack: false)
+                    let _ = batch.push(rst)
+                }
+                return
+            }
+        }
+        if hasRst {
+            if hasAck {
+                c.state = .closed
+                c.lastError = errno.ECONNREFUSED.code
+                c.rtoActive = false
+                c.stateChanged = true
+                c.rxNotify = true
+                c.txNotify = true
+            }
+            return
+        }
+        if hasSyn && hasAck {
+            c.irs = seg.seq
+            c.rcvNxt = seg.seq &+ 1
+            c.sndUna = seg.ack
+            c.sndWl1 = seg.seq
+            c.sndWl2 = seg.ack
+            if seg.opts.hasMss && seg.opts.mss >= 536 { c.peerMss = seg.opts.mss }
+            if seg.opts.hasWscale {
+                c.wscaleOk = true
+                c.sndWscale = seg.opts.wscale
+            }
+            if seg.opts.hasSackPerm { c.sackOk = true }
+            if seg.opts.hasTs {
+                c.tsOk = true
+                c.tsRecent = seg.opts.tsVal
+                if seg.opts.tsEcr != 0 {
+                    let rtt = nowMs.toWrapping[UInt32]() &- seg.opts.tsEcr
+                    if rtt < 60000 { updateRtt(&c, sampleMs: rtt) }
+                }
+            }
+            c.sndWnd = seg.window.to[UInt32]()
+            ccReset(&c.cc, algo: c.cc.algo, mss: effectiveMss(c))
+            c.rtoActive = false
+            c.retries = 0
+            c.state = .established
+            c.stateChanged = true
+            c.txNotify = true
+            c.rxNotify = true
+            let ack = makeBaseSeg(c, flags: netparse.TCP_ACK, seq: c.sndNxt, nowMs: nowMs, includeSack: false)
+            let _ = batch.push(ack)
+            c.lastAckSent = c.rcvNxt
+            pushSendData(&c, nowMs: nowMs, batch: &batch)
+            return
+        }
+        return
+    }
+
+    // 2. TIME_WAIT handling
+    if c.state == .timeWait {
+        if hasRst { return }
+        if hasFin || payloadLen > 0 {
+            c.timeWaitDeadlineMs = nowMs &+ TCP_TIMEWAIT_MS.to[UInt64]()
+            let ack = makeBaseSeg(c, flags: netparse.TCP_ACK, seq: c.sndNxt, nowMs: nowMs, includeSack: false)
+            let _ = batch.push(ack)
+        }
+        return
+    }
+
+    if c.state == .closed || c.state == .listen {
+        if !hasRst {
+            let rstSeq = if hasAck { seg.ack } else { 0 }
+            let rstFlags: UInt8 = if hasAck { netparse.TCP_RST } else { netparse.TCP_RST | netparse.TCP_ACK }
+            var rst = makeBaseSeg(c, flags: rstFlags, seq: rstSeq, nowMs: nowMs, includeSack: false)
+            if !hasAck {
+                rst.hdr.ack = seg.seq &+ payloadLen.toWrapping[UInt32]() &+ (if hasSyn { 1 } else { 0 }) &+ (if hasFin { 1 } else { 0 })
+            }
+            let _ = batch.push(rst)
+        }
+        return
+    }
+
+    // 3. RST handling for synchronized states
+    if hasRst {
+        // Accept RST if sequence is within receive window (or exact match)
+        let rcvW = currentRcvWindow(c)
+        if seqGe(seg.seq, c.rcvNxt) && seqLe(seg.seq, c.rcvNxt &+ rcvW &+ 1) {
+            c.state = .closed
+            c.lastError = errno.ECONNRESET.code
+            c.rtoActive = false
+            c.delackPending = false
+            c.persistActive = false
+            c.stateChanged = true
+            c.rxNotify = true
+            c.txNotify = true
+        }
+        return
+    }
+
+    // Update timestamp recent
+    if c.tsOk && seg.opts.hasTs && seqLe(seg.seq, c.lastAckSent) {
+        c.tsRecent = seg.opts.tsVal
+    }
+
+    // 4. ACK processing
+    var needImmediateAck = false
+    if hasAck {
+        if c.state == .synReceived {
+            if seqGe(seg.ack, c.sndUna) && seqLe(seg.ack, c.sndMax) {
+                if seg.ack == c.iss &+ 1 {
+                    c.sndUna = seg.ack
+                    c.rtoActive = false
+                    c.retries = 0
+                    c.state = .established
+                    c.stateChanged = true
+                    c.txNotify = true
+                    c.rxNotify = true
+                }
+            } else {
+                let rst = makeBaseSeg(c, flags: netparse.TCP_RST, seq: seg.ack, nowMs: nowMs, includeSack: false)
+                let _ = batch.push(rst)
+                return
+            }
+        }
+
+        if seqGt(seg.ack, c.sndUna) && seqLe(seg.ack, c.sndMax) {
+            // New data (or FIN) acknowledged
+            let oldUna = c.sndUna
+            c.sndUna = seg.ack
+            if seqLt(c.sndNxt, c.sndUna) { c.sndNxt = c.sndUna }
+
+            // Compute data bytes acked (excluding FIN seq if finAcked)
+            var ackedData = seqDiff(c.sndUna, oldUna).to[UInt32]()
+            if c.finSent && !c.finAcked && seqGt(c.sndUna, c.finSeq) {
+                c.finAcked = true
+                if ackedData > 0 { ackedData = ackedData &- 1 }
+            }
+
+            if ackedData > 0 {
+                let drop = if ackedData.to[Int]() > c.sndBufLen { c.sndBufLen } else { ackedData.to[Int]() }
+                c.sndBufHead = (c.sndBufHead &+ drop) & TCP_RING_MASK
+                c.sndBufLen = c.sndBufLen &- drop
+                c.sndBufBaseSeq = c.sndBufBaseSeq &+ drop.toWrapping[UInt32]()
+                c.txNotify = true
+            }
+
+            // RTT update via Timestamps or Karn's sample
+            if c.tsOk && seg.opts.hasTs && seg.opts.tsEcr != 0 {
+                let rtt = nowMs.toWrapping[UInt32]() &- seg.opts.tsEcr
+                if rtt < 60000 { updateRtt(&c, sampleMs: rtt) }
+            } else if c.rttSampleActive && seqGe(seg.ack, c.rttSampleSeq) {
+                c.rttSampleActive = false
+                if c.retries == 0 && nowMs >= c.rttSampleStartMs {
+                    let rtt = (nowMs &- c.rttSampleStartMs).toWrapping[UInt32]()
+                    if rtt < 60000 { updateRtt(&c, sampleMs: rtt) }
+                }
+            }
+
+            c.retries = 0
+            c.cc.dupAcks = 0
+            if c.cc.inRecovery && seqGe(seg.ack, c.cc.recoverSeq) {
+                c.cc.inRecovery = false
+                c.cc.cwnd = c.cc.ssthresh
+            }
+            if ackedData > 0 {
+                ccOnAck(&c.cc, ackedBytes: ackedData, nowMs: nowMs, mss: effectiveMss(c))
+            }
+
+            if c.sndUna == c.sndMax {
+                c.rtoActive = false
+            } else {
+                armRto(&c, nowMs: nowMs)
+            }
+
+            // Advance FIN-related states
+            if c.finAcked {
+                if c.state == .finWait1 {
+                    c.state = .finWait2
+                    c.stateChanged = true
+                } else if c.state == .closing {
+                    c.state = .timeWait
+                    c.timeWaitDeadlineMs = nowMs &+ TCP_TIMEWAIT_MS.to[UInt64]()
+                    c.rtoActive = false
+                    c.stateChanged = true
+                } else if c.state == .lastAck {
+                    c.state = .closed
+                    c.rtoActive = false
+                    c.stateChanged = true
+                    c.rxNotify = true
+                    c.txNotify = true
+                    return
+                }
+            }
+        } else if seg.ack == c.sndUna && payloadLen == 0 && !hasFin && !hasSyn && seqLt(c.sndUna, c.sndMax) {
+            // Pure duplicate ACK (or SACK)
+            let newWnd: UInt32 = if c.wscaleOk {
+                seg.window.to[UInt32]() << c.sndWscale.to[UInt32]()
+            } else {
+                seg.window.to[UInt32]()
+            }
+            if newWnd == c.sndWnd {
+                c.cc.dupAcks = c.cc.dupAcks &+ 1
+                if c.cc.dupAcks == 3 && !c.cc.inRecovery {
+                    let fl = seqDiff(c.sndMax, c.sndUna)
+                    let flightU: UInt32 = if fl > 0 { fl.to[UInt32]() } else { 0 }
+                    ccOnLoss(&c.cc, flight: flightU, mss: effectiveMss(c), isTimeout: false)
+                    c.cc.inRecovery = true
+                    c.cc.recoverSeq = c.sndMax
+                    c.cc.cwnd = c.cc.ssthresh &+ effectiveMss(c) * 3
+                    c.rttSampleActive = false
+                    emitRetransmit(&c, nowMs: nowMs, batch: &batch)
+                    armRto(&c, nowMs: nowMs)
+                } else if c.cc.inRecovery {
+                    c.cc.cwnd = c.cc.cwnd &+ effectiveMss(c)
+                }
+            }
+        }
+
+        // Update peer send window
+        if seqLt(c.sndWl1, seg.seq) || (c.sndWl1 == seg.seq && seqLe(c.sndWl2, seg.ack)) {
+            let scaledWnd: UInt32 = if c.wscaleOk {
+                seg.window.to[UInt32]() << c.sndWscale.to[UInt32]()
+            } else {
+                seg.window.to[UInt32]()
+            }
+            let wasZero = c.sndWnd == 0
+            c.sndWnd = scaledWnd
+            c.sndWl1 = seg.seq
+            c.sndWl2 = seg.ack
+            if wasZero && scaledWnd > 0 {
+                c.persistActive = false
+                c.txNotify = true
+            }
+        }
+    }
+
+    // 5. Payload & FIN reassembly
+    var deliveredFin = false
+    if payloadLen > 0 || hasFin {
+        let segEnd = seg.seq &+ payloadLen.toWrapping[UInt32]()
+        if seqLe(seg.seq, c.rcvNxt) && seqGt(segEnd, c.rcvNxt) {
+            // In-order (possibly overlapping left edge)
+            let trim = seqDiff(c.rcvNxt, seg.seq).to[Int]()
+            let take = payloadLen &- trim
+            let written = appendRecvBytes(&c, data: payload, off: payloadOff &+ trim, len: take)
+            if written == take && hasFin {
+                deliveredFin = true
+            }
+            if drainOoo(&c) {
+                deliveredFin = true
+            }
+            c.unackedSegs = c.unackedSegs &+ 1
+            if c.unackedSegs >= 2 || deliveredFin {
+                needImmediateAck = true
+            } else if !c.delackPending {
+                c.delackPending = true
+                c.delackDeadlineMs = nowMs &+ TCP_DELACK_MS.to[UInt64]()
+            }
+        } else if payloadLen == 0 && hasFin && seg.seq == c.rcvNxt {
+            deliveredFin = true
+            needImmediateAck = true
+        } else if seqGt(seg.seq, c.rcvNxt) {
+            // Out-of-order segment -> buffer for reassembly and immediately send dup ACK + SACK!
+            storeOooSegment(&c, seq: seg.seq, data: payload, off: payloadOff, len: payloadLen, hasFin: hasFin)
+            needImmediateAck = true
+        } else {
+            // Pure retransmission of already-received data -> ACK immediately so peer advances
+            needImmediateAck = true
+        }
+    }
+
+    if deliveredFin && !c.peerFinSeen {
+        c.peerFinSeen = true
+        c.rcvNxt = c.rcvNxt &+ 1
+        c.rxNotify = true
+        needImmediateAck = true
+        if c.state == .established || c.state == .synReceived {
+            c.state = .closeWait
+            c.stateChanged = true
+        } else if c.state == .finWait1 {
+            if c.finAcked {
+                c.state = .timeWait
+                c.timeWaitDeadlineMs = nowMs &+ TCP_TIMEWAIT_MS.to[UInt64]()
+                c.rtoActive = false
+            } else {
+                c.state = .closing
+            }
+            c.stateChanged = true
+        } else if c.state == .finWait2 {
+            c.state = .timeWait
+            c.timeWaitDeadlineMs = nowMs &+ TCP_TIMEWAIT_MS.to[UInt64]()
+            c.rtoActive = false
+            c.stateChanged = true
+        }
+    }
+
+    // Try sending more queued data (piggybacks ACK if any segment emitted)
+    let beforeSend = batch.count
+    pushSendData(&c, nowMs: nowMs, batch: &batch)
+
+    if needImmediateAck && batch.count == beforeSend && batch.count < TCP_MAX_BATCH {
+        let ack = makeBaseSeg(c, flags: netparse.TCP_ACK, seq: c.sndNxt, nowMs: nowMs, includeSack: true)
+        let _ = batch.push(ack)
+        c.delackPending = false
+        c.unackedSegs = 0
+        c.lastAckSent = c.rcvNxt
+    }
+}
+
+// MARK: - Periodic 10 ms Timer Tick
+
+public func tcpTick(_ c: inout TcpConn, nowMs: UInt64, batch: inout TcpEmitBatch) {
+    batch.clear()
+    if c.state == .closed || c.state == .listen { return }
+
+    // 1. TIME_WAIT expiry
+    if c.state == .timeWait {
+        if nowMs >= c.timeWaitDeadlineMs {
+            c.state = .closed
+            c.stateChanged = true
+        }
+        return
+    }
+
+    // 2. Retransmission timeout (RTO)
+    if c.rtoActive && nowMs >= c.rtoDeadlineMs {
+        if c.retries >= TCP_MAX_RETRIES {
+            c.state = .closed
+            c.lastError = errno.ETIMEDOUT.code
+            c.rtoActive = false
+            c.stateChanged = true
+            c.rxNotify = true
+            c.txNotify = true
+            return
+        }
+        c.retries = c.retries &+ 1
+        let fl = seqDiff(c.sndMax, c.sndUna)
+        let flightU: UInt32 = if fl > 0 { fl.to[UInt32]() } else { 0 }
+        ccOnLoss(&c.cc, flight: flightU, mss: effectiveMss(c), isTimeout: true)
+        c.rttSampleActive = false
+        emitRetransmit(&c, nowMs: nowMs, batch: &batch)
+        // Exponential backoff
+        var nextRto = c.rtoMs * 2
+        if nextRto > TCP_RTO_MAX_MS { nextRto = TCP_RTO_MAX_MS }
+        c.rtoMs = nextRto
+        armRto(&c, nowMs: nowMs)
+        return
+    }
+
+    // 3. Zero-window persist probe
+    if c.persistActive && nowMs >= c.persistDeadlineMs {
+        c.persistDeadlineMs = nowMs &+ 500
+        if c.sndBufLen > 0 && batch.count < TCP_MAX_BATCH {
+            // Send 1-byte probe (or pure ACK if nothing unsent)
+            let bufEndSeq = c.sndBufBaseSeq &+ c.sndBufLen.toWrapping[UInt32]()
+            let unsent = seqDiff(bufEndSeq, c.sndNxt)
+            var desc = makeBaseSeg(c, flags: netparse.TCP_ACK, seq: c.sndNxt, nowMs: nowMs, includeSack: false)
+            if unsent > 0 {
+                desc.payloadStartSeq = c.sndNxt
+                desc.payloadLen = 1
+                c.sndNxt = c.sndNxt &+ 1
+                if seqGt(c.sndNxt, c.sndMax) { c.sndMax = c.sndNxt }
+            }
+            let _ = batch.push(desc)
+        }
+    }
+
+    // 4. Delayed ACK expiry
+    if c.delackPending && nowMs >= c.delackDeadlineMs && batch.count < TCP_MAX_BATCH {
+        let ack = makeBaseSeg(c, flags: netparse.TCP_ACK, seq: c.sndNxt, nowMs: nowMs, includeSack: true)
+        let _ = batch.push(ack)
+        c.delackPending = false
+        c.unackedSegs = 0
+        c.lastAckSent = c.rcvNxt
+    }
+}

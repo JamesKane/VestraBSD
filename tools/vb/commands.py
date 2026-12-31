@@ -27,6 +27,7 @@ from env import (
     run_capture,
     save_env_file,
 )
+from net_harness import nettest_one_isa
 from qemu_harness import (
     boot_one_isa,
     compare_one_isa,
@@ -799,6 +800,17 @@ def cmd_disktest(ws: WorkspaceEnv, args: Sequence[str]) -> int:
     return 0
 
 
+def cmd_nettest(ws: WorkspaceEnv, args: Sequence[str]) -> int:
+    isas = _parse_isas(args)
+    if not isas:
+        return 1
+    for isa in isas:
+        rc = nettest_one_isa(ws, isa)
+        if rc != 0:
+            return rc
+    return 0
+
+
 def cmd_multiuser(ws: WorkspaceEnv, args: Sequence[str]) -> int:
     isas = _parse_isas(args)
     if isas is None:
@@ -848,6 +860,7 @@ def cmd_test(ws: WorkspaceEnv, _args: Sequence[str]) -> int:
         ("native Vestra M2 unit tests (tests/host_m2)", Path("tests/host_m2")),
         ("native Vestra M3 unit + 100k fuzz (tests/host_m3)", Path("tests/host_m3")),
         ("native Vestra M4 unit tests (tests/host_m4)", Path("tests/host_m4")),
+        ("native Vestra M5 net/TCP + 100k fuzz (tests/host_m5)", Path("tests/host_m5")),
         ("zero-unsafe stateless model checker (check/)", Path("check")),
     ):
         pkg_dir = ws.root / pkg_rel

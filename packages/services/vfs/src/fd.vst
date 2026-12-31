@@ -31,6 +31,7 @@ public const FILE_SOCKET: UInt8 = 10
 public const FILE_PROCDESC: UInt8 = 11
 public const FILE_DEVCTL: UInt8 = 12
 public const FILE_SHM: UInt8 = 13
+public const FILE_BPF: UInt8 = 14
 
 // Open flags (FreeBSD sys/fcntl.h)
 public const O_RDONLY: UInt32 = 0x0000
@@ -149,27 +150,52 @@ public func fileRegisterHooks(
     })
 }
 
-const MAX_IOCTL_LIMITS: Int = 32
+const MAX_IOCTL_LIMITS: Int = 128
 
 struct IoctlLimitSlot {
     var inUse: Bool
+    var refs: UInt32
     var count: UInt8
     var cmds: [16]UInt64
 
     comptime static func empty() -> IoctlLimitSlot {
-        IoctlLimitSlot(inUse: false, count: 0, cmds: [0; 16])
+        IoctlLimitSlot(inUse: false, refs: 0, count: 0, cmds: [0; 16])
     }
 }
 
 struct IoctlLimitTable {
-    var slots: [32]IoctlLimitSlot
+    var slots: [128]IoctlLimitSlot
 
     comptime static func empty() -> IoctlLimitTable {
-        IoctlLimitTable(slots: [IoctlLimitSlot.empty(); 32])
+        IoctlLimitTable(slots: [IoctlLimitSlot.empty(); 128])
     }
 }
 
 static gIoctlLimits: sync.SpinLock[IoctlLimitTable] = sync.SpinLock[IoctlLimitTable].make(IoctlLimitTable.empty())
+
+func ioctlLimitRetain(_ id: UInt32) {
+    if id == 0 || id.to[Int]() > MAX_IOCTL_LIMITS { return }
+    let idx = (id &- 1).to[Int]()
+    gIoctlLimits.withLock({ tbl =>
+        if tbl.slots[idx].inUse {
+            tbl.slots[idx].refs = tbl.slots[idx].refs &+ 1
+        }
+    })
+}
+
+func ioctlLimitRelease(_ id: UInt32) {
+    if id == 0 || id.to[Int]() > MAX_IOCTL_LIMITS { return }
+    let idx = (id &- 1).to[Int]()
+    gIoctlLimits.withLock({ tbl =>
+        if tbl.slots[idx].inUse {
+            if tbl.slots[idx].refs <= 1 {
+                tbl.slots[idx] = IoctlLimitSlot.empty()
+            } else {
+                tbl.slots[idx].refs = tbl.slots[idx].refs &- 1
+            }
+        }
+    })
+}
 
 public struct FdSlot {
     public var fileId: UInt32
@@ -311,7 +337,7 @@ public func fileRelease(_ id: UInt32) {
             pty.ptyRelease(unit: aux, isMaster: true)
         } else if kind == FILE_PTY_SLAVE {
             pty.ptyRelease(unit: aux, isMaster: false)
-        } else if kind == FILE_KQUEUE || kind == FILE_INOTIFY || kind == FILE_SOCKET || kind == FILE_PROCDESC || kind == FILE_SHM {
+        } else if kind == FILE_KQUEUE || kind == FILE_INOTIFY || kind == FILE_SOCKET || kind == FILE_PROCDESC || kind == FILE_SHM || kind == FILE_BPF {
             if let ch = closeHook {
                 ch(kind, id, aux)
             }
@@ -537,6 +563,7 @@ public func fdLimitIoctls(_ fdt: inout FdTable, fd: Int, cmds: Span[UInt64], cou
         }
         if targetIdx < 0 { return (0, errno.ENOMEM) }
         tbl.slots[targetIdx].inUse = true
+        tbl.slots[targetIdx].refs = 1
         tbl.slots[targetIdx].count = count.toWrapping[UInt8]()
         var i: Int = 0
         while i < count {
@@ -547,6 +574,9 @@ public func fdLimitIoctls(_ fdt: inout FdTable, fd: Int, cmds: Span[UInt64], cou
     })
     if err != errno.OK { throw err }
     fdt.slots[fd].ioctlLimitId = newId
+    if oldId != 0 {
+        ioctlLimitRelease(oldId)
+    }
 }
 
 public func fdAllocAt(_ fdt: inout FdTable, minFd: Int, fileId: UInt32, cloexec: Bool) throws(errno.Errno) -> Int {
@@ -569,7 +599,11 @@ public func fdInstall(_ fdt: inout FdTable, fd: Int, fileId: UInt32, cloexec: Bo
         throw errno.EBADF
     }
     let old = fdt.slots[fd].fileId
+    let oldLim = fdt.slots[fd].ioctlLimitId
     fdt.slots[fd] = FdSlot.makeFull(fileId: fileId, cloexec: cloexec)
+    if oldLim != 0 {
+        ioctlLimitRelease(oldLim)
+    }
     if old != FILE_NONE {
         fileRelease(old)
     }
@@ -580,7 +614,11 @@ public func fdClose(_ fdt: inout FdTable, fd: Int) throws(errno.Errno) {
         throw errno.EBADF
     }
     let old = fdt.slots[fd].fileId
+    let oldLim = fdt.slots[fd].ioctlLimitId
     fdt.slots[fd] = FdSlot.empty()
+    if oldLim != 0 {
+        ioctlLimitRelease(oldLim)
+    }
     fileRelease(old)
 }
 
@@ -599,10 +637,17 @@ public func fdDup2(_ fdt: inout FdTable, oldFd: Int, newFd: Int, cloexec: Bool) 
         return newFd
     }
     fileRetain(sl.fileId)
+    if sl.ioctlLimitId != 0 {
+        ioctlLimitRetain(sl.ioctlLimitId)
+    }
     let prev = fdt.slots[newFd].fileId
+    let prevLim = fdt.slots[newFd].ioctlLimitId
     var copySlot = sl
     copySlot.fdFlags = if cloexec { FD_CLOEXEC } else { 0 }
     fdt.slots[newFd] = copySlot
+    if prevLim != 0 {
+        ioctlLimitRelease(prevLim)
+    }
     if prev != FILE_NONE {
         fileRelease(prev)
     }
@@ -615,6 +660,9 @@ public func fdClone(_ src: FdTable, dst: inout FdTable) {
         dst.slots[i] = src.slots[i]
         if src.slots[i].fileId != FILE_NONE {
             fileRetain(src.slots[i].fileId)
+            if src.slots[i].ioctlLimitId != 0 {
+                ioctlLimitRetain(src.slots[i].ioctlLimitId)
+            }
         }
         i = i &+ 1
     }
@@ -625,7 +673,11 @@ public func fdCloseOnExec(_ fdt: inout FdTable) {
     while i < MAX_FDS {
         if fdt.slots[i].fileId != FILE_NONE && (fdt.slots[i].fdFlags & FD_CLOEXEC) != 0 {
             let fid = fdt.slots[i].fileId
+            let lim = fdt.slots[i].ioctlLimitId
             fdt.slots[i] = FdSlot.empty()
+            if lim != 0 {
+                ioctlLimitRelease(lim)
+            }
             fileRelease(fid)
         }
         i = i &+ 1
@@ -637,7 +689,11 @@ public func fdCloseAll(_ fdt: inout FdTable) {
     while i < MAX_FDS {
         if fdt.slots[i].fileId != FILE_NONE {
             let fid = fdt.slots[i].fileId
+            let lim = fdt.slots[i].ioctlLimitId
             fdt.slots[i] = FdSlot.empty()
+            if lim != 0 {
+                ioctlLimitRelease(lim)
+            }
             fileRelease(fid)
         }
         i = i &+ 1

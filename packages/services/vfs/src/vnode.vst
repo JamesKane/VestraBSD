@@ -58,6 +58,7 @@ public const DEV_VT: UInt8 = 7
 public const DEV_PTY: UInt8 = 8
 public const DEV_DEVCTL: UInt8 = 9
 public const DEV_FD: UInt8 = 10
+public const DEV_BPF: UInt8 = 11
 
 // POSIX S_IF* file type bits
 public const S_IFMT: UInt32 = 0o170000
@@ -111,6 +112,8 @@ struct VnodeSlot {
     var sizeBytes: UInt64
     var vmObjId: UInt32
     var parentId: UInt32
+    var cachedName: [64]UInt8
+    var cachedNameLen: Int
     var linkTarget: [128]UInt8
     var linkLen: Int
 
@@ -137,6 +140,8 @@ struct VnodeSlot {
             sizeBytes: 0,
             vmObjId: mem_vmobj.VM_OBJ_NONE,
             parentId: VNODE_NONE,
+            cachedName: [0; 64],
+            cachedNameLen: 0,
             linkTarget: [0; 128],
             linkLen: 0
         )
@@ -572,6 +577,11 @@ public func vfsInit() {
         addDentStrLocked(&st, parentId: dev, childId: dctl, name: "devctl2")
         addDentStrLocked(&st, parentId: dev, childId: dctl, name: "klog")
 
+        let bpfDev = allocVnodeLocked(&st, fsKind: FS_DEVFS, kind: VCHR, mode: 0o600, devKind: DEV_BPF, parentId: dev)
+        addDentStrLocked(&st, parentId: dev, childId: bpfDev, name: "bpf")
+        addDentStrLocked(&st, parentId: dev, childId: bpfDev, name: "bpf0")
+        st.vnodes[(bpfDev &- 1).to[Int]()].nlink = 2
+
         let vtNames: [8]Str = ["ttyv0", "ttyv1", "ttyv2", "ttyv3", "ttyv4", "ttyv5", "ttyv6", "ttyv7"]
         var vi: Int = 0
         while vi < 8 {
@@ -925,6 +935,21 @@ func resolveComponent(
     } else {
         throw errno.ENOENT
     }
+
+    gVfs.withLock({ st =>
+        let cidx = (child &- 1).to[Int]()
+        if st.vnodes[cidx].state != VN_FREE && segLen > 0 && segLen < 64 {
+            var ci: Int = 0
+            while ci < segLen {
+                st.vnodes[cidx].cachedName[ci] = path.get(segStart &+ ci) ?? 0
+                ci = ci &+ 1
+            }
+            st.vnodes[cidx].cachedNameLen = segLen
+            if st.vnodes[cidx].parentId == VNODE_NONE {
+                st.vnodes[cidx].parentId = curDir
+            }
+        }
+    })
 
     // 3. Cross mount point if `child` has a mounted child filesystem!
     let mounted = gVfs.withLock({ st => st.vnodes[(child &- 1).to[Int]()].mountedVnodeId })
@@ -1580,17 +1605,20 @@ public func vfsTruncate(_ id: UInt32, newSize: UInt64) using exec_sched.Sleepabl
     }
 }
 
-public func vfsVnodeVmObj(_ id: UInt32) using exec_sched.Sleepable -> UInt32 {
+public func vfsVnodeVmObjRange(_ id: UInt32, offset: UInt64, len: UInt64) using exec_sched.Sleepable -> UInt32 {
     if !validVn(id) { return mem_vmobj.VM_OBJ_NONE }
     let fsKind: UInt8 = gVfs.withLock({ st => st.vnodes[(id &- 1).to[Int]()].fsKind })
     if fsKind == FS_UFS {
         let oid = ensureUfsVmObj(id)
         if oid != mem_vmobj.VM_OBJ_NONE {
-            // Ensure mapped UFS2 pages are resident in the unified page cache for mmap!
+            // Ensure mapped UFS2 range [offset, offset + len) is resident in the unified page cache for mmap!
             let sz = mem_vmobj.vmObjGetSize(oid)
+            var startOff = offset & ~4095
+            var endOff = offset &+ len
+            if endOff > sz { endOff = sz }
             var tmp: [1]UInt8 = [0]
-            var off: UInt64 = 0
-            while off < sz && off < 4 * 1024 * 1024 {
+            var off = startOff
+            while off < endOff {
                 if !mem_vmobj.vmObjHasResidentPage(oid, pageIdx: off >> 12) {
                     var tm = tmp.mutSpan()
                     let _ = do { let _ = try page_cache.pcacheRead(oid, offset: off, dst: &tm, len: 1); true } catch _ { false }
@@ -1601,6 +1629,10 @@ public func vfsVnodeVmObj(_ id: UInt32) using exec_sched.Sleepable -> UInt32 {
         return oid
     }
     vfsVnodeVmObjRaw(id)
+}
+
+public func vfsVnodeVmObj(_ id: UInt32) using exec_sched.Sleepable -> UInt32 {
+    vfsVnodeVmObjRange(id, offset: 0, len: 16 * 1024 * 1024)
 }
 
 public func vfsReadReg(
@@ -1817,11 +1849,25 @@ public func vfsBuildPath(_ targetId: UInt32, dst: inout MutSpan[UInt8]) throws(e
             dst[1] = 0
             return (1, errno.OK)
         }
-        var parts: [16]Int = [-1; 16]
+        var partVids: [16]UInt32 = [VNODE_NONE; 16]
+        var partDents: [16]Int = [-1; 16]
         var pCount: Int = 0
         var cur = targetId
         while cur != st.rootId && pCount < 16 {
-            let par = st.vnodes[(cur &- 1).to[Int]()].parentId
+            let curIdx = (cur &- 1).to[Int]()
+            if st.vnodes[curIdx].coveredDirId != VNODE_NONE {
+                cur = st.vnodes[curIdx].coveredDirId
+                if cur == st.rootId { break }
+            }
+            let cidx2 = (cur &- 1).to[Int]()
+            let par = st.vnodes[cidx2].parentId
+            if st.vnodes[cidx2].cachedNameLen > 0 && validVn(par) {
+                partVids[pCount] = cur
+                partDents[pCount] = -1
+                pCount = pCount &+ 1
+                cur = par
+                continue
+            }
             var foundDent: Int = -1
             var i: Int = 0
             while i < MAX_DIR_ENTS {
@@ -1842,7 +1888,8 @@ public func vfsBuildPath(_ targetId: UInt32, dst: inout MutSpan[UInt8]) throws(e
                 }
             }
             if foundDent < 0 { break }
-            parts[pCount] = foundDent
+            partVids[pCount] = cur
+            partDents[pCount] = foundDent
             pCount = pCount &+ 1
             cur = st.dents[foundDent].parentId
         }
@@ -1850,17 +1897,33 @@ public func vfsBuildPath(_ targetId: UInt32, dst: inout MutSpan[UInt8]) throws(e
         var k = pCount
         while k > 0 {
             k = k &- 1
-            let d = parts[k]
-            if pos &+ 1 &+ st.dents[d].nameLen >= dst.count {
-                return (0, errno.ERANGE)
-            }
-            dst[pos] = b'/'
-            pos = pos &+ 1
-            var c: Int = 0
-            while c < st.dents[d].nameLen {
-                dst[pos] = st.dents[d].name[c]
+            let d = partDents[k]
+            if d >= 0 {
+                if pos &+ 1 &+ st.dents[d].nameLen >= dst.count {
+                    return (0, errno.ERANGE)
+                }
+                dst[pos] = b'/'
                 pos = pos &+ 1
-                c = c &+ 1
+                var c: Int = 0
+                while c < st.dents[d].nameLen {
+                    dst[pos] = st.dents[d].name[c]
+                    pos = pos &+ 1
+                    c = c &+ 1
+                }
+            } else {
+                let vidx = (partVids[k] &- 1).to[Int]()
+                let nlen = st.vnodes[vidx].cachedNameLen
+                if pos &+ 1 &+ nlen >= dst.count {
+                    return (0, errno.ERANGE)
+                }
+                dst[pos] = b'/'
+                pos = pos &+ 1
+                var c: Int = 0
+                while c < nlen {
+                    dst[pos] = st.vnodes[vidx].cachedName[c]
+                    pos = pos &+ 1
+                    c = c &+ 1
+                }
             }
         }
         if pos == 0 {

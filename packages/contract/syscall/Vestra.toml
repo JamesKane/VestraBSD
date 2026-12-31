@@ -18,6 +18,8 @@ maps       = { path = "../../lib/maps" }
 signals    = { path = "../../lib/signals" }
 auth       = { path = "../../lib/auth" }
 lease_core = { path = "../../lib/lease" }
+netparse   = { path = "../../lib/netparse" }
+tcplib     = { path = "../../lib/tcp" }
 arch       = { path = "../../arch" }
 core       = { path = "../../core" }
 drivers    = { path = "../../drivers/bus" }
@@ -30,6 +32,7 @@ svc_event  = { path = "../../services/event" }
 svc_net    = { path = "../../services/net" }
 
 [modules]
+"contract_syscall.m5_net_ops"  = ["src/m5_net_ops.vst"]
 "contract_syscall.sysctl"      = ["src/sysctl.vst"]
 "contract_syscall.io_ops"      = ["src/io_ops.vst"]
 "contract_syscall.m4_ops"      = ["src/m4_ops.vst"]

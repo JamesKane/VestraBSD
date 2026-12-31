@@ -1,0 +1,1154 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Zero-unsafe bounds-checked network protocol parsers, serializers, address
+// utilities, and Internet checksums (docs/lld/packets.md).
+
+module netparse
+forbid RawMemory, Mmio, Asm, Extern
+
+import foundation.errno
+
+// EtherTypes
+public const ETH_HLEN: Int = 14
+public const ETH_VLAN_HLEN: Int = 18
+public const ETH_TYPE_IPV4: UInt16 = 0x0800
+public const ETH_TYPE_ARP: UInt16 = 0x0806
+public const ETH_TYPE_VLAN: UInt16 = 0x8100
+public const ETH_TYPE_IPV6: UInt16 = 0x86dd
+
+// ARP constants
+public const ARP_HLEN: Int = 28
+public const ARP_HTYPE_ETH: UInt16 = 1
+public const ARP_OP_REQUEST: UInt16 = 1
+public const ARP_OP_REPLY: UInt16 = 2
+
+// IP protocols
+public const IPPROTO_ICMP: UInt8 = 1
+public const IPPROTO_TCP: UInt8 = 6
+public const IPPROTO_UDP: UInt8 = 17
+public const IPPROTO_IPV6: UInt8 = 41
+public const IPPROTO_ICMPV6: UInt8 = 58
+public const IPPROTO_RAW: UInt8 = 255
+
+public const IPV4_HLEN_MIN: Int = 20
+public const IPV6_HLEN: Int = 40
+public const ICMP4_HLEN: Int = 8
+public const ICMP6_HLEN: Int = 8
+public const UDP_HLEN: Int = 8
+public const TCP_HLEN_MIN: Int = 20
+
+// ICMPv4 types
+public const ICMP4_ECHO_REPLY: UInt8 = 0
+public const ICMP4_DEST_UNREACH: UInt8 = 3
+public const ICMP4_ECHO_REQUEST: UInt8 = 8
+public const ICMP4_TIME_EXCEEDED: UInt8 = 11
+
+// ICMPv6 types
+public const ICMP6_DEST_UNREACH: UInt8 = 1
+public const ICMP6_ECHO_REQUEST: UInt8 = 128
+public const ICMP6_ECHO_REPLY: UInt8 = 129
+public const ICMP6_ROUTER_SOLICIT: UInt8 = 133
+public const ICMP6_ROUTER_ADVERT: UInt8 = 134
+public const ICMP6_NEIGHBOR_SOLICIT: UInt8 = 135
+public const ICMP6_NEIGHBOR_ADVERT: UInt8 = 136
+
+// NDP option types
+public const NDP_OPT_SRC_LLADDR: UInt8 = 1
+public const NDP_OPT_TGT_LLADDR: UInt8 = 2
+public const NDP_OPT_PREFIX_INFO: UInt8 = 3
+public const NDP_OPT_MTU: UInt8 = 5
+
+// TCP flags
+public const TCP_FIN: UInt8 = 0x01
+public const TCP_SYN: UInt8 = 0x02
+public const TCP_RST: UInt8 = 0x04
+public const TCP_PSH: UInt8 = 0x08
+public const TCP_ACK: UInt8 = 0x10
+public const TCP_URG: UInt8 = 0x20
+
+// TCP option kinds
+public const TCPOPT_EOL: UInt8 = 0
+public const TCPOPT_NOP: UInt8 = 1
+public const TCPOPT_MSS: UInt8 = 2
+public const TCPOPT_WSCALE: UInt8 = 3
+public const TCPOPT_SACK_PERM: UInt8 = 4
+public const TCPOPT_SACK: UInt8 = 5
+public const TCPOPT_TS: UInt8 = 8
+
+// MARK: - Byte-Order Helpers
+
+public func be16Read(_ s: Span[UInt8], _ off: Int) -> UInt16 {
+    let b0 = (s.get(off) ?? 0).to[UInt16]()
+    let b1 = (s.get(off &+ 1) ?? 0).to[UInt16]()
+    (b0 << 8) | b1
+}
+
+public func be32Read(_ s: Span[UInt8], _ off: Int) -> UInt32 {
+    let b0 = (s.get(off) ?? 0).to[UInt32]()
+    let b1 = (s.get(off &+ 1) ?? 0).to[UInt32]()
+    let b2 = (s.get(off &+ 2) ?? 0).to[UInt32]()
+    let b3 = (s.get(off &+ 3) ?? 0).to[UInt32]()
+    (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+}
+
+public func be16Write(_ dst: inout MutSpan[UInt8], _ off: Int, _ val: UInt16) {
+    if off < 0 || off &+ 2 > dst.count { return }
+    dst[off] = ((val >> 8) & 0xff).toWrapping[UInt8]()
+    dst[off &+ 1] = (val & 0xff).toWrapping[UInt8]()
+}
+
+public func be32Write(_ dst: inout MutSpan[UInt8], _ off: Int, _ val: UInt32) {
+    if off < 0 || off &+ 4 > dst.count { return }
+    dst[off] = ((val >> 24) & 0xff).toWrapping[UInt8]()
+    dst[off &+ 1] = ((val >> 16) & 0xff).toWrapping[UInt8]()
+    dst[off &+ 2] = ((val >> 8) & 0xff).toWrapping[UInt8]()
+    dst[off &+ 3] = (val & 0xff).toWrapping[UInt8]()
+}
+
+public func le16Read(_ s: Span[UInt8], _ off: Int) -> UInt16 {
+    let b0 = (s.get(off) ?? 0).to[UInt16]()
+    let b1 = (s.get(off &+ 1) ?? 0).to[UInt16]()
+    b0 | (b1 << 8)
+}
+
+public func le32Read(_ s: Span[UInt8], _ off: Int) -> UInt32 {
+    let b0 = (s.get(off) ?? 0).to[UInt32]()
+    let b1 = (s.get(off &+ 1) ?? 0).to[UInt32]()
+    let b2 = (s.get(off &+ 2) ?? 0).to[UInt32]()
+    let b3 = (s.get(off &+ 3) ?? 0).to[UInt32]()
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+public func le16Write(_ dst: inout MutSpan[UInt8], _ off: Int, _ val: UInt16) {
+    if off < 0 || off &+ 2 > dst.count { return }
+    dst[off] = (val & 0xff).toWrapping[UInt8]()
+    dst[off &+ 1] = ((val >> 8) & 0xff).toWrapping[UInt8]()
+}
+
+public func le32Write(_ dst: inout MutSpan[UInt8], _ off: Int, _ val: UInt32) {
+    if off < 0 || off &+ 4 > dst.count { return }
+    dst[off] = (val & 0xff).toWrapping[UInt8]()
+    dst[off &+ 1] = ((val >> 8) & 0xff).toWrapping[UInt8]()
+    dst[off &+ 2] = ((val >> 16) & 0xff).toWrapping[UInt8]()
+    dst[off &+ 3] = ((val >> 24) & 0xff).toWrapping[UInt8]()
+}
+
+// MARK: - Internet Checksums (RFC 1071)
+
+public func cksumAddBytes(_ sum0: UInt32, _ data: Span[UInt8], _ off: Int, _ len: Int) -> UInt32 {
+    if off < 0 || len <= 0 || off >= data.count { return sum0 }
+    let avail = data.count &- off
+    let n = if len < avail { len } else { avail }
+    var sum = sum0
+    var i: Int = 0
+    while i &+ 1 < n {
+        let hi = (data.get(off &+ i) ?? 0).to[UInt32]()
+        let lo = (data.get(off &+ i &+ 1) ?? 0).to[UInt32]()
+        sum = sum &+ ((hi << 8) | lo)
+        i = i &+ 2
+    }
+    if i < n {
+        let hi = (data.get(off &+ i) ?? 0).to[UInt32]()
+        sum = sum &+ (hi << 8)
+    }
+    sum
+}
+
+public func cksumFold(_ sum0: UInt32) -> UInt16 {
+    var sum = sum0
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xffff) &+ (sum >> 16)
+    }
+    (~sum & 0xffff).toWrapping[UInt16]()
+}
+
+public func cksumAddBytesMut(_ sum0: UInt32, _ data: MutSpan[UInt8], _ off: Int, _ len: Int) -> UInt32 {
+    if off < 0 || len <= 0 || off >= data.count { return sum0 }
+    let avail = data.count &- off
+    let n = if len < avail { len } else { avail }
+    var sum = sum0
+    var i: Int = 0
+    while i &+ 1 < n {
+        let hi = data[off &+ i].to[UInt32]()
+        let lo = data[off &+ i &+ 1].to[UInt32]()
+        sum = sum &+ ((hi << 8) | lo)
+        i = i &+ 2
+    }
+    if i < n {
+        let hi = data[off &+ i].to[UInt32]()
+        sum = sum &+ (hi << 8)
+    }
+    sum
+}
+
+public func inetCksumMut(_ data: MutSpan[UInt8], _ off: Int, _ len: Int) -> UInt16 {
+    cksumFold(cksumAddBytesMut(0, data, off, len))
+}
+
+public func inetCksumPseudo4Mut(
+    src: UInt32,
+    dst: UInt32,
+    proto: UInt8,
+    l4: MutSpan[UInt8],
+    l4Off: Int,
+    l4Len: Int
+) -> UInt16 {
+    var sum: UInt32 = 0
+    sum = sum &+ ((src >> 16) & 0xffff)
+    sum = sum &+ (src & 0xffff)
+    sum = sum &+ ((dst >> 16) & 0xffff)
+    sum = sum &+ (dst & 0xffff)
+    sum = sum &+ proto.to[UInt32]()
+    sum = sum &+ l4Len.toWrapping[UInt32]()
+    sum = cksumAddBytesMut(sum, l4, l4Off, l4Len)
+    cksumFold(sum)
+}
+
+public func inetCksumPseudo6Mut(
+    src: [16]UInt8,
+    dst: [16]UInt8,
+    nextHdr: UInt8,
+    l4: MutSpan[UInt8],
+    l4Off: Int,
+    l4Len: Int
+) -> UInt16 {
+    var sum: UInt32 = 0
+    var i: Int = 0
+    while i < 16 {
+        sum = sum &+ ((src[i].to[UInt32]() << 8) | src[i &+ 1].to[UInt32]())
+        sum = sum &+ ((dst[i].to[UInt32]() << 8) | dst[i &+ 1].to[UInt32]())
+        i = i &+ 2
+    }
+    let ulen = l4Len.toWrapping[UInt32]()
+    sum = sum &+ ((ulen >> 16) & 0xffff)
+    sum = sum &+ (ulen & 0xffff)
+    sum = sum &+ nextHdr.to[UInt32]()
+    sum = cksumAddBytesMut(sum, l4, l4Off, l4Len)
+    cksumFold(sum)
+}
+
+public func inetCksum(_ data: Span[UInt8], _ off: Int, _ len: Int) -> UInt16 {
+    cksumFold(cksumAddBytes(0, data, off, len))
+}
+
+public func inetCksumPseudo4(
+    src: UInt32,
+    dst: UInt32,
+    proto: UInt8,
+    l4: Span[UInt8],
+    l4Off: Int,
+    l4Len: Int
+) -> UInt16 {
+    var sum: UInt32 = 0
+    sum = sum &+ ((src >> 16) & 0xffff)
+    sum = sum &+ (src & 0xffff)
+    sum = sum &+ ((dst >> 16) & 0xffff)
+    sum = sum &+ (dst & 0xffff)
+    sum = sum &+ proto.to[UInt32]()
+    sum = sum &+ l4Len.toWrapping[UInt32]()
+    sum = cksumAddBytes(sum, l4, l4Off, l4Len)
+    cksumFold(sum)
+}
+
+public func inetCksumPseudo6(
+    src: [16]UInt8,
+    dst: [16]UInt8,
+    nextHdr: UInt8,
+    l4: Span[UInt8],
+    l4Off: Int,
+    l4Len: Int
+) -> UInt16 {
+    var sum: UInt32 = 0
+    var i: Int = 0
+    while i < 16 {
+        sum = sum &+ ((src[i].to[UInt32]() << 8) | src[i &+ 1].to[UInt32]())
+        sum = sum &+ ((dst[i].to[UInt32]() << 8) | dst[i &+ 1].to[UInt32]())
+        i = i &+ 2
+    }
+    let ulen = l4Len.toWrapping[UInt32]()
+    sum = sum &+ ((ulen >> 16) & 0xffff)
+    sum = sum &+ (ulen & 0xffff)
+    sum = sum &+ nextHdr.to[UInt32]()
+    sum = cksumAddBytes(sum, l4, l4Off, l4Len)
+    cksumFold(sum)
+}
+
+// MARK: - MAC & IPv6 Address Utilities
+
+public func macIsBroadcast(_ m: [6]UInt8) -> Bool {
+    m[0] == 0xff && m[1] == 0xff && m[2] == 0xff && m[3] == 0xff && m[4] == 0xff && m[5] == 0xff
+}
+
+public func macIsMulticast(_ m: [6]UInt8) -> Bool {
+    (m[0] & 1) != 0
+}
+
+public func macEqual(_ a: [6]UInt8, _ b: [6]UInt8) -> Bool {
+    a[0] == b[0] && a[1] == b[1] && a[2] == b[2] && a[3] == b[3] && a[4] == b[4] && a[5] == b[5]
+}
+
+public func ip6Equal(_ a: [16]UInt8, _ b: [16]UInt8) -> Bool {
+    var i: Int = 0
+    while i < 16 {
+        if a[i] != b[i] { return false }
+        i = i &+ 1
+    }
+    true
+}
+
+public func ip6IsZero(_ a: [16]UInt8) -> Bool {
+    var i: Int = 0
+    while i < 16 {
+        if a[i] != 0 { return false }
+        i = i &+ 1
+    }
+    true
+}
+
+public func ip6IsLoopback(_ a: [16]UInt8) -> Bool {
+    var i: Int = 0
+    while i < 15 {
+        if a[i] != 0 { return false }
+        i = i &+ 1
+    }
+    a[15] == 1
+}
+
+public func ip6IsMulticast(_ a: [16]UInt8) -> Bool {
+    a[0] == 0xff
+}
+
+public func ip6IsLinkLocal(_ a: [16]UInt8) -> Bool {
+    a[0] == 0xfe && (a[1] & 0xc0) == 0x80
+}
+
+public func ip6Loopback() -> [16]UInt8 {
+    var a: [16]UInt8 = [0; 16]
+    a[15] = 1
+    a
+}
+
+public func ip6AllRouters() -> [16]UInt8 {
+    var a: [16]UInt8 = [0; 16]
+    a[0] = 0xff
+    a[1] = 0x02
+    a[15] = 2
+    a
+}
+
+public func ip6AllNodes() -> [16]UInt8 {
+    var a: [16]UInt8 = [0; 16]
+    a[0] = 0xff
+    a[1] = 0x02
+    a[15] = 1
+    a
+}
+
+public func makeEui64LinkLocal(_ mac: [6]UInt8) -> [16]UInt8 {
+    var a: [16]UInt8 = [0; 16]
+    a[0] = 0xfe
+    a[1] = 0x80
+    a[8] = mac[0] ^ 0x02
+    a[9] = mac[1]
+    a[10] = mac[2]
+    a[11] = 0xff
+    a[12] = 0xfe
+    a[13] = mac[3]
+    a[14] = mac[4]
+    a[15] = mac[5]
+    a
+}
+
+public func makeSlaacAddr(prefix: [16]UInt8, mac: [6]UInt8) -> [16]UInt8 {
+    var a: [16]UInt8 = [0; 16]
+    var i: Int = 0
+    while i < 8 {
+        a[i] = prefix[i]
+        i = i &+ 1
+    }
+    a[8] = mac[0] ^ 0x02
+    a[9] = mac[1]
+    a[10] = mac[2]
+    a[11] = 0xff
+    a[12] = 0xfe
+    a[13] = mac[3]
+    a[14] = mac[4]
+    a[15] = mac[5]
+    a
+}
+
+public func makeSolicitedNodeMcast(_ target: [16]UInt8) -> [16]UInt8 {
+    var a: [16]UInt8 = [0; 16]
+    a[0] = 0xff
+    a[1] = 0x02
+    a[11] = 0x01
+    a[12] = 0xff
+    a[13] = target[13]
+    a[14] = target[14]
+    a[15] = target[15]
+    a
+}
+
+public func makeMcastMac6(_ ip6: [16]UInt8) -> [6]UInt8 {
+    var m: [6]UInt8 = [0; 6]
+    m[0] = 0x33
+    m[1] = 0x33
+    m[2] = ip6[12]
+    m[3] = ip6[13]
+    m[4] = ip6[14]
+    m[5] = ip6[15]
+    m
+}
+
+public func ip6PrefixMatch(_ a: [16]UInt8, _ b: [16]UInt8, prefixLen: UInt8) -> Bool {
+    let bits = if prefixLen > 128 { 128 } else { prefixLen.to[Int]() }
+    let fullBytes = bits / 8
+    let remBits = bits % 8
+    var i: Int = 0
+    while i < fullBytes {
+        if a[i] != b[i] { return false }
+        i = i &+ 1
+    }
+    if remBits > 0 {
+        let mask: UInt8 = (0xff << (8 &- remBits)).toWrapping[UInt8]()
+        if (a[fullBytes] & mask) != (b[fullBytes] & mask) { return false }
+    }
+    true
+}
+
+// MARK: - Ethernet II + 802.1Q VLAN
+
+public struct EthHdr {
+    public var dst: [6]UInt8
+    public var src: [6]UInt8
+    public var ethertype: UInt16
+    public var hasVlan: Bool
+    public var vlanTci: UInt16
+    public var hdrLen: Int
+
+    public comptime static func empty() -> EthHdr {
+        EthHdr(dst: [0; 6], src: [0; 6], ethertype: 0, hasVlan: false, vlanTci: 0, hdrLen: ETH_HLEN)
+    }
+}
+
+public func parseEth(_ frame: Span[UInt8], _ len: Int) throws(errno.Errno) -> EthHdr {
+    if len < ETH_HLEN || len > frame.count { throw errno.EINVAL }
+    var h = EthHdr.empty()
+    var i: Int = 0
+    while i < 6 {
+        h.dst[i] = frame.get(i) ?? 0
+        h.src[i] = frame.get(6 &+ i) ?? 0
+        i = i &+ 1
+    }
+    let et = be16Read(frame, 12)
+    if et == ETH_TYPE_VLAN {
+        if len < ETH_VLAN_HLEN { throw errno.EINVAL }
+        h.hasVlan = true
+        h.vlanTci = be16Read(frame, 14)
+        h.ethertype = be16Read(frame, 16)
+        h.hdrLen = ETH_VLAN_HLEN
+    } else {
+        h.ethertype = et
+        h.hdrLen = ETH_HLEN
+    }
+    h
+}
+
+public func writeEth(_ dst: inout MutSpan[UInt8], _ off: Int, _ h: EthHdr) throws(errno.Errno) -> Int {
+    let need = if h.hasVlan { ETH_VLAN_HLEN } else { ETH_HLEN }
+    if off < 0 || off &+ need > dst.count { throw errno.EMSGSIZE }
+    var i: Int = 0
+    while i < 6 {
+        dst[off &+ i] = h.dst[i]
+        dst[off &+ 6 &+ i] = h.src[i]
+        i = i &+ 1
+    }
+    if h.hasVlan {
+        be16Write(&dst, off &+ 12, ETH_TYPE_VLAN)
+        be16Write(&dst, off &+ 14, h.vlanTci)
+        be16Write(&dst, off &+ 16, h.ethertype)
+    } else {
+        be16Write(&dst, off &+ 12, h.ethertype)
+    }
+    need
+}
+
+// MARK: - ARP
+
+public struct ArpHdr {
+    public var htype: UInt16
+    public var ptype: UInt16
+    public var hlen: UInt8
+    public var plen: UInt8
+    public var oper: UInt16
+    public var sha: [6]UInt8
+    public var spa: UInt32
+    public var tha: [6]UInt8
+    public var tpa: UInt32
+
+    public comptime static func empty() -> ArpHdr {
+        ArpHdr(
+            htype: ARP_HTYPE_ETH,
+            ptype: ETH_TYPE_IPV4,
+            hlen: 6,
+            plen: 4,
+            oper: ARP_OP_REQUEST,
+            sha: [0; 6],
+            spa: 0,
+            tha: [0; 6],
+            tpa: 0
+        )
+    }
+}
+
+public func parseArp(_ buf: Span[UInt8], _ off: Int, _ len: Int) throws(errno.Errno) -> ArpHdr {
+    if off < 0 || len < ARP_HLEN || off &+ ARP_HLEN > buf.count { throw errno.EINVAL }
+    var a = ArpHdr.empty()
+    a.htype = be16Read(buf, off)
+    a.ptype = be16Read(buf, off &+ 2)
+    a.hlen = buf.get(off &+ 4) ?? 0
+    a.plen = buf.get(off &+ 5) ?? 0
+    a.oper = be16Read(buf, off &+ 6)
+    if a.htype != ARP_HTYPE_ETH || a.ptype != ETH_TYPE_IPV4 || a.hlen != 6 || a.plen != 4 {
+        throw errno.EINVAL
+    }
+    var i: Int = 0
+    while i < 6 {
+        a.sha[i] = buf.get(off &+ 8 &+ i) ?? 0
+        a.tha[i] = buf.get(off &+ 18 &+ i) ?? 0
+        i = i &+ 1
+    }
+    a.spa = be32Read(buf, off &+ 14)
+    a.tpa = be32Read(buf, off &+ 24)
+    a
+}
+
+public func writeArp(_ dst: inout MutSpan[UInt8], _ off: Int, _ a: ArpHdr) throws(errno.Errno) -> Int {
+    if off < 0 || off &+ ARP_HLEN > dst.count { throw errno.EMSGSIZE }
+    be16Write(&dst, off, ARP_HTYPE_ETH)
+    be16Write(&dst, off &+ 2, ETH_TYPE_IPV4)
+    dst[off &+ 4] = 6
+    dst[off &+ 5] = 4
+    be16Write(&dst, off &+ 6, a.oper)
+    var i: Int = 0
+    while i < 6 {
+        dst[off &+ 8 &+ i] = a.sha[i]
+        dst[off &+ 18 &+ i] = a.tha[i]
+        i = i &+ 1
+    }
+    be32Write(&dst, off &+ 14, a.spa)
+    be32Write(&dst, off &+ 24, a.tpa)
+    ARP_HLEN
+}
+
+// MARK: - IPv4
+
+public struct Ipv4Hdr {
+    public var version: UInt8
+    public var ihl: UInt8
+    public var dscpEcn: UInt8
+    public var totalLen: UInt16
+    public var id: UInt16
+    public var flagsFrag: UInt16
+    public var ttl: UInt8
+    public var proto: UInt8
+    public var checksum: UInt16
+    public var src: UInt32
+    public var dst: UInt32
+    public var hdrLen: Int
+
+    public comptime static func empty() -> Ipv4Hdr {
+        Ipv4Hdr(
+            version: 4,
+            ihl: 5,
+            dscpEcn: 0,
+            totalLen: 20,
+            id: 0,
+            flagsFrag: 0x4000,
+            ttl: 64,
+            proto: 0,
+            checksum: 0,
+            src: 0,
+            dst: 0,
+            hdrLen: 20
+        )
+    }
+}
+
+public func parseIpv4(_ buf: Span[UInt8], _ off: Int, _ len: Int, checkCksum: Bool) throws(errno.Errno) -> Ipv4Hdr {
+    if off < 0 || len < IPV4_HLEN_MIN || off &+ len > buf.count { throw errno.EINVAL }
+    let vihl = buf.get(off) ?? 0
+    let ver = (vihl >> 4) & 0x0f
+    let ihl = vihl & 0x0f
+    let hdrLen = ihl.to[Int]() * 4
+    if ver != 4 || hdrLen < IPV4_HLEN_MIN || hdrLen > len { throw errno.EINVAL }
+    let tot = be16Read(buf, off &+ 2).to[Int]()
+    if tot < hdrLen || tot > len { throw errno.EINVAL }
+    if checkCksum {
+        if inetCksum(buf, off, hdrLen) != 0 { throw errno.EINVAL }
+    }
+    Ipv4Hdr(
+        version: ver,
+        ihl: ihl,
+        dscpEcn: buf.get(off &+ 1) ?? 0,
+        totalLen: tot.toWrapping[UInt16](),
+        id: be16Read(buf, off &+ 4),
+        flagsFrag: be16Read(buf, off &+ 6),
+        ttl: buf.get(off &+ 8) ?? 0,
+        proto: buf.get(off &+ 9) ?? 0,
+        checksum: be16Read(buf, off &+ 10),
+        src: be32Read(buf, off &+ 12),
+        dst: be32Read(buf, off &+ 16),
+        hdrLen: hdrLen
+    )
+}
+
+public func writeIpv4(_ dst: inout MutSpan[UInt8], _ off: Int, _ h: Ipv4Hdr) throws(errno.Errno) -> Int {
+    if off < 0 || off &+ IPV4_HLEN_MIN > dst.count { throw errno.EMSGSIZE }
+    dst[off] = 0x45
+    dst[off &+ 1] = h.dscpEcn
+    be16Write(&dst, off &+ 2, h.totalLen)
+    be16Write(&dst, off &+ 4, h.id)
+    be16Write(&dst, off &+ 6, h.flagsFrag)
+    dst[off &+ 8] = h.ttl
+    dst[off &+ 9] = h.proto
+    be16Write(&dst, off &+ 10, 0)
+    be32Write(&dst, off &+ 12, h.src)
+    be32Write(&dst, off &+ 16, h.dst)
+    let csum = inetCksumMut(dst, off, IPV4_HLEN_MIN)
+    be16Write(&dst, off &+ 10, csum)
+    IPV4_HLEN_MIN
+}
+
+// MARK: - ICMPv4
+
+public struct Icmp4Hdr {
+    public var msgType: UInt8
+    public var code: UInt8
+    public var checksum: UInt16
+    public var id: UInt16
+    public var seq: UInt16
+
+    public comptime static func empty() -> Icmp4Hdr {
+        Icmp4Hdr(msgType: 0, code: 0, checksum: 0, id: 0, seq: 0)
+    }
+}
+
+public func parseIcmp4(_ buf: Span[UInt8], _ off: Int, _ len: Int, checkCksum: Bool) throws(errno.Errno) -> Icmp4Hdr {
+    if off < 0 || len < ICMP4_HLEN || off &+ len > buf.count { throw errno.EINVAL }
+    if checkCksum && inetCksum(buf, off, len) != 0 { throw errno.EINVAL }
+    Icmp4Hdr(
+        msgType: buf.get(off) ?? 0,
+        code: buf.get(off &+ 1) ?? 0,
+        checksum: be16Read(buf, off &+ 2),
+        id: be16Read(buf, off &+ 4),
+        seq: be16Read(buf, off &+ 6)
+    )
+}
+
+public func writeIcmp4(_ dst: inout MutSpan[UInt8], _ off: Int, _ totalLen: Int, _ h: Icmp4Hdr) throws(errno.Errno) -> Int {
+    if off < 0 || totalLen < ICMP4_HLEN || off &+ totalLen > dst.count { throw errno.EMSGSIZE }
+    dst[off] = h.msgType
+    dst[off &+ 1] = h.code
+    be16Write(&dst, off &+ 2, 0)
+    be16Write(&dst, off &+ 4, h.id)
+    be16Write(&dst, off &+ 6, h.seq)
+    let csum = inetCksumMut(dst, off, totalLen)
+    be16Write(&dst, off &+ 2, csum)
+    ICMP4_HLEN
+}
+
+// MARK: - IPv6
+
+public struct Ipv6Hdr {
+    public var version: UInt8
+    public var trafficClass: UInt8
+    public var flowLabel: UInt32
+    public var payloadLen: UInt16
+    public var nextHdr: UInt8
+    public var hopLimit: UInt8
+    public var src: [16]UInt8
+    public var dst: [16]UInt8
+
+    public comptime static func empty() -> Ipv6Hdr {
+        Ipv6Hdr(
+            version: 6,
+            trafficClass: 0,
+            flowLabel: 0,
+            payloadLen: 0,
+            nextHdr: 0,
+            hopLimit: 64,
+            src: [0; 16],
+            dst: [0; 16]
+        )
+    }
+}
+
+public func parseIpv6(_ buf: Span[UInt8], _ off: Int, _ len: Int) throws(errno.Errno) -> Ipv6Hdr {
+    if off < 0 || len < IPV6_HLEN || off &+ len > buf.count { throw errno.EINVAL }
+    let w0 = be32Read(buf, off)
+    let ver = ((w0 >> 28) & 0x0f).toWrapping[UInt8]()
+    if ver != 6 { throw errno.EINVAL }
+    let plen = be16Read(buf, off &+ 4).to[Int]()
+    if IPV6_HLEN &+ plen > len { throw errno.EINVAL }
+    var h = Ipv6Hdr.empty()
+    h.version = ver
+    h.trafficClass = ((w0 >> 20) & 0xff).toWrapping[UInt8]()
+    h.flowLabel = w0 & 0x000f_ffff
+    h.payloadLen = plen.toWrapping[UInt16]()
+    h.nextHdr = buf.get(off &+ 6) ?? 0
+    h.hopLimit = buf.get(off &+ 7) ?? 0
+    var i: Int = 0
+    while i < 16 {
+        h.src[i] = buf.get(off &+ 8 &+ i) ?? 0
+        h.dst[i] = buf.get(off &+ 24 &+ i) ?? 0
+        i = i &+ 1
+    }
+    h
+}
+
+public func writeIpv6(_ dst: inout MutSpan[UInt8], _ off: Int, _ h: Ipv6Hdr) throws(errno.Errno) -> Int {
+    if off < 0 || off &+ IPV6_HLEN > dst.count { throw errno.EMSGSIZE }
+    let w0: UInt32 = (6 << 28) | (h.trafficClass.to[UInt32]() << 20) | (h.flowLabel & 0x000f_ffff)
+    be32Write(&dst, off, w0)
+    be16Write(&dst, off &+ 4, h.payloadLen)
+    dst[off &+ 6] = h.nextHdr
+    dst[off &+ 7] = h.hopLimit
+    var i: Int = 0
+    while i < 16 {
+        dst[off &+ 8 &+ i] = h.src[i]
+        dst[off &+ 24 &+ i] = h.dst[i]
+        i = i &+ 1
+    }
+    IPV6_HLEN
+}
+
+// MARK: - ICMPv6 & NDP Options
+
+public struct Icmp6Hdr {
+    public var msgType: UInt8
+    public var code: UInt8
+    public var checksum: UInt16
+    public var rest: UInt32
+
+    public comptime static func empty() -> Icmp6Hdr {
+        Icmp6Hdr(msgType: 0, code: 0, checksum: 0, rest: 0)
+    }
+}
+
+public struct NdpPrefixInfo {
+    public var valid: Bool
+    public var prefixLen: UInt8
+    public var flags: UInt8
+    public var validLifetime: UInt32
+    public var prefLifetime: UInt32
+    public var prefix: [16]UInt8
+
+    public comptime static func empty() -> NdpPrefixInfo {
+        NdpPrefixInfo(valid: false, prefixLen: 0, flags: 0, validLifetime: 0, prefLifetime: 0, prefix: [0; 16])
+    }
+}
+
+public struct NdpOpts {
+    public var hasSrcMac: Bool
+    public var srcMac: [6]UInt8
+    public var hasTgtMac: Bool
+    public var tgtMac: [6]UInt8
+    public var prefix: NdpPrefixInfo
+    public var hasMtu: Bool
+    public var mtu: UInt32
+
+    public comptime static func empty() -> NdpOpts {
+        NdpOpts(
+            hasSrcMac: false,
+            srcMac: [0; 6],
+            hasTgtMac: false,
+            tgtMac: [0; 6],
+            prefix: NdpPrefixInfo.empty(),
+            hasMtu: false,
+            mtu: 0
+        )
+    }
+}
+
+public func parseIcmp6(
+    _ buf: Span[UInt8],
+    _ off: Int,
+    _ len: Int,
+    src6: [16]UInt8,
+    dst6: [16]UInt8,
+    checkCksum: Bool
+) throws(errno.Errno) -> Icmp6Hdr {
+    if off < 0 || len < ICMP6_HLEN || off &+ len > buf.count { throw errno.EINVAL }
+    if checkCksum {
+        if inetCksumPseudo6(src: src6, dst: dst6, nextHdr: IPPROTO_ICMPV6, l4: buf, l4Off: off, l4Len: len) != 0 {
+            throw errno.EINVAL
+        }
+    }
+    Icmp6Hdr(
+        msgType: buf.get(off) ?? 0,
+        code: buf.get(off &+ 1) ?? 0,
+        checksum: be16Read(buf, off &+ 2),
+        rest: be32Read(buf, off &+ 4)
+    )
+}
+
+public func writeIcmp6(
+    _ dst: inout MutSpan[UInt8],
+    _ off: Int,
+    _ totalLen: Int,
+    src6: [16]UInt8,
+    dst6: [16]UInt8,
+    _ h: Icmp6Hdr
+) throws(errno.Errno) -> Int {
+    if off < 0 || totalLen < ICMP6_HLEN || off &+ totalLen > dst.count { throw errno.EMSGSIZE }
+    dst[off] = h.msgType
+    dst[off &+ 1] = h.code
+    be16Write(&dst, off &+ 2, 0)
+    be32Write(&dst, off &+ 4, h.rest)
+    let csum = inetCksumPseudo6Mut(src: src6, dst: dst6, nextHdr: IPPROTO_ICMPV6, l4: dst, l4Off: off, l4Len: totalLen)
+    be16Write(&dst, off &+ 2, csum)
+    ICMP6_HLEN
+}
+
+public func parseNdpOpts(_ buf: Span[UInt8], _ off: Int, _ len: Int) -> NdpOpts {
+    var out = NdpOpts.empty()
+    if off < 0 || len <= 0 || off &+ len > buf.count { return out }
+    var pos: Int = 0
+    while pos &+ 2 <= len {
+        let optType = buf.get(off &+ pos) ?? 0
+        let optUnits = (buf.get(off &+ pos &+ 1) ?? 0).to[Int]()
+        if optUnits == 0 { break }
+        let optBytes = optUnits * 8
+        if pos &+ optBytes > len { break }
+        if optType == NDP_OPT_SRC_LLADDR && optBytes >= 8 {
+            out.hasSrcMac = true
+            var i: Int = 0
+            while i < 6 {
+                out.srcMac[i] = buf.get(off &+ pos &+ 2 &+ i) ?? 0
+                i = i &+ 1
+            }
+        } else if optType == NDP_OPT_TGT_LLADDR && optBytes >= 8 {
+            out.hasTgtMac = true
+            var i: Int = 0
+            while i < 6 {
+                out.tgtMac[i] = buf.get(off &+ pos &+ 2 &+ i) ?? 0
+                i = i &+ 1
+            }
+        } else if optType == NDP_OPT_PREFIX_INFO && optBytes >= 32 {
+            out.prefix.valid = true
+            out.prefix.prefixLen = buf.get(off &+ pos &+ 2) ?? 0
+            out.prefix.flags = buf.get(off &+ pos &+ 3) ?? 0
+            out.prefix.validLifetime = be32Read(buf, off &+ pos &+ 4)
+            out.prefix.prefLifetime = be32Read(buf, off &+ pos &+ 8)
+            var i: Int = 0
+            while i < 16 {
+                out.prefix.prefix[i] = buf.get(off &+ pos &+ 16 &+ i) ?? 0
+                i = i &+ 1
+            }
+        } else if optType == NDP_OPT_MTU && optBytes >= 8 {
+            out.hasMtu = true
+            out.mtu = be32Read(buf, off &+ pos &+ 4)
+        }
+        pos = pos &+ optBytes
+    }
+    out
+}
+
+// MARK: - UDP
+
+public struct UdpHdr {
+    public var srcPort: UInt16
+    public var dstPort: UInt16
+    public var length: UInt16
+    public var checksum: UInt16
+
+    public comptime static func empty() -> UdpHdr {
+        UdpHdr(srcPort: 0, dstPort: 0, length: 8, checksum: 0)
+    }
+}
+
+public func parseUdp(_ buf: Span[UInt8], _ off: Int, _ len: Int) throws(errno.Errno) -> UdpHdr {
+    if off < 0 || len < UDP_HLEN || off &+ len > buf.count { throw errno.EINVAL }
+    let ulen = be16Read(buf, off &+ 4).to[Int]()
+    if ulen < UDP_HLEN || ulen > len { throw errno.EINVAL }
+    UdpHdr(
+        srcPort: be16Read(buf, off),
+        dstPort: be16Read(buf, off &+ 2),
+        length: ulen.toWrapping[UInt16](),
+        checksum: be16Read(buf, off &+ 6)
+    )
+}
+
+public func writeUdp4(
+    _ dst: inout MutSpan[UInt8],
+    _ off: Int,
+    src4: UInt32,
+    dst4: UInt32,
+    srcPort: UInt16,
+    dstPort: UInt16,
+    payloadLen: Int
+) throws(errno.Errno) -> Int {
+    let totalLen = UDP_HLEN &+ payloadLen
+    if off < 0 || payloadLen < 0 || off &+ totalLen > dst.count { throw errno.EMSGSIZE }
+    be16Write(&dst, off, srcPort)
+    be16Write(&dst, off &+ 2, dstPort)
+    be16Write(&dst, off &+ 4, totalLen.toWrapping[UInt16]())
+    be16Write(&dst, off &+ 6, 0)
+    var csum = inetCksumPseudo4Mut(src: src4, dst: dst4, proto: IPPROTO_UDP, l4: dst, l4Off: off, l4Len: totalLen)
+    if csum == 0 { csum = 0xffff }
+    be16Write(&dst, off &+ 6, csum)
+    UDP_HLEN
+}
+
+public func writeUdp6(
+    _ dst: inout MutSpan[UInt8],
+    _ off: Int,
+    src6: [16]UInt8,
+    dst6: [16]UInt8,
+    srcPort: UInt16,
+    dstPort: UInt16,
+    payloadLen: Int
+) throws(errno.Errno) -> Int {
+    let totalLen = UDP_HLEN &+ payloadLen
+    if off < 0 || payloadLen < 0 || off &+ totalLen > dst.count { throw errno.EMSGSIZE }
+    be16Write(&dst, off, srcPort)
+    be16Write(&dst, off &+ 2, dstPort)
+    be16Write(&dst, off &+ 4, totalLen.toWrapping[UInt16]())
+    be16Write(&dst, off &+ 6, 0)
+    var csum = inetCksumPseudo6Mut(src: src6, dst: dst6, nextHdr: IPPROTO_UDP, l4: dst, l4Off: off, l4Len: totalLen)
+    if csum == 0 { csum = 0xffff }
+    be16Write(&dst, off &+ 6, csum)
+    UDP_HLEN
+}
+
+// MARK: - TCP Header & Options (MSS, WScale, SACK, Timestamps)
+
+public struct TcpSackBlock {
+    public var left: UInt32
+    public var right: UInt32
+
+    public comptime static func empty() -> TcpSackBlock {
+        TcpSackBlock(left: 0, right: 0)
+    }
+}
+
+public struct TcpOpts {
+    public var hasMss: Bool
+    public var mss: UInt16
+    public var hasWscale: Bool
+    public var wscale: UInt8
+    public var hasSackPerm: Bool
+    public var hasTs: Bool
+    public var tsVal: UInt32
+    public var tsEcr: UInt32
+    public var sackCount: UInt8
+    public var sacks: [4]TcpSackBlock
+
+    public comptime static func empty() -> TcpOpts {
+        TcpOpts(
+            hasMss: false,
+            mss: 0,
+            hasWscale: false,
+            wscale: 0,
+            hasSackPerm: false,
+            hasTs: false,
+            tsVal: 0,
+            tsEcr: 0,
+            sackCount: 0,
+            sacks: [TcpSackBlock.empty(); 4]
+        )
+    }
+}
+
+public struct TcpHdr {
+    public var srcPort: UInt16
+    public var dstPort: UInt16
+    public var seq: UInt32
+    public var ack: UInt32
+    public var hdrLen: Int
+    public var flags: UInt8
+    public var window: UInt16
+    public var checksum: UInt16
+    public var urgent: UInt16
+    public var opts: TcpOpts
+
+    public comptime static func empty() -> TcpHdr {
+        TcpHdr(
+            srcPort: 0,
+            dstPort: 0,
+            seq: 0,
+            ack: 0,
+            hdrLen: TCP_HLEN_MIN,
+            flags: 0,
+            window: 0,
+            checksum: 0,
+            urgent: 0,
+            opts: TcpOpts.empty()
+        )
+    }
+}
+
+public func parseTcp(_ buf: Span[UInt8], _ off: Int, _ len: Int) throws(errno.Errno) -> TcpHdr {
+    if off < 0 || len < TCP_HLEN_MIN || off &+ len > buf.count { throw errno.EINVAL }
+    let doffByte = buf.get(off &+ 12) ?? 0
+    let hdrLen = ((doffByte >> 4) & 0x0f).to[Int]() * 4
+    if hdrLen < TCP_HLEN_MIN || hdrLen > len { throw errno.EINVAL }
+    var h = TcpHdr.empty()
+    h.srcPort = be16Read(buf, off)
+    h.dstPort = be16Read(buf, off &+ 2)
+    h.seq = be32Read(buf, off &+ 4)
+    h.ack = be32Read(buf, off &+ 8)
+    h.hdrLen = hdrLen
+    h.flags = buf.get(off &+ 13) ?? 0
+    h.window = be16Read(buf, off &+ 14)
+    h.checksum = be16Read(buf, off &+ 16)
+    h.urgent = be16Read(buf, off &+ 18)
+
+    var p: Int = TCP_HLEN_MIN
+    while p < hdrLen {
+        let kind = buf.get(off &+ p) ?? 0
+        if kind == TCPOPT_EOL { break }
+        if kind == TCPOPT_NOP {
+            p = p &+ 1
+            continue
+        }
+        if p &+ 2 > hdrLen { break }
+        let olen = (buf.get(off &+ p &+ 1) ?? 0).to[Int]()
+        if olen < 2 || p &+ olen > hdrLen { break }
+        if kind == TCPOPT_MSS && olen == 4 {
+            h.opts.hasMss = true
+            h.opts.mss = be16Read(buf, off &+ p &+ 2)
+        } else if kind == TCPOPT_WSCALE && olen == 3 {
+            h.opts.hasWscale = true
+            let ws = buf.get(off &+ p &+ 2) ?? 0
+            h.opts.wscale = if ws > 14 { 14 } else { ws }
+        } else if kind == TCPOPT_SACK_PERM && olen == 2 {
+            h.opts.hasSackPerm = true
+        } else if kind == TCPOPT_TS && olen == 10 {
+            h.opts.hasTs = true
+            h.opts.tsVal = be32Read(buf, off &+ p &+ 2)
+            h.opts.tsEcr = be32Read(buf, off &+ p &+ 6)
+        } else if kind == TCPOPT_SACK && olen >= 10 && ((olen &- 2) % 8) == 0 {
+            var sp: Int = 2
+            while sp &+ 8 <= olen && h.opts.sackCount < 4 {
+                let idx = h.opts.sackCount.to[Int]()
+                h.opts.sacks[idx] = TcpSackBlock(
+                    left: be32Read(buf, off &+ p &+ sp),
+                    right: be32Read(buf, off &+ p &+ sp &+ 4)
+                )
+                h.opts.sackCount = h.opts.sackCount &+ 1
+                sp = sp &+ 8
+            }
+        }
+        p = p &+ olen
+    }
+    h
+}
+
+public func tcpOptsEncodedLen(_ o: TcpOpts) -> Int {
+    var n: Int = 0
+    if o.hasMss { n = n &+ 4 }
+    if o.hasSackPerm { n = n &+ 2 }
+    if o.hasTs { n = n &+ 10 }
+    if o.hasWscale { n = n &+ 3 }
+    let sc = if o.sackCount > 4 { 4 } else { o.sackCount.to[Int]() }
+    if sc > 0 { n = n &+ 2 &+ sc * 8 }
+    let rem = n % 4
+    if rem != 0 { n = n &+ (4 &- rem) }
+    if n > 40 { 40 } else { n }
+}
+
+func writeTcpCore(_ dst: inout MutSpan[UInt8], _ off: Int, _ h: TcpHdr) throws(errno.Errno) -> Int {
+    let optLen = tcpOptsEncodedLen(h.opts)
+    let hdrLen = TCP_HLEN_MIN &+ optLen
+    if off < 0 || off &+ hdrLen > dst.count { throw errno.EMSGSIZE }
+    be16Write(&dst, off, h.srcPort)
+    be16Write(&dst, off &+ 2, h.dstPort)
+    be32Write(&dst, off &+ 4, h.seq)
+    be32Write(&dst, off &+ 8, h.ack)
+    dst[off &+ 12] = (((hdrLen / 4) & 0x0f) << 4).toWrapping[UInt8]()
+    dst[off &+ 13] = h.flags
+    be16Write(&dst, off &+ 14, h.window)
+    be16Write(&dst, off &+ 16, 0)
+    be16Write(&dst, off &+ 18, h.urgent)
+
+    var p: Int = TCP_HLEN_MIN
+    if h.opts.hasMss && p &+ 4 <= hdrLen {
+        dst[off &+ p] = TCPOPT_MSS
+        dst[off &+ p &+ 1] = 4
+        be16Write(&dst, off &+ p &+ 2, h.opts.mss)
+        p = p &+ 4
+    }
+    if h.opts.hasSackPerm && p &+ 2 <= hdrLen {
+        dst[off &+ p] = TCPOPT_SACK_PERM
+        dst[off &+ p &+ 1] = 2
+        p = p &+ 2
+    }
+    if h.opts.hasTs && p &+ 10 <= hdrLen {
+        dst[off &+ p] = TCPOPT_TS
+        dst[off &+ p &+ 1] = 10
+        be32Write(&dst, off &+ p &+ 2, h.opts.tsVal)
+        be32Write(&dst, off &+ p &+ 6, h.opts.tsEcr)
+        p = p &+ 10
+    }
+    if h.opts.hasWscale && p &+ 3 <= hdrLen {
+        dst[off &+ p] = TCPOPT_WSCALE
+        dst[off &+ p &+ 1] = 3
+        dst[off &+ p &+ 2] = h.opts.wscale
+        p = p &+ 3
+    }
+    let sc = if h.opts.sackCount > 4 { 4 } else { h.opts.sackCount.to[Int]() }
+    if sc > 0 && p &+ 2 &+ sc * 8 <= hdrLen {
+        dst[off &+ p] = TCPOPT_SACK
+        dst[off &+ p &+ 1] = (2 &+ sc * 8).toWrapping[UInt8]()
+        p = p &+ 2
+        var si: Int = 0
+        while si < sc {
+            be32Write(&dst, off &+ p, h.opts.sacks[si].left)
+            be32Write(&dst, off &+ p &+ 4, h.opts.sacks[si].right)
+            p = p &+ 8
+            si = si &+ 1
+        }
+    }
+    while p < hdrLen {
+        dst[off &+ p] = TCPOPT_NOP
+        p = p &+ 1
+    }
+    hdrLen
+}
+
+// Writes TCP header (assuming payload is already placed at off + hdrLen) and fills IPv4 checksum.
+public func writeTcp4(
+    _ dst: inout MutSpan[UInt8],
+    _ off: Int,
+    src4: UInt32,
+    dst4: UInt32,
+    _ h: TcpHdr,
+    payloadLen: Int
+) throws(errno.Errno) -> Int {
+    let hdrLen = try writeTcpCore(&dst, off, h)
+    let segLen = hdrLen &+ payloadLen
+    if payloadLen < 0 || off &+ segLen > dst.count { throw errno.EMSGSIZE }
+    let csum = inetCksumPseudo4Mut(src: src4, dst: dst4, proto: IPPROTO_TCP, l4: dst, l4Off: off, l4Len: segLen)
+    be16Write(&dst, off &+ 16, csum)
+    hdrLen
+}
+
+// Writes TCP header (assuming payload is already placed at off + hdrLen) and fills IPv6 checksum.
+public func writeTcp6(
+    _ dst: inout MutSpan[UInt8],
+    _ off: Int,
+    src6: [16]UInt8,
+    dst6: [16]UInt8,
+    _ h: TcpHdr,
+    payloadLen: Int
+) throws(errno.Errno) -> Int {
+    let hdrLen = try writeTcpCore(&dst, off, h)
+    let segLen = hdrLen &+ payloadLen
+    if payloadLen < 0 || off &+ segLen > dst.count { throw errno.EMSGSIZE }
+    let csum = inetCksumPseudo6Mut(src: src6, dst: dst6, nextHdr: IPPROTO_TCP, l4: dst, l4Off: off, l4Len: segLen)
+    be16Write(&dst, off &+ 16, csum)
+    hdrLen
+}

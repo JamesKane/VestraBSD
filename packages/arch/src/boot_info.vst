@@ -270,7 +270,7 @@ public func parseBootInfo(
 
 @nopanic public func printBootInfo(_ info: BootInfo) {
     var lb = log.LogBuf.empty()
-    lb.appendStr("VestraBSD M4 booting on ")
+    lb.appendStr("VestraBSD M5 booting on ")
     lb.appendStr(platform.isaName())
     lb.flush()
 

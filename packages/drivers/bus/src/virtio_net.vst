@@ -1,0 +1,628 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Layer 4 Zero-Unsafe Virtio 1.0 Modern PCI Network Driver (vtnet0..vtnet3).
+// Uses L3 Leases (10-step ending + linear GateToken), DmaCoherentHandle RX/TX
+// virtqueues and buffer pools, LiveRegs typed MMIO, MSI-X with INTx fallback,
+// and a dedicated RX worker thread (docs/lld/interfaces-and-routes.md).
+// Zero RawMemory, Mmio, Asm, or Extern!
+
+module drivers.virtio_net
+forbid RawMemory, Mmio, Asm, Extern
+
+import core.dma
+import core.exec_sched
+import core.lease
+import drivers.net
+import drivers.pci_types
+import foundation.errno
+import foundation.log
+import foundation.mmio
+import foundation.sync
+import foundation.types
+import lease_core
+
+const VNET_VQ_SIZE: UInt16 = 32
+const VNET_SLOT_STRIDE: Int = 2048
+const VNET_HDR_LEN: Int = 12       // struct virtio_net_hdr_v1 (VIRTIO_F_VERSION_1)
+const VNET_MAX_FRAME: Int = 1600
+const VNET_MAX_UNITS: Int = 4
+
+const VIRTQ_DESC_F_WRITE: UInt16 = 2
+const VQ_AVAIL_OFF: Int = 1024
+const VQ_USED_OFF: Int = 2048
+
+const VIRTIO_STATUS_ACK: UInt8 = 1
+const VIRTIO_STATUS_DRIVER: UInt8 = 2
+const VIRTIO_STATUS_DRIVER_OK: UInt8 = 4
+const VIRTIO_STATUS_FEATURES_OK: UInt8 = 8
+
+const VIRTIO_NET_F_MAC: UInt32 = 1 << 5
+const VIRTIO_NET_F_STATUS: UInt32 = 1 << 16
+
+const VNET_RX_WCHAN_BASE: UInt64 = 0x5642_564e_4554_0000
+
+struct VirtioNetUnit {
+    var inUse: Bool
+    var unit: UInt32
+    var pci: pci_types.PciDev
+    var leaseId: UInt32
+    var netDevId: UInt32
+    var commonCfg: mmio.RegHandle
+    var notifyCfg: mmio.RegHandle
+    var isrCfg: mmio.RegHandle
+    var deviceCfg: mmio.RegHandle
+    var notifyOffMult: UInt32
+    var rxNotifyOff: UInt16
+    var txNotifyOff: UInt16
+    var rxQsz: UInt16
+    var txQsz: UInt16
+    var isMsix: Bool
+    var stopped: Bool
+    var mac: [6]UInt8
+
+    // RX queue (queue 0)
+    var rxVqDma: dma.DmaCoherentHandle
+    var rxBufDma: dma.DmaCoherentHandle
+    var rxAvailIdx: UInt16
+    var rxLastUsedIdx: UInt16
+
+    // TX queue (queue 1)
+    var txVqDma: dma.DmaCoherentHandle
+    var txBufDma: dma.DmaCoherentHandle
+    var txAvailIdx: UInt16
+    var txLastUsedIdx: UInt16
+    var txBusy: UInt32      // bitmask of in-flight TX slots 0..31
+
+    comptime static func empty() -> VirtioNetUnit {
+        VirtioNetUnit(
+            inUse: false,
+            unit: 0,
+            pci: pci_types.PciDev.empty(),
+            leaseId: lease.LEASE_NONE,
+            netDevId: 0,
+            commonCfg: mmio.RegHandle.empty(),
+            notifyCfg: mmio.RegHandle.empty(),
+            isrCfg: mmio.RegHandle.empty(),
+            deviceCfg: mmio.RegHandle.empty(),
+            notifyOffMult: 0,
+            rxNotifyOff: 0,
+            txNotifyOff: 0,
+            rxQsz: VNET_VQ_SIZE,
+            txQsz: VNET_VQ_SIZE,
+            isMsix: false,
+            stopped: false,
+            mac: [0; 6],
+            rxVqDma: dma.DmaCoherentHandle.empty(),
+            rxBufDma: dma.DmaCoherentHandle.empty(),
+            rxAvailIdx: 0,
+            rxLastUsedIdx: 0,
+            txVqDma: dma.DmaCoherentHandle.empty(),
+            txBufDma: dma.DmaCoherentHandle.empty(),
+            txAvailIdx: 0,
+            txLastUsedIdx: 0,
+            txBusy: 0
+        )
+    }
+}
+
+struct VirtioNetTable {
+    var units: [4]VirtioNetUnit
+    var nextUnit: UInt32
+
+    comptime static func empty() -> VirtioNetTable {
+        VirtioNetTable(units: [VirtioNetUnit.empty(); 4], nextUnit: 0)
+    }
+}
+
+static gVnetLock: sync.SpinLock[VirtioNetTable] = sync.SpinLock[VirtioNetTable].make(VirtioNetTable.empty())
+
+// MARK: - DMA Bulk Copy Helpers (zero-unsafe via core.dma 32-bit/8-bit accessors)
+
+func dmaWriteFrame(_ h: dma.DmaCoherentHandle, baseOff: Int, src: Span[UInt8], len: Int) {
+    // Write 12-byte zeroed virtio_net_hdr_v1
+    dma.dmaWriteU32(h, at: baseOff, 0)
+    dma.dmaWriteU32(h, at: baseOff &+ 4, 0)
+    dma.dmaWriteU32(h, at: baseOff &+ 8, 0)
+
+    let dstOff = baseOff &+ VNET_HDR_LEN
+    var i: Int = 0
+    while i &+ 4 <= len {
+        let w: UInt32 = (src.get(i) ?? 0).to[UInt32]()
+            | ((src.get(i &+ 1) ?? 0).to[UInt32]() << 8)
+            | ((src.get(i &+ 2) ?? 0).to[UInt32]() << 16)
+            | ((src.get(i &+ 3) ?? 0).to[UInt32]() << 24)
+        dma.dmaWriteU32(h, at: dstOff &+ i, w)
+        i = i &+ 4
+    }
+    while i < len {
+        dma.dmaWriteU8(h, at: dstOff &+ i, src.get(i) ?? 0)
+        i = i &+ 1
+    }
+}
+
+func dmaReadFrame(_ h: dma.DmaCoherentHandle, baseOff: Int, dst: inout MutSpan[UInt8], len: Int) {
+    let srcOff = baseOff &+ VNET_HDR_LEN
+    var i: Int = 0
+    while i &+ 4 <= len {
+        let w = dma.dmaReadU32(h, at: srcOff &+ i)
+        dst[i] = (w & 0xff).toWrapping[UInt8]()
+        dst[i &+ 1] = ((w >> 8) & 0xff).toWrapping[UInt8]()
+        dst[i &+ 2] = ((w >> 16) & 0xff).toWrapping[UInt8]()
+        dst[i &+ 3] = ((w >> 24) & 0xff).toWrapping[UInt8]()
+        i = i &+ 4
+    }
+    while i < len {
+        dst[i] = dma.dmaReadU8(h, at: srcOff &+ i)
+        i = i &+ 1
+    }
+}
+
+// MARK: - Lease Ending Callbacks
+
+func vnetPubRevoke(_ ctx: UInt64) {
+    let u = ctx.to[Int]()
+    if u < 0 || u >= VNET_MAX_UNITS { return }
+    let ndevId: UInt32 = gVnetLock.withLock({ tbl =>
+        let id = tbl.units[u].netDevId
+        tbl.units[u].netDevId = 0
+        id
+    })
+    if ndevId != 0 {
+        net.netNotifyDetach(ndevId)
+    }
+}
+
+func vnetStop(_ leaseId: UInt32, _ ctx: UInt64, _ cause: lease_core.EndCause) {
+    let _ = leaseId
+    let _ = cause
+    let u = ctx.to[Int]()
+    if u < 0 || u >= VNET_MAX_UNITS { return }
+    let cCfg: mmio.RegHandle = gVnetLock.withLock({ tbl =>
+        if tbl.units[u].inUse { tbl.units[u].commonCfg } else { mmio.RegHandle.empty() }
+    })
+    if cCfg.isValid() {
+        cCfg.live().write8(mmio.RegRW8(offset: 0x14), 0)
+    }
+}
+
+func vnetBusIsolate(_ ctx: UInt64) -> Bool {
+    let u = ctx.to[Int]()
+    if u < 0 || u >= VNET_MAX_UNITS { return true }
+    let pciDev: pci_types.PciDev = gVnetLock.withLock({ tbl => tbl.units[u].pci.clone() })
+    pci_types.pciIsolateConfig(pciDev)
+}
+
+func vnetFailInflight(_ leaseId: UInt32, _ ctx: UInt64, _ err: errno.Errno) {
+    let _ = leaseId
+    let _ = err
+    let u = ctx.to[Int]()
+    if u < 0 || u >= VNET_MAX_UNITS { return }
+    gVnetLock.withLock({ tbl =>
+        if tbl.units[u].inUse {
+            tbl.units[u].stopped = true
+            tbl.units[u].txBusy = 0
+        }
+    })
+    exec_sched.wchanWakeAll(key: VNET_RX_WCHAN_BASE &+ ctx)
+}
+
+func vnetDestroy(_ ctx: UInt64) {
+    let u = ctx.to[Int]()
+    if u < 0 || u >= VNET_MAX_UNITS { return }
+    gVnetLock.withLock({ tbl =>
+        tbl.units[u] = VirtioNetUnit.empty()
+    })
+}
+
+// MARK: - Interrupt Handler & Dedicated RX Worker Thread
+
+func vnetIrqHandler(_ ctx: UInt64) -> Bool {
+    let u = ctx.to[Int]()
+    if u < 0 || u >= VNET_MAX_UNITS { return false }
+    let (valid, isMsix, isrCfg): (Bool, Bool, mmio.RegHandle) = gVnetLock.withLock({ tbl =>
+        if !tbl.units[u].inUse {
+            (false, false, mmio.RegHandle.empty())
+        } else {
+            (true, tbl.units[u].isMsix, tbl.units[u].isrCfg)
+        }
+    })
+    if !valid { return false }
+    if !isMsix {
+        let isr = isrCfg.live().read8(mmio.RegRO8(offset: 0))
+        if (isr & 3) == 0 {
+            return false
+        }
+    }
+    exec_sched.wchanWakeAll(key: VNET_RX_WCHAN_BASE &+ ctx)
+    true
+}
+
+func vnetRxWorker(_ arg: UInt64) using exec_sched.Sleepable {
+    let u = arg.to[Int]()
+    if u < 0 || u >= VNET_MAX_UNITS { return }
+    var frameBuf: [1600]UInt8 = [0; 1600]
+
+    while true {
+        let (alive, lid, ndevId): (Bool, UInt32, UInt32) = gVnetLock.withLock({ tbl =>
+            if !tbl.units[u].inUse || tbl.units[u].stopped {
+                (false, lease.LEASE_NONE, 0)
+            } else {
+                (true, tbl.units[u].leaseId, tbl.units[u].netDevId)
+            }
+        })
+        if !alive || lid == lease.LEASE_NONE {
+            return
+        }
+
+        var gotAny = false
+        let gateTokOpt: lease_core.GateToken? = do {
+            try lease.leaseEnter(lid)
+        } catch _ {
+            nil
+        }
+        if let gateTok = sink gateTokOpt {
+            defer { lease.leaseLeave(gateTok) }
+            var budget: Int = 32
+            while budget > 0 {
+                budget = budget &- 1
+                var fSpan = frameBuf.mutSpan()
+                let (frameLen, notifyCfg, rxNOff): (Int, mmio.RegHandle, UInt) = gVnetLock.withLock({ tbl =>
+                    if !tbl.units[u].inUse || tbl.units[u].stopped {
+                        return (0, mmio.RegHandle.empty(), 0)
+                    }
+                    let rxVq = tbl.units[u].rxVqDma
+                    let rxBuf = tbl.units[u].rxBufDma
+                    let qsz = tbl.units[u].rxQsz
+                    dma.dmaFence()
+                    let usedIdx = dma.dmaReadU16(rxVq, at: VQ_USED_OFF &+ 2)
+                    if tbl.units[u].rxLastUsedIdx == usedIdx {
+                        return (0, mmio.RegHandle.empty(), 0)
+                    }
+                    let ringI = (tbl.units[u].rxLastUsedIdx % qsz).to[Int]()
+                    let descId = dma.dmaReadU32(rxVq, at: VQ_USED_OFF &+ 4 &+ ringI * 8)
+                    let usedLen = dma.dmaReadU32(rxVq, at: VQ_USED_OFF &+ 4 &+ ringI * 8 &+ 4).to[Int]()
+                    tbl.units[u].rxLastUsedIdx = tbl.units[u].rxLastUsedIdx &+ 1
+
+                    var flen: Int = 0
+                    if descId < qsz.to[UInt32]() && usedLen > VNET_HDR_LEN {
+                        let rawLen = usedLen &- VNET_HDR_LEN
+                        flen = if rawLen > VNET_MAX_FRAME { VNET_MAX_FRAME } else { rawLen }
+                        dmaReadFrame(rxBuf, baseOff: descId.to[Int]() * VNET_SLOT_STRIDE, dst: &fSpan, len: flen)
+                    }
+
+                    // Immediately re-post descriptor to rxq avail ring
+                    if descId < qsz.to[UInt32]() {
+                        let aidx = tbl.units[u].rxAvailIdx
+                        let aOff = VQ_AVAIL_OFF &+ 4 &+ (aidx % qsz).to[Int]() * 2
+                        dma.dmaWriteU16(rxVq, at: aOff, descId.toWrapping[UInt16]())
+                        dma.dmaFence()
+                        tbl.units[u].rxAvailIdx = aidx &+ 1
+                        dma.dmaWriteU16(rxVq, at: VQ_AVAIL_OFF &+ 2, tbl.units[u].rxAvailIdx)
+                        dma.dmaFence()
+                    }
+                    let nOff = (tbl.units[u].rxNotifyOff.to[UInt32]() * tbl.units[u].notifyOffMult).to[UInt]()
+                    (flen, tbl.units[u].notifyCfg, nOff)
+                })
+                if notifyCfg.isValid() {
+                    notifyCfg.live().write16(mmio.RegRW16(offset: rxNOff), 0)
+                }
+                if frameLen == 0 {
+                    break
+                }
+                gotAny = true
+                if ndevId != 0 {
+                    net.netDeliverRx(ndevId, frameBuf.span(), frameLen)
+                }
+            }
+        } else {
+            return
+        }
+
+        if !gotAny {
+            exec_sched.wchanSleep(key: VNET_RX_WCHAN_BASE &+ arg, timeoutMs: 2)
+        }
+    }
+}
+
+// MARK: - Transmit Path (GateToken-protected, zero-unsafe)
+
+func vnetDoTx(_ ctx: UInt64, frame: Span[UInt8], len: Int) -> errno.Errno? {
+    let u = ctx.to[Int]()
+    if u < 0 || u >= VNET_MAX_UNITS { return errno.ENXIO }
+    if len <= 0 || len > VNET_MAX_FRAME { return errno.EMSGSIZE }
+
+    let (valid, lid): (Bool, UInt32) = gVnetLock.withLock({ tbl =>
+        if tbl.units[u].inUse && !tbl.units[u].stopped {
+            (true, tbl.units[u].leaseId)
+        } else {
+            (false, lease.LEASE_NONE)
+        }
+    })
+    if !valid || lid == lease.LEASE_NONE { return errno.ENXIO }
+
+    let gateTokOpt: lease_core.GateToken? = do {
+        try lease.leaseEnter(lid)
+    } catch _ {
+        nil
+    }
+    let gateTok = if let g = sink gateTokOpt { g } else { return errno.ENXIO }
+    defer { lease.leaseLeave(gateTok) }
+
+    let (ok, notifyCfg, txNOff): (Bool, mmio.RegHandle, UInt) = gVnetLock.withLock({ tbl =>
+        if !tbl.units[u].inUse || tbl.units[u].stopped {
+            return (false, mmio.RegHandle.empty(), 0)
+        }
+        let txVq = tbl.units[u].txVqDma
+        let txBuf = tbl.units[u].txBufDma
+        let qsz = tbl.units[u].txQsz
+
+        // Reap any completed TX descriptors first
+        dma.dmaFence()
+        let usedIdx = dma.dmaReadU16(txVq, at: VQ_USED_OFF &+ 2)
+        while tbl.units[u].txLastUsedIdx != usedIdx {
+            let ringI = (tbl.units[u].txLastUsedIdx % qsz).to[Int]()
+            let doneId = dma.dmaReadU32(txVq, at: VQ_USED_OFF &+ 4 &+ ringI * 8)
+            tbl.units[u].txLastUsedIdx = tbl.units[u].txLastUsedIdx &+ 1
+            if doneId < 32 {
+                tbl.units[u].txBusy = tbl.units[u].txBusy & ~(1 << doneId)
+            }
+        }
+
+        // Find a free TX slot (0..qsz-1)
+        var slot: Int = -1
+        var i: Int = 0
+        let limit = if qsz.to[Int]() < 32 { qsz.to[Int]() } else { 32 }
+        while i < limit {
+            if (tbl.units[u].txBusy & (1 << i.to[UInt32]())) == 0 {
+                slot = i
+                break
+            }
+            i = i &+ 1
+        }
+        if slot < 0 {
+            return (false, mmio.RegHandle.empty(), 0)
+        }
+
+        let bufOff = slot * VNET_SLOT_STRIDE
+        dmaWriteFrame(txBuf, baseOff: bufOff, src: frame, len: len)
+
+        let dOff = slot * 16
+        dma.dmaWriteU64(txVq, at: dOff, txBuf.busAddr &+ bufOff.to[UInt64]())
+        dma.dmaWriteU32(txVq, at: dOff &+ 8, (VNET_HDR_LEN &+ len).toWrapping[UInt32]())
+        dma.dmaWriteU16(txVq, at: dOff &+ 12, 0)
+        dma.dmaWriteU16(txVq, at: dOff &+ 14, 0)
+
+        tbl.units[u].txBusy = tbl.units[u].txBusy | (1 << slot.to[UInt32]())
+        let aidx = tbl.units[u].txAvailIdx
+        let aOff = VQ_AVAIL_OFF &+ 4 &+ (aidx % qsz).to[Int]() * 2
+        dma.dmaWriteU16(txVq, at: aOff, slot.toWrapping[UInt16]())
+        dma.dmaFence()
+        tbl.units[u].txAvailIdx = aidx &+ 1
+        dma.dmaWriteU16(txVq, at: VQ_AVAIL_OFF &+ 2, tbl.units[u].txAvailIdx)
+        dma.dmaFence()
+
+        let nOff = (tbl.units[u].txNotifyOff.to[UInt32]() * tbl.units[u].notifyOffMult).to[UInt]()
+        (true, tbl.units[u].notifyCfg, nOff)
+    })
+
+    if !ok { return errno.ENOBUFS }
+    if notifyCfg.isValid() {
+        notifyCfg.live().write16(mmio.RegRW16(offset: txNOff), 1)
+    }
+    nil
+}
+
+// MARK: - PCI Probe & Attach
+
+func setupQueue(
+    cl: mmio.LiveRegs,
+    qIndex: UInt16,
+    vqDma: dma.DmaCoherentHandle,
+    isMsix: Bool
+) -> (UInt16, UInt16) {
+    cl.write16(mmio.RegRW16(offset: 0x16), qIndex)
+    var qsz = cl.readRW16(mmio.RegRW16(offset: 0x18))
+    if qsz == 0 || qsz > VNET_VQ_SIZE { qsz = VNET_VQ_SIZE }
+    cl.write16(mmio.RegRW16(offset: 0x18), qsz)
+    let notifyOff = cl.read16(mmio.RegRO16(offset: 0x1e))
+    if isMsix {
+        cl.write16(mmio.RegRW16(offset: 0x1a), 0)
+    }
+    let descBus = vqDma.busAddr
+    let availBus = vqDma.busAddr &+ VQ_AVAIL_OFF.to[UInt64]()
+    let usedBus = vqDma.busAddr &+ VQ_USED_OFF.to[UInt64]()
+    cl.write32(mmio.RegRW32(offset: 0x20), (descBus & 0xffff_ffff).toWrapping[UInt32]())
+    cl.write32(mmio.RegRW32(offset: 0x24), (descBus >> 32).toWrapping[UInt32]())
+    cl.write32(mmio.RegRW32(offset: 0x28), (availBus & 0xffff_ffff).toWrapping[UInt32]())
+    cl.write32(mmio.RegRW32(offset: 0x2c), (availBus >> 32).toWrapping[UInt32]())
+    cl.write32(mmio.RegRW32(offset: 0x30), (usedBus & 0xffff_ffff).toWrapping[UInt32]())
+    cl.write32(mmio.RegRW32(offset: 0x34), (usedBus >> 32).toWrapping[UInt32]())
+    cl.write16(mmio.RegRW16(offset: 0x1c), 1)
+    (qsz, notifyOff)
+}
+
+public func virtioNetAttach(_ d: pci_types.PciDev) using exec_sched.Sleepable throws(errno.Errno) {
+    let cCap = if let c = pci_types.pciFindVirtioCap(d, cfgType: 1) { c } else { throw errno.ENOENT }
+    let nCap = if let c = pci_types.pciFindVirtioCap(d, cfgType: 2) { c } else { throw errno.ENOENT }
+    let iCap = if let c = pci_types.pciFindVirtioCap(d, cfgType: 3) { c } else { throw errno.ENOENT }
+    let dCap = if let c = pci_types.pciFindVirtioCap(d, cfgType: 4) { c } else { throw errno.ENOENT }
+
+    let (slotIdx, unitNum): (Int, UInt32) = gVnetLock.withLock({ tbl =>
+        var idx: Int = -1
+        var i: Int = 0
+        while i < VNET_MAX_UNITS {
+            if !tbl.units[i].inUse {
+                idx = i
+                break
+            }
+            i = i &+ 1
+        }
+        if idx < 0 { return (-1, 0) }
+        let u = tbl.nextUnit
+        tbl.nextUnit = tbl.nextUnit &+ 1
+        tbl.units[idx] = VirtioNetUnit.empty()
+        tbl.units[idx].inUse = true
+        tbl.units[idx].unit = u
+        tbl.units[idx].pci = d.clone()
+        (idx, u)
+    })
+    if slotIdx < 0 { throw errno.ENOMEM }
+    let ctx = slotIdx.to[UInt64]()
+
+    let ops = lease.LeaseOps(
+        stop: vnetStop,
+        failInflight: vnetFailInflight,
+        destroy: vnetDestroy,
+        busIsolate: vnetBusIsolate
+    )
+    let lid = try lease.leaseCreate(
+        name: "virtio-net",
+        parentId: d.busLeaseId,
+        ops: ops,
+        drvCtx: ctx,
+        busCtx: ctx
+    )
+
+    let initOk: Bool = do {
+        let cLen: UInt64 = if cCap.length < 64 { 64 } else { cCap.length.to[UInt64]() }
+        let nLen: UInt64 = if nCap.length < 64 { 64 } else { nCap.length.to[UInt64]() }
+        let iLen: UInt64 = if iCap.length < 4 { 4 } else { iCap.length.to[UInt64]() }
+        let dLen: UInt64 = if dCap.length < 64 { 64 } else { dCap.length.to[UInt64]() }
+
+        let commonCfg = try lease.leaseGrantRegs(lid, pa: types.PhysAddr(raw: d.barPa[cCap.bar] &+ cCap.offset.to[UInt64]()), size: cLen)
+        let notifyCfg = try lease.leaseGrantRegs(lid, pa: types.PhysAddr(raw: d.barPa[nCap.bar] &+ nCap.offset.to[UInt64]()), size: nLen)
+        let isrCfg = try lease.leaseGrantRegs(lid, pa: types.PhysAddr(raw: d.barPa[iCap.bar] &+ iCap.offset.to[UInt64]()), size: iLen)
+        let deviceCfg = try lease.leaseGrantRegs(lid, pa: types.PhysAddr(raw: d.barPa[dCap.bar] &+ dCap.offset.to[UInt64]()), size: dLen)
+
+        let view = dma.MemView.default64()
+        let rxVqDma = try dma.dmaAllocCoherent(leaseId: lid, view: view, byteLen: 4096)
+        let txVqDma = try dma.dmaAllocCoherent(leaseId: lid, view: view, byteLen: 4096)
+        let rxBufDma = try dma.dmaAllocCoherent(leaseId: lid, view: view, byteLen: 65536)
+        let txBufDma = try dma.dmaAllocCoherent(leaseId: lid, view: view, byteLen: 65536)
+
+        // Virtio 1.0 modern handshake
+        let cl = commonCfg.live()
+        cl.write8(mmio.RegRW8(offset: 0x14), 0)
+        cl.write8(mmio.RegRW8(offset: 0x14), VIRTIO_STATUS_ACK)
+        cl.write8(mmio.RegRW8(offset: 0x14), VIRTIO_STATUS_ACK | VIRTIO_STATUS_DRIVER)
+
+        cl.write32(mmio.RegRW32(offset: 0x00), 0)
+        let devFeat0 = cl.read32(mmio.RegRO32(offset: 0x04))
+        let drvFeat0 = devFeat0 & (VIRTIO_NET_F_MAC | VIRTIO_NET_F_STATUS)
+        cl.write32(mmio.RegRW32(offset: 0x08), 0)
+        cl.write32(mmio.RegRW32(offset: 0x0c), drvFeat0)
+        cl.write32(mmio.RegRW32(offset: 0x08), 1)
+        cl.write32(mmio.RegRW32(offset: 0x0c), 1) // VIRTIO_F_VERSION_1
+
+        cl.write8(mmio.RegRW8(offset: 0x14), VIRTIO_STATUS_ACK | VIRTIO_STATUS_DRIVER | VIRTIO_STATUS_FEATURES_OK)
+        if (cl.readRW8(mmio.RegRW8(offset: 0x14)) & VIRTIO_STATUS_FEATURES_OK) == 0 {
+            throw errno.EIO
+        }
+
+        // Read MAC address from device_cfg + 0..5 (or synthesize locally administered MAC)
+        var mac: [6]UInt8 = [0x52, 0x54, 0x00, 0x56, 0x42, (0x10 &+ unitNum).toWrapping[UInt8]()]
+        if (drvFeat0 & VIRTIO_NET_F_MAC) != 0 {
+            let dl = deviceCfg.live()
+            var mi: Int = 0
+            while mi < 6 {
+                mac[mi] = dl.read8(mmio.RegRO8(offset: mi.to[UInt]()))
+                mi = mi &+ 1
+            }
+        }
+
+        // Store handles before enabling IRQs
+        gVnetLock.withLock({ tbl =>
+            tbl.units[slotIdx].leaseId = lid
+            tbl.units[slotIdx].commonCfg = commonCfg
+            tbl.units[slotIdx].notifyCfg = notifyCfg
+            tbl.units[slotIdx].isrCfg = isrCfg
+            tbl.units[slotIdx].deviceCfg = deviceCfg
+            tbl.units[slotIdx].notifyOffMult = nCap.notifyMult
+            tbl.units[slotIdx].mac = mac
+            tbl.units[slotIdx].rxVqDma = rxVqDma
+            tbl.units[slotIdx].rxBufDma = rxBufDma
+            tbl.units[slotIdx].txVqDma = txVqDma
+            tbl.units[slotIdx].txBufDma = txBufDma
+        })
+
+        let isMsix = try pci_types.pciSetupIrq(d, leaseId: lid, handler: vnetIrqHandler, ctx: ctx)
+        if isMsix {
+            cl.write16(mmio.RegRW16(offset: 0x10), 0)
+        }
+        let (rxQsz, rxNOff) = setupQueue(cl: cl, qIndex: 0, vqDma: rxVqDma, isMsix: isMsix)
+        let (txQsz, txNOff) = setupQueue(cl: cl, qIndex: 1, vqDma: txVqDma, isMsix: isMsix)
+
+        // Pre-post all RX descriptors before DRIVER_OK
+        var ri: UInt16 = 0
+        while ri < rxQsz {
+            let dOff = ri.to[Int]() * 16
+            let bufBus = rxBufDma.busAddr &+ (ri.to[Int]() * VNET_SLOT_STRIDE).to[UInt64]()
+            dma.dmaWriteU64(rxVqDma, at: dOff, bufBus)
+            dma.dmaWriteU32(rxVqDma, at: dOff &+ 8, (VNET_HDR_LEN &+ VNET_MAX_FRAME).toWrapping[UInt32]())
+            dma.dmaWriteU16(rxVqDma, at: dOff &+ 12, VIRTQ_DESC_F_WRITE)
+            dma.dmaWriteU16(rxVqDma, at: dOff &+ 14, 0)
+            let aOff = VQ_AVAIL_OFF &+ 4 &+ ri.to[Int]() * 2
+            dma.dmaWriteU16(rxVqDma, at: aOff, ri)
+            ri = ri &+ 1
+        }
+        dma.dmaFence()
+        dma.dmaWriteU16(rxVqDma, at: VQ_AVAIL_OFF &+ 2, rxQsz)
+        dma.dmaFence()
+
+        gVnetLock.withLock({ tbl =>
+            tbl.units[slotIdx].isMsix = isMsix
+            tbl.units[slotIdx].rxQsz = rxQsz
+            tbl.units[slotIdx].txQsz = txQsz
+            tbl.units[slotIdx].rxNotifyOff = rxNOff
+            tbl.units[slotIdx].txNotifyOff = txNOff
+            tbl.units[slotIdx].rxAvailIdx = rxQsz
+        })
+
+        cl.write8(mmio.RegRW8(offset: 0x14), VIRTIO_STATUS_ACK | VIRTIO_STATUS_DRIVER | VIRTIO_STATUS_FEATURES_OK | VIRTIO_STATUS_DRIVER_OK)
+        // Kick RX queue so QEMU knows buffers are ready
+        let rxDoorbell = (rxNOff.to[UInt32]() * nCap.notifyMult).to[UInt]()
+        notifyCfg.live().write16(mmio.RegRW16(offset: rxDoorbell), 0)
+
+        let _ = try lease.leaseGrantPublish(lid, onRevoke: vnetPubRevoke, ctx: ctx)
+        lease.leaseMarkLive(lid)
+
+        let ndevId = try net.netRegister(
+            prefix: "vtnet",
+            unit: unitNum,
+            leaseId: lid,
+            mtu: 1500,
+            mac: mac,
+            drvCtx: ctx,
+            txFn: vnetDoTx
+        )
+        gVnetLock.withLock({ tbl => tbl.units[slotIdx].netDevId = ndevId })
+
+        let _ = try exec_sched.threadSpawn(
+            name: "vtnet-rx",
+            entry: vnetRxWorker,
+            arg: ctx,
+            priority: 24,
+            cpuBinding: types.CPU_NONE,
+            joinable: false
+        )
+
+        var lb = log.LogBuf.empty()
+        lb.appendStr("  vtnet")
+        lb.appendDec(unitNum.to[UInt64]())
+        lb.appendStr(": virtio-net rxq=")
+        lb.appendDec(rxQsz.to[UInt64]())
+        lb.appendStr(" txq=")
+        lb.appendDec(txQsz.to[UInt64]())
+        lb.appendStr(if isMsix { " (msi-x)" } else { " (intx)" })
+        lb.flush()
+        true
+    } catch _ {
+        false
+    }
+
+    if !initOk {
+        let _ = lease.leaseEnd(lid, cause: .failed)
+        throw errno.EIO
+    }
+}

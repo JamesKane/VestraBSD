@@ -1,0 +1,509 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Layer 5 Zero-Unsafe Clonable `/dev/bpf` Packet Capture & Raw L2 Injection
+// (FreeBSD sys/net/bpf.h ABI, BPF_ALIGNMENT=8, docs/lld/interfaces-and-routes.md).
+
+module svc_net.bpf
+forbid RawMemory, Mmio, Asm, Extern
+
+import core.exec_sched
+import foundation.errno
+import foundation.sync
+import netparse
+import netparse.bpf
+import svc_event.event
+
+public const BPF_MAX_DEVS: Int = 16
+public const BPF_DEFAULT_BLEN: UInt32 = 32768
+public const BPF_RING_CAP: Int = 16384
+public const BPF_HDR_ALIGNED_LEN: Int = 32 // BPF_WORDALIGN(26) on 64-bit FreeBSD
+
+public const DLT_NULL: UInt32 = 0
+public const DLT_EN10MB: UInt32 = 1
+
+public const BPF_D_IN: UInt32 = 0
+public const BPF_D_INOUT: UInt32 = 1
+public const BPF_D_OUT: UInt32 = 2
+
+const WCHAN_BPF_BASE: UInt64 = 0x5642_4250_4600_0000
+
+public struct BpfStats {
+    public var recvCount: UInt32
+    public var dropCount: UInt32
+}
+
+struct BpfDev {
+    var inUse: Bool
+    var fileId: UInt32
+    var boundIfIndex: UInt32
+    var boundIfName: [16]UInt8
+    var boundIfNameLen: Int
+    var dlt: UInt32
+    var bufLen: UInt32
+    var immediate: Bool
+    var hdrCmplt: Bool
+    var promisc: Bool
+    var feedback: Bool
+    var locked: Bool
+    var direction: UInt32
+    var timeoutMs: UInt64
+    var hasFilter: Bool
+    var filterLen: Int
+    var filter: [512]bpf.BpfInsn
+    var recvCount: UInt32
+    var dropCount: UInt32
+    var ringLen: Int
+    var ring: [16384]UInt8
+
+    comptime static func empty() -> BpfDev {
+        BpfDev(
+            inUse: false,
+            fileId: 0,
+            boundIfIndex: 0,
+            boundIfName: [0; 16],
+            boundIfNameLen: 0,
+            dlt: DLT_EN10MB,
+            bufLen: BPF_RING_CAP.to[UInt32](),
+            immediate: false,
+            hdrCmplt: false,
+            promisc: false,
+            feedback: false,
+            locked: false,
+            direction: BPF_D_INOUT,
+            timeoutMs: 0,
+            hasFilter: false,
+            filterLen: 0,
+            filter: [bpf.BpfInsn.empty(); 512],
+            recvCount: 0,
+            dropCount: 0,
+            ringLen: 0,
+            ring: [0; 16384]
+        )
+    }
+}
+
+struct BpfTable {
+    var devs: [16]BpfDev
+
+    comptime static func empty() -> BpfTable {
+        BpfTable(devs: [BpfDev.empty(); 16])
+    }
+}
+
+static gBpf: sync.SpinLock[BpfTable] = sync.SpinLock[BpfTable].make(BpfTable.empty())
+
+func validBpf(_ id: UInt32) -> Bool {
+    id >= 1 && id.to[Int]() <= BPF_MAX_DEVS
+}
+
+func wordAlign8(_ x: Int) -> Int {
+    (x &+ 7) & ~7
+}
+
+func putLE16(_ b: inout [16384]UInt8, _ off: Int, _ v: UInt16) {
+    b[off] = (v & 0xff).toWrapping[UInt8]()
+    b[off &+ 1] = ((v >> 8) & 0xff).toWrapping[UInt8]()
+}
+
+func putLE32(_ b: inout [16384]UInt8, _ off: Int, _ v: UInt32) {
+    b[off] = (v & 0xff).toWrapping[UInt8]()
+    b[off &+ 1] = ((v >> 8) & 0xff).toWrapping[UInt8]()
+    b[off &+ 2] = ((v >> 16) & 0xff).toWrapping[UInt8]()
+    b[off &+ 3] = ((v >> 24) & 0xff).toWrapping[UInt8]()
+}
+
+func putLE64(_ b: inout [16384]UInt8, _ off: Int, _ v: UInt64) {
+    putLE32(&b, off, (v & 0xffff_ffff).toWrapping[UInt32]())
+    putLE32(&b, off &+ 4, (v >> 32).toWrapping[UInt32]())
+}
+
+// MARK: - Open / Close / Bind
+
+public func bpfOpen() throws(errno.Errno) -> UInt32 {
+    let id: UInt32 = gBpf.withLock({ tbl =>
+        var i: Int = 0
+        while i < BPF_MAX_DEVS {
+            if !tbl.devs[i].inUse {
+                tbl.devs[i] = BpfDev.empty()
+                tbl.devs[i].inUse = true
+                return (i &+ 1).toWrapping[UInt32]()
+            }
+            i = i &+ 1
+        }
+        0
+    })
+    if id == 0 { throw errno.EBUSY }
+    id
+}
+
+public func bpfSetFileId(_ id: UInt32, fileId: UInt32) {
+    if !validBpf(id) { return }
+    let idx = (id &- 1).to[Int]()
+    gBpf.withLock({ tbl =>
+        if tbl.devs[idx].inUse {
+            tbl.devs[idx].fileId = fileId
+        }
+    })
+}
+
+public func bpfClose(_ id: UInt32) {
+    if !validBpf(id) { return }
+    let idx = (id &- 1).to[Int]()
+    gBpf.withLock({ tbl =>
+        tbl.devs[idx] = BpfDev.empty()
+    })
+    exec_sched.wchanWakeAll(key: WCHAN_BPF_BASE &+ id.to[UInt64]())
+}
+
+public func bpfSetInterface(_ id: UInt32, ifIndex: UInt32, name: Span[UInt8], nameLen: Int, isLoopback: Bool) throws(errno.Errno) {
+    if !validBpf(id) { throw errno.EBADF }
+    let idx = (id &- 1).to[Int]()
+    gBpf.withLock({ tbl =>
+        if !tbl.devs[idx].inUse { return }
+        tbl.devs[idx].boundIfIndex = ifIndex
+        tbl.devs[idx].boundIfName = [0; 16]
+        let n = if nameLen > 15 { 15 } else { nameLen }
+        var i: Int = 0
+        while i < n {
+            tbl.devs[idx].boundIfName[i] = name.get(i) ?? 0
+            i = i &+ 1
+        }
+        tbl.devs[idx].boundIfNameLen = n
+        tbl.devs[idx].dlt = if isLoopback { DLT_NULL } else { DLT_EN10MB }
+        tbl.devs[idx].ringLen = 0
+    })
+}
+
+public func bpfGetInterface(_ id: UInt32, dst: inout MutSpan[UInt8]) throws(errno.Errno) -> (UInt32, Int) {
+    if !validBpf(id) { throw errno.EBADF }
+    let idx = (id &- 1).to[Int]()
+    let (ifIdx, nlen): (UInt32, Int) = gBpf.withLock({ tbl =>
+        if !tbl.devs[idx].inUse { return (0, 0) }
+        let n = tbl.devs[idx].boundIfNameLen
+        var i: Int = 0
+        while i < n && i < dst.count {
+            dst[i] = tbl.devs[idx].boundIfName[i]
+            i = i &+ 1
+        }
+        (tbl.devs[idx].boundIfIndex, n)
+    })
+    (ifIdx, nlen)
+}
+
+public func bpfGetBoundIfIndex(_ id: UInt32) -> UInt32 {
+    if !validBpf(id) { return 0 }
+    let idx = (id &- 1).to[Int]()
+    gBpf.withLock({ tbl => if tbl.devs[idx].inUse { tbl.devs[idx].boundIfIndex } else { 0 } })
+}
+
+// MARK: - Options & Filter
+
+public func bpfGetBufLen(_ id: UInt32) -> UInt32 {
+    if !validBpf(id) { return BPF_RING_CAP.to[UInt32]() }
+    let idx = (id &- 1).to[Int]()
+    gBpf.withLock({ tbl => tbl.devs[idx].bufLen })
+}
+
+public func bpfSetBufLen(_ id: UInt32, req: UInt32) -> UInt32 {
+    if !validBpf(id) { return BPF_RING_CAP.to[UInt32]() }
+    let idx = (id &- 1).to[Int]()
+    var clamped = req
+    if clamped < 4096 { clamped = 4096 }
+    if clamped > BPF_RING_CAP.to[UInt32]() { clamped = BPF_RING_CAP.to[UInt32]() }
+    gBpf.withLock({ tbl =>
+        if tbl.devs[idx].inUse { tbl.devs[idx].bufLen = clamped }
+    })
+    clamped
+}
+
+public func bpfSetFilter(_ id: UInt32, insns: Span[bpf.BpfInsn], count: Int, flush: Bool) throws(errno.Errno) {
+    if !validBpf(id) { throw errno.EBADF }
+    if count > 0 {
+        try bpf.bpfValidate(insns, count: count)
+    }
+    let idx = (id &- 1).to[Int]()
+    gBpf.withLock({ tbl =>
+        if !tbl.devs[idx].inUse { return }
+        if count <= 0 {
+            tbl.devs[idx].hasFilter = false
+            tbl.devs[idx].filterLen = 0
+        } else {
+            var i: Int = 0
+            while i < count && i < bpf.BPF_MAXINSNS {
+                tbl.devs[idx].filter[i] = insns.get(i) ?? bpf.BpfInsn.empty()
+                i = i &+ 1
+            }
+            tbl.devs[idx].filterLen = count
+            tbl.devs[idx].hasFilter = true
+        }
+        if flush {
+            tbl.devs[idx].ringLen = 0
+            tbl.devs[idx].recvCount = 0
+            tbl.devs[idx].dropCount = 0
+        }
+    })
+}
+
+public func bpfFlush(_ id: UInt32) {
+    if !validBpf(id) { return }
+    let idx = (id &- 1).to[Int]()
+    gBpf.withLock({ tbl =>
+        if tbl.devs[idx].inUse { tbl.devs[idx].ringLen = 0 }
+    })
+}
+
+public func bpfSetImmediate(_ id: UInt32, on: Bool) {
+    if !validBpf(id) { return }
+    let idx = (id &- 1).to[Int]()
+    gBpf.withLock({ tbl => if tbl.devs[idx].inUse { tbl.devs[idx].immediate = on } })
+}
+
+public func bpfSetHdrCmplt(_ id: UInt32, on: Bool) {
+    if !validBpf(id) { return }
+    let idx = (id &- 1).to[Int]()
+    gBpf.withLock({ tbl => if tbl.devs[idx].inUse { tbl.devs[idx].hdrCmplt = on } })
+}
+
+public func bpfGetHdrCmplt(_ id: UInt32) -> Bool {
+    if !validBpf(id) { return false }
+    let idx = (id &- 1).to[Int]()
+    gBpf.withLock({ tbl => if tbl.devs[idx].inUse { tbl.devs[idx].hdrCmplt } else { false } })
+}
+
+public func bpfSetDirection(_ id: UInt32, dir: UInt32) {
+    if !validBpf(id) { return }
+    let idx = (id &- 1).to[Int]()
+    gBpf.withLock({ tbl => if tbl.devs[idx].inUse { tbl.devs[idx].direction = dir } })
+}
+
+public func bpfGetDirection(_ id: UInt32) -> UInt32 {
+    if !validBpf(id) { return BPF_D_INOUT }
+    let idx = (id &- 1).to[Int]()
+    gBpf.withLock({ tbl => if tbl.devs[idx].inUse { tbl.devs[idx].direction } else { BPF_D_INOUT } })
+}
+
+public func bpfSetTimeoutMs(_ id: UInt32, ms: UInt64) {
+    if !validBpf(id) { return }
+    let idx = (id &- 1).to[Int]()
+    gBpf.withLock({ tbl => if tbl.devs[idx].inUse { tbl.devs[idx].timeoutMs = ms } })
+}
+
+public func bpfGetTimeoutMs(_ id: UInt32) -> UInt64 {
+    if !validBpf(id) { return 0 }
+    let idx = (id &- 1).to[Int]()
+    gBpf.withLock({ tbl => if tbl.devs[idx].inUse { tbl.devs[idx].timeoutMs } else { 0 } })
+}
+
+public func bpfSetPromisc(_ id: UInt32, on: Bool) {
+    if !validBpf(id) { return }
+    let idx = (id &- 1).to[Int]()
+    gBpf.withLock({ tbl => if tbl.devs[idx].inUse { tbl.devs[idx].promisc = on } })
+}
+
+public func bpfSetFeedback(_ id: UInt32, on: Bool) {
+    if !validBpf(id) { return }
+    let idx = (id &- 1).to[Int]()
+    gBpf.withLock({ tbl => if tbl.devs[idx].inUse { tbl.devs[idx].feedback = on } })
+}
+
+public func bpfGetDlt(_ id: UInt32) -> UInt32 {
+    if !validBpf(id) { return DLT_EN10MB }
+    let idx = (id &- 1).to[Int]()
+    gBpf.withLock({ tbl => if tbl.devs[idx].inUse { tbl.devs[idx].dlt } else { DLT_EN10MB } })
+}
+
+public func bpfGetStats(_ id: UInt32) -> BpfStats {
+    if !validBpf(id) { return BpfStats(recvCount: 0, dropCount: 0) }
+    let idx = (id &- 1).to[Int]()
+    gBpf.withLock({ tbl =>
+        BpfStats(recvCount: tbl.devs[idx].recvCount, dropCount: tbl.devs[idx].dropCount)
+    })
+}
+
+public func bpfAvailableBytes(_ id: UInt32) -> Int {
+    if !validBpf(id) { return 0 }
+    let idx = (id &- 1).to[Int]()
+    gBpf.withLock({ tbl => if tbl.devs[idx].inUse { tbl.devs[idx].ringLen } else { 0 } })
+}
+
+// MARK: - Packet Tap (called on every RX & TX frame)
+
+public func bpfTap(ifIndex: UInt32, isTx: Bool, frame: Span[UInt8], len: Int) {
+    if ifIndex == 0 || len <= 0 || len > frame.count { return }
+    let nowTicks = exec_sched.ticksNow()
+    let freq = exec_sched.ticksFreq()
+    let sec: UInt64 = if freq > 0 { nowTicks / freq } else { 0 }
+    let usec: UInt64 = if freq > 0 { ((nowTicks % freq) * 1_000_000) / freq } else { 0 }
+
+    var wakeMask: UInt32 = 0
+    var wakeFiles: [16]UInt32 = [0; 16]
+    var wakeFileCount: Int = 0
+
+    gBpf.withLock({ tbl =>
+        var i: Int = 0
+        while i < BPF_MAX_DEVS {
+            if tbl.devs[i].inUse && tbl.devs[i].boundIfIndex == ifIndex {
+                let dir = tbl.devs[i].direction
+                let allowDir = if isTx {
+                    dir == BPF_D_INOUT || dir == BPF_D_OUT
+                } else {
+                    dir == BPF_D_INOUT || dir == BPF_D_IN
+                }
+                if allowDir {
+                    var capLen: Int = len
+                    var accept = true
+                    if tbl.devs[i].hasFilter {
+                        let ret = bpf.bpfEval(
+                            tbl.devs[i].filter.span(),
+                            count: tbl.devs[i].filterLen,
+                            pkt: frame,
+                            pktLen: len,
+                            wireLen: len
+                        )
+                        if ret == 0 {
+                            accept = false
+                        } else if ret.to[Int]() < capLen {
+                            capLen = ret.to[Int]()
+                        }
+                    }
+                    if accept {
+                        tbl.devs[i].recvCount = tbl.devs[i].recvCount &+ 1
+                        let recBytes = wordAlign8(BPF_HDR_ALIGNED_LEN &+ capLen)
+                        let limit = tbl.devs[i].bufLen.to[Int]()
+                        if tbl.devs[i].ringLen &+ recBytes <= limit && tbl.devs[i].ringLen &+ recBytes <= BPF_RING_CAP {
+                            let base = tbl.devs[i].ringLen
+                            putLE64(&tbl.devs[i].ring, base, sec)
+                            putLE64(&tbl.devs[i].ring, base &+ 8, usec)
+                            putLE32(&tbl.devs[i].ring, base &+ 16, capLen.toWrapping[UInt32]())
+                            putLE32(&tbl.devs[i].ring, base &+ 20, len.toWrapping[UInt32]())
+                            putLE16(&tbl.devs[i].ring, base &+ 24, BPF_HDR_ALIGNED_LEN.toWrapping[UInt16]())
+                            // zero padding bytes 26..31
+                            var z: Int = 26
+                            while z < BPF_HDR_ALIGNED_LEN {
+                                tbl.devs[i].ring[base &+ z] = 0
+                                z = z &+ 1
+                            }
+                            var j: Int = 0
+                            while j < capLen {
+                                tbl.devs[i].ring[base &+ BPF_HDR_ALIGNED_LEN &+ j] = frame.get(j) ?? 0
+                                j = j &+ 1
+                            }
+                            var pad = BPF_HDR_ALIGNED_LEN &+ capLen
+                            while pad < recBytes {
+                                tbl.devs[i].ring[base &+ pad] = 0
+                                pad = pad &+ 1
+                            }
+                            tbl.devs[i].ringLen = base &+ recBytes
+                            wakeMask = wakeMask | (1 << i.to[UInt32]())
+                            if tbl.devs[i].fileId != 0 && wakeFileCount < 16 {
+                                wakeFiles[wakeFileCount] = tbl.devs[i].fileId
+                                wakeFileCount = wakeFileCount &+ 1
+                            }
+                        } else {
+                            tbl.devs[i].dropCount = tbl.devs[i].dropCount &+ 1
+                        }
+                    }
+                }
+            }
+            i = i &+ 1
+        }
+    })
+
+    var w: Int = 0
+    while w < BPF_MAX_DEVS {
+        if (wakeMask & (1 << w.to[UInt32]())) != 0 {
+            exec_sched.wchanWakeAll(key: WCHAN_BPF_BASE &+ (w &+ 1).to[UInt64]())
+        }
+        w = w &+ 1
+    }
+    if wakeFileCount > 0 || wakeMask != 0 {
+        event.eventWakeAll()
+    }
+}
+
+// MARK: - Blocking / Non-blocking Read & Poll
+
+public func bpfRead(
+    _ id: UInt32,
+    dst: inout MutSpan[UInt8],
+    cap: Int,
+    nonblock: Bool
+) using exec_sched.Sleepable throws(errno.Errno) -> Int {
+    if !validBpf(id) { throw errno.EBADF }
+    let idx = (id &- 1).to[Int]()
+    let startTicks = exec_sched.ticksNow()
+    let freq = exec_sched.ticksFreq()
+
+    while true {
+        let (alive, got, timeoutMs): (Bool, Int, UInt64) = gBpf.withLock({ tbl =>
+            if !tbl.devs[idx].inUse { return (false, 0, 0) }
+            if tbl.devs[idx].ringLen > 0 {
+                let maxTake = if cap < dst.count { cap } else { dst.count }
+                var take: Int = 0
+                var consume: Int = 0
+                while take &+ BPF_HDR_ALIGNED_LEN <= tbl.devs[idx].ringLen {
+                    let capLen = tbl.devs[idx].ring[take &+ 16].to[Int]()
+                        | (tbl.devs[idx].ring[take &+ 17].to[Int]() << 8)
+                        | (tbl.devs[idx].ring[take &+ 18].to[Int]() << 16)
+                        | (tbl.devs[idx].ring[take &+ 19].to[Int]() << 24)
+                    let hdrLen = tbl.devs[idx].ring[take &+ 24].to[Int]()
+                        | (tbl.devs[idx].ring[take &+ 25].to[Int]() << 8)
+                    let recBytes = wordAlign8(hdrLen &+ capLen)
+                    if recBytes <= 0 || take &+ recBytes > tbl.devs[idx].ringLen {
+                        break
+                    }
+                    if take &+ recBytes > maxTake {
+                        if take == 0 {
+                            take = if maxTake < tbl.devs[idx].ringLen { maxTake } else { tbl.devs[idx].ringLen }
+                            consume = recBytes
+                        }
+                        break
+                    }
+                    take = take &+ recBytes
+                    consume = take
+                }
+                if take == 0 {
+                    // Fallback if ring somehow has partial trailing data
+                    take = if tbl.devs[idx].ringLen < maxTake { tbl.devs[idx].ringLen } else { maxTake }
+                    consume = tbl.devs[idx].ringLen
+                }
+                var i: Int = 0
+                while i < take {
+                    dst[i] = tbl.devs[idx].ring[i]
+                    i = i &+ 1
+                }
+                if consume < tbl.devs[idx].ringLen {
+                    let rem = tbl.devs[idx].ringLen &- consume
+                    var k: Int = 0
+                    while k < rem {
+                        tbl.devs[idx].ring[k] = tbl.devs[idx].ring[consume &+ k]
+                        k = k &+ 1
+                    }
+                    tbl.devs[idx].ringLen = rem
+                } else {
+                    tbl.devs[idx].ringLen = 0
+                }
+                return (true, take, 0)
+            }
+            (true, 0, tbl.devs[idx].timeoutMs)
+        })
+        if !alive { throw errno.EBADF }
+        if got > 0 { return got }
+        if nonblock { throw errno.EAGAIN }
+        if timeoutMs > 0 && freq > 0 {
+            let elapsedMs = ((exec_sched.ticksNow() &- startTicks) * 1000) / freq
+            if elapsedMs >= timeoutMs {
+                return 0
+            }
+        }
+        exec_sched.wchanSleep(key: WCHAN_BPF_BASE &+ id.to[UInt64](), timeoutMs: 20)
+    }
+}
+
+public func bpfPollFlags(_ id: UInt32) -> UInt16 {
+    if !validBpf(id) { return 0 }
+    let idx = (id &- 1).to[Int]()
+    let ready: Bool = gBpf.withLock({ tbl => tbl.devs[idx].inUse && tbl.devs[idx].ringLen > 0 })
+    if ready { 0x0005 } else { 0x0004 } // POLLIN | POLLOUT or POLLOUT
+}

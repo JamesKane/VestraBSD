@@ -134,7 +134,7 @@ public func credCanSee(_ viewer: Cred, target: Cred) -> Bool {
 // MARK: - Validated POSIX/FreeBSD UID/GID transitions
 
 public func credSetUid(_ c: inout Cred, newUid: UInt32) throws(errno.Errno) {
-    if c.euid == 0 {
+    if c.euid == 0 || newUid == c.euid {
         c.uid = newUid
         c.euid = newUid
         c.svuid = newUid
@@ -193,7 +193,7 @@ public func credSetResUid(_ c: inout Cred, ruid: UInt32, euid: UInt32, svuid: UI
 }
 
 public func credSetGid(_ c: inout Cred, newGid: UInt32) throws(errno.Errno) {
-    if c.euid == 0 {
+    if c.euid == 0 || newGid == c.egid {
         c.gid = newGid
         c.egid = newGid
         c.svgid = newGid

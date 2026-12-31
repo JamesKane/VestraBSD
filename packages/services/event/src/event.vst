@@ -204,6 +204,7 @@ struct EventTable {
     var inos: [16]InotifySlot
     var watches: [64]WatchSlot
     var sockPollFn: (fn(UInt32) -> UInt16)?
+    var bpfPollFn: (fn(UInt32) -> UInt16)?
     var procExitedFn: (fn(UInt32) -> Bool)?
 
     comptime static func empty() -> EventTable {
@@ -213,6 +214,7 @@ struct EventTable {
             inos: [InotifySlot.empty(); 16],
             watches: [WatchSlot.empty(); 64],
             sockPollFn: nil,
+            bpfPollFn: nil,
             procExitedFn: nil
         )
     }
@@ -222,10 +224,12 @@ static gEvent: sync.SpinLock[EventTable] = sync.SpinLock[EventTable].make(EventT
 
 public func eventRegisterHooks(
     sockPoll: fn(UInt32) -> UInt16,
+    bpfPoll: fn(UInt32) -> UInt16,
     procExited: fn(UInt32) -> Bool
 ) {
     gEvent.withLock({ st =>
         st.sockPollFn = sockPoll
+        st.bpfPollFn = bpfPoll
         st.procExitedFn = procExited
     })
 }
@@ -285,6 +289,13 @@ public func eventPollFile(_ fileId: UInt32) -> UInt16 {
     }
     if f.kind == fd.FILE_SOCKET {
         let cb = gEvent.withLock({ st => st.sockPollFn })
+        if let fnPtr = cb {
+            return fnPtr(f.auxId)
+        }
+        return POLLOUT
+    }
+    if f.kind == fd.FILE_BPF {
+        let cb = gEvent.withLock({ st => st.bpfPollFn })
         if let fnPtr = cb {
             return fnPtr(f.auxId)
         }

@@ -1,0 +1,295 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Layer 5 Zero-Unsafe Affine Packet Buffer (`unique struct Packet`) with inline,
+// external, and unmapped storage descriptors, offload flags, headroom/pull/prepend,
+// and slab counters projected to `netstat -m` (docs/lld/packets.md).
+
+module svc_net.packet
+forbid RawMemory, Mmio, Asm, Extern
+
+import foundation.errno
+import foundation.sync
+
+public const PKT_POOL_SIZE: Int = 256
+public const PKT_BUF_CAP: Int = 2048
+public const PKT_DEFAULT_HEADROOM: Int = 128
+
+public enum PktStorage: UInt8 {
+    case inlineBuf = 0
+    case external = 1
+    case unmapped = 2
+}
+derive(Eq) for PktStorage
+
+public const PKT_F_RX_CSUM_IP: UInt32 = 1 << 0
+public const PKT_F_RX_CSUM_L4: UInt32 = 1 << 1
+public const PKT_F_TX_CSUM_IP: UInt32 = 1 << 2
+public const PKT_F_TX_CSUM_TCP: UInt32 = 1 << 3
+public const PKT_F_TX_CSUM_UDP: UInt32 = 1 << 4
+public const PKT_F_VLAN: UInt32 = 1 << 5
+public const PKT_F_BCAST: UInt32 = 1 << 6
+public const PKT_F_MCAST: UInt32 = 1 << 7
+public const PKT_F_LOOPBACK: UInt32 = 1 << 8
+
+public struct PktMeta {
+    public var storage: PktStorage
+    public var flags: UInt32
+    public var rxIfIndex: UInt32
+    public var rssHash: UInt32
+    public var vlanTci: UInt16
+    public var headOff: UInt16
+    public var len: UInt32
+    public var unmappedPages: [8]UInt64
+    public var unmappedCount: UInt8
+
+    public comptime static func empty() -> PktMeta {
+        PktMeta(
+            storage: .inlineBuf,
+            flags: 0,
+            rxIfIndex: 0,
+            rssHash: 0,
+            vlanTci: 0,
+            headOff: PKT_DEFAULT_HEADROOM.to[UInt16](),
+            len: 0,
+            unmappedPages: [0; 8],
+            unmappedCount: 0
+        )
+    }
+}
+
+public struct PktStats {
+    public var allocs: UInt64
+    public var frees: UInt64
+    public var inUse: UInt64
+    public var peakInUse: UInt64
+    public var failures: UInt64
+
+    public comptime static func empty() -> PktStats {
+        PktStats(allocs: 0, frees: 0, inUse: 0, peakInUse: 0, failures: 0)
+    }
+}
+
+struct PktSlot {
+    var inUse: Bool
+    var refs: UInt32
+    var meta: PktMeta
+    var buf: [2048]UInt8
+
+    comptime static func empty() -> PktSlot {
+        PktSlot(inUse: false, refs: 0, meta: PktMeta.empty(), buf: [0; 2048])
+    }
+}
+
+struct PktPool {
+    var slots: [256]PktSlot
+    var stats: PktStats
+
+    comptime static func empty() -> PktPool {
+        PktPool(slots: [PktSlot.empty(); 256], stats: PktStats.empty())
+    }
+}
+
+static gPktPool: sync.SpinLock[PktPool] = sync.SpinLock[PktPool].make(PktPool.empty())
+
+func validSlot(_ id: UInt32) -> Bool {
+    id >= 1 && id.to[Int]() <= PKT_POOL_SIZE
+}
+
+public func pktPoolFree(_ id: UInt32) {
+    if !validSlot(id) { return }
+    let idx = (id &- 1).to[Int]()
+    gPktPool.withLock({ p =>
+        if !p.slots[idx].inUse { return }
+        if p.slots[idx].refs > 1 {
+            p.slots[idx].refs = p.slots[idx].refs &- 1
+            return
+        }
+        p.slots[idx].inUse = false
+        p.slots[idx].refs = 0
+        p.slots[idx].meta = PktMeta.empty()
+        p.stats.frees = p.stats.frees &+ 1
+        if p.stats.inUse > 0 { p.stats.inUse = p.stats.inUse &- 1 }
+    })
+}
+
+// Affine move-only packet handle: impossible to copy, impossible to double-free,
+// automatically released via `deinit` unless moved into a queue via `intoSlot()`.
+public unique struct Packet {
+    public var slotId: UInt32
+
+    public func isValid() -> Bool {
+        self.slotId != 0
+    }
+
+    public sink func intoSlot() -> UInt32 {
+        let Packet(slotId: id) = self
+        id
+    }
+
+    public sink func release() {
+        let Packet(slotId: id) = self
+        if id != 0 {
+            pktPoolFree(id)
+        }
+    }
+
+    deinit {
+        if self.slotId != 0 {
+            pktPoolFree(self.slotId)
+        }
+    }
+}
+
+public func pktFromSlot(_ slotId: UInt32) -> Packet {
+    Packet(slotId: slotId)
+}
+
+public func pktAlloc(headroom: Int) throws(errno.Errno) -> Packet {
+    let hr = if headroom < 0 || headroom > 512 { PKT_DEFAULT_HEADROOM } else { headroom }
+    let id: UInt32 = gPktPool.withLock({ p =>
+        var i: Int = 0
+        while i < PKT_POOL_SIZE {
+            if !p.slots[i].inUse {
+                p.slots[i].inUse = true
+                p.slots[i].refs = 1
+                p.slots[i].meta = PktMeta.empty()
+                p.slots[i].meta.headOff = hr.toWrapping[UInt16]()
+                p.slots[i].meta.len = 0
+                p.stats.allocs = p.stats.allocs &+ 1
+                p.stats.inUse = p.stats.inUse &+ 1
+                if p.stats.inUse > p.stats.peakInUse {
+                    p.stats.peakInUse = p.stats.inUse
+                }
+                return (i &+ 1).toWrapping[UInt32]()
+            }
+            i = i &+ 1
+        }
+        p.stats.failures = p.stats.failures &+ 1
+        0
+    })
+    if id == 0 { throw errno.ENOBUFS }
+    Packet(slotId: id)
+}
+
+public func pktAllocFromBytes(_ src: Span[UInt8], len: Int, headroom: Int) throws(errno.Errno) -> Packet {
+    let hr = if headroom < 0 || headroom > 512 { PKT_DEFAULT_HEADROOM } else { headroom }
+    if len < 0 || hr &+ len > PKT_BUF_CAP || len > src.count { throw errno.EMSGSIZE }
+    let pkt = try pktAlloc(headroom: hr)
+    let idx = (pkt.slotId &- 1).to[Int]()
+    gPktPool.withLock({ p =>
+        var i: Int = 0
+        while i < len {
+            p.slots[idx].buf[hr &+ i] = src.get(i) ?? 0
+            i = i &+ 1
+        }
+        p.slots[idx].meta.len = len.toWrapping[UInt32]()
+    })
+    pkt
+}
+
+public func pktClone(_ src: Packet) throws(errno.Errno) -> Packet {
+    if !validSlot(src.slotId) { throw errno.EINVAL }
+    let dst = try pktAlloc(headroom: PKT_DEFAULT_HEADROOM)
+    let sidx = (src.slotId &- 1).to[Int]()
+    let didx = (dst.slotId &- 1).to[Int]()
+    gPktPool.withLock({ p =>
+        let m = copy p.slots[sidx].meta
+        let start = m.headOff.to[Int]()
+        let n = m.len.to[Int]()
+        p.slots[didx].meta = m
+        var i: Int = 0
+        while i < n && start &+ i < PKT_BUF_CAP {
+            p.slots[didx].buf[start &+ i] = p.slots[sidx].buf[start &+ i]
+            i = i &+ 1
+        }
+    })
+    dst
+}
+
+public func pktLen(_ pkt: Packet) -> Int {
+    if !validSlot(pkt.slotId) { return 0 }
+    let idx = (pkt.slotId &- 1).to[Int]()
+    gPktPool.withLock({ p => p.slots[idx].meta.len.to[Int]() })
+}
+
+public func pktGetMeta(_ pkt: Packet) -> PktMeta {
+    if !validSlot(pkt.slotId) { return PktMeta.empty() }
+    let idx = (pkt.slotId &- 1).to[Int]()
+    gPktPool.withLock({ p => copy p.slots[idx].meta })
+}
+
+public func pktSetMeta(_ pkt: Packet, _ meta: sink PktMeta) {
+    if !validSlot(pkt.slotId) { return }
+    let idx = (pkt.slotId &- 1).to[Int]()
+    gPktPool.withLock({ p => p.slots[idx].meta = copy meta })
+}
+
+public func pktPrepend(_ pkt: Packet, bytes: Int) throws(errno.Errno) {
+    if !validSlot(pkt.slotId) || bytes < 0 { throw errno.EINVAL }
+    let idx = (pkt.slotId &- 1).to[Int]()
+    let ok: Bool = gPktPool.withLock({ p =>
+        let hr = p.slots[idx].meta.headOff.to[Int]()
+        if bytes > hr { return false }
+        p.slots[idx].meta.headOff = (hr &- bytes).toWrapping[UInt16]()
+        p.slots[idx].meta.len = p.slots[idx].meta.len &+ bytes.toWrapping[UInt32]()
+        true
+    })
+    if !ok { throw errno.EMSGSIZE }
+}
+
+public func pktPull(_ pkt: Packet, bytes: Int) throws(errno.Errno) {
+    if !validSlot(pkt.slotId) || bytes < 0 { throw errno.EINVAL }
+    let idx = (pkt.slotId &- 1).to[Int]()
+    let ok: Bool = gPktPool.withLock({ p =>
+        let l = p.slots[idx].meta.len.to[Int]()
+        if bytes > l { return false }
+        p.slots[idx].meta.headOff = p.slots[idx].meta.headOff &+ bytes.toWrapping[UInt16]()
+        p.slots[idx].meta.len = (l &- bytes).toWrapping[UInt32]()
+        true
+    })
+    if !ok { throw errno.EINVAL }
+}
+
+public func pktWriteAt(_ pkt: Packet, off: Int, src: Span[UInt8], len: Int) throws(errno.Errno) {
+    if !validSlot(pkt.slotId) || off < 0 || len < 0 || len > src.count { throw errno.EINVAL }
+    let idx = (pkt.slotId &- 1).to[Int]()
+    let ok: Bool = gPktPool.withLock({ p =>
+        let base = p.slots[idx].meta.headOff.to[Int]() &+ off
+        if base &+ len > PKT_BUF_CAP { return false }
+        var i: Int = 0
+        while i < len {
+            p.slots[idx].buf[base &+ i] = src.get(i) ?? 0
+            i = i &+ 1
+        }
+        let end = (off &+ len).toWrapping[UInt32]()
+        if end > p.slots[idx].meta.len {
+            p.slots[idx].meta.len = end
+        }
+        true
+    })
+    if !ok { throw errno.EMSGSIZE }
+}
+
+public func pktCopyOut(_ pkt: Packet, off: Int, dst: inout MutSpan[UInt8], cap: Int) -> Int {
+    if !validSlot(pkt.slotId) || off < 0 || cap <= 0 { return 0 }
+    let idx = (pkt.slotId &- 1).to[Int]()
+    gPktPool.withLock({ p =>
+        let plen = p.slots[idx].meta.len.to[Int]()
+        if off >= plen { return 0 }
+        let avail = plen &- off
+        var n = if avail < cap { avail } else { cap }
+        if n > dst.count { n = dst.count }
+        let base = p.slots[idx].meta.headOff.to[Int]() &+ off
+        var i: Int = 0
+        while i < n && base &+ i < PKT_BUF_CAP {
+            dst[i] = p.slots[idx].buf[base &+ i]
+            i = i &+ 1
+        }
+        i
+    })
+}
+
+public func pktStatsSnapshot() -> PktStats {
+    gPktPool.withLock({ p => p.stats })
+}

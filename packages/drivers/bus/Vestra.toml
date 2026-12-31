@@ -17,9 +17,11 @@ core       = { path = "../../core" }
 
 [modules]
 "drivers.block"      = ["src/block.vst"]
+"drivers.net"        = ["src/net.vst"]
 "drivers.rng"        = ["src/rng.vst"]
 "drivers.pci_types"  = ["src/pci_types.vst"]
 "drivers.virtio_blk" = ["src/virtio_blk.vst"]
+"drivers.virtio_net" = ["src/virtio_net.vst"]
 "drivers.virtio_rng" = ["src/virtio_rng.vst"]
 "drivers.pci"        = ["src/pci.vst"]
 

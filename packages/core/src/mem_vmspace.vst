@@ -29,7 +29,7 @@ struct VmSpaceSlot {
     var inUse: Bool
     var refs: UInt32
     var rootPa: Atomic[UInt64]
-    var mapFramePa: UInt64 // 2 contiguous frames (8 KiB) holding `maps.RangeMap`
+    var mapFramePa: UInt64 // 4 contiguous frames (16 KiB) holding `maps.RangeMap`
 
     comptime static func empty() -> VmSpaceSlot {
         VmSpaceSlot(inUse: false, refs: 0, rootPa: Atomic(0), mapFramePa: 0)
@@ -158,7 +158,7 @@ public func vmSpaceCreate() -> UInt32 {
         vmSpaceInit()
     }
     let rootPa = if let p = mem_frames.frameAlloc(use: mem_frames.USE_PAGETABLE) { p.raw } else { return VMSPACE_NONE }
-    let mapPa = if let p = mem_frames.frameAllocOrder(order: 1, use: mem_frames.USE_KMAP) { p.raw } else {
+    let mapPa = if let p = mem_frames.frameAllocOrder(order: 2, use: mem_frames.USE_KMAP) { p.raw } else {
         mem_frames.frameFree(types.PhysAddr(raw: rootPa), expectedUse: mem_frames.USE_PAGETABLE)
         return VMSPACE_NONE
     }
@@ -168,6 +168,8 @@ public func vmSpaceCreate() -> UInt32 {
         zeroPagePa(rootPa)
         zeroPagePa(mapPa)
         zeroPagePa(mapPa &+ 4096)
+        zeroPagePa(mapPa &+ 8192)
+        zeroPagePa(mapPa &+ 12288)
 
         // Mirror kernel upper-half entries (256..511) into user root on amd64 and riscv64.
         comptime if cfg.arch != .aarch64 {
@@ -190,7 +192,7 @@ public func vmSpaceCreate() -> UInt32 {
         // Safety: frees partially built root table on shared-page map failure.
         with RawMemory { freeUserPtLevel(lay, rootPa, lay.topLevel, topUserEntries()) }
         mem_frames.frameFree(types.PhysAddr(raw: rootPa), expectedUse: mem_frames.USE_PAGETABLE)
-        mem_frames.frameFreeOrder(types.PhysAddr(raw: mapPa), order: 1, expectedUse: mem_frames.USE_KMAP)
+        mem_frames.frameFreeOrder(types.PhysAddr(raw: mapPa), order: 2, expectedUse: mem_frames.USE_KMAP)
         return VMSPACE_NONE
     }
 
@@ -219,7 +221,7 @@ public func vmSpaceCreate() -> UInt32 {
         // Safety: frees orphaned page tables when VmSpace table is full.
         with RawMemory { freeUserPtLevel(lay, rootPa, lay.topLevel, topUserEntries()) }
         mem_frames.frameFree(types.PhysAddr(raw: rootPa), expectedUse: mem_frames.USE_PAGETABLE)
-        mem_frames.frameFreeOrder(types.PhysAddr(raw: mapPa), order: 1, expectedUse: mem_frames.USE_KMAP)
+        mem_frames.frameFreeOrder(types.PhysAddr(raw: mapPa), order: 2, expectedUse: mem_frames.USE_KMAP)
     }
     allocated
 }
@@ -273,7 +275,7 @@ public func vmSpaceRelease(_ id: UInt32) {
                 i = i &+ 1
             }
         }
-        mem_frames.frameFreeOrder(types.PhysAddr(raw: mapToFree), order: 1, expectedUse: mem_frames.USE_KMAP)
+        mem_frames.frameFreeOrder(types.PhysAddr(raw: mapToFree), order: 2, expectedUse: mem_frames.USE_KMAP)
     }
     if rootToFree != 0 {
         let lay = mmu_ops.archMmuActiveLayout()

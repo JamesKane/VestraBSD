@@ -99,6 +99,18 @@ public func main() -> Int32 {
     if !checkClean("unix-scm-rights-gc", models.UnixScmGcModel(bugSkipExternalRootCheck: false), weak: false) { return 36 }
     if !checkBug("unix-scm-rights-gc/skip-external-root", models.UnixScmGcModel(bugSkipExternalRootCheck: true), weak: false) { return 37 }
 
-    io.print("VB_CHECK_OK (15/15 clean models passed, 22/22 planted bugs caught)")
+    // Model 16 (M5): virtio-net concurrent TX/RX vs forced unbind via Lease Gate (clean + 1 planted bug)
+    if !checkClean("net-if-unbind", models.NetIfUnbindModel(bugTxSkipGate: false), weak: true) { return 38 }
+    if !checkBug("net-if-unbind/tx-skip-gate", models.NetIfUnbindModel(bugTxSkipGate: true), weak: true) { return 39 }
+
+    // Model 17 (M5): ARP/NDP pending packet queue vs reply/detach flush (clean + 1 planted bug)
+    if !checkClean("net-arp-ndp-queue", models.NetArpQueueModel(bugDropPendingWithoutFree: false), weak: false) { return 40 }
+    if !checkBug("net-arp-ndp-queue/drop-without-free", models.NetArpQueueModel(bugDropPendingWithoutFree: true), weak: false) { return 41 }
+
+    // Model 18 (M5): TCP PCB gate-and-drain teardown vs RX & timer tick (clean + 1 planted bug)
+    if !checkClean("net-tcp-teardown-gate", models.NetTcpTeardownModel(bugFreeBeforeDrain: false), weak: false) { return 42 }
+    if !checkBug("net-tcp-teardown-gate/free-before-drain", models.NetTcpTeardownModel(bugFreeBeforeDrain: true), weak: false) { return 43 }
+
+    io.print("VB_CHECK_OK (18/18 clean models passed, 25/25 planted bugs caught)")
     0
 }

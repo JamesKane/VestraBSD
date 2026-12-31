@@ -32,8 +32,11 @@ import proc.table
 import signals
 import svc_event.event
 import svc_geom.graph
+import svc_net.bpf
 import svc_net.ipc
+import svc_net.netstack
 import svc_net.socket
+import svc_net.transport
 import vfs.fd
 import vfs.pipe
 import vfs.tty
@@ -178,7 +181,7 @@ func handleMmap(addr: UInt64, len: UInt64, protRaw: UInt64, flags: UInt64, fdRaw
         if f.kind == fd.FILE_SHM {
             objId = f.auxId
         } else if f.kind == fd.FILE_VNODE {
-            objId = vnode.vfsVnodeVmObj(f.vnodeId)
+            objId = vnode.vfsVnodeVmObjRange(f.vnodeId, offset: pos, len: len)
         } else {
             throw errno.ENODEV
         }
@@ -645,7 +648,7 @@ func dispatchSyscall(_ req: SyscallReq, _ tf: inout trap.TrapFrame) using exec_s
         if n == 134 { try m4_ops.sysShutdown(fdNum: a0.toWrapping[Int](), how: a1.toWrapping[Int32]()); return .val(0) }
         if n == 32 { try m4_ops.sysGetSockOrPeerName(fdNum: a0.toWrapping[Int](), isPeer: false, saPtr: a1, lenPtr: a2); return .val(0) }
         if n == 31 { try m4_ops.sysGetSockOrPeerName(fdNum: a0.toWrapping[Int](), isPeer: true, saPtr: a1, lenPtr: a2); return .val(0) }
-        if n == 105 { return .val(0) } // setsockopt
+        if n == 105 { try m4_ops.sysSetsockopt(fdNum: a0.toWrapping[Int](), level: a1.toWrapping[Int32](), optname: a2.toWrapping[Int32](), valPtr: a3, valLen: a4.toWrapping[Int]()); return .val(0) }
         if n == 118 { try m4_ops.sysGetsockopt(fdNum: a0.toWrapping[Int](), level: a1.toWrapping[Int32](), optname: a2.toWrapping[Int32](), valPtr: a3, lenPtr: a4); return .val(0) }
 
         // ---- Kernel linker reporting (kldstat / modfind / modstat) ----
@@ -999,8 +1002,10 @@ public func bootstrapSystem(_ info: boot_info.BootInfo) using exec_sched.Sleepab
         onSignalEvent: event.kqNotifySignal,
         onEventWake: event.eventWakeAll
     )
-    event.eventRegisterHooks(sockPoll: socket.sockPollFlags, procExited: table.procIsExited)
+    event.eventRegisterHooks(sockPoll: socket.sockPollFlags, bpfPoll: bpf.bpfPollFlags, procExited: table.procIsExited)
     pipe.pipeRegisterEventWake(event.eventWakeAll)
+    netstack.netStackInit()
+    transport.inetTransportInit()
 
     if hasMfs {
         try vnode.vfsPopulateFromMfsRoot(mfsAddr: info.mfsRootAddr, mfsSize: info.mfsRootSize)

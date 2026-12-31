@@ -14,7 +14,7 @@ public const PROT_WRITE: UInt8 = 2
 public const PROT_EXEC: UInt8 = 4
 
 public const VM_OBJ_NONE: UInt32 = 0
-public const MAX_MAP_ENTRIES: Int = 128
+public const MAX_MAP_ENTRIES: Int = 256
 
 public struct MapEntry {
     public var start: UInt64
@@ -43,14 +43,14 @@ public struct MapEntry {
 }
 
 public struct RangeMap {
-    public var entries: [128]MapEntry
+    public var entries: [256]MapEntry
     public var count: Int
     public var minVa: UInt64
     public var maxVa: UInt64
 
     public comptime static func empty() -> RangeMap {
         RangeMap(
-            entries: [MapEntry.empty(); 128],
+            entries: [MapEntry.empty(); 256],
             count: 0,
             minVa: 0x0000_0000_0001_0000,
             maxVa: 0x0000_003f_ffff_0000

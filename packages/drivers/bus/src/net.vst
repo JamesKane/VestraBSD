@@ -1,0 +1,195 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Layer 4 Zero-Unsafe Network Interface Registry (bridges L4 NIC drivers such
+// as virtio-net to L5 NetStack without upward package imports, docs/lld/interfaces-and-routes.md).
+
+module drivers.net
+forbid RawMemory, Mmio, Asm, Extern
+
+import core.lease
+import foundation.errno
+import foundation.sync
+import lease_core
+
+public const MAX_NET_DEVS: Int = 4
+
+public struct NetDevInfo {
+    public var inUse: Bool
+    public var devId: UInt32
+    public var unit: UInt32
+    public var leaseId: UInt32
+    public var mtu: UInt32
+    public var linkUp: Bool
+    public var mac: [6]UInt8
+    public var name: [16]UInt8
+    public var nameLen: Int
+    public var drvCtx: UInt64
+    public var txFn: (fn(UInt64, Span[UInt8], Int) -> errno.Errno?)?
+
+    public comptime static func empty() -> NetDevInfo {
+        NetDevInfo(
+            inUse: false,
+            devId: 0,
+            unit: 0,
+            leaseId: lease.LEASE_NONE,
+            mtu: 1500,
+            linkUp: true,
+            mac: [0; 6],
+            name: [0; 16],
+            nameLen: 0,
+            drvCtx: 0,
+            txFn: nil
+        )
+    }
+}
+derive(Clone) for NetDevInfo
+
+struct NetRegistry {
+    var devs: [4]NetDevInfo
+    var onAttach: (fn(UInt32) -> Unit)?
+    var onDetach: (fn(UInt32) -> Unit)?
+    var onRx: (fn(UInt32, Span[UInt8], Int) -> Unit)?
+
+    comptime static func empty() -> NetRegistry {
+        NetRegistry(devs: [NetDevInfo.empty(); 4], onAttach: nil, onDetach: nil, onRx: nil)
+    }
+}
+
+static gNetReg: sync.SpinLock[NetRegistry] = sync.SpinLock[NetRegistry].make(NetRegistry.empty())
+
+public func netSetHooks(
+    onAttach: fn(UInt32) -> Unit,
+    onDetach: fn(UInt32) -> Unit,
+    onRx: fn(UInt32, Span[UInt8], Int) -> Unit
+) {
+    // Capture already-attached devices so L5 registers any NIC discovered earlier at boot.
+    let existing: [4]UInt32 = gNetReg.withLock({ reg =>
+        reg.onAttach = onAttach
+        reg.onDetach = onDetach
+        reg.onRx = onRx
+        var ids: [4]UInt32 = [0; 4]
+        var i: Int = 0
+        while i < MAX_NET_DEVS {
+            if reg.devs[i].inUse {
+                ids[i] = reg.devs[i].devId
+            }
+            i = i &+ 1
+        }
+        ids
+    })
+    var i: Int = 0
+    while i < MAX_NET_DEVS {
+        if existing[i] != 0 {
+            onAttach(existing[i])
+        }
+        i = i &+ 1
+    }
+}
+
+public func netRegister(
+    prefix: Str,
+    unit: UInt32,
+    leaseId: UInt32,
+    mtu: UInt32,
+    mac: [6]UInt8,
+    drvCtx: UInt64,
+    txFn: fn(UInt64, Span[UInt8], Int) -> errno.Errno?
+) throws(errno.Errno) -> UInt32 {
+    let (devId, attachHook): (UInt32, (fn(UInt32) -> Unit)?) = gNetReg.withLock({ reg =>
+        var id: UInt32 = 0
+        var i: Int = 0
+        while i < MAX_NET_DEVS {
+            if !reg.devs[i].inUse {
+                id = (i &+ 1).toWrapping[UInt32]()
+                reg.devs[i] = NetDevInfo.empty()
+                reg.devs[i].inUse = true
+                reg.devs[i].devId = id
+                reg.devs[i].unit = unit
+                reg.devs[i].leaseId = leaseId
+                reg.devs[i].mtu = mtu
+                reg.devs[i].linkUp = true
+                reg.devs[i].mac = mac
+                reg.devs[i].drvCtx = drvCtx
+                reg.devs[i].txFn = txFn
+                var n: Int = 0
+                for b in prefix.bytes() {
+                    if n >= 12 { break }
+                    reg.devs[i].name[n] = b
+                    n = n &+ 1
+                }
+                reg.devs[i].name[n] = b'0' &+ (unit % 10).toWrapping[UInt8]()
+                reg.devs[i].nameLen = n &+ 1
+                break
+            }
+            i = i &+ 1
+        }
+        (id, reg.onAttach)
+    })
+    if devId == 0 {
+        throw errno.ENOMEM
+    }
+    if let hook = attachHook {
+        hook(devId)
+    }
+    devId
+}
+
+public func netNotifyDetach(_ devId: UInt32) {
+    if devId == 0 || devId.to[Int]() > MAX_NET_DEVS { return }
+    let detachHook: (fn(UInt32) -> Unit)? = gNetReg.withLock({ reg =>
+        reg.onDetach
+    })
+    if let hook = detachHook {
+        hook(devId)
+    }
+    gNetReg.withLock({ reg =>
+        reg.devs[(devId &- 1).to[Int]()] = NetDevInfo.empty()
+    })
+}
+
+public func netDeliverRx(_ devId: UInt32, _ frame: Span[UInt8], _ len: Int) {
+    let rxHook: (fn(UInt32, Span[UInt8], Int) -> Unit)? = gNetReg.withLock({ reg =>
+        reg.onRx
+    })
+    if let hook = rxHook {
+        hook(devId, frame, len)
+    }
+}
+
+public func netGetInfo(_ devId: UInt32) -> NetDevInfo? {
+    if devId == 0 || devId.to[Int]() > MAX_NET_DEVS { return nil }
+    gNetReg.withLock({ reg =>
+        let idx = (devId &- 1).to[Int]()
+        if reg.devs[idx].inUse { reg.devs[idx].clone() } else { nil }
+    })
+}
+
+public func netCount() -> Int {
+    gNetReg.withLock({ reg =>
+        var c: Int = 0
+        var i: Int = 0
+        while i < MAX_NET_DEVS {
+            if reg.devs[i].inUse { c = c &+ 1 }
+            i = i &+ 1
+        }
+        c
+    })
+}
+
+public func netTransmit(_ devId: UInt32, _ frame: Span[UInt8], _ len: Int) throws(errno.Errno) {
+    let info = if let d = netGetInfo(devId) { d } else { throw errno.ENXIO }
+    let tx = if let f = info.txFn { f } else { throw errno.ENXIO }
+    if let err = tx(info.drvCtx, frame, len) {
+        throw err
+    }
+}
+
+// Forces a full 10-step lease teardown on a live NIC (used by M5 vtnet0 unbind test).
+public func netForceUnbind(_ devId: UInt32) -> lease_core.EndingReport {
+    let lid: UInt32 = if let d = netGetInfo(devId) { d.leaseId } else { lease.LEASE_NONE }
+    if lid == lease.LEASE_NONE {
+        return lease_core.EndingReport(finalState: .ended, isolated: true, leakedGrants: 0, stepsMask: 0)
+    }
+    lease.leaseEnd(lid, cause: .asked)
+}

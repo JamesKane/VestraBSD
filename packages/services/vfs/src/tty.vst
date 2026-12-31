@@ -135,19 +135,19 @@ func pushReady(_ st: inout TtyState, _ b: UInt8) {
 public func ttyPollRx() {
     var processed = 0
     while processed < 64 {
-        let raw = console.consoleGetcNonblock()
-        if raw < 0 {
-            break
-        }
-        processed = processed &+ 1
-        let ch = (raw & 0xff).toWrapping[UInt8]()
-
+        var gotByte = false
         var wake = false
         var sigToPost: Int = 0
         var sigPgrp: UInt32 = 0
         var sigCb: (fn(UInt32, Int) -> Unit)? = nil
 
         gTty.withLock({ st =>
+            let raw = console.consoleGetcNonblock()
+            if raw < 0 {
+                return
+            }
+            gotByte = true
+            let ch = (raw & 0xff).toWrapping[UInt8]()
             let iflag = st.termios.iflag
             let lflag = st.termios.lflag
             let isCanon = (lflag & ICANON) != 0
@@ -278,6 +278,10 @@ public func ttyPollRx() {
             }
         })
 
+        if !gotByte {
+            break
+        }
+        processed = processed &+ 1
         if sigToPost != 0 {
             if let cb = sigCb {
                 cb(sigPgrp, sigToPost)

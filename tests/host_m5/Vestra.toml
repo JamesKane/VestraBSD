@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: BSD-2-Clause
+# Copyright (c) 2026, James R Kane
+#
+# Native host unit tests & 100k parser fuzzer for M5 zero-unsafe libraries:
+#   - netparse (Ethernet/VLAN/ARP/IPv4/ICMPv4/IPv6/ICMPv6/NDP/UDP/TCP/checksums)
+#   - netparse.bpf (classic BPF validator & VM)
+#   - tcplib (RFC 9293 state machine, NewReno & CUBIC over 5% loss + 5% reorder)
+
+[package]
+name = "host_m5"
+targets = ["x86_64-linux", "aarch64-macos"]
+
+[dependencies]
+platform   = { path = "../../packages/platform" }
+foundation = { path = "../../packages/foundation" }
+netparse   = { path = "../../packages/lib/netparse" }
+tcplib     = { path = "../../packages/lib/tcp" }
+std        = { toolchain = true }
+
+[modules]
+"host_m5" = ["src/main.vst"]
+
+[[image]]
+name = "test_m5"
+kind = "program"
+main = "host_m5.main"
+panic = "abort"

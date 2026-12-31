@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: BSD-2-Clause
 # Copyright (c) 2026, James R Kane
 #
-# Layer 5 Socket & IPC Service: zero-unsafe AF_UNIX (STREAM/DGRAM/SEQPACKET +
-# SCM_RIGHTS mark-and-sweep cycle GC), lo0 loopback, boot AF_NETLINK/AF_ROUTE,
-# POSIX SHM_ANON, and SysV SHM/SEM/MSG (docs/lld/sockets.md). Strictly zero-unsafe!
+# Layer 5 Network & IPC Service: zero-unsafe affine Packet, NetStack (IPv4/IPv6,
+# ARP/NDP+SLAAC, ICMPv4/v6, routing), clonable /dev/bpf, RFC 9293 TCP/UDP/RAW
+# transport, AF_UNIX (SCM_RIGHTS + cycle GC), AF_NETLINK/AF_ROUTE, and POSIX/SysV
+# IPC (docs/lld/packets.md, interfaces-and-routes.md, tcp.md, sockets.md).
 
 [package]
 name = "svc_net"
@@ -14,13 +15,21 @@ forbid = ["RawMemory", "Mmio", "Asm", "Extern"]
 platform   = { path = "../../platform" }
 foundation = { path = "../../foundation" }
 maps       = { path = "../../lib/maps" }
+lease_core = { path = "../../lib/lease" }
+netparse   = { path = "../../lib/netparse" }
+tcplib     = { path = "../../lib/tcp" }
 core       = { path = "../../core" }
+drivers    = { path = "../../drivers/bus" }
 vfs        = { path = "../vfs" }
 svc_event  = { path = "../event" }
 
 [modules]
-"svc_net.socket" = ["src/socket.vst"]
-"svc_net.ipc"    = ["src/ipc.vst"]
+"svc_net.packet"    = ["src/packet.vst"]
+"svc_net.bpf"       = ["src/bpf.vst"]
+"svc_net.netstack"  = ["src/netstack.vst"]
+"svc_net.transport" = ["src/transport.vst"]
+"svc_net.socket"    = ["src/socket.vst"]
+"svc_net.ipc"       = ["src/ipc.vst"]
 
 [build]
 nofp = true

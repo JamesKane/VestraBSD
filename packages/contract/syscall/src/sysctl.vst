@@ -13,6 +13,7 @@ import abi.m4
 import arch.address_map
 import arch.boot_info
 import arch.uaccess
+import contract_syscall.m5_net_ops
 import core.debug
 import core.exec_platform
 import core.exec_sched
@@ -25,6 +26,7 @@ import foundation.types
 import maps
 import proc.table
 import svc_geom.graph
+import svc_net.netstack
 import svc_net.socket
 import vfs.fd
 import vfs.vnode
@@ -88,6 +90,7 @@ const KERN_VM_GUEST: Int32 = 211
 const KERN_FEAT_INET: Int32 = 212
 const KERN_FEAT_INET6: Int32 = 213
 const KERN_MODULE_PATH: Int32 = 214
+const KERN_IPC_MBSTAT: Int32 = 215
 
 // KERN_PROC sub-OIDs
 const KERN_PROC_ALL: Int32 = 0
@@ -148,6 +151,10 @@ const NET_FIBS: Int32 = 204
 const NET_MY_FIBNUM: Int32 = 205
 const NET_ROUTETABLE: Int32 = 17
 const NET_LINK_GENERIC: Int32 = 18
+const NET_TCP_CC_ALGO: Int32 = 206
+const NET_TCP_CC_AVAIL: Int32 = 207
+const NET_LINK_IFCOUNT: Int32 = 208
+const NET_VTNET_UNBIND: Int32 = 209
 
 // CTL_SECURITY sub-OIDs
 const SEC_JAIL_JAILED: Int32 = 200
@@ -717,6 +724,7 @@ func nameToOid(_ name: Span[UInt8], _ len: Int, out: inout [4]Int32) -> Int {
     if nameEquals(name, len, "kern.features.inet") { out[0] = CTL_KERN; out[1] = KERN_FEAT_INET; return 2 }
     if nameEquals(name, len, "kern.features.inet6") { out[0] = CTL_KERN; out[1] = KERN_FEAT_INET6; return 2 }
     if nameEquals(name, len, "kern.module_path") { out[0] = CTL_KERN; out[1] = KERN_MODULE_PATH; return 2 }
+    if nameEquals(name, len, "kern.ipc.mbstat") { out[0] = CTL_KERN; out[1] = KERN_IPC_MBSTAT; return 2 }
     if nameEquals(name, len, "kern.proc.all") { out[0] = CTL_KERN; out[1] = KERN_PROC; out[2] = KERN_PROC_ALL; return 3 }
     if nameEquals(name, len, "kern.proc.proc") { out[0] = CTL_KERN; out[1] = KERN_PROC; out[2] = KERN_PROC_PROC; return 3 }
     if nameEquals(name, len, "kern.proc.pid") { out[0] = CTL_KERN; out[1] = KERN_PROC; out[2] = KERN_PROC_PID; return 3 }
@@ -771,7 +779,11 @@ func nameToOid(_ name: Span[UInt8], _ len: Int, out: inout [4]Int32) -> Int {
     if nameEquals(name, len, "net.fibs") { out[0] = CTL_NET; out[1] = NET_FIBS; return 2 }
     if nameEquals(name, len, "net.my_fibnum") { out[0] = CTL_NET; out[1] = NET_MY_FIBNUM; return 2 }
     if nameEquals(name, len, "net.routetable") { out[0] = CTL_NET; out[1] = NET_ROUTETABLE; return 2 }
+    if nameEquals(name, len, "net.link.generic.system.ifcount") { out[0] = CTL_NET; out[1] = NET_LINK_IFCOUNT; return 2 }
     if nameEquals(name, len, "net.link.generic.ifdata") { out[0] = CTL_NET; out[1] = NET_LINK_GENERIC; return 2 }
+    if nameEquals(name, len, "net.inet.tcp.cc.algorithm") { out[0] = CTL_NET; out[1] = NET_TCP_CC_ALGO; return 2 }
+    if nameEquals(name, len, "net.inet.tcp.cc.available") { out[0] = CTL_NET; out[1] = NET_TCP_CC_AVAIL; return 2 }
+    if nameEquals(name, len, "net.vestrabsd.vtnet_unbind") { out[0] = CTL_NET; out[1] = NET_VTNET_UNBIND; return 2 }
 
     if nameEquals(name, len, "security.jail.jailed") { out[0] = CTL_SECURITY; out[1] = SEC_JAIL_JAILED; return 2 }
     if nameEquals(name, len, "user.localbase") { out[0] = CTL_USER; out[1] = 21; return 2 }
@@ -902,7 +914,7 @@ func dispatchMib(
         if sub == KERN_OSTYPE { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "FreeBSD"); return }
         if sub == KERN_OSRELEASE { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "16.0-CURRENT"); return }
         if sub == KERN_OSREV { try writeOutU32(oldp: oldp, oldlenp: oldlenp, val: 199506); return }
-        if sub == KERN_VERSION { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "FreeBSD 16.0-CURRENT VestraBSD M4"); return }
+        if sub == KERN_VERSION { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "FreeBSD 16.0-CURRENT VestraBSD M5"); return }
         if sub == KERN_OSRELDATE { try writeOutU32(oldp: oldp, oldlenp: oldlenp, val: 1600000); return }
         if sub == KERN_ARGMAX { try writeOutU32(oldp: oldp, oldlenp: oldlenp, val: 65536); return }
         if sub == KERN_NGROUPS { try writeOutU32(oldp: oldp, oldlenp: oldlenp, val: 64); return }
@@ -932,7 +944,8 @@ func dispatchMib(
         if sub == KERN_SMP_ACTIVE { try writeOutU32(oldp: oldp, oldlenp: oldlenp, val: 1); return }
         if sub == KERN_SMP_MAXCPUS { try writeOutU32(oldp: oldp, oldlenp: oldlenp, val: exec_platform.onlineCpuCount()); return }
         if sub == KERN_FEAT_INET { try writeOutU32(oldp: oldp, oldlenp: oldlenp, val: 1); return }
-        if sub == KERN_FEAT_INET6 { try writeOutU32(oldp: oldp, oldlenp: oldlenp, val: 0); return }
+        if sub == KERN_FEAT_INET6 { try writeOutU32(oldp: oldp, oldlenp: oldlenp, val: 1); return }
+        if sub == KERN_IPC_MBSTAT { try m5_net_ops.handleKernIpcMbstat(oldp: oldp, oldlenp: oldlenp); return }
         if sub == KERN_CCPU { try writeOutU32(oldp: oldp, oldlenp: oldlenp, val: 1948); return }
         if sub == KERN_FSCALE { try writeOutU32(oldp: oldp, oldlenp: oldlenp, val: 2048); return }
         if sub == KERN_LASTPID { try writeOutU32(oldp: oldp, oldlenp: oldlenp, val: table.procLastPid()); return }
@@ -1130,7 +1143,15 @@ func dispatchMib(
         }
         if sub == NET_FIBS { try writeOutU32(oldp: oldp, oldlenp: oldlenp, val: 1); return }
         if sub == NET_MY_FIBNUM { try writeOutU32(oldp: oldp, oldlenp: oldlenp, val: 0); return }
-        if sub == NET_ROUTETABLE || sub == NET_LINK_GENERIC {
+        if sub == NET_LINK_IFCOUNT { try writeOutU32(oldp: oldp, oldlenp: oldlenp, val: netstack.netIfCount().toWrapping[UInt32]()); return }
+        if sub == NET_TCP_CC_ALGO { try m5_net_ops.handleTcpCcAlgo(oldp: oldp, oldlenp: oldlenp, newp: newp, newlen: newlen); return }
+        if sub == NET_TCP_CC_AVAIL { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "cubic newreno"); return }
+        if sub == NET_VTNET_UNBIND { try m5_net_ops.handleVtnetUnbindSysctl(oldp: oldp, oldlenp: oldlenp, newp: newp, newlen: newlen); return }
+        if sub == NET_ROUTETABLE {
+            try m5_net_ops.handleNetRoutetable(mib: mib, namelen: namelen, oldp: oldp, oldlenp: oldlenp)
+            return
+        }
+        if sub == NET_LINK_GENERIC {
             var empty: [1]UInt8 = [0]
             try writeOutBytes(oldp: oldp, oldlenp: oldlenp, data: empty.span(), dataLen: 0)
             return

@@ -2,7 +2,7 @@
 
 *Draft of 2026-12-30.* What is built, in what order, which low-level designs (LLDs) are written just-in-time before coding, and when each **Milestone Retrospective** is delivered to the Vestra language team. This is the single source of truth for milestone state.
 
-**Now: M5 (Network). M4 (Multi-user) completed on 2026-12-30:** 100% pure-Vestra Unix kernel (47,820 LOC across 28 kernel packages + `check/`, 50,137 LOC including host tests & probes, zero `.S` assembly files, zero unsafe across all 31,770 LOC [66.4%] of `platform`/`abi`/all 12 `lib/*` including `lib/auth`/`machine`/`drivers/bus`/all 7 `services/*` including `services/{event,net}`/`contract/syscall`/`check`) boots **unmodified stock FreeBSD 16.0-CURRENT disk images** (swapping ONLY `/boot/kernel/kernel`) in 4-CPU SMP QEMU under stock `loader.efi` to real `login:` on `amd64`, `arm64`, and `riscv64`, passing `./vb multiuser` on all 3 ISAs (PAM `root` login, `/vb/inspect.sh` verifying `sysctl`, `ps`, `top`, `procstat`, `mount`, `gpart`, `devinfo`, `dmesg`, `kldstat`, `ifconfig lo0`, `sockstat -u` via `libcasper`/Capsicum/`pdfork`, `script(1)` PTYs, `su(1)`, cross-compiled 11-subsystem `/vb/m4_suite` including `kqueue`, Capsicum, job-control signals, bidirectional pipes, `AF_UNIX` `SCM_RIGHTS` + cycle GC, `lo0`, 4-thread SMP `libthr`/`umtx`, FreeBSD 16 `inotify`, PTYs, POSIX/SysV IPC, `flock`/`ptrace`, plus unmodified FreeBSD `pipe_ino_test` and `pipe_wraparound_test` matching stock FreeBSD 16.0-CURRENT oracle 100%, and clean `halt -p` passing stock `fsck_ffs -f -n`), plus `check/` 15/15 clean / 22/22 planted bugs caught, `tests/host_m4`, and full M1–M3 regression parity (`./vb test`, `./vb boot`, `./vb compare`, `./vb interactive`, `./vb disktest` on all 3 ISAs); and [M4 Retrospective](retrospectives/m4-multi-user.md) is published (Charter D17). VestraBSD mirrors [ModernBSD's](../../ModernBSD/docs/roadmap.md) milestone sequence (M0–M11 and Tracks C, G, H, K, Z).
+**Now: M6 (First metal). M5 (Network) completed on 2026-12-30:** 100% pure-Vestra Unix kernel (58,267 LOC across 30 kernel packages + `check/`, 60,999 LOC including host tests & probes, zero `.S` assembly files, **zero new unsafe discharges in M5** — **43,256 LOC [74.2%] zero-unsafe** across `platform`/`abi`/all 14 `lib/*` including `lib/netparse` and `lib/tcp`/`machine`/`drivers/bus` including `virtio-net`/all 7 `services/*` including dual-stack `services/net`/`contract/syscall`/`check`) passes `./vb nettest` on `amd64`, `arm64`, and `riscv64` against an offline L2 mirror and stock FreeBSD 16.0-CURRENT oracle (100% parity across stock `dhclient`, IPv6 SLAAC, `ping`, `ping6`, `netstat -rn`, `arp -an`, `ndp -an`, `fetch`, `pkg bootstrap` + `pkg install`, `tcpdump`, `/vb/m5_net_suite`, and unmodified FreeBSD `/usr/tests` `socket_afinet` & `udp6`; forced `vtnet0` unbind emptying the lease ledger `ledger_rem=0`; and Stage 2 dual-VM VestraBSD <-> stock FreeBSD 16 bidirectional 128 KiB TCP under deterministic 5% loss + 5% reordering for both CUBIC and NewReno), plus `check/` 18/18 clean / 25/25 planted bugs caught, `tests/host_m5` (+ 100k parser fuzz + simulated impaired TCP), full M0–M4 regression parity (`./vb test`, `./vb boot`, `./vb disktest`, `./vb multiuser` on all 3 ISAs), and [M5 Retrospective](retrospectives/m5-network.md) published (Charter D17). VestraBSD mirrors [ModernBSD's](../../ModernBSD/docs/roadmap.md) milestone sequence (M0–M11 and Tracks C, G, H, K, Z).
 
 ## How to read this
 
@@ -170,19 +170,19 @@ D1–D5, D6 (first half: UFS2 first), D7 (native Vestra AML), D8–D12, D16 (out
 
 **Exit test.** *Passed on 2026-12-30:* `./vb test`, `./vb multiuser` across all 3 ISAs (`amd64`, `arm64`, `riscv64` — unmodified stock FreeBSD 16.0-CURRENT disk image boots to `login:`, logs in as `root`, runs `/vb/inspect.sh` covering `sysctl`, `ps`, `top`, `procstat`, `mount`, `gpart`, `devinfo`, `dmesg`, `kldstat`, `ifconfig lo0`, `sockstat -u`, `script`, `su`, 11-subsystem `/vb/m4_suite`, and unmodified FreeBSD `pipe_ino_test`/`pipe_wraparound_test` matching stock FreeBSD oracle 100%, clean `halt -p` passing stock `fsck_ffs -f -n`), full M1–M3 regression parity (`./vb boot`, `./vb compare`, `./vb interactive`, `./vb disktest` on all 3 ISAs), `unsafe-audit.tsv` locked (0 unsafe across all 31,770 LOC [66.4%] of zero-unsafe layers, 0 `.S` files), and [`docs/retrospectives/m4-multi-user.md`](retrospectives/m4-multi-user.md) published.
 
-## M5: Network
+## M5: Network *(Complete — 2026-12-30)*
 
 **Goal.** Networking configures via DHCP and installs packages via `pkg`.
 
-| Work | LLD first? |
-|---|---|
-| `unique struct Packet`, external/unmapped storage, offloads, zero-unsafe `lib.netparse` | ✎ **`packets`** (I, P) |
-| `NetStack` instances, interfaces, routes, neighbours, routing socket + netlink projections | ✎ **`interfaces-and-routes`** (I, C) |
-| TCP (`lib.tcp`, NewReno/CUBIC) | ✎ **`tcp`** (C, P) |
-| IPv4, IPv6, ICMPv4/v6, ARP/NDP+SLAAC, UDPv4/v6, raw sockets, zero-unsafe `virtio-net` (`vtnet0`), clonable `/dev/bpf` + BPF VM | — |
-| M5 Retrospective (`docs/retrospectives/m5-network.md`) | — |
+| Work | LLD first? | Status |
+|---|---|---|
+| `unique struct Packet`, external/unmapped storage, offloads, zero-unsafe `packages/lib/netparse` (+ verified classic BPF VM) | ✎ [**`packets`**](lld/packets.md) (I, P) | **Done (2026-12-30)** |
+| `NetStack` instances, interfaces, async `lo0-rx`, routes, ARP/NDP+SLAAC neighbours, `AF_ROUTE` + `AF_NETLINK` + `NET_RT_*`/`SIOC*`/`BIOC*` projections | ✎ [**`interfaces-and-routes`**](lld/interfaces-and-routes.md) (I, C) | **Done (2026-12-30)** |
+| RFC 9293 TCP (`packages/lib/tcp`, integer-only NewReno & CUBIC, SACK, OOO reassembly, RTO, zero-window probe) | ✎ [**`tcp`**](lld/tcp.md) (C, P) | **Done (2026-12-30)** |
+| IPv4, IPv6, ICMPv4/v6 (incl. RFC 4443 Port Unreachable), ARP/NDP+SLAAC, UDPv4/v6, raw sockets, zero-unsafe `virtio-net` (`vtnet0`), clonable `/dev/bpf` + BPF VM, M5 `check/` models (18/18 clean, 25/25 bugs caught), `tests/host_m5` (+ 100k fuzz), `./vb nettest` | — | **Done (2026-12-30)** |
+| M5 Retrospective ([`docs/retrospectives/m5-network.md`](retrospectives/m5-network.md)) | — [Retrospectives](retrospectives/README.md) | **Done (2026-12-30)** |
 
-**Exit test.** Stock `dhclient`, IPv6 SLAAC, `fetch`, `pkg install`, `tcpdump`, and `/usr/tests` network suites match oracle; forced `vtnet0` unbind empties lease ledger; dual-VM TCP survives 5% loss + 5% reorder across all 3 ISAs; M5 retrospective published.
+**Exit test.** *Passed on 2026-12-30:* `./vb test`, `./vb nettest` across all 3 ISAs (`amd64`, `arm64`, `riscv64` — stock `dhclient`, IPv6 SLAAC, `ping`, `ping6`, `netstat -rn`, `arp -an`, `ndp -an`, `fetch`, `pkg bootstrap` + `pkg install`, `tcpdump`, `/vb/m5_net_suite`, and unmodified FreeBSD `/usr/tests` `socket_afinet` & `udp6` matching stock FreeBSD 16 oracle 100%; forced `vtnet0` unbind emptying lease ledger `ledger_rem=0`; dual-VM VestraBSD <-> stock FreeBSD 16 128 KiB bidirectional TCP surviving 5% loss + 5% reordering in both CUBIC and NewReno), full M0–M4 regression parity (`./vb boot`, `./vb disktest`, `./vb multiuser` on all 3 ISAs), `unsafe-audit.tsv` locked at 151 entries (**0 new unsafe discharges in M5**, **74.2%** zero-unsafe across 58,267 kernel+check LOC, 0 `.S` files), and [`docs/retrospectives/m5-network.md`](retrospectives/m5-network.md) published.
 
 ## M6: First metal
 

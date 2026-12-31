@@ -1,0 +1,1908 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Layer 5 Zero-Unsafe Dual-Stack IPv4/IPv6 Transport Service: RFC 9293 TCP
+// (powered by packages/lib/tcp with CUBIC & NewReno), UDPv4/v6 (with dual-stack
+// IPv4-mapped IPv6 and IPV6_PKTINFO/HOPLIMIT), and ICMPv4/v6 + IP_HDRINCL raw
+// sockets (docs/lld/tcp.md, docs/lld/interfaces-and-routes.md).
+
+module svc_net.transport
+forbid RawMemory, Mmio, Asm, Extern
+
+import core.exec_sched
+import foundation.errno
+import foundation.sync
+import foundation.types
+import netparse
+import svc_event.event
+import svc_net.netstack
+import svc_net.packet
+import tcplib
+
+public const MAX_INET_SOCKS: Int = 48
+public const MAX_TCP_CONNS: Int = 32
+const MAX_DGRAM_Q: Int = 16
+const MAX_DGRAM_DATA: Int = 1536
+const MAX_ACCEPT_Q: Int = 8
+
+public const DOM_INET: UInt8 = 2
+public const DOM_INET6: UInt8 = 28
+
+public const SOCK_STREAM: UInt8 = 1
+public const SOCK_DGRAM: UInt8 = 2
+public const SOCK_RAW: UInt8 = 3
+
+const WCHAN_INET_BASE: UInt64 = 0x5642_494e_4554_0000
+const WCHAN_INET_CLOSE_BASE: UInt64 = 0x5642_4943_4c53_0000
+
+public struct InetAddr {
+    public var isV6: Bool
+    public var v4: UInt32
+    public var v6: [16]UInt8
+    public var port: UInt16
+    public var scopeId: UInt32
+
+    public comptime static func empty() -> InetAddr {
+        InetAddr(isV6: false, v4: 0, v6: [0; 16], port: 0, scopeId: 0)
+    }
+
+    public static func make4(_ ip: UInt32, _ port: UInt16) -> InetAddr {
+        InetAddr(isV6: false, v4: ip, v6: [0; 16], port: port, scopeId: 0)
+    }
+
+    public static func make6(_ ip: [16]UInt8, _ port: UInt16, scope: UInt32) -> InetAddr {
+        InetAddr(isV6: true, v4: 0, v6: ip, port: port, scopeId: scope)
+    }
+}
+
+public struct DgramMeta {
+    public var src: InetAddr
+    public var dst6: [16]UInt8
+    public var ifIndex: UInt32
+    public var hopLimit: UInt8
+    public var hasPktInfo: Bool
+    public var hasHopLimit: Bool
+
+    public comptime static func empty() -> DgramMeta {
+        DgramMeta(src: InetAddr.empty(), dst6: [0; 16], ifIndex: 0, hopLimit: 64, hasPktInfo: false, hasHopLimit: false)
+    }
+}
+
+struct DgramSlot {
+    var inUse: Bool
+    var len: Int
+    var meta: DgramMeta
+    var data: [1536]UInt8
+
+    comptime static func empty() -> DgramSlot {
+        DgramSlot(inUse: false, len: 0, meta: DgramMeta.empty(), data: [0; 1536])
+    }
+}
+
+public struct InetPcbSnap {
+    public var isV6: Bool
+    public var isTcp: Bool
+    public var localV4: UInt32
+    public var remoteV4: UInt32
+    public var localV6: [16]UInt8
+    public var remoteV6: [16]UInt8
+    public var localPort: UInt16
+    public var remotePort: UInt16
+    public var tcpState: UInt8
+    public var ownerPid: UInt32
+    public var ownerUid: UInt32
+}
+
+struct InetSock {
+    var inUse: Bool
+    var closing: Bool
+    var activeUsers: UInt32
+    var fileId: UInt32
+    var ownerPid: UInt32
+    var ownerUid: UInt32
+    var domain: UInt8
+    var sockType: UInt8
+    var proto: UInt8
+
+    var bound: Bool
+    var listening: Bool
+    var connected: Bool
+    var shutRd: Bool
+    var shutWr: Bool
+
+    var local: InetAddr
+    var remote: InetAddr
+
+    // Socket options
+    var reuseAddr: Bool
+    var reusePort: Bool
+    var broadcast: Bool
+    var v6Only: Bool
+    var hdrIncl: Bool
+    var recvPktInfo6: Bool
+    var recvHopLimit6: Bool
+    var ttl: UInt8
+    var rcvTimeoMs: UInt64
+    var sndTimeoMs: UInt64
+    var lastError: Int32
+    var ccAlgo: tcplib.TcpCcAlgo
+    var nodelay: Bool
+
+    // TCP state index (1..MAX_TCP_CONNS, or 0 if not TCP connected/connecting)
+    var tcpIdx: UInt16
+    var acceptQ: [8]UInt32
+    var acceptCount: Int
+
+    // Datagram / Raw RX ring
+    var dgHead: Int
+    var dgTail: Int
+    var dgCount: Int
+    var dgrams: [16]DgramSlot
+
+    comptime static func empty() -> InetSock {
+        InetSock(
+            inUse: false,
+            closing: false,
+            activeUsers: 0,
+            fileId: 0,
+            ownerPid: 0,
+            ownerUid: 0,
+            domain: 0,
+            sockType: 0,
+            proto: 0,
+            bound: false,
+            listening: false,
+            connected: false,
+            shutRd: false,
+            shutWr: false,
+            local: InetAddr.empty(),
+            remote: InetAddr.empty(),
+            reuseAddr: false,
+            reusePort: false,
+            broadcast: false,
+            v6Only: false,
+            hdrIncl: false,
+            recvPktInfo6: false,
+            recvHopLimit6: false,
+            ttl: 64,
+            rcvTimeoMs: 0,
+            sndTimeoMs: 0,
+            lastError: 0,
+            ccAlgo: .cubic,
+            nodelay: false,
+            tcpIdx: 0,
+            acceptQ: [0; 8],
+            acceptCount: 0,
+            dgHead: 0,
+            dgTail: 0,
+            dgCount: 0,
+            dgrams: [DgramSlot.empty(); 16]
+        )
+    }
+}
+
+struct InetTable {
+    var socks: [48]InetSock
+    var tcpUsed: [32]Bool
+    var tcpConns: [32]tcplib.TcpConn
+    var nextEphPort: UInt16
+    var issSeed: UInt32
+    var defaultCc: tcplib.TcpCcAlgo
+    var timerStarted: Bool
+
+    comptime static func empty() -> InetTable {
+        InetTable(
+            socks: [InetSock.empty(); 48],
+            tcpUsed: [false; 32],
+            tcpConns: [tcplib.TcpConn.empty(); 32],
+            nextEphPort: 49152,
+            issSeed: 0x1357_2468,
+            defaultCc: .cubic,
+            timerStarted: false
+        )
+    }
+}
+
+// Emitted wire segment ready for transmission OUTSIDE gInet lock (strict lock order!).
+struct WireSeg {
+    var isV6: Bool
+    var src4: UInt32
+    var dst4: UInt32
+    var src6: [16]UInt8
+    var dst6: [16]UInt8
+    var ttl: UInt8
+    var pktSlot: UInt32
+
+    comptime static func empty() -> WireSeg {
+        WireSeg(isV6: false, src4: 0, dst4: 0, src6: [0; 16], dst6: [0; 16], ttl: 64, pktSlot: 0)
+    }
+}
+
+struct WireBatch {
+    var count: Int
+    var segs: [8]WireSeg
+
+    comptime static func empty() -> WireBatch {
+        WireBatch(count: 0, segs: [WireSeg.empty(); 8])
+    }
+}
+
+static gInet: sync.SpinLock[InetTable] = sync.SpinLock[InetTable].make(InetTable.empty())
+
+func validInet(_ id: UInt32) -> Bool {
+    id >= 1 && id.to[Int]() <= MAX_INET_SOCKS
+}
+
+func isV4MappedV6(_ ip6: [16]UInt8) -> Bool {
+    var i: Int = 0
+    while i < 10 {
+        if ip6[i] != 0 { return false }
+        i = i &+ 1
+    }
+    ip6[10] == 0xff && ip6[11] == 0xff
+}
+
+func extractV4FromMapped(_ ip6: [16]UInt8) -> UInt32 {
+    (ip6[12].to[UInt32]() << 24)
+        | (ip6[13].to[UInt32]() << 16)
+        | (ip6[14].to[UInt32]() << 8)
+        | ip6[15].to[UInt32]()
+}
+
+func makeV4MappedV6(_ ip4: UInt32) -> [16]UInt8 {
+    var a: [16]UInt8 = [0; 16]
+    a[10] = 0xff
+    a[11] = 0xff
+    a[12] = ((ip4 >> 24) & 0xff).toWrapping[UInt8]()
+    a[13] = ((ip4 >> 16) & 0xff).toWrapping[UInt8]()
+    a[14] = ((ip4 >> 8) & 0xff).toWrapping[UInt8]()
+    a[15] = (ip4 & 0xff).toWrapping[UInt8]()
+    a
+}
+
+func allocTcpLocked(_ tbl: inout InetTable) -> UInt16 {
+    var i: Int = 0
+    while i < MAX_TCP_CONNS {
+        if !tbl.tcpUsed[i] {
+            tbl.tcpUsed[i] = true
+            return (i &+ 1).toWrapping[UInt16]()
+        }
+        i = i &+ 1
+    }
+    0
+}
+
+func freeTcpLocked(_ tbl: inout InetTable, _ tidx: UInt16) {
+    if tidx >= 1 && tidx.to[Int]() <= MAX_TCP_CONNS {
+        tbl.tcpUsed[(tidx &- 1).to[Int]()] = false
+        tbl.tcpConns[(tidx &- 1).to[Int]()].state = .closed
+    }
+}
+
+func nextIssLocked(_ tbl: inout InetTable) -> UInt32 {
+    tbl.issSeed = tbl.issSeed &+ 64001 &+ netstack.netNowMs().toWrapping[UInt32]() * 257
+    tbl.issSeed
+}
+
+func portInUseLocked(_ tbl: InetTable, domain: UInt8, sockType: UInt8, port: UInt16, reuseAddr: Bool, reusePort: Bool) -> Bool {
+    var i: Int = 0
+    while i < MAX_INET_SOCKS {
+        if tbl.socks[i].inUse && !tbl.socks[i].closing && tbl.socks[i].bound
+            && tbl.socks[i].sockType == sockType && tbl.socks[i].local.port == port
+        {
+            let sameFam = (tbl.socks[i].domain == domain)
+                || (tbl.socks[i].domain == DOM_INET6 && !tbl.socks[i].v6Only)
+                || (domain == DOM_INET6)
+            if sameFam {
+                if reusePort && tbl.socks[i].reusePort {
+                    i = i &+ 1
+                    continue
+                }
+                if reuseAddr && tbl.socks[i].reuseAddr && !tbl.socks[i].listening {
+                    i = i &+ 1
+                    continue
+                }
+                return true
+            }
+        }
+        i = i &+ 1
+    }
+    false
+}
+
+func allocEphPortLocked(_ tbl: inout InetTable, domain: UInt8, sockType: UInt8) -> UInt16 {
+    var tries: Int = 0
+    while tries < 1024 {
+        let p = tbl.nextEphPort
+        tbl.nextEphPort = if tbl.nextEphPort >= 65500 { 49152 } else { tbl.nextEphPort &+ 1 }
+        if !portInUseLocked(tbl, domain: domain, sockType: sockType, port: p, reuseAddr: false, reusePort: false) {
+            return p
+        }
+        tries = tries &+ 1
+    }
+    tbl.nextEphPort
+}
+
+// VB-WORKAROUND-08 (BUG-M5-01): returning `Optional[unique struct Packet]` from
+// `do { try ... } catch _ { nil }` inside a `while` loop trips MIR rule 10
+// (`read after its storage has ended`). Extracting the `try` + `intoSlot()`
+// keeps `unique struct Packet` affine ownership intact cleanly.
+func allocWirePktSlot(_ data: Span[UInt8], _ len: Int) -> UInt32 {
+    do {
+        let pkt = try packet.pktAllocFromBytes(data, len: len, headroom: 64)
+        pkt.intoSlot()
+    } catch _ {
+        0
+    }
+}
+
+// Serializes a tcplib.TcpEmitBatch into affine Packet slots while gInet is held,
+// so the caller can flush them over netstack AFTER releasing gInet!
+func materializeTcpBatchLocked(
+    _ tbl: InetTable,
+    sockIdx: Int,
+    tcpIdx: UInt16,
+    batch: tcplib.TcpEmitBatch,
+    out: inout WireBatch
+) {
+    out.count = 0
+    if tcpIdx == 0 || tcpIdx.to[Int]() > MAX_TCP_CONNS { return }
+    let t = (tcpIdx &- 1).to[Int]()
+    let isV6 = tbl.tcpConns[t].isIpv6
+    let src4 = tbl.socks[sockIdx].local.v4
+    let dst4 = tbl.socks[sockIdx].remote.v4
+    let src6 = tbl.socks[sockIdx].local.v6
+    let dst6 = tbl.socks[sockIdx].remote.v6
+    let ttl = tbl.socks[sockIdx].ttl
+
+    var segBuf: [1520]UInt8 = [0; 1520]
+    var i: Int = 0
+    while i < batch.count && out.count < 8 {
+        let desc = copy batch.segs[i]
+        let hdrLen = netparse.TCP_HLEN_MIN &+ netparse.tcpOptsEncodedLen(desc.hdr.opts)
+        let payLen = desc.payloadLen.to[Int]()
+        if hdrLen &+ payLen <= 1520 {
+            var sp = segBuf.mutSpan()
+            if payLen > 0 {
+                let _ = tcplib.tcpEmitReadPayload(tbl.tcpConns[t], desc, dst: &sp, dstOff: hdrLen)
+            }
+            let wrote: Bool = do {
+                if isV6 {
+                    let _ = try netparse.writeTcp6(&sp, 0, src6: src6, dst6: dst6, desc.hdr, payloadLen: payLen)
+                } else {
+                    let _ = try netparse.writeTcp4(&sp, 0, src4: src4, dst4: dst4, desc.hdr, payloadLen: payLen)
+                }
+                true
+            } catch _ { false }
+            if wrote {
+                let slot = allocWirePktSlot(segBuf.span(), hdrLen &+ payLen)
+                if slot != 0 {
+                    out.segs[out.count] = WireSeg(
+                        isV6: isV6,
+                        src4: src4,
+                        dst4: dst4,
+                        src6: src6,
+                        dst6: dst6,
+                        ttl: ttl,
+                        pktSlot: slot
+                    )
+                    out.count = out.count &+ 1
+                }
+            }
+        }
+        i = i &+ 1
+    }
+}
+
+func flushWireBatch(_ wb: WireBatch) {
+    var segBuf: [1520]UInt8 = [0; 1520]
+    var i: Int = 0
+    while i < wb.count {
+        let ws = wb.segs[i]
+        if ws.pktSlot != 0 {
+            let pkt = packet.pktFromSlot(ws.pktSlot)
+            let plen = packet.pktLen(pkt)
+            if plen > 0 && plen <= 1520 {
+                var sp = segBuf.mutSpan()
+                let got = packet.pktCopyOut(pkt, off: 0, dst: &sp, cap: plen)
+                let _ = do {
+                    if ws.isV6 {
+                        try netstack.netSendIp6(srcOverride: ws.src6, dst6: ws.dst6, nextHdr: netparse.IPPROTO_TCP, hopLimit: ws.ttl, payload: segBuf.span(), payloadLen: got)
+                    } else {
+                        try netstack.netSendIp4(srcOverride: ws.src4, dst: ws.dst4, proto: netparse.IPPROTO_TCP, ttl: ws.ttl, payload: segBuf.span(), payloadLen: got)
+                    }
+                    true
+                } catch _ { false }
+            }
+            pkt.release()
+        }
+        i = i &+ 1
+    }
+}
+
+func sendStandaloneRst4(src4: UInt32, dst4: UInt32, seg: netparse.TcpHdr, payloadLen: Int) {
+    if (seg.flags & netparse.TCP_RST) != 0 { return }
+    let hasAck = (seg.flags & netparse.TCP_ACK) != 0
+    var h = netparse.TcpHdr.empty()
+    h.srcPort = seg.dstPort
+    h.dstPort = seg.srcPort
+    if hasAck {
+        h.seq = seg.ack
+        h.flags = netparse.TCP_RST
+    } else {
+        h.seq = 0
+        h.ack = seg.seq &+ payloadLen.toWrapping[UInt32]() &+ (if (seg.flags & netparse.TCP_SYN) != 0 { 1 } else { 0 }) &+ (if (seg.flags & netparse.TCP_FIN) != 0 { 1 } else { 0 })
+        h.flags = netparse.TCP_RST | netparse.TCP_ACK
+    }
+    var buf: [40]UInt8 = [0; 40]
+    var sp = buf.mutSpan()
+    let _ = do {
+        let hl = try netparse.writeTcp4(&sp, 0, src4: src4, dst4: dst4, h, payloadLen: 0)
+        try netstack.netSendIp4(srcOverride: src4, dst: dst4, proto: netparse.IPPROTO_TCP, ttl: 64, payload: buf.span(), payloadLen: hl)
+        true
+    } catch _ { false }
+}
+
+func sendStandaloneRst6(src6: [16]UInt8, dst6: [16]UInt8, seg: netparse.TcpHdr, payloadLen: Int) {
+    if (seg.flags & netparse.TCP_RST) != 0 { return }
+    let hasAck = (seg.flags & netparse.TCP_ACK) != 0
+    var h = netparse.TcpHdr.empty()
+    h.srcPort = seg.dstPort
+    h.dstPort = seg.srcPort
+    if hasAck {
+        h.seq = seg.ack
+        h.flags = netparse.TCP_RST
+    } else {
+        h.seq = 0
+        h.ack = seg.seq &+ payloadLen.toWrapping[UInt32]() &+ (if (seg.flags & netparse.TCP_SYN) != 0 { 1 } else { 0 }) &+ (if (seg.flags & netparse.TCP_FIN) != 0 { 1 } else { 0 })
+        h.flags = netparse.TCP_RST | netparse.TCP_ACK
+    }
+    var buf: [40]UInt8 = [0; 40]
+    var sp = buf.mutSpan()
+    let _ = do {
+        let hl = try netparse.writeTcp6(&sp, 0, src6: src6, dst6: dst6, h, payloadLen: 0)
+        try netstack.netSendIp6(srcOverride: src6, dst6: dst6, nextHdr: netparse.IPPROTO_TCP, hopLimit: 64, payload: buf.span(), payloadLen: hl)
+        true
+    } catch _ { false }
+}
+
+// MARK: - Init & 10 ms TCP / Neighbour Timer Thread
+
+func inetTimerThread(_ arg: UInt64) using exec_sched.Sleepable {
+    let _ = arg
+    var tickCount: UInt64 = 0
+    while true {
+        exec_sched.sleepMs(10)
+        tickCount = tickCount &+ 1
+        let now = netstack.netNowMs()
+
+        var idx: Int = 0
+        while idx < MAX_INET_SOCKS {
+            var wb = WireBatch.empty()
+            let (wakeId, wakeFile, rxN, txN): (UInt32, UInt32, Bool, Bool) = gInet.withLock({ tbl =>
+                if !tbl.socks[idx].inUse || tbl.socks[idx].tcpIdx == 0 {
+                    if tbl.socks[idx].inUse && tbl.socks[idx].closing {
+                        tbl.socks[idx] = InetSock.empty()
+                    }
+                    return (0, 0, false, false)
+                }
+                let tidx = tbl.socks[idx].tcpIdx
+                let t = (tidx &- 1).to[Int]()
+                if tbl.tcpConns[t].state == .closed {
+                    if tbl.socks[idx].closing {
+                        freeTcpLocked(&tbl, tidx)
+                        tbl.socks[idx] = InetSock.empty()
+                    }
+                    return (0, 0, false, false)
+                }
+                if tbl.tcpConns[t].state == .listen {
+                    return (0, 0, false, false)
+                }
+                var batch = tcplib.TcpEmitBatch.empty()
+                tbl.tcpConns[t].rxNotify = false
+                tbl.tcpConns[t].txNotify = false
+                tbl.tcpConns[t].stateChanged = false
+                tcplib.tcpTick(&tbl.tcpConns[t], nowMs: now, batch: &batch)
+                if batch.count > 0 {
+                    materializeTcpBatchLocked(tbl, sockIdx: idx, tcpIdx: tidx, batch: batch, out: &wb)
+                }
+                if tbl.socks[idx].closing {
+                    if tbl.tcpConns[t].state == .closed {
+                        freeTcpLocked(&tbl, tidx)
+                        tbl.socks[idx] = InetSock.empty()
+                    }
+                    return (0, 0, false, false)
+                }
+                if tbl.tcpConns[t].lastError != 0 && tbl.socks[idx].lastError == 0 {
+                    tbl.socks[idx].lastError = tbl.tcpConns[t].lastError
+                }
+                let rx = tbl.tcpConns[t].rxNotify || tbl.tcpConns[t].stateChanged
+                let tx = tbl.tcpConns[t].txNotify || tbl.tcpConns[t].stateChanged
+                if rx || tx {
+                    return ((idx &+ 1).toWrapping[UInt32](), tbl.socks[idx].fileId, rx, tx)
+                }
+                (0, 0, false, false)
+            })
+            if wb.count > 0 {
+                flushWireBatch(wb)
+            }
+            if wakeId != 0 {
+                exec_sched.wchanWakeAll(key: WCHAN_INET_BASE &+ wakeId.to[UInt64]())
+                if wakeFile != 0 && (rxN || txN) {
+                    event.eventWakeAll()
+                }
+            }
+            idx = idx &+ 1
+        }
+
+        // Every 100 ticks (1 second), expire stale ARP/NDP entries
+        if (tickCount % 100) == 0 {
+            netstack.netStackTick()
+        }
+    }
+}
+
+public func inetTransportInit() {
+    netstack.netRegisterTransportHooks(onIpv4: onRxIpv4, onIpv6: onRxIpv6)
+    let needSpawn: Bool = gInet.withLock({ tbl =>
+        if tbl.timerStarted { return false }
+        tbl.timerStarted = true
+        true
+    })
+    if needSpawn {
+        let _ = do {
+            let _ = try exec_sched.threadSpawn(
+                name: "inet-tcp-timer",
+                entry: inetTimerThread,
+                arg: 0,
+                priority: 22,
+                cpuBinding: types.CPU_NONE,
+                joinable: false
+            )
+            true
+        } catch _ { false }
+    }
+}
+
+// MARK: - Inbound IPv4 & IPv6 Dispatch (from netstack RX thread)
+
+func enqueueDgramLocked(_ tbl: inout InetTable, sockIdx: Int, meta: DgramMeta, data: Span[UInt8], off: Int, len: Int) -> Bool {
+    if tbl.socks[sockIdx].dgCount >= MAX_DGRAM_Q { return false }
+    let slot = tbl.socks[sockIdx].dgTail
+    let clen = if len > MAX_DGRAM_DATA { MAX_DGRAM_DATA } else { len }
+    tbl.socks[sockIdx].dgrams[slot].inUse = true
+    tbl.socks[sockIdx].dgrams[slot].len = clen
+    tbl.socks[sockIdx].dgrams[slot].meta = meta
+    var i: Int = 0
+    while i < clen {
+        tbl.socks[sockIdx].dgrams[slot].data[i] = data.get(off &+ i) ?? 0
+        i = i &+ 1
+    }
+    tbl.socks[sockIdx].dgTail = (slot &+ 1) % MAX_DGRAM_Q
+    tbl.socks[sockIdx].dgCount = tbl.socks[sockIdx].dgCount &+ 1
+    true
+}
+
+func onRxIpv4(ifIndex: UInt32, ip4: netparse.Ipv4Hdr, frame: Span[UInt8], l4Off: Int, l4Len: Int) {
+    let now = netstack.netNowMs()
+
+    // 1. Raw IPv4 sockets (including ping ICMPv4 SOCK_RAW and SOCK_DGRAM IPPROTO_ICMP!)
+    if ip4.proto == netparse.IPPROTO_ICMP || ip4.proto == netparse.IPPROTO_RAW {
+        var wakeIds: [8]UInt32 = [0; 8]
+        var wakeFiles: [8]UInt32 = [0; 8]
+        var wakeCnt: Int = 0
+        let ipStart = l4Off &- ip4.hdrLen
+        let ipTotal = ip4.totalLen.to[Int]()
+        gInet.withLock({ tbl =>
+            var i: Int = 0
+            while i < MAX_INET_SOCKS {
+                if tbl.socks[i].inUse && !tbl.socks[i].closing && tbl.socks[i].domain == DOM_INET {
+                    let isRawMatch = tbl.socks[i].sockType == SOCK_RAW && (tbl.socks[i].proto == ip4.proto || tbl.socks[i].proto == 0)
+                    let isDgramIcmp = tbl.socks[i].sockType == SOCK_DGRAM && tbl.socks[i].proto == netparse.IPPROTO_ICMP && ip4.proto == netparse.IPPROTO_ICMP
+                    if isRawMatch || isDgramIcmp {
+                        let meta = DgramMeta(src: InetAddr.make4(ip4.src, 0), dst6: [0; 16], ifIndex: ifIndex, hopLimit: ip4.ttl, hasPktInfo: false, hasHopLimit: false)
+                        let dOff = if isRawMatch { ipStart } else { l4Off }
+                        let dLen = if isRawMatch { ipTotal } else { l4Len }
+                        if enqueueDgramLocked(&tbl, sockIdx: i, meta: meta, data: frame, off: dOff, len: dLen) && wakeCnt < 8 {
+                            wakeIds[wakeCnt] = (i &+ 1).toWrapping[UInt32]()
+                            wakeFiles[wakeCnt] = tbl.socks[i].fileId
+                            wakeCnt = wakeCnt &+ 1
+                        }
+                    }
+                }
+                i = i &+ 1
+            }
+        })
+        // Deliver ICMPv6 Destination Unreachable / Port Unreachable (Type 1, Code 4) to matching connected UDPv6 socket!
+        if l4Len >= 56 && (frame.get(l4Off) ?? 0) == 1 && (frame.get(l4Off &+ 1) ?? 0) == 4 {
+            let embOff = l4Off &+ 8
+            if (frame.get(embOff &+ 6) ?? 0) == netparse.IPPROTO_UDP {
+                var embDst6: [16]UInt8 = [0; 16]
+                var k: Int = 0
+                while k < 16 { embDst6[k] = frame.get(embOff &+ 24 &+ k) ?? 0; k = k &+ 1 }
+                let embSrcPort = netparse.be16Read(frame, embOff &+ 40)
+                let embDstPort = netparse.be16Read(frame, embOff &+ 42)
+                gInet.withLock({ tbl =>
+                    var i: Int = 0
+                    while i < MAX_INET_SOCKS {
+                        if tbl.socks[i].inUse && !tbl.socks[i].closing && tbl.socks[i].domain == DOM_INET6
+                            && tbl.socks[i].sockType == SOCK_DGRAM && tbl.socks[i].connected
+                            && tbl.socks[i].local.port == embSrcPort && tbl.socks[i].remote.port == embDstPort
+                            && netparse.ip6Equal(tbl.socks[i].remote.v6, embDst6)
+                        {
+                            tbl.socks[i].lastError = errno.ECONNREFUSED.code
+                            if wakeCnt < 8 {
+                                wakeIds[wakeCnt] = (i &+ 1).toWrapping[UInt32]()
+                                wakeFiles[wakeCnt] = tbl.socks[i].fileId
+                                wakeCnt = wakeCnt &+ 1
+                            }
+                            break
+                        }
+                        i = i &+ 1
+                    }
+                })
+            }
+        }
+        var wi: Int = 0
+        while wi < wakeCnt {
+            exec_sched.wchanWakeAll(key: WCHAN_INET_BASE &+ wakeIds[wi].to[UInt64]())
+            if wakeFiles[wi] != 0 { event.eventWakeAll() }
+            wi = wi &+ 1
+        }
+        return
+    }
+
+    // 2. UDPv4 (also delivers to dual-stack AF_INET6 sockets with !v6Only!)
+    if ip4.proto == netparse.IPPROTO_UDP {
+        let udp: netparse.UdpHdr = do { try netparse.parseUdp(frame, l4Off, l4Len) } catch _ { return }
+        let payOff = l4Off &+ netparse.UDP_HLEN
+        let payLen = udp.length.to[Int]() &- netparse.UDP_HLEN
+        var wakeId: UInt32 = 0
+        var wakeFile: UInt32 = 0
+        gInet.withLock({ tbl =>
+            var bestIdx: Int = -1
+            var i: Int = 0
+            while i < MAX_INET_SOCKS {
+                if tbl.socks[i].inUse && !tbl.socks[i].closing && tbl.socks[i].sockType == SOCK_DGRAM
+                    && tbl.socks[i].bound && tbl.socks[i].local.port == udp.dstPort
+                {
+                    if tbl.socks[i].domain == DOM_INET {
+                        let lMatch = tbl.socks[i].local.v4 == 0 || tbl.socks[i].local.v4 == ip4.dst || ip4.dst == 0xffff_ffff
+                        let rMatch = !tbl.socks[i].connected || (tbl.socks[i].remote.v4 == ip4.src && tbl.socks[i].remote.port == udp.srcPort)
+                        if lMatch && rMatch {
+                            bestIdx = i
+                            if tbl.socks[i].connected || tbl.socks[i].local.v4 == ip4.dst { break }
+                        }
+                    } else if tbl.socks[i].domain == DOM_INET6 && !tbl.socks[i].v6Only {
+                        let lMatch = netparse.ip6IsZero(tbl.socks[i].local.v6)
+                            || (isV4MappedV6(tbl.socks[i].local.v6) && extractV4FromMapped(tbl.socks[i].local.v6) == ip4.dst)
+                        if lMatch {
+                            bestIdx = i
+                        }
+                    }
+                }
+                i = i &+ 1
+            }
+            if bestIdx >= 0 {
+                let srcAddr = if tbl.socks[bestIdx].domain == DOM_INET6 {
+                    InetAddr.make6(makeV4MappedV6(ip4.src), udp.srcPort, scope: 0)
+                } else {
+                    InetAddr.make4(ip4.src, udp.srcPort)
+                }
+                let meta = DgramMeta(src: srcAddr, dst6: makeV4MappedV6(ip4.dst), ifIndex: ifIndex, hopLimit: ip4.ttl, hasPktInfo: false, hasHopLimit: false)
+                if enqueueDgramLocked(&tbl, sockIdx: bestIdx, meta: meta, data: frame, off: payOff, len: payLen) {
+                    wakeId = (bestIdx &+ 1).toWrapping[UInt32]()
+                    wakeFile = tbl.socks[bestIdx].fileId
+                }
+            }
+        })
+        if wakeId != 0 {
+            exec_sched.wchanWakeAll(key: WCHAN_INET_BASE &+ wakeId.to[UInt64]())
+            if wakeFile != 0 { event.eventWakeAll() }
+        }
+        return
+    }
+
+    // 3. TCPv4
+    if ip4.proto == netparse.IPPROTO_TCP {
+        let tcp: netparse.TcpHdr = do { try netparse.parseTcp(frame, l4Off, l4Len) } catch _ { return }
+        if netparse.inetCksumPseudo4(src: ip4.src, dst: ip4.dst, proto: netparse.IPPROTO_TCP, l4: frame, l4Off: l4Off, l4Len: l4Len) != 0 {
+            return
+        }
+        let payOff = l4Off &+ tcp.hdrLen
+        let payLen = l4Len &- tcp.hdrLen
+
+        var wb = WireBatch.empty()
+        let (matched, wakeId, wakeFile, rxN, txN, wakeParentId, wakeParentFile): (Bool, UInt32, UInt32, Bool, Bool, UInt32, UInt32) = gInet.withLock({ tbl =>
+            // First search connected / active TCP PCBs (exact 4-tuple, including closing/lingering PCBs!)
+            var i: Int = 0
+            while i < MAX_INET_SOCKS {
+                if tbl.socks[i].inUse && tbl.socks[i].sockType == SOCK_STREAM && tbl.socks[i].tcpIdx != 0 {
+                    let t = (tbl.socks[i].tcpIdx &- 1).to[Int]()
+                    if !tbl.tcpConns[t].isIpv6 && tbl.socks[i].local.port == tcp.dstPort && tbl.socks[i].remote.port == tcp.srcPort
+                        && tbl.socks[i].remote.v4 == ip4.src && (tbl.socks[i].local.v4 == 0 || tbl.socks[i].local.v4 == ip4.dst)
+                    {
+                        var batch = tcplib.TcpEmitBatch.empty()
+                        tbl.tcpConns[t].rxNotify = false
+                        tbl.tcpConns[t].txNotify = false
+                        tbl.tcpConns[t].stateChanged = false
+                        tcplib.tcpInput(&tbl.tcpConns[t], seg: tcp, payload: frame, payloadOff: payOff, payloadLen: payLen, nowMs: now, batch: &batch)
+                        if batch.count > 0 {
+                            materializeTcpBatchLocked(tbl, sockIdx: i, tcpIdx: tbl.socks[i].tcpIdx, batch: batch, out: &wb)
+                        }
+                        if tbl.tcpConns[t].lastError != 0 && tbl.socks[i].lastError == 0 {
+                            tbl.socks[i].lastError = tbl.tcpConns[t].lastError
+                        }
+                        let rx = tbl.tcpConns[t].rxNotify || tbl.tcpConns[t].stateChanged
+                        let tx = tbl.tcpConns[t].txNotify || tbl.tcpConns[t].stateChanged
+                        // Check if this child just became established and belongs to a listener's acceptQ
+                        var pId: UInt32 = 0
+                        var pFile: UInt32 = 0
+                        if tbl.tcpConns[t].state == .established && tbl.socks[i].fileId == 0 {
+                            let childId = (i &+ 1).toWrapping[UInt32]()
+                            var li: Int = 0
+                            while li < MAX_INET_SOCKS {
+                                if tbl.socks[li].inUse && tbl.socks[li].listening {
+                                    var aq: Int = 0
+                                    while aq < tbl.socks[li].acceptCount {
+                                        if tbl.socks[li].acceptQ[aq] == childId {
+                                            pId = (li &+ 1).toWrapping[UInt32]()
+                                            pFile = tbl.socks[li].fileId
+                                            break
+                                        }
+                                        aq = aq &+ 1
+                                    }
+                                }
+                                if pId != 0 { break }
+                                li = li &+ 1
+                            }
+                        }
+                        return (true, (i &+ 1).toWrapping[UInt32](), tbl.socks[i].fileId, rx, tx, pId, pFile)
+                    }
+                }
+                i = i &+ 1
+            }
+
+            // Next search listening TCP sockets on pure SYN
+            if (tcp.flags & netparse.TCP_SYN) != 0 && (tcp.flags & netparse.TCP_ACK) == 0 {
+                var li: Int = 0
+                while li < MAX_INET_SOCKS {
+                    if tbl.socks[li].inUse && !tbl.socks[li].closing && tbl.socks[li].listening
+                        && tbl.socks[li].sockType == SOCK_STREAM && tbl.socks[li].local.port == tcp.dstPort
+                    {
+                        let famOk = (tbl.socks[li].domain == DOM_INET && (tbl.socks[li].local.v4 == 0 || tbl.socks[li].local.v4 == ip4.dst))
+                            || (tbl.socks[li].domain == DOM_INET6 && !tbl.socks[li].v6Only)
+                        if famOk && tbl.socks[li].acceptCount < MAX_ACCEPT_Q {
+                            // Allocate child socket + TCP state
+                            var cIdx: Int = -1
+                            var ci: Int = 0
+                            while ci < MAX_INET_SOCKS {
+                                if !tbl.socks[ci].inUse { cIdx = ci; break }
+                                ci = ci &+ 1
+                            }
+                            if cIdx >= 0 {
+                                let tidx = allocTcpLocked(&tbl)
+                                if tidx != 0 {
+                                    tbl.socks[cIdx] = InetSock.empty()
+                                    tbl.socks[cIdx].inUse = true
+                                    tbl.socks[cIdx].domain = DOM_INET
+                                    tbl.socks[cIdx].sockType = SOCK_STREAM
+                                    tbl.socks[cIdx].proto = netparse.IPPROTO_TCP
+                                    tbl.socks[cIdx].bound = true
+                                    tbl.socks[cIdx].connected = true
+                                    tbl.socks[cIdx].local = InetAddr.make4(ip4.dst, tcp.dstPort)
+                                    tbl.socks[cIdx].remote = InetAddr.make4(ip4.src, tcp.srcPort)
+                                    tbl.socks[cIdx].ownerPid = tbl.socks[li].ownerPid
+                                    tbl.socks[cIdx].ownerUid = tbl.socks[li].ownerUid
+                                    tbl.socks[cIdx].ccAlgo = tbl.socks[li].ccAlgo
+                                    tbl.socks[cIdx].nodelay = tbl.socks[li].nodelay
+                                    tbl.socks[cIdx].tcpIdx = tidx
+
+                                    let t = (tidx &- 1).to[Int]()
+                                    tcplib.tcpConnReset(&tbl.tcpConns[t], localPort: tcp.dstPort, remotePort: tcp.srcPort, isIpv6: false, algo: tbl.socks[li].ccAlgo)
+                                    tbl.tcpConns[t].nodelay = tbl.socks[li].nodelay
+                                    let iss = nextIssLocked(&tbl)
+                                    var batch = tcplib.TcpEmitBatch.empty()
+                                    tcplib.tcpAcceptSyn(&tbl.tcpConns[t], synHdr: tcp, iss: iss, nowMs: now, batch: &batch)
+                                    if batch.count > 0 {
+                                        materializeTcpBatchLocked(tbl, sockIdx: cIdx, tcpIdx: tidx, batch: batch, out: &wb)
+                                    }
+                                    let childId = (cIdx &+ 1).toWrapping[UInt32]()
+                                    let aq = tbl.socks[li].acceptCount
+                                    tbl.socks[li].acceptQ[aq] = childId
+                                    tbl.socks[li].acceptCount = aq &+ 1
+                                    return (true, 0, 0, false, false, (li &+ 1).toWrapping[UInt32](), tbl.socks[li].fileId)
+                                }
+                            }
+                        }
+                    }
+                    li = li &+ 1
+                }
+            }
+            (false, 0, 0, false, false, 0, 0)
+        })
+
+        if wb.count > 0 {
+            flushWireBatch(wb)
+        }
+        if !matched {
+            sendStandaloneRst4(src4: ip4.dst, dst4: ip4.src, seg: tcp, payloadLen: payLen)
+        }
+        if wakeId != 0 && (rxN || txN) {
+            exec_sched.wchanWakeAll(key: WCHAN_INET_BASE &+ wakeId.to[UInt64]())
+            if wakeFile != 0 && (rxN || txN) {
+                event.eventWakeAll()
+            }
+        }
+        if wakeParentId != 0 {
+            exec_sched.wchanWakeAll(key: WCHAN_INET_BASE &+ wakeParentId.to[UInt64]())
+            if wakeParentFile != 0 {
+                event.eventWakeAll()
+            }
+        }
+    }
+}
+
+func onRxIpv6(ifIndex: UInt32, ip6: netparse.Ipv6Hdr, frame: Span[UInt8], l4Off: Int, l4Len: Int) {
+    let now = netstack.netNowMs()
+
+    // 1. Raw IPv6 / ICMPv6 sockets (ping6!)
+    if ip6.nextHdr == netparse.IPPROTO_ICMPV6 {
+        var wakeIds: [8]UInt32 = [0; 8]
+        var wakeFiles: [8]UInt32 = [0; 8]
+        var wakeCnt: Int = 0
+        gInet.withLock({ tbl =>
+            var i: Int = 0
+            while i < MAX_INET_SOCKS {
+                if tbl.socks[i].inUse && !tbl.socks[i].closing && tbl.socks[i].domain == DOM_INET6
+                    && tbl.socks[i].sockType == SOCK_RAW && tbl.socks[i].proto == netparse.IPPROTO_ICMPV6
+                {
+                    let scope = if netparse.ip6IsLinkLocal(ip6.src) { ifIndex } else { 0 }
+                    let meta = DgramMeta(
+                        src: InetAddr.make6(ip6.src, 0, scope: scope),
+                        dst6: ip6.dst,
+                        ifIndex: ifIndex,
+                        hopLimit: ip6.hopLimit,
+                        hasPktInfo: tbl.socks[i].recvPktInfo6,
+                        hasHopLimit: tbl.socks[i].recvHopLimit6
+                    )
+                    if enqueueDgramLocked(&tbl, sockIdx: i, meta: meta, data: frame, off: l4Off, len: l4Len) && wakeCnt < 8 {
+                        wakeIds[wakeCnt] = (i &+ 1).toWrapping[UInt32]()
+                        wakeFiles[wakeCnt] = tbl.socks[i].fileId
+                        wakeCnt = wakeCnt &+ 1
+                    }
+                }
+                i = i &+ 1
+            }
+        })
+        // Deliver ICMPv6 Destination Unreachable / Port Unreachable (Type 1, Code 4) to matching connected UDPv6 socket!
+        if l4Len >= 56 && (frame.get(l4Off) ?? 0) == 1 && (frame.get(l4Off &+ 1) ?? 0) == 4 {
+            let embOff = l4Off &+ 8
+            if (frame.get(embOff &+ 6) ?? 0) == netparse.IPPROTO_UDP {
+                var embDst6: [16]UInt8 = [0; 16]
+                var k: Int = 0
+                while k < 16 { embDst6[k] = frame.get(embOff &+ 24 &+ k) ?? 0; k = k &+ 1 }
+                let embSrcPort = netparse.be16Read(frame, embOff &+ 40)
+                let embDstPort = netparse.be16Read(frame, embOff &+ 42)
+                gInet.withLock({ tbl =>
+                    var i: Int = 0
+                    while i < MAX_INET_SOCKS {
+                        if tbl.socks[i].inUse && !tbl.socks[i].closing && tbl.socks[i].domain == DOM_INET6
+                            && tbl.socks[i].sockType == SOCK_DGRAM && tbl.socks[i].connected
+                            && tbl.socks[i].local.port == embSrcPort && tbl.socks[i].remote.port == embDstPort
+                            && netparse.ip6Equal(tbl.socks[i].remote.v6, embDst6)
+                        {
+                            tbl.socks[i].lastError = errno.ECONNREFUSED.code
+                            if wakeCnt < 8 {
+                                wakeIds[wakeCnt] = (i &+ 1).toWrapping[UInt32]()
+                                wakeFiles[wakeCnt] = tbl.socks[i].fileId
+                                wakeCnt = wakeCnt &+ 1
+                            }
+                            break
+                        }
+                        i = i &+ 1
+                    }
+                })
+            }
+        }
+        var wi: Int = 0
+        while wi < wakeCnt {
+            exec_sched.wchanWakeAll(key: WCHAN_INET_BASE &+ wakeIds[wi].to[UInt64]())
+            if wakeFiles[wi] != 0 { event.eventWakeAll() }
+            wi = wi &+ 1
+        }
+        return
+    }
+
+    // 2. UDPv6
+    if ip6.nextHdr == netparse.IPPROTO_UDP {
+        let udp: netparse.UdpHdr = do { try netparse.parseUdp(frame, l4Off, l4Len) } catch _ { return }
+        let payOff = l4Off &+ netparse.UDP_HLEN
+        let payLen = udp.length.to[Int]() &- netparse.UDP_HLEN
+        var wakeId: UInt32 = 0
+        var wakeFile: UInt32 = 0
+        var matchedUdp = false
+        gInet.withLock({ tbl =>
+            var bestIdx: Int = -1
+            var i: Int = 0
+            while i < MAX_INET_SOCKS {
+                if tbl.socks[i].inUse && !tbl.socks[i].closing && tbl.socks[i].domain == DOM_INET6
+                    && tbl.socks[i].sockType == SOCK_DGRAM && tbl.socks[i].bound && tbl.socks[i].local.port == udp.dstPort
+                {
+                    let lMatch = netparse.ip6IsZero(tbl.socks[i].local.v6) || netparse.ip6Equal(tbl.socks[i].local.v6, ip6.dst)
+                    let rMatch = !tbl.socks[i].connected || (netparse.ip6Equal(tbl.socks[i].remote.v6, ip6.src) && tbl.socks[i].remote.port == udp.srcPort)
+                    if lMatch && rMatch {
+                        bestIdx = i
+                        if tbl.socks[i].connected || netparse.ip6Equal(tbl.socks[i].local.v6, ip6.dst) { break }
+                    }
+                }
+                i = i &+ 1
+            }
+            if bestIdx >= 0 {
+                matchedUdp = true
+                let scope = if netparse.ip6IsLinkLocal(ip6.src) { ifIndex } else { 0 }
+                let meta = DgramMeta(
+                    src: InetAddr.make6(ip6.src, udp.srcPort, scope: scope),
+                    dst6: ip6.dst,
+                    ifIndex: ifIndex,
+                    hopLimit: ip6.hopLimit,
+                    hasPktInfo: tbl.socks[bestIdx].recvPktInfo6,
+                    hasHopLimit: tbl.socks[bestIdx].recvHopLimit6
+                )
+                if enqueueDgramLocked(&tbl, sockIdx: bestIdx, meta: meta, data: frame, off: payOff, len: payLen) {
+                    wakeId = (bestIdx &+ 1).toWrapping[UInt32]()
+                    wakeFile = tbl.socks[bestIdx].fileId
+                }
+            }
+        })
+        if !matchedUdp && l4Off >= netparse.IPV6_HLEN && l4Len >= netparse.UDP_HLEN {
+            // RFC 4443: send ICMPv6 Destination Unreachable / Port Unreachable (Type 1, Code 4)
+            var icmpBuf: [64]UInt8 = [0; 64]
+            let embStart = l4Off &- netparse.IPV6_HLEN
+            let embLen = 48 // 40-byte IPv6 header + 8-byte UDP header
+            var bi: Int = 0
+            while bi < embLen {
+                icmpBuf[8 &+ bi] = frame.get(embStart &+ bi) ?? 0
+                bi = bi &+ 1
+            }
+            var isp = icmpBuf.mutSpan()
+            let icHdr = netparse.Icmp6Hdr(msgType: 1, code: 4, checksum: 0, rest: 0)
+            let _ = do {
+                let _ = try netparse.writeIcmp6(&isp, 0, 8 &+ embLen, src6: ip6.dst, dst6: ip6.src, icHdr)
+                try netstack.netSendIp6(srcOverride: ip6.dst, dst6: ip6.src, nextHdr: netparse.IPPROTO_ICMPV6, hopLimit: 64, payload: icmpBuf.span(), payloadLen: 8 &+ embLen)
+                true
+            } catch _ { false }
+        }
+        if wakeId != 0 {
+            exec_sched.wchanWakeAll(key: WCHAN_INET_BASE &+ wakeId.to[UInt64]())
+            if wakeFile != 0 { event.eventWakeAll() }
+        }
+        return
+    }
+
+    // 3. TCPv6
+    if ip6.nextHdr == netparse.IPPROTO_TCP {
+        let tcp: netparse.TcpHdr = do { try netparse.parseTcp(frame, l4Off, l4Len) } catch _ { return }
+        if netparse.inetCksumPseudo6(src: ip6.src, dst: ip6.dst, nextHdr: netparse.IPPROTO_TCP, l4: frame, l4Off: l4Off, l4Len: l4Len) != 0 {
+            return
+        }
+        let payOff = l4Off &+ tcp.hdrLen
+        let payLen = l4Len &- tcp.hdrLen
+
+        var wb = WireBatch.empty()
+        let (matched, wakeId, wakeFile, rxN, txN, wakeParentId, wakeParentFile): (Bool, UInt32, UInt32, Bool, Bool, UInt32, UInt32) = gInet.withLock({ tbl =>
+            var i: Int = 0
+            while i < MAX_INET_SOCKS {
+                if tbl.socks[i].inUse && tbl.socks[i].sockType == SOCK_STREAM && tbl.socks[i].tcpIdx != 0 {
+                    let t = (tbl.socks[i].tcpIdx &- 1).to[Int]()
+                    if tbl.tcpConns[t].isIpv6 && tbl.socks[i].local.port == tcp.dstPort && tbl.socks[i].remote.port == tcp.srcPort
+                        && netparse.ip6Equal(tbl.socks[i].remote.v6, ip6.src)
+                        && (netparse.ip6IsZero(tbl.socks[i].local.v6) || netparse.ip6Equal(tbl.socks[i].local.v6, ip6.dst))
+                    {
+                        var batch = tcplib.TcpEmitBatch.empty()
+                        tbl.tcpConns[t].rxNotify = false
+                        tbl.tcpConns[t].txNotify = false
+                        tbl.tcpConns[t].stateChanged = false
+                        tcplib.tcpInput(&tbl.tcpConns[t], seg: tcp, payload: frame, payloadOff: payOff, payloadLen: payLen, nowMs: now, batch: &batch)
+                        if batch.count > 0 {
+                            materializeTcpBatchLocked(tbl, sockIdx: i, tcpIdx: tbl.socks[i].tcpIdx, batch: batch, out: &wb)
+                        }
+                        if tbl.tcpConns[t].lastError != 0 && tbl.socks[i].lastError == 0 {
+                            tbl.socks[i].lastError = tbl.tcpConns[t].lastError
+                        }
+                        let rx = tbl.tcpConns[t].rxNotify || tbl.tcpConns[t].stateChanged
+                        let tx = tbl.tcpConns[t].txNotify || tbl.tcpConns[t].stateChanged
+                        var pId: UInt32 = 0
+                        var pFile: UInt32 = 0
+                        if tbl.tcpConns[t].state == .established && tbl.socks[i].fileId == 0 {
+                            let childId = (i &+ 1).toWrapping[UInt32]()
+                            var li: Int = 0
+                            while li < MAX_INET_SOCKS {
+                                if tbl.socks[li].inUse && tbl.socks[li].listening {
+                                    var aq: Int = 0
+                                    while aq < tbl.socks[li].acceptCount {
+                                        if tbl.socks[li].acceptQ[aq] == childId {
+                                            pId = (li &+ 1).toWrapping[UInt32]()
+                                            pFile = tbl.socks[li].fileId
+                                            break
+                                        }
+                                        aq = aq &+ 1
+                                    }
+                                }
+                                if pId != 0 { break }
+                                li = li &+ 1
+                            }
+                        }
+                        return (true, (i &+ 1).toWrapping[UInt32](), tbl.socks[i].fileId, rx, tx, pId, pFile)
+                    }
+                }
+                i = i &+ 1
+            }
+
+            if (tcp.flags & netparse.TCP_SYN) != 0 && (tcp.flags & netparse.TCP_ACK) == 0 {
+                var li: Int = 0
+                while li < MAX_INET_SOCKS {
+                    if tbl.socks[li].inUse && !tbl.socks[li].closing && tbl.socks[li].listening
+                        && tbl.socks[li].domain == DOM_INET6 && tbl.socks[li].sockType == SOCK_STREAM
+                        && tbl.socks[li].local.port == tcp.dstPort
+                        && (netparse.ip6IsZero(tbl.socks[li].local.v6) || netparse.ip6Equal(tbl.socks[li].local.v6, ip6.dst))
+                        && tbl.socks[li].acceptCount < MAX_ACCEPT_Q
+                    {
+                        var cIdx: Int = -1
+                        var ci: Int = 0
+                        while ci < MAX_INET_SOCKS {
+                            if !tbl.socks[ci].inUse { cIdx = ci; break }
+                            ci = ci &+ 1
+                        }
+                        if cIdx >= 0 {
+                            let tidx = allocTcpLocked(&tbl)
+                            if tidx != 0 {
+                                tbl.socks[cIdx] = InetSock.empty()
+                                tbl.socks[cIdx].inUse = true
+                                tbl.socks[cIdx].domain = DOM_INET6
+                                tbl.socks[cIdx].sockType = SOCK_STREAM
+                                tbl.socks[cIdx].proto = netparse.IPPROTO_TCP
+                                tbl.socks[cIdx].bound = true
+                                tbl.socks[cIdx].connected = true
+                                tbl.socks[cIdx].local = InetAddr.make6(ip6.dst, tcp.dstPort, scope: 0)
+                                tbl.socks[cIdx].remote = InetAddr.make6(ip6.src, tcp.srcPort, scope: 0)
+                                tbl.socks[cIdx].ownerPid = tbl.socks[li].ownerPid
+                                tbl.socks[cIdx].ownerUid = tbl.socks[li].ownerUid
+                                tbl.socks[cIdx].ccAlgo = tbl.socks[li].ccAlgo
+                                tbl.socks[cIdx].nodelay = tbl.socks[li].nodelay
+                                tbl.socks[cIdx].tcpIdx = tidx
+
+                                let t = (tidx &- 1).to[Int]()
+                                tcplib.tcpConnReset(&tbl.tcpConns[t], localPort: tcp.dstPort, remotePort: tcp.srcPort, isIpv6: true, algo: tbl.socks[li].ccAlgo)
+                                tbl.tcpConns[t].nodelay = tbl.socks[li].nodelay
+                                let iss = nextIssLocked(&tbl)
+                                var batch = tcplib.TcpEmitBatch.empty()
+                                tcplib.tcpAcceptSyn(&tbl.tcpConns[t], synHdr: tcp, iss: iss, nowMs: now, batch: &batch)
+                                if batch.count > 0 {
+                                    materializeTcpBatchLocked(tbl, sockIdx: cIdx, tcpIdx: tidx, batch: batch, out: &wb)
+                                }
+                                let childId = (cIdx &+ 1).toWrapping[UInt32]()
+                                let aq = tbl.socks[li].acceptCount
+                                tbl.socks[li].acceptQ[aq] = childId
+                                tbl.socks[li].acceptCount = aq &+ 1
+                                return (true, 0, 0, false, false, (li &+ 1).toWrapping[UInt32](), tbl.socks[li].fileId)
+                            }
+                        }
+                    }
+                    li = li &+ 1
+                }
+            }
+            (false, 0, 0, false, false, 0, 0)
+        })
+
+        if wb.count > 0 { flushWireBatch(wb) }
+        if !matched { sendStandaloneRst6(src6: ip6.dst, dst6: ip6.src, seg: tcp, payloadLen: payLen) }
+        if wakeId != 0 && (rxN || txN) {
+            exec_sched.wchanWakeAll(key: WCHAN_INET_BASE &+ wakeId.to[UInt64]())
+            if wakeFile != 0 && (rxN || txN) {
+                event.eventWakeAll()
+            }
+        }
+        if wakeParentId != 0 {
+            exec_sched.wchanWakeAll(key: WCHAN_INET_BASE &+ wakeParentId.to[UInt64]())
+            if wakeParentFile != 0 {
+                event.eventWakeAll()
+            }
+        }
+    }
+}
+
+// MARK: - Socket Lifecycle API
+
+public func inetCreate(domain: UInt8, sockType: UInt8, proto: UInt8, ownerPid: UInt32, ownerUid: UInt32) throws(errno.Errno) -> UInt32 {
+    if domain != DOM_INET && domain != DOM_INET6 { throw errno.EAFNOSUPPORT }
+    if sockType != SOCK_STREAM && sockType != SOCK_DGRAM && sockType != SOCK_RAW { throw errno.ESOCKTNOSUPPORT }
+    let effProto: UInt8 = if proto != 0 {
+        proto
+    } else if sockType == SOCK_STREAM {
+        netparse.IPPROTO_TCP
+    } else if sockType == SOCK_DGRAM {
+        netparse.IPPROTO_UDP
+    } else {
+        netparse.IPPROTO_RAW
+    }
+
+    let id: UInt32 = gInet.withLock({ tbl =>
+        var i: Int = 0
+        while i < MAX_INET_SOCKS {
+            if !tbl.socks[i].inUse {
+                tbl.socks[i] = InetSock.empty()
+                tbl.socks[i].inUse = true
+                tbl.socks[i].domain = domain
+                tbl.socks[i].sockType = sockType
+                tbl.socks[i].proto = effProto
+                tbl.socks[i].ownerPid = ownerPid
+                tbl.socks[i].ownerUid = ownerUid
+                tbl.socks[i].ccAlgo = tbl.defaultCc
+                tbl.socks[i].v6Only = (domain == DOM_INET6)
+                tbl.socks[i].local.isV6 = (domain == DOM_INET6)
+                tbl.socks[i].remote.isV6 = (domain == DOM_INET6)
+                return (i &+ 1).toWrapping[UInt32]()
+            }
+            i = i &+ 1
+        }
+        0
+    })
+    if id == 0 { throw errno.ENOBUFS }
+    id
+}
+
+public func inetSetFileId(_ id: UInt32, fileId: UInt32) {
+    if !validInet(id) { return }
+    let idx = (id &- 1).to[Int]()
+    gInet.withLock({ tbl =>
+        if tbl.socks[idx].inUse { tbl.socks[idx].fileId = fileId }
+    })
+}
+
+public func inetClose(_ id: UInt32) {
+    if !validInet(id) { return }
+    let idx = (id &- 1).to[Int]()
+    let now = netstack.netNowMs()
+    var wb = WireBatch.empty()
+    var childDrops: [8]UInt32 = [0; 8]
+    var childCnt: Int = 0
+
+    gInet.withLock({ tbl =>
+        if !tbl.socks[idx].inUse { return }
+        tbl.socks[idx].closing = true
+        if tbl.socks[idx].tcpIdx != 0 {
+            let tidx = tbl.socks[idx].tcpIdx
+            let t = (tidx &- 1).to[Int]()
+            var batch = tcplib.TcpEmitBatch.empty()
+            var linger = false
+            if tbl.tcpConns[t].state == .established || tbl.tcpConns[t].state == .closeWait {
+                tcplib.tcpShutdownWr(&tbl.tcpConns[t], nowMs: now, batch: &batch)
+                if tbl.tcpConns[t].state != .closed {
+                    linger = true
+                }
+            } else if tbl.tcpConns[t].state == .finWait1 || tbl.tcpConns[t].state == .finWait2
+                || tbl.tcpConns[t].state == .closing || tbl.tcpConns[t].state == .lastAck
+                || tbl.tcpConns[t].state == .timeWait
+            {
+                linger = true
+            } else if tbl.tcpConns[t].state == .synSent || tbl.tcpConns[t].state == .synReceived {
+                tcplib.tcpAbort(&tbl.tcpConns[t], nowMs: now, batch: &batch)
+            }
+            if batch.count > 0 {
+                materializeTcpBatchLocked(tbl, sockIdx: idx, tcpIdx: tidx, batch: batch, out: &wb)
+            }
+            if linger {
+                tbl.socks[idx].fileId = 0
+                return
+            }
+            freeTcpLocked(&tbl, tidx)
+            tbl.socks[idx].tcpIdx = 0
+        }
+        var aq: Int = 0
+        while aq < tbl.socks[idx].acceptCount && childCnt < 8 {
+            childDrops[childCnt] = tbl.socks[idx].acceptQ[aq]
+            childCnt = childCnt &+ 1
+            aq = aq &+ 1
+        }
+        tbl.socks[idx] = InetSock.empty()
+    })
+
+    if wb.count > 0 { flushWireBatch(wb) }
+    exec_sched.wchanWakeAll(key: WCHAN_INET_BASE &+ id.to[UInt64]())
+    exec_sched.wchanWakeAll(key: WCHAN_INET_CLOSE_BASE &+ id.to[UInt64]())
+
+    var ci: Int = 0
+    while ci < childCnt {
+        inetClose(childDrops[ci])
+        ci = ci &+ 1
+    }
+}
+
+public func inetBind(_ id: UInt32, addr: InetAddr) throws(errno.Errno) {
+    if !validInet(id) { throw errno.EBADF }
+    let idx = (id &- 1).to[Int]()
+    let err: errno.Errno = gInet.withLock({ tbl =>
+        if !tbl.socks[idx].inUse || tbl.socks[idx].closing { return errno.EBADF }
+        let dom = tbl.socks[idx].domain
+        if dom == DOM_INET && addr.isV6 { return errno.EAFNOSUPPORT }
+        if dom == DOM_INET6 && !addr.isV6 { return errno.EAFNOSUPPORT }
+        var port = addr.port
+        if port == 0 && tbl.socks[idx].sockType != SOCK_RAW {
+            port = allocEphPortLocked(&tbl, domain: dom, sockType: tbl.socks[idx].sockType)
+        } else if port != 0 && tbl.socks[idx].sockType != SOCK_RAW {
+            if portInUseLocked(tbl, domain: dom, sockType: tbl.socks[idx].sockType, port: port, reuseAddr: tbl.socks[idx].reuseAddr, reusePort: tbl.socks[idx].reusePort) {
+                return errno.EADDRINUSE
+            }
+        }
+        var a = addr
+        a.port = port
+        tbl.socks[idx].local = a
+        tbl.socks[idx].bound = true
+        errno.OK
+    })
+    if err != errno.OK { throw err }
+}
+
+public func inetListen(_ id: UInt32, backlog: Int) throws(errno.Errno) {
+    let _ = backlog
+    if !validInet(id) { throw errno.EBADF }
+    let idx = (id &- 1).to[Int]()
+    let err: errno.Errno = gInet.withLock({ tbl =>
+        if !tbl.socks[idx].inUse || tbl.socks[idx].closing { return errno.EBADF }
+        if tbl.socks[idx].sockType != SOCK_STREAM { return errno.EOPNOTSUPP }
+        if !tbl.socks[idx].bound {
+            tbl.socks[idx].local.port = allocEphPortLocked(&tbl, domain: tbl.socks[idx].domain, sockType: SOCK_STREAM)
+            tbl.socks[idx].bound = true
+        }
+        tbl.socks[idx].listening = true
+        errno.OK
+    })
+    if err != errno.OK { throw err }
+}
+
+public func inetAccept(_ id: UInt32, nonblock: Bool) using exec_sched.Sleepable throws(errno.Errno) -> (UInt32, InetAddr) {
+    if !validInet(id) { throw errno.EBADF }
+    let idx = (id &- 1).to[Int]()
+    while true {
+        let (err, childId, peerAddr): (errno.Errno, UInt32, InetAddr) = gInet.withLock({ tbl =>
+            if !tbl.socks[idx].inUse || tbl.socks[idx].closing { return (errno.EBADF, 0, InetAddr.empty()) }
+            if !tbl.socks[idx].listening { return (errno.EINVAL, 0, InetAddr.empty()) }
+            // Find first child in acceptQ that has reached established/closeWait
+            var aq: Int = 0
+            while aq < tbl.socks[idx].acceptCount {
+                let cid = tbl.socks[idx].acceptQ[aq]
+                if validInet(cid) {
+                    let cidx = (cid &- 1).to[Int]()
+                    let tidx = tbl.socks[cidx].tcpIdx
+                    if tidx != 0 {
+                        let st = tbl.tcpConns[(tidx &- 1).to[Int]()].state
+                        if st == .established || st == .closeWait {
+                            let peer = tbl.socks[cidx].remote
+                            var k = aq
+                            while k &+ 1 < tbl.socks[idx].acceptCount {
+                                tbl.socks[idx].acceptQ[k] = tbl.socks[idx].acceptQ[k &+ 1]
+                                k = k &+ 1
+                            }
+                            tbl.socks[idx].acceptCount = tbl.socks[idx].acceptCount &- 1
+                            return (errno.OK, cid, peer)
+                        }
+                    }
+                }
+                aq = aq &+ 1
+            }
+            (errno.EAGAIN, 0, InetAddr.empty())
+        })
+        if err == errno.OK { return (childId, peerAddr) }
+        if err != errno.EAGAIN { throw err }
+        if nonblock { throw errno.EAGAIN }
+        exec_sched.wchanSleep(key: WCHAN_INET_BASE &+ id.to[UInt64](), timeoutMs: 20)
+    }
+}
+
+public func inetConnect(_ id: UInt32, dst: InetAddr, nonblock: Bool) using exec_sched.Sleepable throws(errno.Errno) {
+    if !validInet(id) { throw errno.EBADF }
+    let idx = (id &- 1).to[Int]()
+
+    // Resolve source IP outside gInet lock first!
+    let (sockType, domain): (UInt8, UInt8) = gInet.withLock({ tbl =>
+        if !tbl.socks[idx].inUse { return (0, 0) }
+        (tbl.socks[idx].sockType, tbl.socks[idx].domain)
+    })
+    if sockType == 0 { throw errno.EBADF }
+
+    // Support IPv4-mapped IPv6 connect when domain == DOM_INET6 and dst is ::ffff:a.b.c.d
+    var useV6 = (domain == DOM_INET6)
+    var effDst4: UInt32 = dst.v4
+    var effDst6: [16]UInt8 = dst.v6
+    if useV6 && isV4MappedV6(dst.v6) {
+        useV6 = false
+        effDst4 = extractV4FromMapped(dst.v6)
+    }
+
+    var src4: UInt32 = 0
+    var src6: [16]UInt8 = [0; 16]
+    if useV6 {
+        let (ifIdx, s6, _) = netstack.netSelectSrcIp6(dst6: effDst6)
+        if ifIdx == 0 { throw errno.ENETUNREACH }
+        src6 = s6
+    } else {
+        let (ifIdx, s4, _) = netstack.netSelectSrcIp4(dst: effDst4)
+        if ifIdx == 0 { throw errno.ENETUNREACH }
+        src4 = s4
+    }
+
+    if sockType == SOCK_DGRAM || sockType == SOCK_RAW {
+        gInet.withLock({ tbl =>
+            if !tbl.socks[idx].inUse { return }
+            if !tbl.socks[idx].bound && sockType == SOCK_DGRAM {
+                tbl.socks[idx].local.port = allocEphPortLocked(&tbl, domain: domain, sockType: sockType)
+                tbl.socks[idx].bound = true
+            }
+            if !useV6 && tbl.socks[idx].local.v4 == 0 { tbl.socks[idx].local.v4 = src4 }
+            if useV6 && netparse.ip6IsZero(tbl.socks[idx].local.v6) { tbl.socks[idx].local.v6 = src6 }
+            tbl.socks[idx].remote = dst
+            tbl.socks[idx].connected = true
+        })
+        return
+    }
+
+    // TCP active open
+    let now = netstack.netNowMs()
+    var wb = WireBatch.empty()
+    let startErr: errno.Errno = gInet.withLock({ tbl =>
+        if !tbl.socks[idx].inUse || tbl.socks[idx].closing { return errno.EBADF }
+        // Per FreeBSD semantics, connect() on an already-connected or previously-connected stream socket returns EISCONN.
+        if tbl.socks[idx].tcpIdx != 0 {
+            let oldT = (tbl.socks[idx].tcpIdx &- 1).to[Int]()
+            if tbl.tcpConns[oldT].state == .synSent { return errno.EALREADY }
+            return errno.EISCONN
+        }
+        let tidx = allocTcpLocked(&tbl)
+        if tidx == 0 { return errno.ENOBUFS }
+        if !tbl.socks[idx].bound || tbl.socks[idx].local.port == 0 {
+            tbl.socks[idx].local.port = allocEphPortLocked(&tbl, domain: domain, sockType: SOCK_STREAM)
+            tbl.socks[idx].bound = true
+        }
+        if !useV6 {
+            if tbl.socks[idx].local.v4 == 0 { tbl.socks[idx].local.v4 = src4 }
+            tbl.socks[idx].remote = InetAddr.make4(effDst4, dst.port)
+        } else {
+            if netparse.ip6IsZero(tbl.socks[idx].local.v6) { tbl.socks[idx].local.v6 = src6 }
+            tbl.socks[idx].remote = InetAddr.make6(effDst6, dst.port, scope: dst.scopeId)
+        }
+        tbl.socks[idx].tcpIdx = tidx
+        tbl.socks[idx].connected = true
+        tbl.socks[idx].lastError = 0
+
+        let t = (tidx &- 1).to[Int]()
+        tcplib.tcpConnReset(&tbl.tcpConns[t], localPort: tbl.socks[idx].local.port, remotePort: dst.port, isIpv6: useV6, algo: tbl.socks[idx].ccAlgo)
+        tbl.tcpConns[t].nodelay = tbl.socks[idx].nodelay
+        let iss = nextIssLocked(&tbl)
+        var batch = tcplib.TcpEmitBatch.empty()
+        tcplib.tcpConnect(&tbl.tcpConns[t], iss: iss, nowMs: now, batch: &batch)
+        if batch.count > 0 {
+            materializeTcpBatchLocked(tbl, sockIdx: idx, tcpIdx: tidx, batch: batch, out: &wb)
+        }
+        errno.OK
+    })
+    if startErr != errno.OK { throw startErr }
+    if wb.count > 0 { flushWireBatch(wb) }
+    if nonblock { throw errno.EINPROGRESS }
+
+    // Wait for ESTABLISHED or error (up to 15 seconds)
+    let deadline = netstack.netNowMs() &+ 15_000
+    while true {
+        let (done, errCode): (Bool, Int32) = gInet.withLock({ tbl =>
+            if !tbl.socks[idx].inUse || tbl.socks[idx].closing { return (true, errno.EBADF.code) }
+            if tbl.socks[idx].tcpIdx == 0 { return (true, errno.ECONNRESET.code) }
+            let t = (tbl.socks[idx].tcpIdx &- 1).to[Int]()
+            if tbl.tcpConns[t].state == .established || tbl.tcpConns[t].state == .closeWait {
+                return (true, 0)
+            }
+            if tbl.tcpConns[t].state == .closed {
+                let ec = if tbl.socks[idx].lastError != 0 { tbl.socks[idx].lastError } else { errno.ECONNREFUSED.code }
+                tbl.socks[idx].lastError = 0
+                return (true, ec)
+            }
+            (false, 0)
+        })
+        if done {
+            if errCode != 0 { throw errno.Errno(code: errCode) }
+            return
+        }
+        if netstack.netNowMs() >= deadline {
+            throw errno.ETIMEDOUT
+        }
+        exec_sched.wchanSleep(key: WCHAN_INET_BASE &+ id.to[UInt64](), timeoutMs: 20)
+    }
+}
+
+// MARK: - Send & Recv (TCP, UDP, RAW)
+
+public func inetSendTo(
+    _ id: UInt32,
+    data: Span[UInt8],
+    len: Int,
+    dstOpt: InetAddr?,
+    nonblock: Bool
+) using exec_sched.Sleepable throws(errno.Errno) -> Int {
+    if !validInet(id) { throw errno.EBADF }
+    if len < 0 || len > data.count { throw errno.EINVAL }
+    let idx = (id &- 1).to[Int]()
+
+    let (sockType, domain, proto, hdrIncl, ttl): (UInt8, UInt8, UInt8, Bool, UInt8) = gInet.withLock({ tbl =>
+        if !tbl.socks[idx].inUse || tbl.socks[idx].closing { return (0, 0, 0, false, 64) }
+        (tbl.socks[idx].sockType, tbl.socks[idx].domain, tbl.socks[idx].proto, tbl.socks[idx].hdrIncl, tbl.socks[idx].ttl)
+    })
+    if sockType == 0 { throw errno.EBADF }
+
+    // 1. TCP stream send
+    if sockType == SOCK_STREAM {
+        if len == 0 { return 0 }
+        let startMs = netstack.netNowMs()
+        while true {
+            var wb = WireBatch.empty()
+            let now = netstack.netNowMs()
+            let (err, sent, sndTimeo): (errno.Errno, Int, UInt64) = gInet.withLock({ tbl =>
+                if !tbl.socks[idx].inUse || tbl.socks[idx].closing { return (errno.EBADF, 0, 0) }
+                if tbl.socks[idx].shutWr { return (errno.EPIPE, 0, 0) }
+                if tbl.socks[idx].tcpIdx == 0 { return (errno.ENOTCONN, 0, 0) }
+                let tidx = tbl.socks[idx].tcpIdx
+                let t = (tidx &- 1).to[Int]()
+                if tbl.tcpConns[t].state == .closed {
+                    let ec = if tbl.socks[idx].lastError != 0 { tbl.socks[idx].lastError } else { errno.EPIPE.code }
+                    return (errno.Errno(code: ec), 0, 0)
+                }
+                if tbl.tcpConns[t].state != .established && tbl.tcpConns[t].state != .closeWait {
+                    return (errno.EAGAIN, 0, tbl.socks[idx].sndTimeoMs)
+                }
+                var batch = tcplib.TcpEmitBatch.empty()
+                let (rErr, rSent): (errno.Errno, Int) = do {
+                    let n = try tcplib.tcpSend(&tbl.tcpConns[t], data: data, len: len, nowMs: now, batch: &batch)
+                    (errno.OK, n)
+                } catch let e { (e, 0) }
+                if batch.count > 0 {
+                    materializeTcpBatchLocked(tbl, sockIdx: idx, tcpIdx: tidx, batch: batch, out: &wb)
+                }
+                (rErr, rSent, tbl.socks[idx].sndTimeoMs)
+            })
+            if wb.count > 0 { flushWireBatch(wb) }
+            if err == errno.OK { return sent }
+            if err != errno.EAGAIN { throw err }
+            if nonblock { throw errno.EAGAIN }
+            if sndTimeo > 0 && netstack.netNowMs() &- startMs >= sndTimeo { throw errno.EAGAIN }
+            exec_sched.wchanSleep(key: WCHAN_INET_BASE &+ id.to[UInt64](), timeoutMs: 10)
+        }
+    }
+
+    // Resolve destination for UDP / RAW
+    let target: InetAddr = if let d = dstOpt {
+        d
+    } else {
+        let (hasConn, rem): (Bool, InetAddr) = gInet.withLock({ tbl =>
+            (tbl.socks[idx].connected, tbl.socks[idx].remote)
+        })
+        if !hasConn { throw errno.EDESTADDRREQ }
+        rem
+    }
+
+    // 2. UDP send (IPv4 or IPv6)
+    if sockType == SOCK_DGRAM && proto == netparse.IPPROTO_UDP {
+        if len > 1472 { throw errno.EMSGSIZE }
+        let localPort: UInt16 = gInet.withLock({ tbl =>
+            if !tbl.socks[idx].bound {
+                tbl.socks[idx].local.port = allocEphPortLocked(&tbl, domain: domain, sockType: SOCK_DGRAM)
+                tbl.socks[idx].bound = true
+            }
+            tbl.socks[idx].local.port
+        })
+        var useV6 = (domain == DOM_INET6)
+        var dst4 = target.v4
+        if useV6 && isV4MappedV6(target.v6) {
+            useV6 = false
+            dst4 = extractV4FromMapped(target.v6)
+        }
+
+        var udpBuf: [1500]UInt8 = [0; 1500]
+        var i: Int = 0
+        while i < len { udpBuf[netparse.UDP_HLEN &+ i] = data.get(i) ?? 0; i = i &+ 1 }
+        var usp = udpBuf.mutSpan()
+
+        if !useV6 {
+            let (ifIdx, routeSrc, _) = netstack.netSelectSrcIp4(dst: dst4)
+            if ifIdx == 0 { throw errno.ENETUNREACH }
+            let boundSrc = gInet.withLock({ tbl => tbl.socks[idx].local.v4 })
+            let src4 = if boundSrc != 0 { boundSrc } else { routeSrc }
+            let _ = try netparse.writeUdp4(&usp, 0, src4: src4, dst4: dst4, srcPort: localPort, dstPort: target.port, payloadLen: len)
+            try netstack.netSendIp4(srcOverride: src4, dst: dst4, proto: netparse.IPPROTO_UDP, ttl: ttl, payload: udpBuf.span(), payloadLen: netparse.UDP_HLEN &+ len)
+        } else {
+            let (ifIdx, routeSrc, _) = netstack.netSelectSrcIp6(dst6: target.v6)
+            if ifIdx == 0 { throw errno.ENETUNREACH }
+            let boundSrc = gInet.withLock({ tbl => tbl.socks[idx].local.v6 })
+            let src6 = if !netparse.ip6IsZero(boundSrc) { boundSrc } else { routeSrc }
+            let _ = try netparse.writeUdp6(&usp, 0, src6: src6, dst6: target.v6, srcPort: localPort, dstPort: target.port, payloadLen: len)
+            try netstack.netSendIp6(srcOverride: src6, dst6: target.v6, nextHdr: netparse.IPPROTO_UDP, hopLimit: ttl, payload: udpBuf.span(), payloadLen: netparse.UDP_HLEN &+ len)
+        }
+        return len
+    }
+
+    // 3. Raw IPv4 / ICMPv4 / ICMPv6 send (ping, ping6!)
+    if len > 1500 { throw errno.EMSGSIZE }
+    var rawBuf: [1500]UInt8 = [0; 1500]
+    var i: Int = 0
+    while i < len { rawBuf[i] = data.get(i) ?? 0; i = i &+ 1 }
+
+    if domain == DOM_INET {
+        if hdrIncl {
+            let (ifIdx, _, nh) = netstack.netSelectSrcIp4(dst: target.v4)
+            if ifIdx == 0 { throw errno.ENETUNREACH }
+            try netstack.netSendIp4Packet(ifIndex: ifIdx, nextHop: nh, dstIp: target.v4, ipBytes: rawBuf.span(), ipLen: len)
+        } else {
+            // Recompute ICMPv4 checksum if zero (for DGRAM ICMP)
+            if proto == netparse.IPPROTO_ICMP && len >= 8 && rawBuf[2] == 0 && rawBuf[3] == 0 {
+                let csum = netparse.inetCksum(rawBuf.span(), 0, len)
+                rawBuf[2] = ((csum >> 8) & 0xff).toWrapping[UInt8]()
+                rawBuf[3] = (csum & 0xff).toWrapping[UInt8]()
+            }
+            try netstack.netSendIp4(srcOverride: 0, dst: target.v4, proto: proto, ttl: ttl, payload: rawBuf.span(), payloadLen: len)
+        }
+        return len
+    }
+
+    // IPv6 RAW (ICMPv6: kernel always computes ICMPv6 checksum per RFC 3542!)
+    let (ifIdx, src6, _) = netstack.netSelectSrcIp6(dst6: target.v6)
+    if ifIdx == 0 { throw errno.ENETUNREACH }
+    if proto == netparse.IPPROTO_ICMPV6 && len >= 8 {
+        rawBuf[2] = 0
+        rawBuf[3] = 0
+        let csum = netparse.inetCksumPseudo6(src: src6, dst: target.v6, nextHdr: netparse.IPPROTO_ICMPV6, l4: rawBuf.span(), l4Off: 0, l4Len: len)
+        rawBuf[2] = ((csum >> 8) & 0xff).toWrapping[UInt8]()
+        rawBuf[3] = (csum & 0xff).toWrapping[UInt8]()
+    }
+    try netstack.netSendIp6(srcOverride: src6, dst6: target.v6, nextHdr: proto, hopLimit: ttl, payload: rawBuf.span(), payloadLen: len)
+    len
+}
+
+public func inetRecvFrom(
+    _ id: UInt32,
+    dst: inout MutSpan[UInt8],
+    cap: Int,
+    peek: Bool,
+    nonblock: Bool
+) using exec_sched.Sleepable throws(errno.Errno) -> (Int, DgramMeta) {
+    if !validInet(id) { throw errno.EBADF }
+    let idx = (id &- 1).to[Int]()
+    let startMs = netstack.netNowMs()
+
+    while true {
+        let (err, got, meta, rcvTimeo): (errno.Errno, Int, DgramMeta, UInt64) = gInet.withLock({ tbl =>
+            if !tbl.socks[idx].inUse || tbl.socks[idx].closing { return (errno.EBADF, 0, DgramMeta.empty(), 0) }
+            if tbl.socks[idx].shutRd { return (errno.OK, 0, DgramMeta.empty(), 0) }
+
+            if tbl.socks[idx].sockType == SOCK_STREAM {
+                if tbl.socks[idx].tcpIdx == 0 { return (errno.ENOTCONN, 0, DgramMeta.empty(), 0) }
+                let t = (tbl.socks[idx].tcpIdx &- 1).to[Int]()
+                if tbl.tcpConns[t].rcvBufLen > 0 {
+                    let n = tcplib.tcpRecv(&tbl.tcpConns[t], dst: &dst, cap: cap, peek: peek)
+                    let m = DgramMeta(src: tbl.socks[idx].remote, dst6: [0; 16], ifIndex: 0, hopLimit: 64, hasPktInfo: false, hasHopLimit: false)
+                    return (errno.OK, n, m, 0)
+                }
+                if tbl.tcpConns[t].peerFinSeen || tbl.tcpConns[t].state == .closeWait || tbl.tcpConns[t].state == .timeWait || tbl.tcpConns[t].state == .closed {
+                    if tbl.socks[idx].lastError != 0 {
+                        let ec = tbl.socks[idx].lastError
+                        tbl.socks[idx].lastError = 0
+                        return (errno.Errno(code: ec), 0, DgramMeta.empty(), 0)
+                    }
+                    return (errno.OK, 0, DgramMeta.empty(), 0)
+                }
+                return (errno.EAGAIN, 0, DgramMeta.empty(), tbl.socks[idx].rcvTimeoMs)
+            }
+
+            // Datagram / Raw
+            if tbl.socks[idx].dgCount > 0 {
+                let h = tbl.socks[idx].dgHead
+                let mlen = tbl.socks[idx].dgrams[h].len
+                let n = if mlen < cap { mlen } else { cap }
+                let m = if n < dst.count { n } else { dst.count }
+                var i: Int = 0
+                while i < m {
+                    dst[i] = tbl.socks[idx].dgrams[h].data[i]
+                    i = i &+ 1
+                }
+                let dm = tbl.socks[idx].dgrams[h].meta
+                if !peek {
+                    tbl.socks[idx].dgrams[h].inUse = false
+                    tbl.socks[idx].dgHead = (h &+ 1) % MAX_DGRAM_Q
+                    tbl.socks[idx].dgCount = tbl.socks[idx].dgCount &- 1
+                }
+                return (errno.OK, m, dm, 0)
+            }
+            (errno.EAGAIN, 0, DgramMeta.empty(), tbl.socks[idx].rcvTimeoMs)
+        })
+
+        if err == errno.OK { return (got, meta) }
+        if err != errno.EAGAIN { throw err }
+        if nonblock { throw errno.EAGAIN }
+        if rcvTimeo > 0 && netstack.netNowMs() &- startMs >= rcvTimeo { throw errno.EAGAIN }
+        exec_sched.wchanSleep(key: WCHAN_INET_BASE &+ id.to[UInt64](), timeoutMs: 10)
+    }
+}
+
+public func inetShutdown(_ id: UInt32, how: Int32) throws(errno.Errno) {
+    if !validInet(id) { throw errno.EBADF }
+    let idx = (id &- 1).to[Int]()
+    let now = netstack.netNowMs()
+    var wb = WireBatch.empty()
+    gInet.withLock({ tbl =>
+        if !tbl.socks[idx].inUse { return }
+        if how == 0 || how == 2 { tbl.socks[idx].shutRd = true }
+        if how == 1 || how == 2 {
+            tbl.socks[idx].shutWr = true
+            if tbl.socks[idx].tcpIdx != 0 {
+                let tidx = tbl.socks[idx].tcpIdx
+                let t = (tidx &- 1).to[Int]()
+                var batch = tcplib.TcpEmitBatch.empty()
+                tcplib.tcpShutdownWr(&tbl.tcpConns[t], nowMs: now, batch: &batch)
+                if batch.count > 0 {
+                    materializeTcpBatchLocked(tbl, sockIdx: idx, tcpIdx: tidx, batch: batch, out: &wb)
+                }
+            }
+        }
+    })
+    if wb.count > 0 { flushWireBatch(wb) }
+    exec_sched.wchanWakeAll(key: WCHAN_INET_BASE &+ id.to[UInt64]())
+}
+
+// MARK: - Poll, Names, Options, & Sysctl Projections
+
+public func inetPollFlags(_ id: UInt32) -> UInt16 {
+    if !validInet(id) { return 0x0020 }
+    let idx = (id &- 1).to[Int]()
+    gInet.withLock({ tbl =>
+        if !tbl.socks[idx].inUse || tbl.socks[idx].closing { return 0x0010 }
+        var mask: UInt16 = 0
+        if tbl.socks[idx].sockType == SOCK_STREAM {
+            if tbl.socks[idx].listening {
+                var aq: Int = 0
+                while aq < tbl.socks[idx].acceptCount {
+                    let cid = tbl.socks[idx].acceptQ[aq]
+                    if validInet(cid) {
+                        let cidx = (cid &- 1).to[Int]()
+                        let tidx = tbl.socks[cidx].tcpIdx
+                        if tidx != 0 {
+                            let st = tbl.tcpConns[(tidx &- 1).to[Int]()].state
+                            if st == .established || st == .closeWait {
+                                mask = mask | 0x0001 // POLLIN
+                                break
+                            }
+                        }
+                    }
+                    aq = aq &+ 1
+                }
+                return mask
+            }
+            if tbl.socks[idx].tcpIdx != 0 {
+                let t = (tbl.socks[idx].tcpIdx &- 1).to[Int]()
+                let st = tbl.tcpConns[t].state
+                if tbl.tcpConns[t].rcvBufLen > 0 || tbl.tcpConns[t].peerFinSeen || st == .closeWait || st == .closed || st == .timeWait {
+                    mask = mask | 0x0001 // POLLIN
+                }
+                if tbl.tcpConns[t].peerFinSeen || st == .closeWait || st == .closed || st == .timeWait {
+                    mask = mask | 0x4000 // POLLRDHUP (FreeBSD = 0x4000)
+                }
+                if (st == .established || st == .closeWait) && tbl.tcpConns[t].sndBufLen < tcplib.TCP_RING_SIZE {
+                    mask = mask | 0x0004 // POLLOUT
+                }
+                if st == .closed {
+                    mask = mask | 0x0010 | 0x0004 // POLLHUP | POLLOUT (nonblock connect error wakeup)
+                }
+            }
+            return mask
+        }
+        // DGRAM / RAW
+        if tbl.socks[idx].dgCount > 0 { mask = mask | 0x0001 }
+        mask = mask | 0x0004
+        mask
+    })
+}
+
+public func inetGetSockName(_ id: UInt32) throws(errno.Errno) -> InetAddr {
+    if !validInet(id) { throw errno.EBADF }
+    let idx = (id &- 1).to[Int]()
+    let (ok, a): (Bool, InetAddr) = gInet.withLock({ tbl =>
+        if tbl.socks[idx].inUse { (true, tbl.socks[idx].local) } else { (false, InetAddr.empty()) }
+    })
+    if !ok { throw errno.EBADF }
+    a
+}
+
+public func inetGetPeerName(_ id: UInt32) throws(errno.Errno) -> InetAddr {
+    if !validInet(id) { throw errno.EBADF }
+    let idx = (id &- 1).to[Int]()
+    let (ok, conn, a): (Bool, Bool, InetAddr) = gInet.withLock({ tbl =>
+        if tbl.socks[idx].inUse { (true, tbl.socks[idx].connected, tbl.socks[idx].remote) } else { (false, false, InetAddr.empty()) }
+    })
+    if !ok { throw errno.EBADF }
+    if !conn { throw errno.ENOTCONN }
+    a
+}
+
+public func inetSetOptInt(_ id: UInt32, level: Int32, opt: Int32, val: Int32) throws(errno.Errno) {
+    if !validInet(id) { throw errno.EBADF }
+    let idx = (id &- 1).to[Int]()
+    let err: errno.Errno = gInet.withLock({ tbl =>
+        if !tbl.socks[idx].inUse { return errno.EBADF }
+        if level == 0xffff { // SOL_SOCKET
+            if opt == 0x0004 { tbl.socks[idx].reuseAddr = (val != 0); return errno.OK }
+            if opt == 0x0200 { tbl.socks[idx].reusePort = (val != 0); return errno.OK }
+            if opt == 0x0020 { tbl.socks[idx].broadcast = (val != 0); return errno.OK }
+            return errno.OK
+        }
+        if level == 6 { // IPPROTO_TCP
+            if opt == 1 { // TCP_NODELAY
+                tbl.socks[idx].nodelay = (val != 0)
+                if tbl.socks[idx].tcpIdx != 0 {
+                    tbl.tcpConns[(tbl.socks[idx].tcpIdx &- 1).to[Int]()].nodelay = (val != 0)
+                }
+                return errno.OK
+            }
+            return errno.OK
+        }
+        if level == 0 { // IPPROTO_IP
+            if opt == 4 && val > 0 && val <= 255 { tbl.socks[idx].ttl = val.toWrapping[UInt8]() }
+            else if opt == 2 { tbl.socks[idx].hdrIncl = (val != 0) }
+            return errno.OK
+        }
+        if level == 41 { // IPPROTO_IPV6
+            if opt == 27 { tbl.socks[idx].v6Only = (val != 0) }
+            else if opt == 4 && val > 0 && val <= 255 { tbl.socks[idx].ttl = val.toWrapping[UInt8]() }
+            else if opt == 36 { tbl.socks[idx].recvPktInfo6 = (val != 0) }
+            else if opt == 37 { tbl.socks[idx].recvHopLimit6 = (val != 0) }
+            return errno.OK
+        }
+        errno.OK
+    })
+    if err != errno.OK { throw err }
+}
+
+public func inetSetTimeoMs(_ id: UInt32, isRcv: Bool, ms: UInt64) {
+    if !validInet(id) { return }
+    let idx = (id &- 1).to[Int]()
+    gInet.withLock({ tbl =>
+        if !tbl.socks[idx].inUse { return }
+        if isRcv { tbl.socks[idx].rcvTimeoMs = ms } else { tbl.socks[idx].sndTimeoMs = ms }
+    })
+}
+
+public func inetSetTcpCongestion(_ id: UInt32, algo: tcplib.TcpCcAlgo) throws(errno.Errno) {
+    if !validInet(id) { throw errno.EBADF }
+    let idx = (id &- 1).to[Int]()
+    gInet.withLock({ tbl =>
+        if !tbl.socks[idx].inUse { return }
+        tbl.socks[idx].ccAlgo = algo
+        if tbl.socks[idx].tcpIdx != 0 {
+            tcplib.tcpSetCcAlgo(&tbl.tcpConns[(tbl.socks[idx].tcpIdx &- 1).to[Int]()], algo)
+        }
+    })
+}
+
+public func inetGetTcpCongestion(_ id: UInt32) -> tcplib.TcpCcAlgo {
+    if !validInet(id) { return .cubic }
+    let idx = (id &- 1).to[Int]()
+    gInet.withLock({ tbl => if tbl.socks[idx].inUse { tbl.socks[idx].ccAlgo } else { tbl.defaultCc } })
+}
+
+public func inetGetOptInt(_ id: UInt32, level: Int32, opt: Int32) throws(errno.Errno) -> Int32 {
+    if !validInet(id) { throw errno.EBADF }
+    let idx = (id &- 1).to[Int]()
+    gInet.withLock({ tbl =>
+        if !tbl.socks[idx].inUse { return 0 }
+        if level == 0xffff {
+            if opt == 0x1007 { // SO_ERROR (clears on read)
+                let e = tbl.socks[idx].lastError
+                tbl.socks[idx].lastError = 0
+                return e
+            }
+            if opt == 0x1008 { return tbl.socks[idx].sockType.to[Int32]() }
+            if opt == 0x0004 { return if tbl.socks[idx].reuseAddr { 1 } else { 0 } }
+            if opt == 0x0200 { return if tbl.socks[idx].reusePort { 1 } else { 0 } }
+            if opt == 0x1001 || opt == 0x1002 { return 65536 }
+        }
+        if level == 6 && opt == 1 {
+            return if tbl.socks[idx].nodelay { 1 } else { 0 }
+        }
+        if level == 41 && opt == 27 {
+            return if tbl.socks[idx].v6Only { 1 } else { 0 }
+        }
+        0
+    })
+}
+
+public func inetGetDefaultCc() -> tcplib.TcpCcAlgo {
+    gInet.withLock({ tbl => tbl.defaultCc })
+}
+
+public func inetSetDefaultCc(_ algo: tcplib.TcpCcAlgo) {
+    gInet.withLock({ tbl => tbl.defaultCc = algo })
+}
+
+// Aborts all non-loopback TCP connections when an external NIC (vtnet0) is forcefully unbound.
+public func inetAbortExternalTcp() {
+    var wakeIds: [32]UInt32 = [0; 32]
+    var wakeCnt: Int = 0
+    gInet.withLock({ tbl =>
+        var i: Int = 0
+        while i < MAX_INET_SOCKS {
+            if tbl.socks[i].inUse && tbl.socks[i].sockType == SOCK_STREAM && tbl.socks[i].tcpIdx != 0 {
+                let isLo = if tbl.socks[i].domain == DOM_INET {
+                    (tbl.socks[i].remote.v4 & 0xff00_0000) == 0x7f00_0000
+                } else {
+                    netparse.ip6IsLoopback(tbl.socks[i].remote.v6)
+                }
+                if !isLo {
+                    let t = (tbl.socks[i].tcpIdx &- 1).to[Int]()
+                    tbl.tcpConns[t].state = .closed
+                    tbl.tcpConns[t].rtoActive = false
+                    tbl.tcpConns[t].lastError = errno.ENETDOWN.code
+                    tbl.socks[i].lastError = errno.ENETDOWN.code
+                    if wakeCnt < 32 {
+                        wakeIds[wakeCnt] = (i &+ 1).toWrapping[UInt32]()
+                        wakeCnt = wakeCnt &+ 1
+                    }
+                }
+            }
+            i = i &+ 1
+        }
+    })
+    var wi: Int = 0
+    while wi < wakeCnt {
+        exec_sched.wchanWakeAll(key: WCHAN_INET_BASE &+ wakeIds[wi].to[UInt64]())
+        wi = wi &+ 1
+    }
+    if wakeCnt > 0 {
+        event.eventWakeAll()
+    }
+}
+
+public func inetPcbSnapAt(_ idx: Int) -> InetPcbSnap? {
+    if idx < 0 || idx >= MAX_INET_SOCKS { return nil }
+    gInet.withLock({ tbl =>
+        if !tbl.socks[idx].inUse || tbl.socks[idx].closing { return nil }
+        if tbl.socks[idx].sockType != SOCK_STREAM && tbl.socks[idx].sockType != SOCK_DGRAM { return nil }
+        var st: UInt8 = 0
+        if tbl.socks[idx].sockType == SOCK_STREAM {
+            if tbl.socks[idx].listening {
+                st = 1
+            } else if tbl.socks[idx].tcpIdx != 0 {
+                let ts = tbl.tcpConns[(tbl.socks[idx].tcpIdx &- 1).to[Int]()].state
+                st = match ts {
+                    case .closed: 0
+                    case .listen: 1
+                    case .synSent: 2
+                    case .synReceived: 3
+                    case .established: 4
+                    case .closeWait: 5
+                    case .finWait1: 6
+                    case .closing: 7
+                    case .lastAck: 8
+                    case .finWait2: 9
+                    case .timeWait: 10
+                }
+            }
+        }
+        InetPcbSnap(
+            isV6: tbl.socks[idx].domain == DOM_INET6,
+            isTcp: tbl.socks[idx].sockType == SOCK_STREAM,
+            localV4: tbl.socks[idx].local.v4,
+            remoteV4: tbl.socks[idx].remote.v4,
+            localV6: tbl.socks[idx].local.v6,
+            remoteV6: tbl.socks[idx].remote.v6,
+            localPort: tbl.socks[idx].local.port,
+            remotePort: tbl.socks[idx].remote.port,
+            tcpState: st,
+            ownerPid: tbl.socks[idx].ownerPid,
+            ownerUid: tbl.socks[idx].ownerUid
+        )
+    })
+}

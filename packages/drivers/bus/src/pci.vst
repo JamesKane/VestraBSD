@@ -13,6 +13,7 @@ import core.exec_sched
 import core.lease
 import drivers.pci_types
 import drivers.virtio_blk
+import drivers.virtio_net
 import drivers.virtio_rng
 import foundation.errno
 import foundation.log
@@ -214,6 +215,14 @@ public func pciProbeAll() using exec_sched.Sleepable throws(errno.Errno) {
                     true
                 } catch _ {
                     log.logLine("  pci: virtio-rng attach failed")
+                    false
+                }
+            } else if pd.deviceId == 0x1000 || pd.deviceId == 0x1041 {
+                let _ = do {
+                    try virtio_net.virtioNetAttach(pd)
+                    true
+                } catch _ {
+                    log.logLine("  pci: virtio-net attach failed")
                     false
                 }
             }

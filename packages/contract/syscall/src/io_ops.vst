@@ -8,6 +8,7 @@ module contract_syscall.io_ops
 forbid RawMemory, Mmio, Asm, Extern
 
 import arch.uaccess
+import contract_syscall.m5_net_ops
 import contract_syscall.sysctl
 import core.exec_sched
 import core.mem_vmobj
@@ -16,7 +17,10 @@ import proc.table
 import signals
 import svc_event.event
 import svc_geom.graph
+import svc_net.bpf
+import svc_net.netstack
 import svc_net.socket
+import svc_net.transport
 import vfs.fd
 import vfs.pipe
 import vfs.pty
@@ -203,6 +207,10 @@ public func sysOpenAt(dirfd: Int32, pathPtr: UInt64, flags: UInt32, mode: UInt32
             auxId = vnode.vfsDevUnitOf(vid)
         } else if st2.devKind == vnode.DEV_DEVCTL {
             fkind = fd.FILE_DEVCTL
+        } else if st2.devKind == vnode.DEV_BPF {
+            let bpfId = try bpf.bpfOpen()
+            fkind = fd.FILE_BPF
+            auxId = bpfId
         } else if st2.devKind == vnode.DEV_FD {
             let targetFd = vnode.vfsDevUnitOf(vid).to[Int]()
             let dupd = try table.procFdDupMin(oldFd: targetFd, minFd: 0, cloexec: (flags & fd.O_CLOEXEC) != 0)
@@ -210,7 +218,15 @@ public func sysOpenAt(dirfd: Int32, pathPtr: UInt64, flags: UInt32, mode: UInt32
         }
     }
 
-    let fid = try fd.fileAllocAux(kind: fkind, vnodeId: vid, pipeId: 0, auxId: auxId, flags: flags)
+    let fid = do {
+        try fd.fileAllocAux(kind: fkind, vnodeId: vid, pipeId: 0, auxId: auxId, flags: flags)
+    } catch let e {
+        if fkind == fd.FILE_BPF { bpf.bpfClose(auxId) }
+        throw e
+    }
+    if fkind == fd.FILE_BPF {
+        bpf.bpfSetFileId(auxId, fileId: fid)
+    }
     let fdNum: Int = do {
         try table.procFdAlloc(minFd: 0, fileId: fid, cloexec: (flags & fd.O_CLOEXEC) != 0)
     } catch let e {
@@ -279,7 +295,19 @@ func readFileDesc(
         return got.to[UInt64]()
     }
 
+    if f.kind == fd.FILE_BPF {
+        return try readBpfFileDesc(bpfId: f.auxId, userBuf: userBuf, count: count, nonblock: nonblock)
+    }
+
     if f.kind == fd.FILE_SOCKET {
+        let iid = socket.sockGetInetId(f.auxId)
+        if iid != 0 {
+            let step = if count < 1024 { count } else { 1024 }
+            var kSpan = kbuf.mutSpan()
+            let (got, _) = try transport.inetRecvFrom(iid, dst: &kSpan, cap: step, peek: false, nonblock: nonblock)
+            if got > 0 && !uaccess.archCopyOut(userBuf, src: kbuf.span(), len: got) { throw errno.EFAULT }
+            return got.to[UInt64]()
+        }
         let step = if count < 512 { count } else { 512 }
         var kSpan = kbuf.mutSpan()
         let res = try socket.sockRecv(f.auxId, dst: &kSpan, maxLen: step, flags: 0, nonblock: nonblock, hasPendingSig: table.procHasPendingSig)
@@ -447,7 +475,26 @@ func writeFileDesc(
         return count.to[UInt64]()
     }
 
+    if f.kind == fd.FILE_BPF {
+        let ifIdx = bpf.bpfGetBoundIfIndex(f.auxId)
+        if ifIdx == 0 { throw errno.ENXIO }
+        if count > 1600 { throw errno.EMSGSIZE }
+        var fbuf: [1600]UInt8 = [0; 1600]
+        var fSpan = fbuf.mutSpan()
+        if !uaccess.archCopyIn(userBuf, dst: &fSpan, len: count) { throw errno.EFAULT }
+        try netstack.netSendRawL2(ifIndex: ifIdx, hdrCmplt: bpf.bpfGetHdrCmplt(f.auxId), frame: fbuf.span(), len: count)
+        return count.to[UInt64]()
+    }
+
     if f.kind == fd.FILE_SOCKET {
+        let iid = socket.sockGetInetId(f.auxId)
+        if iid != 0 {
+            let step = if count < 1024 { count } else { 1024 }
+            var kSpan = kbuf.mutSpan()
+            if !uaccess.archCopyIn(userBuf, dst: &kSpan, len: step) { throw errno.EFAULT }
+            let sent = try transport.inetSendTo(iid, data: kbuf.span(), len: step, dstOpt: nil, nonblock: nonblock)
+            return sent.to[UInt64]()
+        }
         let step = if count < 512 { count } else { 512 }
         var kSpan = kbuf.mutSpan()
         if !uaccess.archCopyIn(userBuf, dst: &kSpan, len: step) { throw errno.EFAULT }
@@ -616,9 +663,57 @@ public func sysReadv(fdNum: Int, iovPtr: UInt64, iovCnt: Int) using exec_sched.S
     total
 }
 
+func readBpfFileDesc(
+    bpfId: UInt32,
+    userBuf: UInt64,
+    count: Int,
+    nonblock: Bool
+) using exec_sched.Sleepable throws(errno.Errno) -> UInt64 {
+    let step = if count < 2048 { count } else { 2048 }
+    var bbuf: [2048]UInt8 = [0; 2048]
+    var bSpan = bbuf.mutSpan()
+    let got = try bpf.bpfRead(bpfId, dst: &bSpan, cap: step, nonblock: nonblock)
+    if got > 0 && !uaccess.archCopyOut(userBuf, src: bbuf.span(), len: got) { throw errno.EFAULT }
+    got.to[UInt64]()
+}
+
+func writeBpfIov(
+    bpfId: UInt32,
+    iovPtr: UInt64,
+    iovCnt: Int
+) using exec_sched.Sleepable throws(errno.Errno) -> UInt64 {
+    let ifIdx = bpf.bpfGetBoundIfIndex(bpfId)
+    if ifIdx == 0 { throw errno.ENXIO }
+    var fbuf: [1600]UInt8 = [0; 1600]
+    var total: Int = 0
+    var i: Int = 0
+    while i < iovCnt {
+        let base = if let v = uaccess.archCopyInU64(iovPtr &+ (i * 16).to[UInt64]()) { v } else { throw errno.EFAULT }
+        let ilen = if let v = uaccess.archCopyInU64(iovPtr &+ (i * 16 &+ 8).to[UInt64]()) { v } else { throw errno.EFAULT }
+        if ilen > 0 {
+            let n = ilen.to[Int]()
+            if total &+ n > 1600 { throw errno.EMSGSIZE }
+            if let sub = fbuf.mutSpan().slice(from: total, to: total &+ n) {
+                var subMut = sub
+                if !uaccess.archCopyIn(base, dst: &subMut, len: n) { throw errno.EFAULT }
+            }
+            total = total &+ n
+        }
+        i = i &+ 1
+    }
+    if total == 0 { return 0 }
+    try netstack.netSendRawL2(ifIndex: ifIdx, hdrCmplt: bpf.bpfGetHdrCmplt(bpfId), frame: fbuf.span(), len: total)
+    total.to[UInt64]()
+}
+
 public func sysWritev(fdNum: Int, iovPtr: UInt64, iovCnt: Int) using exec_sched.Sleepable throws(errno.Errno) -> UInt64 {
     if iovCnt < 0 || iovCnt > 1024 { throw errno.EINVAL }
     let fid = try table.procFdLookup(fdNum, requiring: fd.CAP_WRITE)
+    let f0 = if let desc = fd.fileGet(fid) { desc } else { throw errno.EBADF }
+    if f0.kind == fd.FILE_BPF {
+        if (f0.flags & fd.O_ACCMODE) == fd.O_RDONLY { throw errno.EBADF }
+        return try writeBpfIov(bpfId: f0.auxId, iovPtr: iovPtr, iovCnt: iovCnt)
+    }
     var total: UInt64 = 0
     var i: Int = 0
     while i < iovCnt {
@@ -1021,8 +1116,12 @@ public func sysIoctl(fdNum: Int, com: UInt64, dataPtr: UInt64) throws(errno.Errn
         throw errno.ENOENT
     }
 
+    if f.kind == fd.FILE_BPF {
+        return try m5_net_ops.handleBpfIoctl(bpfId: f.auxId, com: com, dataPtr: dataPtr)
+    }
+
     if f.kind == fd.FILE_SOCKET {
-        return try handleSocketIoctl(com: com, dataPtr: dataPtr)
+        return try m5_net_ops.handleNetIoctl(com: com, dataPtr: dataPtr)
     }
 
     if com == FIODTYPE {
