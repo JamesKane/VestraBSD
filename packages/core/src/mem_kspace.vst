@@ -23,6 +23,7 @@ import foundation.log
 import foundation.sync
 import foundation.types
 import machine.fdt
+import std.math
 import machine.graph
 import memlib.boot_memory
 import memlib.buddy
@@ -60,7 +61,7 @@ struct PcpuStackCache {
 static gStackCache: sync.StaticCell[[64]PcpuStackCache] = sync.StaticCell[[64]PcpuStackCache].make([PcpuStackCache.empty(); 64])
 
 func alignUp4k(_ v: UInt64) -> UInt64 {
-    (v &+ 4095) & ~4095
+    v.alignedUp(to: 4096) ?? 0
 }
 
 func zeroPageVa(_ va: UInt64) using RawMemory {
@@ -401,7 +402,7 @@ public func memInit(_ info: boot_info.BootInfo) throws(errno.Errno) {
 
 func pagesToSlotOrder(_ pages: UInt64) -> UInt32 {
     let totalBytes = (pages &+ 1) * 4096
-    let slots = (totalBytes &+ address_map.STACK_SLOT_SIZE &- 1) / address_map.STACK_SLOT_SIZE
+    let slots = totalBytes.dividedRoundingUp(by: address_map.STACK_SLOT_SIZE) ?? 1
     var ord: UInt32 = 0
     while (1 << ord.to[UInt64]()) < slots {
         ord = ord &+ 1

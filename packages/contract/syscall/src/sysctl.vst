@@ -23,6 +23,9 @@ import core.mem_vmspace
 import drivers.nvme
 import drivers.pci
 import drivers.rng
+import std.endian
+import std.math
+import std.text
 import drivers.xhci
 import foundation.errno
 import foundation.log
@@ -253,27 +256,25 @@ func freebsdMachineArchStr() -> Str {
 }
 
 func putU16(_ b: inout [256]UInt8, _ off: Int, _ v: UInt16) {
-    b[off] = (v & 0xff).toWrapping[UInt8]()
-    b[off &+ 1] = ((v >> 8) & 0xff).toWrapping[UInt8]()
+    var sp = b.mutSpan()
+    let _ = endian.writeU16LE(&sp, at: off, v)
 }
 
 func putU32(_ b: inout [256]UInt8, _ off: Int, _ v: UInt32) {
-    b[off] = (v & 0xff).toWrapping[UInt8]()
-    b[off &+ 1] = ((v >> 8) & 0xff).toWrapping[UInt8]()
-    b[off &+ 2] = ((v >> 16) & 0xff).toWrapping[UInt8]()
-    b[off &+ 3] = ((v >> 24) & 0xff).toWrapping[UInt8]()
+    var sp = b.mutSpan()
+    let _ = endian.writeU32LE(&sp, at: off, v)
 }
 
 func putU64(_ b: inout [256]UInt8, _ off: Int, _ v: UInt64) {
-    putU32(&b, off, (v & 0xffff_ffff).toWrapping[UInt32]())
-    putU32(&b, off &+ 4, (v >> 32).toWrapping[UInt32]())
+    var sp = b.mutSpan()
+    let _ = endian.writeU64LE(&sp, at: off, v)
 }
 
 func zeroUserRange(userAddr: UInt64, len: Int) throws(errno.Errno) {
     var z: [256]UInt8 = [0; 256]
     var off: Int = 0
     while off < len {
-        let step = if len &- off < 256 { len &- off } else { 256 }
+        let step = (len &- off).min(256)
         if !uaccess.archCopyOut(userAddr &+ off.to[UInt64](), src: z.span(), len: step) { throw errno.EFAULT }
         off = off &+ step
     }
@@ -300,45 +301,33 @@ func writeOutStr(oldp: UInt64, oldlenp: UInt64, s: Str) throws(errno.Errno) {
 }
 
 func writeOutU32(oldp: UInt64, oldlenp: UInt64, val: UInt32) throws(errno.Errno) {
-    var buf: [4]UInt8 = [
-        (val & 0xff).toWrapping[UInt8](),
-        ((val >> 8) & 0xff).toWrapping[UInt8](),
-        ((val >> 16) & 0xff).toWrapping[UInt8](),
-        ((val >> 24) & 0xff).toWrapping[UInt8](),
-    ]
+    var buf: [4]UInt8 = [0; 4]
+    var sp = buf.mutSpan()
+    let _ = endian.writeU32LE(&sp, at: 0, val)
     try writeOutBytes(oldp: oldp, oldlenp: oldlenp, data: buf.span(), dataLen: 4)
 }
 
 func writeOutU64(oldp: UInt64, oldlenp: UInt64, val: UInt64) throws(errno.Errno) {
     var buf: [8]UInt8 = [0; 8]
-    var i: Int = 0
-    while i < 8 {
-        buf[i] = ((val >> (i * 8).to[UInt64]()) & 0xff).toWrapping[UInt8]()
-        i = i &+ 1
-    }
+    var sp = buf.mutSpan()
+    let _ = endian.writeU64LE(&sp, at: 0, val)
     try writeOutBytes(oldp: oldp, oldlenp: oldlenp, data: buf.span(), dataLen: 8)
 }
 
 func nameEquals(_ buf: Span[UInt8], _ len: Int, _ target: Str) -> Bool {
-    let tb = target.bytes()
-    if len != tb.count { return false }
-    var i: Int = 0
-    while i < len {
-        if (buf.get(i) ?? 0) != (tb.get(i) ?? 0) { return false }
-        i = i &+ 1
+    if let sub = buf.slice(from: 0, to: len) {
+        text.equal(sub, target.bytes())
+    } else {
+        false
     }
-    true
 }
 
 func nameStartsWith(_ buf: Span[UInt8], _ len: Int, _ prefix: Str) -> Bool {
-    let pb = prefix.bytes()
-    if len < pb.count { return false }
-    var i: Int = 0
-    while i < pb.count {
-        if (buf.get(i) ?? 0) != (pb.get(i) ?? 0) { return false }
-        i = i &+ 1
+    if let sub = buf.slice(from: 0, to: len) {
+        text.startsWith(sub, prefix.bytes())
+    } else {
+        false
     }
-    true
 }
 
 // MARK: - kinfo_proc / kinfo_file / kinfo_vmentry / u_device / xunpcb Renderers

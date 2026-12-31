@@ -8,6 +8,7 @@ name = "foundation"
 targets = ["vestrabsd-amd64", "vestrabsd-arm64", "vestrabsd-riscv64"]
 
 [dependencies]
+std      = { toolchain = true }
 platform = { path = "../platform" }
 
 [modules]

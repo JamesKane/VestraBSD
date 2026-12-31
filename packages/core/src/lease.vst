@@ -19,6 +19,7 @@ import foundation.sync
 import foundation.types
 import lease_core
 import mmu
+import std.math
 
 public const LEASE_NONE: UInt32 = 0
 const MAX_LEASES: Int = 32
@@ -217,8 +218,10 @@ public func leaseGrantRegs(
         throw errno.EINVAL
     }
     let pageOff = pa.raw & 4095
-    let alignedPa = pa.raw & ~4095
-    let mapSize = ((pageOff &+ size &+ 4095) & ~4095)
+    let alignedPa = pa.raw.alignedDown(to: 4096) ?? 0
+    let (span, ovf) = pageOff.addingChecked(size)
+    if ovf { throw errno.EINVAL }
+    let mapSize = if let m = span.alignedUp(to: 4096) { m } else { throw errno.EINVAL }
     let pages = mapSize / 4096
     let va = try mem_kspace.kmapDevice(pa: types.PhysAddr(raw: alignedPa), size: mapSize, memtype: mmu.MEM_DEVICE)
 

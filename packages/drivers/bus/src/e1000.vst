@@ -220,9 +220,7 @@ func e1kRxWorker(_ arg: UInt64) using exec_sched.Sleepable {
         if !alive || lid == lease.LEASE_NONE { return }
 
         var gotAny = false
-        // VB-WORKAROUND-09 (BUG-M6-01): `try?` on linear return trips MIR rule 6.
-        let gateTokOpt: lease_core.GateToken? = do { try lease.leaseEnter(lid) } catch _ { nil }
-        if let gateTok = sink gateTokOpt {
+        if let gateTok = try? lease.leaseEnter(lid) {
             defer { lease.leaseLeave(gateTok) }
             var budget: Int = 32
             while budget > 0 {
@@ -282,9 +280,7 @@ func e1kTxRaw(_ ctx: UInt64, _ frame: Span[UInt8], _ len: Int) -> errno.Errno? {
     })
     if lid == lease.LEASE_NONE { return errno.ENXIO }
 
-    // VB-WORKAROUND-09 (BUG-M6-01): `try?` on linear return trips MIR rule 6.
-    let gateTokOpt: lease_core.GateToken? = do { try lease.leaseEnter(lid) } catch _ { nil }
-    let gateTok = if let g = sink gateTokOpt { g } else { return errno.ENXIO }
+    let gateTok = if let g = try? lease.leaseEnter(lid) { g } else { return errno.ENXIO }
     defer { lease.leaseLeave(gateTok) }
 
     let (ok, regs, tdtOff, nextTail): (Bool, mmio.RegHandle, UInt, UInt16) = gE1k.withLock({ tbl =>

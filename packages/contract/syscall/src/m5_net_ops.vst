@@ -15,6 +15,8 @@ forbid RawMemory, Mmio, Asm, Extern
 import arch.uaccess
 import foundation.errno
 import netparse
+import std.endian
+import std.math
 import netparse.bpf
 import svc_net.bpf
 import svc_net.netstack
@@ -99,20 +101,18 @@ public const NET_RT_NHOP: Int32 = 6
 // MARK: - Little-endian helpers
 
 func put16(_ b: inout [256]UInt8, _ off: Int, _ v: UInt16) {
-    b[off] = (v & 0xff).toWrapping[UInt8]()
-    b[off &+ 1] = ((v >> 8) & 0xff).toWrapping[UInt8]()
+    var sp = b.mutSpan()
+    let _ = endian.writeU16LE(&sp, at: off, v)
 }
 
 func put32(_ b: inout [256]UInt8, _ off: Int, _ v: UInt32) {
-    b[off] = (v & 0xff).toWrapping[UInt8]()
-    b[off &+ 1] = ((v >> 8) & 0xff).toWrapping[UInt8]()
-    b[off &+ 2] = ((v >> 16) & 0xff).toWrapping[UInt8]()
-    b[off &+ 3] = ((v >> 24) & 0xff).toWrapping[UInt8]()
+    var sp = b.mutSpan()
+    let _ = endian.writeU32LE(&sp, at: off, v)
 }
 
 func put64(_ b: inout [256]UInt8, _ off: Int, _ v: UInt64) {
-    put32(&b, off, (v & 0xffff_ffff).toWrapping[UInt32]())
-    put32(&b, off &+ 4, (v >> 32).toWrapping[UInt32]())
+    var sp = b.mutSpan()
+    let _ = endian.writeU64LE(&sp, at: off, v)
 }
 
 func readIfName(_ dataPtr: UInt64, dst: inout [16]UInt8) throws(errno.Errno) -> Int {
@@ -127,7 +127,7 @@ func readIfName(_ dataPtr: UInt64, dst: inout [16]UInt8) throws(errno.Errno) -> 
 
 public func parseInetSockAddr(addrPtr: UInt64, addrLen: Int) throws(errno.Errno) -> (UInt8, transport.InetAddr) {
     if addrPtr == 0 || addrLen < 2 { throw errno.EINVAL }
-    let copyLen = if addrLen > 32 { 32 } else { addrLen }
+    let copyLen = addrLen.min(32)
     var buf: [32]UInt8 = [0; 32]
     var sp = buf.mutSpan()
     if !uaccess.archCopyIn(addrPtr, dst: &sp, len: copyLen) { throw errno.EFAULT }

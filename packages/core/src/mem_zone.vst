@@ -14,6 +14,7 @@ import core.debug
 import core.mem_frames
 import foundation.sync
 import foundation.types
+import std.math
 
 const POISON_U32: UInt32 = 0xdead_c0de
 const MAX_ZONES: Int = 32
@@ -189,14 +190,12 @@ public func zoneCreate(size: UInt64, align: UInt64) -> Int32 {
         return -1
     }
 
-    let a: UInt64 = if align < 8 { 8 } else { align }
-    let s: UInt64 = if size < 8 { 8 } else { size }
-    let itemSize = (s &+ a &- 1) & ~(a &- 1)
+    let a: UInt64 = align.max(8)
+    let s: UInt64 = size.max(8)
+    let itemSize = s.alignedUp(to: a) ?? ((s &+ a &- 1) & ~(a &- 1))
     let useMag = itemSize <= 8192
-    let slabPages: UInt64 = if itemSize <= 4096 { 1 } else { (itemSize &+ 4095) / 4096 }
-    var cap = 32768 / itemSize
-    if cap > MAG_CAP.to[UInt64]() { cap = MAG_CAP.to[UInt64]() }
-    if cap < 2 { cap = 2 }
+    let slabPages: UInt64 = itemSize.dividedRoundingUp(by: 4096) ?? 1
+    let cap: UInt64 = (32768 / itemSize).min(MAG_CAP.to[UInt64]()).max(2)
 
     // Safety: initializes exclusively claimed zone slot `id`.
     with RawMemory {

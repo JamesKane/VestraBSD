@@ -17,6 +17,7 @@ import core.exec_sched
 import core.mem_vmobj
 import foundation.errno
 import auth
+import std.endian
 import proc.table
 import signals
 import svc_event.event
@@ -33,35 +34,30 @@ import vfs.vnode
 // MARK: - Little-endian helpers for byte buffers
 
 func putU16(_ b: inout [256]UInt8, _ off: Int, _ v: UInt16) {
-    b[off] = (v & 0xff).toWrapping[UInt8]()
-    b[off &+ 1] = ((v >> 8) & 0xff).toWrapping[UInt8]()
+    var sp = b.mutSpan()
+    let _ = endian.writeU16LE(&sp, at: off, v)
 }
 
 func putU32(_ b: inout [256]UInt8, _ off: Int, _ v: UInt32) {
-    b[off] = (v & 0xff).toWrapping[UInt8]()
-    b[off &+ 1] = ((v >> 8) & 0xff).toWrapping[UInt8]()
-    b[off &+ 2] = ((v >> 16) & 0xff).toWrapping[UInt8]()
-    b[off &+ 3] = ((v >> 24) & 0xff).toWrapping[UInt8]()
+    var sp = b.mutSpan()
+    let _ = endian.writeU32LE(&sp, at: off, v)
 }
 
 func putU64(_ b: inout [256]UInt8, _ off: Int, _ v: UInt64) {
-    putU32(&b, off, (v & 0xffff_ffff).toWrapping[UInt32]())
-    putU32(&b, off &+ 4, (v >> 32).toWrapping[UInt32]())
+    var sp = b.mutSpan()
+    let _ = endian.writeU64LE(&sp, at: off, v)
 }
 
 func getU16(_ b: Span[UInt8], _ off: Int) -> UInt16 {
-    (b.get(off) ?? 0).to[UInt16]() | ((b.get(off &+ 1) ?? 0).to[UInt16]() << 8)
+    endian.readU16LE(b, at: off) ?? 0
 }
 
 func getU32(_ b: Span[UInt8], _ off: Int) -> UInt32 {
-    (b.get(off) ?? 0).to[UInt32]()
-        | ((b.get(off &+ 1) ?? 0).to[UInt32]() << 8)
-        | ((b.get(off &+ 2) ?? 0).to[UInt32]() << 16)
-        | ((b.get(off &+ 3) ?? 0).to[UInt32]() << 24)
+    endian.readU32LE(b, at: off) ?? 0
 }
 
 func getU64(_ b: Span[UInt8], _ off: Int) -> UInt64 {
-    getU32(b, off).to[UInt64]() | (getU32(b, off &+ 4).to[UInt64]() << 32)
+    endian.readU64LE(b, at: off) ?? 0
 }
 
 func parseTimespecTicks(_ tsPtr: UInt64) throws(errno.Errno) -> (Bool, UInt64) {

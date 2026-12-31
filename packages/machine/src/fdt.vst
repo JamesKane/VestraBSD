@@ -10,6 +10,7 @@ forbid RawMemory, Mmio, Asm, Extern
 import foundation.errno
 import machine.graph
 import machine.resolve
+import std.endian
 
 const FDT_MAGIC: UInt32 = 0xd00d_feed
 const FDT_BEGIN_NODE: UInt32 = 1
@@ -21,17 +22,11 @@ const FDT_MAX_TOTAL_SIZE: Int = 2 * 1024 * 1024
 const PARSE_MAX_DEPTH: Int = 16
 
 func readBE32(_ s: Span[UInt8], at off: Int) -> UInt32 {
-    let b0 = (s.get(off) ?? 0).to[UInt32]()
-    let b1 = (s.get(off &+ 1) ?? 0).to[UInt32]()
-    let b2 = (s.get(off &+ 2) ?? 0).to[UInt32]()
-    let b3 = (s.get(off &+ 3) ?? 0).to[UInt32]()
-    (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+    endian.readU32BE(s, at: off) ?? 0
 }
 
 func readBE64(_ s: Span[UInt8], at off: Int) -> UInt64 {
-    let hi = readBE32(s, at: off).to[UInt64]()
-    let lo = readBE32(s, at: off &+ 4).to[UInt64]()
-    (hi << 32) | lo
+    endian.readU64BE(s, at: off) ?? 0
 }
 
 func readCells(_ s: Span[UInt8], at off: Int, len: Int, cells: UInt32) -> UInt64? {

@@ -21,6 +21,7 @@ import foundation.types
 import maps
 import memlib.walker
 import mmu
+import std.math
 
 public const VMSPACE_NONE: UInt32 = 0
 public const MAX_VMSPACES: Int = 128
@@ -322,7 +323,7 @@ public func vmSpaceMmap(
     if !validSpace(id) || len == 0 {
         throw errno.EINVAL
     }
-    let alignedLen = (len &+ 4095) & ~4095
+    let alignedLen = if let a = len.alignedUp(to: 4096) { a } else { throw errno.EINVAL }
     if alignedLen == 0 {
         throw errno.EINVAL
     }
@@ -430,7 +431,7 @@ public func vmSpaceMunmap(_ id: UInt32, va: UInt64, len: UInt64) throws(errno.Er
     if !validSpace(id) || len == 0 || (va & 4095) != 0 {
         throw errno.EINVAL
     }
-    let alignedLen = (len &+ 4095) & ~4095
+    let alignedLen = if let a = len.alignedUp(to: 4096) { a } else { throw errno.EINVAL }
     let (endVa, ovf) = va.addingChecked(alignedLen)
     if ovf || endVa > address_map.userSharedPageVa() {
         throw errno.EINVAL
@@ -471,7 +472,7 @@ public func vmSpaceMprotect(_ id: UInt32, va: UInt64, len: UInt64, prot: UInt8) 
     if !validSpace(id) || len == 0 || (va & 4095) != 0 {
         throw errno.EINVAL
     }
-    let alignedLen = (len &+ 4095) & ~4095
+    let alignedLen = if let a = len.alignedUp(to: 4096) { a } else { throw errno.EINVAL }
     let (endVa, ovf) = va.addingChecked(alignedLen)
     if ovf || endVa > address_map.userSharedPageVa() {
         throw errno.EINVAL

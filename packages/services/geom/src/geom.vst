@@ -323,9 +323,7 @@ public func geomRead(
         let _ = bio.complete(errno.EINVAL)
         throw errno.EINVAL
     }
-    // VB-WORKAROUND-09 (BUG-M6-01): `try?` on linear return trips MIR rule 6.
-    let entered: (lease_core.GateToken, ProviderInfo)? = do { try enterProvider(providerId) } catch _ { nil }
-    let (tok, info) = if let pair = sink entered { pair } else {
+    let (tok, info) = if let pair = try? enterProvider(providerId) { pair } else {
         let _ = bio.complete(errno.ENXIO)
         throw errno.ENXIO
     }
@@ -390,9 +388,7 @@ public func geomWrite(
         let _ = bio.complete(errno.EINVAL)
         throw errno.EINVAL
     }
-    // VB-WORKAROUND-09 (BUG-M6-01): `try?` on linear return trips MIR rule 6.
-    let entered: (lease_core.GateToken, ProviderInfo)? = do { try enterProvider(providerId) } catch _ { nil }
-    let (tok, info) = if let pair = sink entered { pair } else {
+    let (tok, info) = if let pair = try? enterProvider(providerId) { pair } else {
         let _ = bio.complete(errno.ENXIO)
         throw errno.ENXIO
     }
@@ -441,9 +437,7 @@ public func geomWrite(
 
 public func geomFlush(_ providerId: UInt32) using exec_sched.Sleepable throws(errno.Errno) {
     let bio = BioRequest.start(providerId: providerId, cmd: .flush, offset: 0, length: 0)
-    // VB-WORKAROUND-09 (BUG-M6-01): `try?` on linear return trips MIR rule 6.
-    let entered: (lease_core.GateToken, ProviderInfo)? = do { try enterProvider(providerId) } catch _ { nil }
-    let (tok, info) = if let pair = sink entered { pair } else {
+    let (tok, info) = if let pair = try? enterProvider(providerId) { pair } else {
         let _ = bio.complete(errno.ENXIO)
         throw errno.ENXIO
     }

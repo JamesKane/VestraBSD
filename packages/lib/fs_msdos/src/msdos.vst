@@ -8,6 +8,7 @@ module fs_msdos
 forbid RawMemory, Mmio, Asm, Extern
 
 import foundation.errno
+import std.endian
 
 public const FAT_ATTR_RO: UInt8 = 0x01
 public const FAT_ATTR_HIDDEN: UInt8 = 0x02
@@ -66,26 +67,19 @@ public struct MsdosDirent {
 }
 
 func rd16(_ s: Span[UInt8], at off: Int) -> UInt16 {
-    (s.get(off) ?? 0).to[UInt16]() | ((s.get(off &+ 1) ?? 0).to[UInt16]() << 8)
+    endian.readU16LE(s, at: off) ?? 0
 }
 
 func rd32(_ s: Span[UInt8], at off: Int) -> UInt32 {
-    (s.get(off) ?? 0).to[UInt32]()
-        | ((s.get(off &+ 1) ?? 0).to[UInt32]() << 8)
-        | ((s.get(off &+ 2) ?? 0).to[UInt32]() << 16)
-        | ((s.get(off &+ 3) ?? 0).to[UInt32]() << 24)
+    endian.readU32LE(s, at: off) ?? 0
 }
 
 func wr16(_ dst: inout MutSpan[UInt8], at off: Int, _ v: UInt16) {
-    dst[off] = (v & 0xff).toWrapping[UInt8]()
-    dst[off &+ 1] = ((v >> 8) & 0xff).toWrapping[UInt8]()
+    let _ = endian.writeU16LE(&dst, at: off, v)
 }
 
 func wr32(_ dst: inout MutSpan[UInt8], at off: Int, _ v: UInt32) {
-    dst[off] = (v & 0xff).toWrapping[UInt8]()
-    dst[off &+ 1] = ((v >> 8) & 0xff).toWrapping[UInt8]()
-    dst[off &+ 2] = ((v >> 16) & 0xff).toWrapping[UInt8]()
-    dst[off &+ 3] = ((v >> 24) & 0xff).toWrapping[UInt8]()
+    let _ = endian.writeU32LE(&dst, at: off, v)
 }
 
 public func msdosParseBpb(_ bootSec: Span[UInt8], out: inout MsdosBpb) throws(errno.Errno) {

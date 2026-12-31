@@ -137,14 +137,10 @@ func vrngRead(_ ctx: UInt64, dst: inout MutSpan[UInt8], len: Int) using exec_sch
     })
     if !valid || lid == lease.LEASE_NONE { return errno.ENXIO }
 
-    // VB-WORKAROUND-09 (BUG-M6-01): `try?` on linear return trips MIR rule 6.
-    let gateTokOpt: lease_core.GateToken? = do { try lease.leaseEnter(lid) } catch _ { nil }
-    let gateTok = if let g = sink gateTokOpt { g } else { return errno.ENXIO }
+    let gateTok = if let g = try? lease.leaseEnter(lid) { g } else { return errno.ENXIO }
     defer { lease.leaseLeave(gateTok) }
 
-    // VB-WORKAROUND-09 (BUG-M6-01): `try?` on linear return trips MIR rule 6.
-    let loanOpt: dma.DmaLoan? = do { try dma.dmaAllocLoan(leaseId: lid, view: view, byteLen: len, dir: .fromDevice) } catch _ { nil }
-    let loan = if let l = sink loanOpt { l } else { return errno.ENOMEM }
+    let loan = if let l = try? dma.dmaAllocLoan(leaseId: lid, view: view, byteLen: len, dir: .fromDevice) { l } else { return errno.ENOMEM }
 
     // Wait for exclusive access to RNG queue
     while true {

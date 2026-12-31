@@ -104,7 +104,7 @@ internal error: MIR rule 10 in _Vsvc_net.transport.materializeTcpBatchLocked: _1
 
 | Workaround ID | Linked Bug | Location | Description | Removal Condition |
 |---|---|---|---|---|
-| `VB-WORKAROUND-08` | `BUG-M5-01` | [transport.vst](../../packages/services/net/src/transport.vst) (`allocWirePktSlot`) | Converts `Packet` to `UInt32` slot inside `do { try ... } catch _ { 0 }` helper instead of returning `Packet?` inside a `while` loop | Remove once `BUG-M5-01` (MIR rule 10 on `Optional[unique struct]` in loops) is fixed |
+| `VB-WORKAROUND-08` | `BUG-M5-01` | [transport.vst](../../packages/services/net/src/transport.vst) (`allocWirePktSlot`) | Converted `Packet` to `UInt32` slot inside `do { try ... } catch _ { 0 }` helper instead of returning `Packet?` inside a `while` loop | **Removed on `265b00e`** (replaced directly with `if let pkt = try? packet.pktAllocFromBytes(...)` inside the `while` loop) |
 
 *(All M0–M4 workarounds `VB-WORKAROUND-01` through `VB-WORKAROUND-07` were already removed before M5 started.)*
 

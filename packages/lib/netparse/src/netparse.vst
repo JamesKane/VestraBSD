@@ -8,6 +8,7 @@ module netparse
 forbid RawMemory, Mmio, Asm, Extern
 
 import foundation.errno
+import std.endian
 
 // EtherTypes
 public const ETH_HLEN: Int = 14
@@ -79,45 +80,27 @@ public const TCPOPT_TS: UInt8 = 8
 // MARK: - Byte-Order Helpers
 
 public func be16Read(_ s: Span[UInt8], _ off: Int) -> UInt16 {
-    let b0 = (s.get(off) ?? 0).to[UInt16]()
-    let b1 = (s.get(off &+ 1) ?? 0).to[UInt16]()
-    (b0 << 8) | b1
+    endian.readU16BE(s, at: off) ?? 0
 }
 
 public func be32Read(_ s: Span[UInt8], _ off: Int) -> UInt32 {
-    let b0 = (s.get(off) ?? 0).to[UInt32]()
-    let b1 = (s.get(off &+ 1) ?? 0).to[UInt32]()
-    let b2 = (s.get(off &+ 2) ?? 0).to[UInt32]()
-    let b3 = (s.get(off &+ 3) ?? 0).to[UInt32]()
-    (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+    endian.readU32BE(s, at: off) ?? 0
 }
 
 public func be16Write(_ dst: inout MutSpan[UInt8], _ off: Int, _ val: UInt16) {
-    if off < 0 || off &+ 2 > dst.count { return }
-    dst[off] = ((val >> 8) & 0xff).toWrapping[UInt8]()
-    dst[off &+ 1] = (val & 0xff).toWrapping[UInt8]()
+    let _ = endian.writeU16BE(&dst, at: off, val)
 }
 
 public func be32Write(_ dst: inout MutSpan[UInt8], _ off: Int, _ val: UInt32) {
-    if off < 0 || off &+ 4 > dst.count { return }
-    dst[off] = ((val >> 24) & 0xff).toWrapping[UInt8]()
-    dst[off &+ 1] = ((val >> 16) & 0xff).toWrapping[UInt8]()
-    dst[off &+ 2] = ((val >> 8) & 0xff).toWrapping[UInt8]()
-    dst[off &+ 3] = (val & 0xff).toWrapping[UInt8]()
+    let _ = endian.writeU32BE(&dst, at: off, val)
 }
 
 public func le16Read(_ s: Span[UInt8], _ off: Int) -> UInt16 {
-    let b0 = (s.get(off) ?? 0).to[UInt16]()
-    let b1 = (s.get(off &+ 1) ?? 0).to[UInt16]()
-    b0 | (b1 << 8)
+    endian.readU16LE(s, at: off) ?? 0
 }
 
 public func le32Read(_ s: Span[UInt8], _ off: Int) -> UInt32 {
-    let b0 = (s.get(off) ?? 0).to[UInt32]()
-    let b1 = (s.get(off &+ 1) ?? 0).to[UInt32]()
-    let b2 = (s.get(off &+ 2) ?? 0).to[UInt32]()
-    let b3 = (s.get(off &+ 3) ?? 0).to[UInt32]()
-    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+    endian.readU32LE(s, at: off) ?? 0
 }
 
 public func le16Write(_ dst: inout MutSpan[UInt8], _ off: Int, _ val: UInt16) {

@@ -12,6 +12,7 @@ import arch.address_map
 import core.mem_frames
 import foundation.sync
 import foundation.types
+import std.math
 
 public const VM_OBJ_NONE: UInt32 = 0
 public const MAX_VM_OBJS: Int = 4096
@@ -294,8 +295,8 @@ public func vmObjSetSize(_ id: UInt32, _ newSize: UInt64) {
         let oldSize = v[0].sizeBytes
         v[0].sizeBytes = newSize
         if newSize < oldSize && v[0].l1DirPa != 0 {
-            let keepPages = (newSize &+ 4095) / 4096
-            let oldPages = (oldSize &+ 4095) / 4096
+            let keepPages = newSize.dividedRoundingUp(by: 4096) ?? MAX_OBJ_PAGES
+            let oldPages = oldSize.dividedRoundingUp(by: 4096) ?? MAX_OBJ_PAGES
             var pg = keepPages
             while pg < oldPages && pg < MAX_OBJ_PAGES {
                 let slot = radixGetSlot(v[0].l1DirPa, pg)

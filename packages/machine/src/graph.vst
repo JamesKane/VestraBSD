@@ -10,6 +10,7 @@ forbid RawMemory, Mmio, Asm, Extern
 
 import foundation.log
 import foundation.types
+import std.text
 
 public const BLOCK_NONE: UInt16 = 0xffff
 public const GRAPH_MAX_BLOCKS: Int = 128
@@ -229,20 +230,11 @@ public struct FixedStr64 {
     }
 
     public func startsWith(_ prefix: Str) -> Bool {
-        let p = prefix.bytes()
-        if self.len.to[Int]() < p.count {
-            return false
+        if let head = self.bytes.span().slice(from: 0, to: self.len.to[Int]()) {
+            text.startsWith(head, prefix.bytes())
+        } else {
+            false
         }
-        var i: Int = 0
-        while i < p.count {
-            let a = self.bytes.span().get(i) ?? 0
-            let b = p.get(i) ?? 0
-            if a != b {
-                return false
-            }
-            i = i &+ 1
-        }
-        true
     }
 }
 derive(Clone) for FixedStr64

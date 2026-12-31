@@ -10,6 +10,7 @@ name = "core"
 targets = ["vestrabsd-amd64", "vestrabsd-arm64", "vestrabsd-riscv64"]
 
 [dependencies]
+std        = { toolchain = true }
 platform   = { path = "../platform" }
 foundation = { path = "../foundation" }
 abi        = { path = "../contract/abi" }

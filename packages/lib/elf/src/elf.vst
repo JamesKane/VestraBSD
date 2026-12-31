@@ -8,6 +8,7 @@ module elf
 forbid RawMemory, Mmio, Asm, Extern
 
 import foundation.errno
+import std.endian
 
 public const EM_X86_64: UInt16 = 62
 public const EM_AARCH64: UInt16 = 183
@@ -85,23 +86,15 @@ public struct ElfInfo {
 }
 
 func rdLE16(_ s: Span[UInt8], _ off: Int) -> UInt16 {
-    let b0 = (s.get(off) ?? 0).to[UInt16]()
-    let b1 = (s.get(off &+ 1) ?? 0).to[UInt16]()
-    b0 | (b1 << 8)
+    endian.readU16LE(s, at: off) ?? 0
 }
 
 func rdLE32(_ s: Span[UInt8], _ off: Int) -> UInt32 {
-    let b0 = (s.get(off) ?? 0).to[UInt32]()
-    let b1 = (s.get(off &+ 1) ?? 0).to[UInt32]()
-    let b2 = (s.get(off &+ 2) ?? 0).to[UInt32]()
-    let b3 = (s.get(off &+ 3) ?? 0).to[UInt32]()
-    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+    endian.readU32LE(s, at: off) ?? 0
 }
 
 func rdLE64(_ s: Span[UInt8], _ off: Int) -> UInt64 {
-    let lo = rdLE32(s, off).to[UInt64]()
-    let hi = rdLE32(s, off &+ 4).to[UInt64]()
-    lo | (hi << 32)
+    endian.readU64LE(s, at: off) ?? 0
 }
 
 public func parseElf64(

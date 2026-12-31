@@ -14,6 +14,7 @@ import core.mem_frames
 import core.mem_iommu
 import foundation.errno
 import foundation.types
+import std.math
 
 public enum DmaDir: UInt8 {
     case toDevice      = 0
@@ -49,7 +50,7 @@ func orderForBytes(_ byteLen: Int) -> UInt32? {
     if byteLen <= 0 || byteLen > 131072 {
         return nil
     }
-    let pages = (byteLen &+ 4095) / 4096
+    let pages = if let p = byteLen.dividedRoundingUp(by: 4096) { p } else { return nil }
     var ord: UInt32 = 0
     while (1 << ord.to[Int]()) < pages {
         ord = ord &+ 1

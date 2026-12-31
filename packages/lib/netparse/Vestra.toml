@@ -10,6 +10,7 @@ targets = ["vestrabsd-amd64", "vestrabsd-arm64", "vestrabsd-riscv64", "x86_64-li
 forbid = ["RawMemory", "Mmio", "Asm", "Extern"]
 
 [dependencies]
+std        = { toolchain = true }
 platform   = { path = "../../platform" }
 foundation = { path = "../../foundation" }
 

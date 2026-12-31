@@ -13,6 +13,8 @@ import core.exec_sched
 import foundation.errno
 import foundation.sync
 import netparse
+import std.endian
+import std.math
 import svc_event.event
 import svc_net.netstack
 import svc_net.transport
@@ -623,20 +625,18 @@ func enqueueMsgLocked(
 }
 
 func putU16(_ buf: inout [512]UInt8, _ off: Int, _ v: UInt16) {
-    buf[off] = (v & 0xff).toWrapping[UInt8]()
-    buf[off &+ 1] = ((v >> 8) & 0xff).toWrapping[UInt8]()
+    var sp = buf.mutSpan()
+    let _ = endian.writeU16LE(&sp, at: off, v)
 }
 
 func putU32(_ buf: inout [512]UInt8, _ off: Int, _ v: UInt32) {
-    buf[off] = (v & 0xff).toWrapping[UInt8]()
-    buf[off &+ 1] = ((v >> 8) & 0xff).toWrapping[UInt8]()
-    buf[off &+ 2] = ((v >> 16) & 0xff).toWrapping[UInt8]()
-    buf[off &+ 3] = ((v >> 24) & 0xff).toWrapping[UInt8]()
+    var sp = buf.mutSpan()
+    let _ = endian.writeU32LE(&sp, at: off, v)
 }
 
 func appendNla(_ buf: inout [512]UInt8, pos: inout Int, nlaType: UInt16, data: Span[UInt8], dlen: Int) {
     let rawLen = 4 &+ dlen
-    let aligned = (rawLen &+ 3) & ~3
+    let aligned = rawLen.alignedUp(to: 4) ?? rawLen
     if pos &+ aligned > 512 { return }
     putU16(&buf, pos, rawLen.toWrapping[UInt16]())
     putU16(&buf, pos &+ 2, nlaType)

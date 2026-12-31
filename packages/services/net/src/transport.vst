@@ -323,19 +323,6 @@ func allocEphPortLocked(_ tbl: inout InetTable, domain: UInt8, sockType: UInt8) 
     tbl.nextEphPort
 }
 
-// VB-WORKAROUND-08 (BUG-M5-01): returning `Optional[unique struct Packet]` from
-// `do { try ... } catch _ { nil }` inside a `while` loop trips MIR rule 10
-// (`read after its storage has ended`). Extracting the `try` + `intoSlot()`
-// keeps `unique struct Packet` affine ownership intact cleanly.
-func allocWirePktSlot(_ data: Span[UInt8], _ len: Int) -> UInt32 {
-    do {
-        let pkt = try packet.pktAllocFromBytes(data, len: len, headroom: 64)
-        pkt.intoSlot()
-    } catch _ {
-        0
-    }
-}
-
 // Serializes a tcplib.TcpEmitBatch into affine Packet slots while gInet is held,
 // so the caller can flush them over netstack AFTER releasing gInet!
 func materializeTcpBatchLocked(
@@ -375,18 +362,20 @@ func materializeTcpBatchLocked(
                 true
             } catch _ { false }
             if wrote {
-                let slot = allocWirePktSlot(segBuf.span(), hdrLen &+ payLen)
-                if slot != 0 {
-                    out.segs[out.count] = WireSeg(
-                        isV6: isV6,
-                        src4: src4,
-                        dst4: dst4,
-                        src6: src6,
-                        dst6: dst6,
-                        ttl: ttl,
-                        pktSlot: slot
-                    )
-                    out.count = out.count &+ 1
+                if let pkt = try? packet.pktAllocFromBytes(segBuf.span(), len: hdrLen &+ payLen, headroom: 64) {
+                    let slot = pkt.intoSlot()
+                    if slot != 0 {
+                        out.segs[out.count] = WireSeg(
+                            isV6: isV6,
+                            src4: src4,
+                            dst4: dst4,
+                            src6: src6,
+                            dst6: dst6,
+                            ttl: ttl,
+                            pktSlot: slot
+                        )
+                        out.count = out.count &+ 1
+                    }
                 }
             }
         }
