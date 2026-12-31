@@ -1269,33 +1269,30 @@ func xhciSetupSlotDevice(u: Int, ctx: UInt64, lid: UInt32, view: dma.MemView, po
             idesc.absInfo[1].maximum = 255
         }
 
-        if true {
-            var evSp = idesc.evBits.mutSpan()
-            input_lib.evBitSet(&evSp, bit: input_lib.EV_SYN)
-            input_lib.evBitSet(&evSp, bit: input_lib.EV_KEY)
-            if devKind == .mouse {
-                input_lib.evBitSet(&evSp, bit: input_lib.EV_REL)
-            } else if devKind != .keyboard {
-                input_lib.evBitSet(&evSp, bit: input_lib.EV_ABS)
-            }
+        var evSp = idesc.evBits.mutSpan()
+        input_lib.evBitSet(&evSp, bit: input_lib.EV_SYN)
+        input_lib.evBitSet(&evSp, bit: input_lib.EV_KEY)
+        if devKind == .mouse {
+            input_lib.evBitSet(&evSp, bit: input_lib.EV_REL)
+        } else if devKind != .keyboard {
+            input_lib.evBitSet(&evSp, bit: input_lib.EV_ABS)
         }
-        if true {
-            var keySp = idesc.keyBits.mutSpan()
-            if devKind == .keyboard {
-                var kc: UInt16 = 1
-                while kc <= 126 {
-                    input_lib.evBitSet(&keySp, bit: kc)
-                    kc = kc &+ 1
-                }
-            } else if devKind == .mouse || devKind == .tablet {
-                input_lib.evBitSet(&keySp, bit: input_lib.BTN_LEFT)
-                input_lib.evBitSet(&keySp, bit: input_lib.BTN_RIGHT)
-                input_lib.evBitSet(&keySp, bit: input_lib.BTN_MIDDLE)
-            } else if devKind == .touchpad {
-                input_lib.evBitSet(&keySp, bit: input_lib.BTN_TOUCH)
-            } else {
-                input_lib.evBitSet(&keySp, bit: input_lib.BTN_GAMEPAD)
+
+        var keySp = idesc.keyBits.mutSpan()
+        if devKind == .keyboard {
+            var kc: UInt16 = 1
+            while kc <= 126 {
+                input_lib.evBitSet(&keySp, bit: kc)
+                kc = kc &+ 1
             }
+        } else if devKind == .mouse || devKind == .tablet {
+            input_lib.evBitSet(&keySp, bit: input_lib.BTN_LEFT)
+            input_lib.evBitSet(&keySp, bit: input_lib.BTN_RIGHT)
+            input_lib.evBitSet(&keySp, bit: input_lib.BTN_MIDDLE)
+        } else if devKind == .touchpad {
+            input_lib.evBitSet(&keySp, bit: input_lib.BTN_TOUCH)
+        } else {
+            input_lib.evBitSet(&keySp, bit: input_lib.BTN_GAMEPAD)
         }
         if devKind == .mouse {
             var relSp = idesc.relBits.mutSpan()

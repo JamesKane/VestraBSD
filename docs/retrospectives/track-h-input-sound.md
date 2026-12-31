@@ -1,7 +1,7 @@
 # Track H Retrospective: Input, USB HID, & OSS Sound
 
 - **Date:** 2026-12-31
-- **Vestra compiler commit:** `265b00e` (`vestrac` release build on Fedora Linux `x86_64`)
+- **Vestra compiler commit:** `265b00e` (initial Track H); follow-up verified on `d85b0f0` (`vestrac` release build on Fedora Linux `x86_64`)
 - **Targets built & tested:** `vestrabsd-amd64`, `vestrabsd-arm64`, `vestrabsd-riscv64` + host `x86_64-linux`
 - **Active compiler workarounds:** **0**
 - **Design / LLDs / Bring-up:** [input.md](../lld/input.md), [sound.md](../lld/sound.md), [track-h-input-sound.md](../bringup/track-h-input-sound.md)
@@ -13,7 +13,7 @@
 1. **Zero compiler bugs, zero ICEs, and zero workarounds across ~5,600+ lines of new kernel code.** Writing two new L2 libraries (`input_lib`, `sound_lib`), five L4 drivers/cores (`input_core`, `virtio_input`, `sound_core`, `virtio_snd`, `hda`) plus a major multi-HID + UAC upgrade to `xhci`, two new L5 services (`svc_input`, `svc_sound`), L6 `av_ops` + devfs + sysctl projections, a 50k host fuzzer (`tests/host_h`), and two new concurrency models (`check/` Models 24–25) succeeded with zero compiler crashes and **0 new unsafe discharges** across all 3 ISAs.
 2. **Capability enforcement caught a real missing `Sleepable` annotation at compile time.** When wiring `handleDspIoctl` (which can invoke sleepable driver ops under lease gates) into `sysIoctl`, `vestrac` immediately rejected the call with `error[missing-capability]: call requires capability Sleepable which is not in scope`, forcing `sysIoctl` to carry `using exec_sched.Sleepable` explicitly before a single line executed.
 3. **`[build] nofp = true` enforced strictly integer-only audio DSP.** Every PCM format converter (`AFMT_U8`/`S16_LE`/`S16_BE`/`S24_LE`/`S32_LE`), stereo gain scaler, and saturating `vchan` mixer compiled cleanly with zero FPU instructions across `amd64`, `arm64`, and `riscv64` (verified by `CheckLinked`).
-4. **High-signal compiler diagnostics shortened iteration time.** `vestrac`'s explicit error messages (`slice is written slice(from:to:)`, `Vestra has no mutating: write inout func`, `a bare { ... } is an uncalled closure literal, not a scope block; use a helper function or if true { ... }`, `cannot use outSp: out was read while it was viewed (§5.4)`) pointed directly to the exact fix on the first try.
+4. **High-signal compiler diagnostics shortened iteration time.** `vestrac`'s explicit error messages (`slice is written slice(from:to:)`, `Vestra has no mutating: write inout func`, `cannot use outSp: out was read while it was viewed (§5.4)`) pointed directly to the exact fix on the first try; as of `d85b0f0`, the bare `{ ... }` and `do`-without-`catch` diagnostics also clarify that a view already ends at its last use (`§5.4`).
 5. **Oracle-generated FreeBSD 16 ABI layouts (`abi.av`) prevented subtle ioctl mismatches.** Generating exact `EVIOC*` and OSS `SNDCTL_*` command codes from Clang 23 targeting FreeBSD 16 immediately revealed that `EVIOCGRAB` (`0x20044590`, `_IOWINT`) carries the integer argument directly in `dataPtr` rather than via a pointer, and pinned the exact 1248B / 1180B / 1136B OSSv4 struct sizes and field offsets across all 3 ISAs.
 
 ---
@@ -26,17 +26,17 @@
 
 ## 3. Language Ergonomics & Spec Feedback for the Language Team
 
-### ERG-H-01 (P2 — Diagnostics/Syntax): Scoped Non-Overlapping `MutSpan` Borrows Inside One Function
+### ERG-H-01 (~~P2~~ Withdrawn — Mistaken): Scoped Non-Overlapping `MutSpan` Borrows Inside One Function
 
-- **Context:** When populating multiple array fields of a struct via `mutSpan()` (e.g., `idesc.evBits.mutSpan()`, `idesc.keyBits.mutSpan()`, `idesc.relBits.mutSpan()`), creating a temporary block `{ var sp = idesc.evBits.mutSpan(); ... }` to limit the `MutSpan` lifetime is parsed as an uncalled closure literal rather than a lexical block (`§7.1`), triggering `error[type-mismatch]` and `error[move-out-of-capture]`.
-- **What we did:** Followed `vestrac`'s diagnostic suggestion (`if true { var evSp = idesc.evBits.mutSpan(); ... }`) to bound each mutable view's lexical scope cleanly.
-- **Feedback:** The diagnostic is already very clear and helpful. In a post-freeze syntax pass, either allowing `do { ... }` (without `catch`) as a general lexical scope block or supporting non-lexical last-use span lifetime termination (NLL-style) for `MutSpan` would eliminate the `if true { ... }` idiom.
+- **Context:** Originally we assumed populating multiple array fields of a struct via `mutSpan()` (e.g., `idesc.evBits.mutSpan()`, `idesc.keyBits.mutSpan()`, `idesc.relBits.mutSpan()`) required a lexical block around each view, and tried writing a bare `{ ... }` block (which is an uncalled closure literal in `§7.1`). That assumption was mistaken: in Vestra, a view already ends at its last use (`SPEC §5.4`), so a `MutSpan` needs no scope of its own.
+- **What we did:** Deleted the two `if true { ... }` wrappers in `packages/drivers/bus/src/xhci.vst` (the `evBits` and `keyBits` blocks) and kept their bodies directly in sequence; each `MutSpan` ends at its last use without a wrapper block.
+- **Feedback (Withdrawn):** The request for `do { ... }` scope blocks or last-use view lifetimes is withdrawn — views already end at their last use (`SPEC §5.4`). The compiler's error for a bare `{ ... }` (and `do` without `catch`) previously suggested `if true { ... }` without saying this; Vestra `d85b0f0` updated those diagnostics to say so. A nested scope (`if true { ... }` or a helper function) is still right where a value must be dropped early, such as a lock guard with a `deinit`, which lasts to the end of its scope.
 
 ### ERG-H-02 (P2 — `@nopanic` Ergonomics): `@nopanic` on Pure Bit-Parsing Libraries
 
-- **Context:** We initially annotated `packages/lib/input` and `packages/lib/sound` helpers with `@nopanic`, which rejected standard bounded array writes (`bits[idx] = ...`), shifts (`1 << b`), and `comptime static func empty()` calls unless rewritten with `.withMutElement(at:)` and wrapping shifts (`§9.1`).
-- **What we did:** Removed `@nopanic` from general L2 parsers/converters (matching `lib/aml`, `lib/kld`, `lib/netparse`, `lib/tcp`), reserving `@nopanic` strictly for panic-path and emergency-trip routines while validating zero traps with 50,000 fuzz iterations in `tests/host_h`.
-- **Feedback:** Consider marking `comptime static func` constructors as implicitly `@nopanic` when their bodies contain only pure value construction, and documenting clearly in `PRIMER.md` that `@nopanic` is meant for panic/IRQ/emergency-trip boundaries rather than general bit-level parsers.
+- **Context:** We initially annotated `packages/lib/input` and `packages/lib/sound` helpers with `@nopanic`. Bounded array writes (`bits[idx] = ...`) and shifts (`1 << b`) required `.withMutElement(at:)` and wrapping shifts (`§9.1`), while calls to `comptime static func empty()` were rejected only because those functions were not marked `@nopanic` (`@nopanic comptime static func empty()` already works today).
+- **What we did:** Removed `@nopanic` from general L2 parsers/converters (matching `lib/aml`, `lib/kld`, `lib/netparse`, `lib/tcp`), keeping `@nopanic` for panic, interrupt, and emergency-trip paths while validating zero traps with 50,000 fuzz iterations in `tests/host_h`.
+- **Feedback:** No language change requested (dropped the earlier request to make `comptime static func` constructors implicitly `@nopanic`, since `@nopanic comptime static func empty()` works today). Keeping `@nopanic` for panic, interrupt, and emergency paths is a kernel-side convention that fits the spec cleanly.
 
 ---
 
