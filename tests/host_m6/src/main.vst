@@ -49,11 +49,7 @@ func evalStr(_ st: inout aml.AmlState, _ path: Str, args: Span[aml.AmlVal], argC
     var pbuf: [64]UInt8 = [0; 64]
     var n: Int = 0
     for b in path.bytes() { if n < 64 { pbuf[n] = b; n = n &+ 1 } }
-    do {
-        try aml.amlEval(&st, path: pbuf.span(), pathLen: n, args: args, nargs: argCount)
-    } catch _ {
-        nil
-    }
+    try? aml.amlEval(&st, path: pbuf.span(), pathLen: n, args: args, nargs: argCount)
 }
 
 func testAmlCore() -> Bool {

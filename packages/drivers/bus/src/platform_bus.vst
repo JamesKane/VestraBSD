@@ -217,8 +217,7 @@ public func platformBusInit(_ g: graph.Graph) using exec_sched.Sleepable {
             } else if bKind == graph.BLK_I2C && bRCnt > 0 {
                 let pa = g.ranges[bFirstR].base
                 let sz: UInt64 = if g.ranges[bFirstR].size < 4096 { 4096 } else { g.ranges[bFirstR].size }
-                let rOpt: mmio.RegHandle? = do { try lease.leaseGrantRegs(lid, pa: types.PhysAddr(raw: pa), size: sz) } catch _ { nil }
-                if let r = rOpt {
+                if let r = try? lease.leaseGrantRegs(lid, pa: types.PhysAddr(raw: pa), size: sz) {
                     gPlatBus.withLock({ st =>
                         let idx = st.i2cCount.to[Int]()
                         if idx < PLAT_MAX_I2C {
@@ -231,8 +230,7 @@ public func platformBusInit(_ g: graph.Graph) using exec_sched.Sleepable {
                 let pa = g.ranges[bFirstR].base
                 let sz: UInt64 = if g.ranges[bFirstR].size < 4096 { 4096 } else { g.ranges[bFirstR].size }
                 let isPl = g.blocks[i].name.bytes[0] == b'p' && g.blocks[i].name.bytes[1] == b'l'
-                let rOpt: mmio.RegHandle? = do { try lease.leaseGrantRegs(lid, pa: types.PhysAddr(raw: pa), size: sz) } catch _ { nil }
-                if let r = rOpt {
+                if let r = try? lease.leaseGrantRegs(lid, pa: types.PhysAddr(raw: pa), size: sz) {
                     gPlatBus.withLock({ st =>
                         let idx = st.gpioCount.to[Int]()
                         if idx < PLAT_MAX_GPIO {
@@ -251,15 +249,13 @@ public func platformBusInit(_ g: graph.Graph) using exec_sched.Sleepable {
             } else if bKind == graph.BLK_PEER && bSub == graph.PEER_SCMI && bRCnt > 0 {
                 let pa = g.ranges[bFirstR].base
                 let sz: UInt64 = if g.ranges[bFirstR].size < 4096 { 4096 } else { g.ranges[bFirstR].size }
-                let shOpt: mmio.RegHandle? = do { try lease.leaseGrantRegs(lid, pa: types.PhysAddr(raw: pa), size: sz) } catch _ { nil }
-                if let sh = shOpt {
+                if let sh = try? lease.leaseGrantRegs(lid, pa: types.PhysAddr(raw: pa), size: sz) {
                     var hasDb = false
                     var dbH = mmio.RegHandle.empty()
                     if bRCnt >= 2 {
                         let dpa = g.ranges[bFirstR &+ 1].base
                         let dsz: UInt64 = if g.ranges[bFirstR &+ 1].size < 4096 { 4096 } else { g.ranges[bFirstR &+ 1].size }
-                        let dOpt: mmio.RegHandle? = do { try lease.leaseGrantRegs(lid, pa: types.PhysAddr(raw: dpa), size: dsz) } catch _ { nil }
-                        if let d = dOpt {
+                        if let d = try? lease.leaseGrantRegs(lid, pa: types.PhysAddr(raw: dpa), size: dsz) {
                             hasDb = true
                             dbH = d
                         }

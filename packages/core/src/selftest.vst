@@ -67,12 +67,7 @@ func shootdownWorker(_ unused: UInt64) using exec_sched.Sleepable {
     let _ = unused
     var i: Int = 0
     while i < 6 {
-        let vaOpt: types.KernVAddr? = do {
-            try mem_kspace.kmapMemory(pages: 2, prot: mmu.PROT_RW)
-        } catch _ {
-            nil
-        }
-        if let va = vaOpt {
+        if let va = try? mem_kspace.kmapMemory(pages: 2, prot: mmu.PROT_RW) {
             // Safety: writes test pattern into newly mapped dynamic memory before unmapping + shootdown.
             with RawMemory {
                 MutPtr[UInt64].fromAddress(va.raw.toWrapping[UInt]()).store(0xcafe_babe_1234_5678)
@@ -138,8 +133,7 @@ func runMemoryAndDebugChecks() -> Bool {
     mem_frames.frameFreeOrder(f1, order: 2, expectedUse: mem_frames.USE_KMAP)
 
     // 2. kmapMemory RW write/read/unmap.
-    let kvaOpt: types.KernVAddr? = do { try mem_kspace.kmapMemory(pages: 2, prot: mmu.PROT_RW) } catch _ { nil }
-    let kva = if let v = kvaOpt { v } else { return false }
+    let kva = if let v = try? mem_kspace.kmapMemory(pages: 2, prot: mmu.PROT_RW) { v } else { return false }
     // Safety: writes and reads mapped 8 KiB dynamic buffer.
     let readBack: UInt64 = with RawMemory {
         let p = MutPtr[UInt64].fromAddress(kva.raw.toWrapping[UInt]())
@@ -249,19 +243,14 @@ func runSmpPass(label: Str, randomPreempt: Bool) using exec_sched.Sleepable -> B
 
     var c: UInt32 = 0
     while c < online && nh < 6 {
-        let hOpt: UInt16? = do {
-            try exec_sched.threadSpawn(
-                name: "pin-worker",
-                entry: pinnedWorker,
-                arg: c.to[UInt64](),
-                priority: exec_sched.PRIO_NORMAL,
-                cpuBinding: c,
-                joinable: true
-            )
-        } catch _ {
-            nil
-        }
-        if let h = hOpt {
+        if let h = try? exec_sched.threadSpawn(
+            name: "pin-worker",
+            entry: pinnedWorker,
+            arg: c.to[UInt64](),
+            priority: exec_sched.PRIO_NORMAL,
+            cpuBinding: c,
+            joinable: true
+        ) {
             handles[nh] = h
             nh = nh &+ 1
         } else {
@@ -273,19 +262,14 @@ func runSmpPass(label: Str, randomPreempt: Bool) using exec_sched.Sleepable -> B
 
     var s: Int = 0
     while s < 2 && nh < 8 {
-        let hOpt: UInt16? = do {
-            try exec_sched.threadSpawn(
-                name: "sd-worker",
-                entry: shootdownWorker,
-                arg: s.to[UInt64](),
-                priority: exec_sched.PRIO_NORMAL,
-                cpuBinding: types.CPU_NONE,
-                joinable: true
-            )
-        } catch _ {
-            nil
-        }
-        if let h = hOpt {
+        if let h = try? exec_sched.threadSpawn(
+            name: "sd-worker",
+            entry: shootdownWorker,
+            arg: s.to[UInt64](),
+            priority: exec_sched.PRIO_NORMAL,
+            cpuBinding: types.CPU_NONE,
+            joinable: true
+        ) {
             handles[nh] = h
             nh = nh &+ 1
         }
@@ -317,37 +301,27 @@ func runSmpPass(label: Str, randomPreempt: Bool) using exec_sched.Sleepable -> B
 
     // 2. Wait list + timed sleep test.
     gWaitReady.store(0, order: .release)
-    let wOpt: UInt16? = do {
-        try exec_sched.threadSpawn(
-            name: "waiter",
-            entry: waiterWorker,
-            arg: 0,
-            priority: exec_sched.PRIO_NORMAL,
-            cpuBinding: types.CPU_NONE,
-            joinable: true
-        )
-    } catch _ {
-        nil
-    }
-    let wSlot = if let w = wOpt { w } else { return false }
+    let wSlot = if let w = try? exec_sched.threadSpawn(
+        name: "waiter",
+        entry: waiterWorker,
+        arg: 0,
+        priority: exec_sched.PRIO_NORMAL,
+        cpuBinding: types.CPU_NONE,
+        joinable: true
+    ) { w } else { return false }
     exec_sched.sleepMs(10)
-    gWaitLock.lock()
-    gWaitReady.store(1, order: .release)
-    // Safety: wakes waiter on gWaitList under gWaitLock.
-    with RawMemory {
-        var wl = MutSpan.raw(gWaitList.ptr(), count: 1)
-        exec_sched.waitWakeAll(&wl[0])
-    }
-    gWaitLock.unlock()
+    gWaitLock.withLock({
+        gWaitReady.store(1, order: .release)
+        // Safety: wakes waiter on gWaitList under gWaitLock.
+        with RawMemory {
+            var wl = MutSpan.raw(gWaitList.ptr(), count: 1)
+            exec_sched.waitWakeAll(&wl[0])
+        }
+    })
     exec_sched.threadJoin(wSlot)
 
     // 3. Priority-inheriting SleepLock test (LOW holder boosted to HIGH waiter, then restored).
-    let lkOpt: exec_sched.SleepLockHandle? = do {
-        try exec_sched.sleepLockCreate(rank: 1)
-    } catch _ {
-        nil
-    }
-    let lk = if let l = lkOpt { l } else { return false }
+    let lk = if let l = try? exec_sched.sleepLockCreate(rank: 1) { l } else { return false }
     gPiLockId.store(lk.id.to[UInt32](), order: .release)
     gPiHolderSlot.store(0, order: .release)
     gPiHolderReady.store(0, order: .release)
@@ -355,37 +329,27 @@ func runSmpPass(label: Str, randomPreempt: Bool) using exec_sched.Sleepable -> B
     gPiReleaseGo.store(0, order: .release)
     gPiHighDone.store(0, order: .release)
 
-    let loOpt: UInt16? = do {
-        try exec_sched.threadSpawn(
-            name: "pi-low",
-            entry: piLowHolder,
-            arg: 0,
-            priority: exec_sched.PRIO_LOW,
-            cpuBinding: types.CPU_NONE,
-            joinable: true
-        )
-    } catch _ {
-        nil
-    }
-    let loSlot = if let s1 = loOpt { s1 } else { return false }
+    let loSlot = if let s1 = try? exec_sched.threadSpawn(
+        name: "pi-low",
+        entry: piLowHolder,
+        arg: 0,
+        priority: exec_sched.PRIO_LOW,
+        cpuBinding: types.CPU_NONE,
+        joinable: true
+    ) { s1 } else { return false }
 
     while gPiHolderReady.load(order: .acquire) == 0 {
         exec_sched.yield()
     }
 
-    let hiOpt: UInt16? = do {
-        try exec_sched.threadSpawn(
-            name: "pi-high",
-            entry: piHighWaiter,
-            arg: 0,
-            priority: exec_sched.PRIO_HIGH,
-            cpuBinding: types.CPU_NONE,
-            joinable: true
-        )
-    } catch _ {
-        nil
-    }
-    let hiSlot = if let s2 = hiOpt { s2 } else { return false }
+    let hiSlot = if let s2 = try? exec_sched.threadSpawn(
+        name: "pi-high",
+        entry: piHighWaiter,
+        arg: 0,
+        priority: exec_sched.PRIO_HIGH,
+        cpuBinding: types.CPU_NONE,
+        joinable: true
+    ) { s2 } else { return false }
 
     exec_sched.threadJoin(loSlot)
     exec_sched.threadJoin(hiSlot)

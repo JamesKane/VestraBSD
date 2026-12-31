@@ -106,6 +106,14 @@ public struct RawSpinLock {
         with Extern { vb_platform_lock_check_release(self.rank) }
         saved
     }
+
+    public func withLock[R: Escapable, using C, throws E: Escapable](
+        _ body: sink nonescaping linear () using C throws(E) -> R
+    ) using C throws(E) -> R {
+        self.lock()
+        defer { self.unlock() }
+        try body()
+    }
 }
 
 // Safety: `RawSpinLock` serializes access via `Atomic[UInt32]` acquire/release + IRQ mask.

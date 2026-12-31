@@ -514,6 +514,7 @@ public func iommuInit(_ g: graph.Graph) {
     }
 
     gIommuLock.lock()
+    defer { gIommuLock.unlock() }
     // Safety: gIommuLock serializes global IOMMU controller state.
     with RawMemory {
         var ic = MutSpan.raw(gIommu.ptr(), count: 1)
@@ -537,19 +538,18 @@ public func iommuInit(_ g: graph.Graph) {
         ic[0].enabled = ok
         if !ok { ic[0].backend = IOMMU_BACKEND_NONE }
     }
-    gIommuLock.unlock()
 }
 
 public func iommuActive() -> Bool {
     gIommuLock.lock()
+    defer { gIommuLock.unlock() }
     // Safety: guarded by gIommuLock.
-    let en: Bool = with RawMemory { Span.raw(gIommu.ptr(), count: 1)[0].enabled }
-    gIommuLock.unlock()
-    en
+    with RawMemory { Span.raw(gIommu.ptr(), count: 1)[0].enabled }
 }
 
 public func iommuAttachPci(bus: UInt8, dev: UInt8, funcNum: UInt8) throws(errno.Errno) -> UInt16 {
     gIommuLock.lock()
+    defer { gIommuLock.unlock() }
     var outDom: UInt16 = 0
     var err = errno.OK
     // Safety: guarded by gIommuLock.
@@ -662,13 +662,13 @@ public func iommuAttachPci(bus: UInt8, dev: UInt8, funcNum: UInt8) throws(errno.
             }
         }
     }
-    gIommuLock.unlock()
     if err != errno.OK { throw err }
     outDom
 }
 
 public func iommuDetachPci(bus: UInt8, dev: UInt8, funcNum: UInt8) {
     gIommuLock.lock()
+    defer { gIommuLock.unlock() }
     // Safety: guarded by gIommuLock.
     with RawMemory {
         var ic = MutSpan.raw(gIommu.ptr(), count: 1)
@@ -698,7 +698,6 @@ public func iommuDetachPci(bus: UInt8, dev: UInt8, funcNum: UInt8) {
             if bus == 0 { ic[0].bdfDomain[devfn] = 0 }
         }
     }
-    gIommuLock.unlock()
 }
 
 public func iommuMapPages(
@@ -712,6 +711,7 @@ public func iommuMapPages(
         throw errno.EINVAL
     }
     gIommuLock.lock()
+    defer { gIommuLock.unlock() }
     var outIova: UInt64 = 0
     var err = errno.OK
     // Safety: guarded by gIommuLock.
@@ -748,7 +748,6 @@ public func iommuMapPages(
             }
         }
     }
-    gIommuLock.unlock()
     if err != errno.OK { throw err }
     outIova
 }
@@ -758,6 +757,7 @@ public func iommuUnmapPages(domainId: UInt16, iova: UInt64, npages: Int) {
         return
     }
     gIommuLock.lock()
+    defer { gIommuLock.unlock() }
     // Safety: guarded by gIommuLock.
     with RawMemory {
         var ic = MutSpan.raw(gIommu.ptr(), count: 1)
@@ -775,13 +775,13 @@ public func iommuUnmapPages(domainId: UInt16, iova: UInt64, npages: Int) {
             iommuFlushIotlbLocked(&ic[0], domId: domainId)
         }
     }
-    gIommuLock.unlock()
 }
 
 public func iommuGetStats() -> IommuStats {
     gIommuLock.lock()
+    defer { gIommuLock.unlock() }
     // Safety: guarded by gIommuLock.
-    let st: IommuStats = with RawMemory {
+    with RawMemory {
         let ic = Span.raw(gIommu.ptr(), count: 1)
         var doms: UInt32 = 0
         var i: Int = 1
@@ -799,6 +799,4 @@ public func iommuGetStats() -> IommuStats {
             iotlbFlushes: ic[0].iotlbFlushes
         )
     }
-    gIommuLock.unlock()
-    st
 }

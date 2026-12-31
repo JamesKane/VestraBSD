@@ -82,6 +82,7 @@ public func leaseCreate(
     busCtx: UInt64
 ) throws(errno.Errno) -> UInt32 {
     gLeaseLock.lock()
+    defer { gLeaseLock.unlock() }
     var newId: UInt32 = LEASE_NONE
     // Safety: gLeaseLock serializes lease table allocation.
     with RawMemory {
@@ -124,7 +125,6 @@ public func leaseCreate(
             }
         }
     }
-    gLeaseLock.unlock()
     if newId == LEASE_NONE {
         throw errno.ENOMEM
     }
@@ -134,6 +134,7 @@ public func leaseCreate(
 public func leaseSetDrvCtx(_ leaseId: UInt32, drvCtx: UInt64) {
     if !validLease(leaseId) { return }
     gLeaseLock.lock()
+    defer { gLeaseLock.unlock() }
     // Safety: gLeaseLock serializes lease metadata updates.
     with RawMemory {
         var sp = MutSpan.raw(gLeases.ptr().cast[LeaseSlot]().offset(by: (leaseId &- 1).to[Int]()), count: 1)
@@ -141,12 +142,12 @@ public func leaseSetDrvCtx(_ leaseId: UInt32, drvCtx: UInt64) {
             sp[0].drvCtx = drvCtx
         }
     }
-    gLeaseLock.unlock()
 }
 
 public func leaseMarkLive(_ leaseId: UInt32) {
     if !validLease(leaseId) { return }
     gLeaseLock.lock()
+    defer { gLeaseLock.unlock() }
     // Safety: gLeaseLock serializes lease state transitions.
     with RawMemory {
         var sp = MutSpan.raw(gLeases.ptr().cast[LeaseSlot]().offset(by: (leaseId &- 1).to[Int]()), count: 1)
@@ -154,7 +155,6 @@ public func leaseMarkLive(_ leaseId: UInt32) {
             sp[0].state = .live
         }
     }
-    gLeaseLock.unlock()
 }
 
 // MARK: - Hot-Path Gate Entry / Exit & Rank-2 Branding
@@ -222,21 +222,21 @@ public func leaseGrantRegs(
     let pages = mapSize / 4096
     let va = try mem_kspace.kmapDevice(pa: types.PhysAddr(raw: alignedPa), size: mapSize, memtype: mmu.MEM_DEVICE)
 
-    gLeaseLock.lock()
     var regOk = false
-    // Safety: records mapped MMIO region in lease ledger for Step 9 unmapping.
-    with RawMemory {
-        var sp = MutSpan.raw(gLeases.ptr().cast[LeaseSlot]().offset(by: (leaseId &- 1).to[Int]()), count: 1)
-        if sp[0].inUse && !sp[0].gate.isClosing() {
-            regOk = do {
-                let _ = try sp[0].ledger.add(kind: .regs, arg0: va.raw, arg1: pages, arg2: 0)
-                true
-            } catch _ {
-                false
+    gLeaseLock.withLock({
+        // Safety: records mapped MMIO region in lease ledger for Step 9 unmapping.
+        with RawMemory {
+            var sp = MutSpan.raw(gLeases.ptr().cast[LeaseSlot]().offset(by: (leaseId &- 1).to[Int]()), count: 1)
+            if sp[0].inUse && !sp[0].gate.isClosing() {
+                regOk = do {
+                    let _ = try sp[0].ledger.add(kind: .regs, arg0: va.raw, arg1: pages, arg2: 0)
+                    true
+                } catch _ {
+                    false
+                }
             }
         }
-    }
-    gLeaseLock.unlock()
+    })
 
     if !regOk {
         mem_kspace.kmapEnd(va, pages: pages, freeFrames: false)
@@ -258,20 +258,20 @@ public func leaseGrantIrq(
         throw errno.EINVAL
     }
     let irqSlot = try exec_platform.irqRegister(irqNum: irqNum, handler: handler, ctx: ctx)
-    gLeaseLock.lock()
     var gid: UInt32 = lease_core.GRANT_NONE
-    // Safety: records IRQ slot in lease ledger for Step 4 mask & drain.
-    with RawMemory {
-        var sp = MutSpan.raw(gLeases.ptr().cast[LeaseSlot]().offset(by: (leaseId &- 1).to[Int]()), count: 1)
-        if sp[0].inUse && !sp[0].gate.isClosing() {
-            gid = do {
-                try sp[0].ledger.add(kind: .irq, arg0: irqSlot.to[UInt64](), arg1: irqNum.to[UInt64](), arg2: 0)
-            } catch _ {
-                lease_core.GRANT_NONE
+    gLeaseLock.withLock({
+        // Safety: records IRQ slot in lease ledger for Step 4 mask & drain.
+        with RawMemory {
+            var sp = MutSpan.raw(gLeases.ptr().cast[LeaseSlot]().offset(by: (leaseId &- 1).to[Int]()), count: 1)
+            if sp[0].inUse && !sp[0].gate.isClosing() {
+                gid = do {
+                    try sp[0].ledger.add(kind: .irq, arg0: irqSlot.to[UInt64](), arg1: irqNum.to[UInt64](), arg2: 0)
+                } catch _ {
+                    lease_core.GRANT_NONE
+                }
             }
         }
-    }
-    gLeaseLock.unlock()
+    })
     if gid == lease_core.GRANT_NONE {
         exec_platform.irqUnregisterAndDrain(irqSlot)
         throw errno.ENOMEM
@@ -292,20 +292,20 @@ public func leaseGrantPublish(
     if pSlot == 0 {
         throw errno.ENOMEM
     }
-    gLeaseLock.lock()
     var gid: UInt32 = lease_core.GRANT_NONE
-    // Safety: records publication slot in lease ledger for Step 1 revocation.
-    with RawMemory {
-        var sp = MutSpan.raw(gLeases.ptr().cast[LeaseSlot]().offset(by: (leaseId &- 1).to[Int]()), count: 1)
-        if sp[0].inUse && !sp[0].gate.isClosing() {
-            gid = do {
-                try sp[0].ledger.add(kind: .pub, arg0: pSlot.to[UInt64](), arg1: 0, arg2: 0)
-            } catch _ {
-                lease_core.GRANT_NONE
+    gLeaseLock.withLock({
+        // Safety: records publication slot in lease ledger for Step 1 revocation.
+        with RawMemory {
+            var sp = MutSpan.raw(gLeases.ptr().cast[LeaseSlot]().offset(by: (leaseId &- 1).to[Int]()), count: 1)
+            if sp[0].inUse && !sp[0].gate.isClosing() {
+                gid = do {
+                    try sp[0].ledger.add(kind: .pub, arg0: pSlot.to[UInt64](), arg1: 0, arg2: 0)
+                } catch _ {
+                    lease_core.GRANT_NONE
+                }
             }
         }
-    }
-    gLeaseLock.unlock()
+    })
     if gid == lease_core.GRANT_NONE {
         freePubSlot(pSlot)
         throw errno.ENOMEM
@@ -327,6 +327,7 @@ static gPubSlots: sync.StaticCell[[32]PubSlot] = sync.StaticCell[[32]PubSlot].ma
 
 func allocPubSlot(_ fnPtr: fn(UInt64) -> Unit, _ ctx: UInt64) -> UInt32 {
     gLeaseLock.lock()
+    defer { gLeaseLock.unlock() }
     var id: UInt32 = 0
     // Safety: gLeaseLock serializes gPubSlots.
     with RawMemory {
@@ -344,34 +345,32 @@ func allocPubSlot(_ fnPtr: fn(UInt64) -> Unit, _ ctx: UInt64) -> UInt32 {
             i = i &+ 1
         }
     }
-    gLeaseLock.unlock()
     id
 }
 
 func freePubSlot(_ slotId: UInt32) {
     if slotId == 0 || slotId.to[Int]() > 32 { return }
     gLeaseLock.lock()
+    defer { gLeaseLock.unlock() }
     // Safety: gLeaseLock serializes gPubSlots.
     with RawMemory {
         var sp = MutSpan.raw(gPubSlots.ptr().cast[PubSlot]().offset(by: (slotId &- 1).to[Int]()), count: 1)
         sp[0] = PubSlot.empty()
     }
-    gLeaseLock.unlock()
 }
 
 func takePubSlot(_ slotId: UInt32) -> ((fn(UInt64) -> Unit)?, UInt64) {
     if slotId == 0 || slotId.to[Int]() > 32 { return (nil, 0) }
     gLeaseLock.lock()
+    defer { gLeaseLock.unlock() }
     // Safety: gLeaseLock serializes gPubSlots.
-    let res: ((fn(UInt64) -> Unit)?, UInt64) = with RawMemory {
+    with RawMemory {
         var sp = MutSpan.raw(gPubSlots.ptr().cast[PubSlot]().offset(by: (slotId &- 1).to[Int]()), count: 1)
         let f = sp[0].onRevoke
         let c = sp[0].ctx
         sp[0] = PubSlot.empty()
         (f, c)
     }
-    gLeaseLock.unlock()
-    res
 }
 
 // Internal hooks for `core.dma` to record/remove active DMA grants in a lease ledger.
@@ -380,6 +379,7 @@ public func leaseLedgerAddDma(_ leaseId: UInt32, pa: UInt64, order: UInt32) thro
         throw errno.ENXIO
     }
     gLeaseLock.lock()
+    defer { gLeaseLock.unlock() }
     var gid: UInt32 = lease_core.GRANT_NONE
     // Safety: gLeaseLock serializes ledger mutations.
     with RawMemory {
@@ -392,7 +392,6 @@ public func leaseLedgerAddDma(_ leaseId: UInt32, pa: UInt64, order: UInt32) thro
             }
         }
     }
-    gLeaseLock.unlock()
     if gid == lease_core.GRANT_NONE {
         throw errno.ENXIO
     }
@@ -404,8 +403,9 @@ public func leaseLedgerRemoveDma(_ leaseId: UInt32, grantId: UInt32) -> Bool {
         return false
     }
     gLeaseLock.lock()
+    defer { gLeaseLock.unlock() }
     // Safety: gLeaseLock serializes ledger removal.
-    let removed: Bool = with RawMemory {
+    with RawMemory {
         var sp = MutSpan.raw(gLeases.ptr().cast[LeaseSlot]().offset(by: (leaseId &- 1).to[Int]()), count: 1)
         if sp[0].inUse {
             sp[0].ledger.remove(id: grantId)
@@ -413,20 +413,17 @@ public func leaseLedgerRemoveDma(_ leaseId: UInt32, grantId: UInt32) -> Bool {
             false
         }
     }
-    gLeaseLock.unlock()
-    removed
 }
 
 public func leaseLedgerCount(_ leaseId: UInt32) -> Int {
     if !validLease(leaseId) { return 0 }
     gLeaseLock.lock()
+    defer { gLeaseLock.unlock() }
     // Safety: gLeaseLock serializes ledger inspection.
-    let c: Int = with RawMemory {
+    with RawMemory {
         let sp = Span.raw(gLeases.ptr().cast[LeaseSlot]().offset(by: (leaseId &- 1).to[Int]()), count: 1)
         if sp[0].inUse { sp[0].ledger.activeCount } else { 0 }
     }
-    gLeaseLock.unlock()
-    c
 }
 
 public func leaseIsClosing(_ leaseId: UInt32) -> Bool {
@@ -450,30 +447,30 @@ extension KernelLeaseWorld: lease_core.LeaseWorld {
         var pubs: [16]UInt32 = [0; 16]
         var pubCnt: Int = 0
 
-        gLeaseLock.lock()
-        // Safety: gathers child leases and publications under gLeaseLock before invoking teardown.
-        with RawMemory {
-            var sp = MutSpan.raw(gLeases.ptr().cast[LeaseSlot]().offset(by: (leaseId &- 1).to[Int]()), count: 1)
-            sp[0].gate.close()
-            var i: Int = 0
-            while i < lease_core.LEASE_MAX_GRANTS {
-                if sp[0].ledger.entries[i].inUse {
-                    if sp[0].ledger.entries[i].kind == .child && childCnt < 16 {
-                        children[childCnt] = sp[0].ledger.entries[i].arg0.toWrapping[UInt32]()
-                        childCnt = childCnt &+ 1
-                        let gid = sp[0].ledger.entries[i].id
-                        let _ = sp[0].ledger.remove(id: gid)
-                    } else if sp[0].ledger.entries[i].kind == .pub && pubCnt < 16 {
-                        pubs[pubCnt] = sp[0].ledger.entries[i].arg0.toWrapping[UInt32]()
-                        pubCnt = pubCnt &+ 1
-                        let gid = sp[0].ledger.entries[i].id
-                        let _ = sp[0].ledger.remove(id: gid)
+        gLeaseLock.withLock({
+            // Safety: gathers child leases and publications under gLeaseLock before invoking teardown.
+            with RawMemory {
+                var sp = MutSpan.raw(gLeases.ptr().cast[LeaseSlot]().offset(by: (leaseId &- 1).to[Int]()), count: 1)
+                sp[0].gate.close()
+                var i: Int = 0
+                while i < lease_core.LEASE_MAX_GRANTS {
+                    if sp[0].ledger.entries[i].inUse {
+                        if sp[0].ledger.entries[i].kind == .child && childCnt < 16 {
+                            children[childCnt] = sp[0].ledger.entries[i].arg0.toWrapping[UInt32]()
+                            childCnt = childCnt &+ 1
+                            let gid = sp[0].ledger.entries[i].id
+                            let _ = sp[0].ledger.remove(id: gid)
+                        } else if sp[0].ledger.entries[i].kind == .pub && pubCnt < 16 {
+                            pubs[pubCnt] = sp[0].ledger.entries[i].arg0.toWrapping[UInt32]()
+                            pubCnt = pubCnt &+ 1
+                            let gid = sp[0].ledger.entries[i].id
+                            let _ = sp[0].ledger.remove(id: gid)
+                        }
                     }
+                    i = i &+ 1
                 }
-                i = i &+ 1
             }
-        }
-        gLeaseLock.unlock()
+        })
 
         // End children depth-first.
         var ci: Int = 0
@@ -495,13 +492,13 @@ extension KernelLeaseWorld: lease_core.LeaseWorld {
     }
 
     public inout func step2StopDriver(_ leaseId: UInt32, _ cause: lease_core.EndCause) {
-        gLeaseLock.lock()
-        // Safety: reads immutable ops/drvCtx under gLeaseLock.
-        let (stopFn, ctx): ((fn(UInt32, UInt64, lease_core.EndCause) -> Unit)?, UInt64) = with RawMemory {
-            let sp = Span.raw(gLeases.ptr().cast[LeaseSlot]().offset(by: (leaseId &- 1).to[Int]()), count: 1)
-            (sp[0].ops.stop, sp[0].drvCtx)
-        }
-        gLeaseLock.unlock()
+        let (stopFn, ctx): ((fn(UInt32, UInt64, lease_core.EndCause) -> Unit)?, UInt64) = gLeaseLock.withLock({
+            // Safety: reads immutable ops/drvCtx under gLeaseLock.
+            with RawMemory {
+                let sp = Span.raw(gLeases.ptr().cast[LeaseSlot]().offset(by: (leaseId &- 1).to[Int]()), count: 1)
+                (sp[0].ops.stop, sp[0].drvCtx)
+            }
+        })
         if let f = stopFn {
             f(leaseId, ctx, cause)
         }
@@ -515,22 +512,22 @@ extension KernelLeaseWorld: lease_core.LeaseWorld {
     public inout func step4StopEvents(_ leaseId: UInt32) {
         var irqSlots: [16]UInt32 = [0; 16]
         var irqCnt: Int = 0
-        gLeaseLock.lock()
-        // Safety: pops IRQ grants from ledger under gLeaseLock, then drains outside lock.
-        with RawMemory {
-            var sp = MutSpan.raw(gLeases.ptr().cast[LeaseSlot]().offset(by: (leaseId &- 1).to[Int]()), count: 1)
-            var i: Int = 0
-            while i < lease_core.LEASE_MAX_GRANTS {
-                if sp[0].ledger.entries[i].inUse && sp[0].ledger.entries[i].kind == .irq && irqCnt < 16 {
-                    irqSlots[irqCnt] = sp[0].ledger.entries[i].arg0.toWrapping[UInt32]()
-                    irqCnt = irqCnt &+ 1
-                    let gid = sp[0].ledger.entries[i].id
-                    let _ = sp[0].ledger.remove(id: gid)
+        gLeaseLock.withLock({
+            // Safety: pops IRQ grants from ledger under gLeaseLock, then drains outside lock.
+            with RawMemory {
+                var sp = MutSpan.raw(gLeases.ptr().cast[LeaseSlot]().offset(by: (leaseId &- 1).to[Int]()), count: 1)
+                var i: Int = 0
+                while i < lease_core.LEASE_MAX_GRANTS {
+                    if sp[0].ledger.entries[i].inUse && sp[0].ledger.entries[i].kind == .irq && irqCnt < 16 {
+                        irqSlots[irqCnt] = sp[0].ledger.entries[i].arg0.toWrapping[UInt32]()
+                        irqCnt = irqCnt &+ 1
+                        let gid = sp[0].ledger.entries[i].id
+                        let _ = sp[0].ledger.remove(id: gid)
+                    }
+                    i = i &+ 1
                 }
-                i = i &+ 1
             }
-        }
-        gLeaseLock.unlock()
+        })
         var k: Int = 0
         while k < irqCnt {
             exec_platform.irqUnregisterAndDrain(irqSlots[k])
@@ -539,21 +536,21 @@ extension KernelLeaseWorld: lease_core.LeaseWorld {
     }
 
     public inout func step5IsolateHardware(_ leaseId: UInt32) -> Bool {
-        gLeaseLock.lock()
-        // Safety: reads busIsolate hook under gLeaseLock.
-        let (isoFn, bctx): ((fn(UInt64) -> Bool)?, UInt64) = with RawMemory {
-            let sp = Span.raw(gLeases.ptr().cast[LeaseSlot]().offset(by: (leaseId &- 1).to[Int]()), count: 1)
-            (sp[0].ops.busIsolate, sp[0].busCtx)
-        }
-        gLeaseLock.unlock()
+        let (isoFn, bctx): ((fn(UInt64) -> Bool)?, UInt64) = gLeaseLock.withLock({
+            // Safety: reads busIsolate hook under gLeaseLock.
+            with RawMemory {
+                let sp = Span.raw(gLeases.ptr().cast[LeaseSlot]().offset(by: (leaseId &- 1).to[Int]()), count: 1)
+                (sp[0].ops.busIsolate, sp[0].busCtx)
+            }
+        })
         let iso = if let f = isoFn { f(bctx) } else { true }
         gLeaseLock.lock()
+        defer { gLeaseLock.unlock() }
         // Safety: records isolation outcome for Step 6.
         with RawMemory {
             var sp = MutSpan.raw(gLeases.ptr().cast[LeaseSlot]().offset(by: (leaseId &- 1).to[Int]()), count: 1)
             sp[0].hwIsolated = iso
         }
-        gLeaseLock.unlock()
         iso
     }
 
@@ -561,23 +558,23 @@ extension KernelLeaseWorld: lease_core.LeaseWorld {
         var pas: [32]UInt64 = [0; 32]
         var orders: [32]UInt32 = [0; 32]
         var cnt: Int = 0
-        gLeaseLock.lock()
-        // Safety: extracts remaining DMA ledger grants under gLeaseLock, settles frames outside lock.
-        with RawMemory {
-            var sp = MutSpan.raw(gLeases.ptr().cast[LeaseSlot]().offset(by: (leaseId &- 1).to[Int]()), count: 1)
-            var i: Int = 0
-            while i < lease_core.LEASE_MAX_GRANTS {
-                if sp[0].ledger.entries[i].inUse && sp[0].ledger.entries[i].kind == .dma && cnt < 32 {
-                    pas[cnt] = sp[0].ledger.entries[i].arg0
-                    orders[cnt] = sp[0].ledger.entries[i].arg1.toWrapping[UInt32]()
-                    cnt = cnt &+ 1
-                    let gid = sp[0].ledger.entries[i].id
-                    let _ = sp[0].ledger.remove(id: gid)
+        gLeaseLock.withLock({
+            // Safety: extracts remaining DMA ledger grants under gLeaseLock, settles frames outside lock.
+            with RawMemory {
+                var sp = MutSpan.raw(gLeases.ptr().cast[LeaseSlot]().offset(by: (leaseId &- 1).to[Int]()), count: 1)
+                var i: Int = 0
+                while i < lease_core.LEASE_MAX_GRANTS {
+                    if sp[0].ledger.entries[i].inUse && sp[0].ledger.entries[i].kind == .dma && cnt < 32 {
+                        pas[cnt] = sp[0].ledger.entries[i].arg0
+                        orders[cnt] = sp[0].ledger.entries[i].arg1.toWrapping[UInt32]()
+                        cnt = cnt &+ 1
+                        let gid = sp[0].ledger.entries[i].id
+                        let _ = sp[0].ledger.remove(id: gid)
+                    }
+                    i = i &+ 1
                 }
-                i = i &+ 1
             }
-        }
-        gLeaseLock.unlock()
+        })
         var k: Int = 0
         while k < cnt {
             mem_frames.frameReturnLent(types.PhysAddr(raw: pas[k]), order: orders[k], leaseId: leaseId, isolated: isolated)
@@ -586,13 +583,13 @@ extension KernelLeaseWorld: lease_core.LeaseWorld {
     }
 
     public inout func step7FailInflight(_ leaseId: UInt32, err: errno.Errno) {
-        gLeaseLock.lock()
-        // Safety: reads failInflight callback under gLeaseLock.
-        let (failFn, ctx): ((fn(UInt32, UInt64, errno.Errno) -> Unit)?, UInt64) = with RawMemory {
-            let sp = Span.raw(gLeases.ptr().cast[LeaseSlot]().offset(by: (leaseId &- 1).to[Int]()), count: 1)
-            (sp[0].ops.failInflight, sp[0].drvCtx)
-        }
-        gLeaseLock.unlock()
+        let (failFn, ctx): ((fn(UInt32, UInt64, errno.Errno) -> Unit)?, UInt64) = gLeaseLock.withLock({
+            // Safety: reads failInflight callback under gLeaseLock.
+            with RawMemory {
+                let sp = Span.raw(gLeases.ptr().cast[LeaseSlot]().offset(by: (leaseId &- 1).to[Int]()), count: 1)
+                (sp[0].ops.failInflight, sp[0].drvCtx)
+            }
+        })
         if let f = failFn {
             f(leaseId, ctx, err)
         }
@@ -613,12 +610,12 @@ extension KernelLeaseWorld: lease_core.LeaseWorld {
             }
             if (exec_sched.ticksNow() &- start) >= timeoutTicks {
                 gLeaseLock.lock()
+                defer { gLeaseLock.unlock() }
                 // Safety: marks lease stuck and pins state without freeing.
                 with RawMemory {
                     var sp = MutSpan.raw(gLeases.ptr().cast[LeaseSlot]().offset(by: (leaseId &- 1).to[Int]()), count: 1)
                     sp[0].state = .stuck
                 }
-                gLeaseLock.unlock()
                 return false
             }
             exec_sched.yield()
@@ -629,24 +626,24 @@ extension KernelLeaseWorld: lease_core.LeaseWorld {
         var vas: [16]UInt64 = [0; 16]
         var pages: [16]UInt64 = [0; 16]
         var regCnt: Int = 0
-        gLeaseLock.lock()
-        // Safety: gathers MMIO grants and destroy callback under gLeaseLock.
-        let (destroyFn, ctx): ((fn(UInt64) -> Unit)?, UInt64) = with RawMemory {
-            var sp = MutSpan.raw(gLeases.ptr().cast[LeaseSlot]().offset(by: (leaseId &- 1).to[Int]()), count: 1)
-            var i: Int = 0
-            while i < lease_core.LEASE_MAX_GRANTS {
-                if sp[0].ledger.entries[i].inUse && sp[0].ledger.entries[i].kind == .regs && regCnt < 16 {
-                    vas[regCnt] = sp[0].ledger.entries[i].arg0
-                    pages[regCnt] = sp[0].ledger.entries[i].arg1
-                    regCnt = regCnt &+ 1
-                    let gid = sp[0].ledger.entries[i].id
-                    let _ = sp[0].ledger.remove(id: gid)
+        let (destroyFn, ctx): ((fn(UInt64) -> Unit)?, UInt64) = gLeaseLock.withLock({
+            // Safety: gathers MMIO grants and destroy callback under gLeaseLock.
+            with RawMemory {
+                var sp = MutSpan.raw(gLeases.ptr().cast[LeaseSlot]().offset(by: (leaseId &- 1).to[Int]()), count: 1)
+                var i: Int = 0
+                while i < lease_core.LEASE_MAX_GRANTS {
+                    if sp[0].ledger.entries[i].inUse && sp[0].ledger.entries[i].kind == .regs && regCnt < 16 {
+                        vas[regCnt] = sp[0].ledger.entries[i].arg0
+                        pages[regCnt] = sp[0].ledger.entries[i].arg1
+                        regCnt = regCnt &+ 1
+                        let gid = sp[0].ledger.entries[i].id
+                        let _ = sp[0].ledger.remove(id: gid)
+                    }
+                    i = i &+ 1
                 }
-                i = i &+ 1
+                (sp[0].ops.destroy, sp[0].drvCtx)
             }
-            (sp[0].ops.destroy, sp[0].drvCtx)
-        }
-        gLeaseLock.unlock()
+        })
 
         if let f = destroyFn {
             f(ctx)
@@ -659,18 +656,18 @@ extension KernelLeaseWorld: lease_core.LeaseWorld {
     }
 
     public inout func step10CloseLedger(_ leaseId: UInt32) -> Int {
-        gLeaseLock.lock()
-        // Safety: verifies ledger empty and marks slot ENDED.
-        let rem: Int = with RawMemory {
-            var sp = MutSpan.raw(gLeases.ptr().cast[LeaseSlot]().offset(by: (leaseId &- 1).to[Int]()), count: 1)
-            let left = sp[0].ledger.activeCount
-            sp[0].state = .ended
-            if left == 0 {
-                sp[0].inUse = false
+        let rem: Int = gLeaseLock.withLock({
+            // Safety: verifies ledger empty and marks slot ENDED.
+            with RawMemory {
+                var sp = MutSpan.raw(gLeases.ptr().cast[LeaseSlot]().offset(by: (leaseId &- 1).to[Int]()), count: 1)
+                let left = sp[0].ledger.activeCount
+                sp[0].state = .ended
+                if left == 0 {
+                    sp[0].inUse = false
+                }
+                left
             }
-            left
-        }
-        gLeaseLock.unlock()
+        })
         if rem != 0 {
             var lb = log.LogBuf.empty()
             lb.appendStr("LEASE LEAK: lease=")
@@ -688,24 +685,24 @@ public func leaseEnd(_ leaseId: UInt32, cause: lease_core.EndCause) -> lease_cor
         return lease_core.EndingReport(finalState: .ended, isolated: true, leakedGrants: 0, stepsMask: 0)
     }
     var claimed = false
-    gLeaseLock.lock()
-    // Safety: idempotent claim of ending transition.
-    with RawMemory {
-        var sp = MutSpan.raw(gLeases.ptr().cast[LeaseSlot]().offset(by: (leaseId &- 1).to[Int]()), count: 1)
-        if sp[0].inUse {
-            let alreadyEnding: Bool = match sp[0].state {
-                case .ending: true
-                case .ended: true
-                case .stuck: true
-                case _: false
-            }
-            if !alreadyEnding {
-                sp[0].state = .ending
-                claimed = true
+    gLeaseLock.withLock({
+        // Safety: idempotent claim of ending transition.
+        with RawMemory {
+            var sp = MutSpan.raw(gLeases.ptr().cast[LeaseSlot]().offset(by: (leaseId &- 1).to[Int]()), count: 1)
+            if sp[0].inUse {
+                let alreadyEnding: Bool = match sp[0].state {
+                    case .ending: true
+                    case .ended: true
+                    case .stuck: true
+                    case _: false
+                }
+                if !alreadyEnding {
+                    sp[0].state = .ending
+                    claimed = true
+                }
             }
         }
-    }
-    gLeaseLock.unlock()
+    })
 
     if !claimed {
         return lease_core.EndingReport(finalState: .ended, isolated: true, leakedGrants: 0, stepsMask: 0)

@@ -365,22 +365,22 @@ public func memInit(_ info: boot_info.BootInfo) throws(errno.Errno) {
     with RawMemory { gBootMem.ptr().store(bm) }
 
     // 7. Initialize dynamic 32 KiB slot buddy (slot 0 reserved for early console).
-    gKspaceLock.lock()
-    // Safety: initializes dynamic VA slot buddy and per-CPU stack cache under gKspaceLock.
-    with RawMemory {
-        var bView = MutSpan.raw(gDynBuddy.ptr(), count: 1)
-        var nView = MutSpan.raw(gDynNodes.ptr().cast[buddy.BuddyNode](), count: DYN_SLOT_COUNT)
-        buddy.buddyInit(&bView[0], &nView, capacity: DYN_SLOT_COUNT.toWrapping[UInt32]())
-        buddy.buddyAddRange(&bView[0], &nView, startIdx: 1, count: (DYN_SLOT_COUNT &- 1).toWrapping[UInt32]())
+    gKspaceLock.withLock({
+        // Safety: initializes dynamic VA slot buddy and per-CPU stack cache under gKspaceLock.
+        with RawMemory {
+            var bView = MutSpan.raw(gDynBuddy.ptr(), count: 1)
+            var nView = MutSpan.raw(gDynNodes.ptr().cast[buddy.BuddyNode](), count: DYN_SLOT_COUNT)
+            buddy.buddyInit(&bView[0], &nView, capacity: DYN_SLOT_COUNT.toWrapping[UInt32]())
+            buddy.buddyAddRange(&bView[0], &nView, startIdx: 1, count: (DYN_SLOT_COUNT &- 1).toWrapping[UInt32]())
 
-        let sc = gStackCache.ptr().cast[PcpuStackCache]()
-        var c: Int = 0
-        while c < types.MAX_CPUS {
-            sc.offset(by: c).store(PcpuStackCache.empty())
-            c = c &+ 1
+            let sc = gStackCache.ptr().cast[PcpuStackCache]()
+            var c: Int = 0
+            while c < types.MAX_CPUS {
+                sc.offset(by: c).store(PcpuStackCache.empty())
+                c = c &+ 1
+            }
         }
-    }
-    gKspaceLock.unlock()
+    })
 
     // 8. Initialize the 20 standard kernel slab zones.
     mem_zone.zonesBootstrap()
@@ -456,19 +456,19 @@ public func kmapMemory(pages: UInt64, prot: UInt8) throws(errno.Errno) -> types.
             let dva = address_map.physToDirect(pa).raw
             // Safety: zeroes freshly allocated frame via direct map.
             with RawMemory { zeroPageVa(dva) }
-            gKspaceLock.lock()
-            let ok = do {
-                try walker.ptMap(
-                    lay, &ops, rootPa: rootPa,
-                    va: types.KernVAddr(raw: baseVa &+ mapped * 4096),
-                    pa: pa, size: 4096,
-                    prot: prot, memtype: mmu.MEM_NORMAL, user: false, global: true
-                )
-                true
-            } catch _ {
-                false
-            }
-            gKspaceLock.unlock()
+            let ok: Bool = gKspaceLock.withLock({
+                do {
+                    try walker.ptMap(
+                        lay, &ops, rootPa: rootPa,
+                        va: types.KernVAddr(raw: baseVa &+ mapped * 4096),
+                        pa: pa, size: 4096,
+                        prot: prot, memtype: mmu.MEM_NORMAL, user: false, global: true
+                    )
+                    true
+                } catch _ {
+                    false
+                }
+            })
             if !ok {
                 mem_frames.frameFree(pa, expectedUse: mem_frames.USE_KMAP)
                 if mapped > 0 {
@@ -521,20 +521,20 @@ public func kmapDevice(pa: types.PhysAddr, size: UInt64, memtype: UInt8) throws(
     let rootPa = memKernelRoot()
     var ops = KernelPtOps()
 
-    gKspaceLock.lock()
-    let ok = do {
-        try walker.ptMap(
-            lay, &ops, rootPa: rootPa,
-            va: types.KernVAddr(raw: baseVa),
-            pa: types.PhysAddr(raw: paAligned),
-            size: span,
-            prot: mmu.PROT_RW, memtype: memtype, user: false, global: true
-        )
-        true
-    } catch _ {
-        false
-    }
-    gKspaceLock.unlock()
+    let ok: Bool = gKspaceLock.withLock({
+        do {
+            try walker.ptMap(
+                lay, &ops, rootPa: rootPa,
+                va: types.KernVAddr(raw: baseVa),
+                pa: types.PhysAddr(raw: paAligned),
+                size: span,
+                prot: mmu.PROT_RW, memtype: memtype, user: false, global: true
+            )
+            true
+        } catch _ {
+            false
+        }
+    })
 
     if !ok {
         dynFreeSlots(slot, order)
@@ -559,21 +559,21 @@ public func kmapEnd(_ va: types.KernVAddr, pages: UInt64, freeFrames: Bool) {
     var toFree: [64]UInt64 = [0; 64]
     var nFree: Int = 0
 
-    gKspaceLock.lock()
-    if freeFrames {
-        var i: UInt64 = 0
-        while i < pages {
-            if let res = walker.ptLookup(lay, ops, rootPa: rootPa, va: types.KernVAddr(raw: baseVa &+ i * 4096)) {
-                if res.decoded.kind == mmu.PTE_LEAF && nFree < 64 {
-                    toFree[nFree] = res.decoded.pa.raw
-                    nFree = nFree &+ 1
+    gKspaceLock.withLock({
+        if freeFrames {
+            var i: UInt64 = 0
+            while i < pages {
+                if let res = walker.ptLookup(lay, ops, rootPa: rootPa, va: types.KernVAddr(raw: baseVa &+ i * 4096)) {
+                    if res.decoded.kind == mmu.PTE_LEAF && nFree < 64 {
+                        toFree[nFree] = res.decoded.pa.raw
+                        nFree = nFree &+ 1
+                    }
                 }
+                i = i &+ 1
             }
-            i = i &+ 1
         }
-    }
-    walker.ptUnmap(lay, &ops, rootPa: rootPa, va: types.KernVAddr(raw: baseVa), size: pages * 4096)
-    gKspaceLock.unlock()
+        walker.ptUnmap(lay, &ops, rootPa: rootPa, va: types.KernVAddr(raw: baseVa), size: pages * 4096)
+    })
 
     mem_shootdown.tlbShootdown(types.KernVAddr(raw: baseVa), pages: pages)
 
@@ -626,19 +626,19 @@ public func kstackAlloc() throws(errno.Errno) -> UInt64 {
             let dva = address_map.physToDirect(pa).raw
             // Safety: zeroes freshly allocated stack page via direct map.
             with RawMemory { zeroPageVa(dva) }
-            gKspaceLock.lock()
-            let ok = do {
-                try walker.ptMap(
-                    lay, &ops, rootPa: rootPa,
-                    va: types.KernVAddr(raw: stackVa &+ got.to[UInt64]() * 4096),
-                    pa: pa, size: 4096,
-                    prot: mmu.PROT_RW, memtype: mmu.MEM_NORMAL, user: false, global: true
-                )
-                true
-            } catch _ {
-                false
-            }
-            gKspaceLock.unlock()
+            let ok: Bool = gKspaceLock.withLock({
+                do {
+                    try walker.ptMap(
+                        lay, &ops, rootPa: rootPa,
+                        va: types.KernVAddr(raw: stackVa &+ got.to[UInt64]() * 4096),
+                        pa: pa, size: 4096,
+                        prot: mmu.PROT_RW, memtype: mmu.MEM_NORMAL, user: false, global: true
+                    )
+                    true
+                } catch _ {
+                    false
+                }
+            })
             if !ok {
                 mem_frames.frameFree(pa, expectedUse: mem_frames.USE_STACK)
                 break
@@ -651,9 +651,9 @@ public func kstackAlloc() throws(errno.Errno) -> UInt64 {
 
     if got < 4 {
         if got > 0 {
-            gKspaceLock.lock()
-            walker.ptUnmap(lay, &ops, rootPa: rootPa, va: types.KernVAddr(raw: stackVa), size: got.to[UInt64]() * 4096)
-            gKspaceLock.unlock()
+            gKspaceLock.withLock({
+                walker.ptUnmap(lay, &ops, rootPa: rootPa, va: types.KernVAddr(raw: stackVa), size: got.to[UInt64]() * 4096)
+            })
             mem_shootdown.tlbShootdown(types.KernVAddr(raw: stackVa), pages: got.to[UInt64]())
             var i: Int = 0
             while i < got {
@@ -705,25 +705,25 @@ public func kstackFree(_ stackTop: UInt64) {
 
     var pages: [4]UInt64 = [0; 4]
     var nFree: Int = 0
-    gKspaceLock.lock()
-    var i: Int = 0
-    while i < 4 {
-        if let res = walker.ptLookup(lay, ops, rootPa: rootPa, va: types.KernVAddr(raw: stackVa &+ i.to[UInt64]() * 4096)) {
-            if res.decoded.kind == mmu.PTE_LEAF {
-                pages[nFree] = res.decoded.pa.raw
-                nFree = nFree &+ 1
+    gKspaceLock.withLock({
+        var i: Int = 0
+        while i < 4 {
+            if let res = walker.ptLookup(lay, ops, rootPa: rootPa, va: types.KernVAddr(raw: stackVa &+ i.to[UInt64]() * 4096)) {
+                if res.decoded.kind == mmu.PTE_LEAF {
+                    pages[nFree] = res.decoded.pa.raw
+                    nFree = nFree &+ 1
+                }
             }
+            i = i &+ 1
         }
-        i = i &+ 1
-    }
-    walker.ptUnmap(lay, &ops, rootPa: rootPa, va: types.KernVAddr(raw: stackVa), size: address_map.STACK_SIZE)
-    gKspaceLock.unlock()
+        walker.ptUnmap(lay, &ops, rootPa: rootPa, va: types.KernVAddr(raw: stackVa), size: address_map.STACK_SIZE)
+    })
 
     mem_shootdown.tlbShootdown(types.KernVAddr(raw: stackVa), pages: 4)
-    i = 0
-    while i < nFree {
-        mem_frames.frameFree(types.PhysAddr(raw: pages[i]), expectedUse: mem_frames.USE_STACK)
-        i = i &+ 1
+    var fi: Int = 0
+    while fi < nFree {
+        mem_frames.frameFree(types.PhysAddr(raw: pages[fi]), expectedUse: mem_frames.USE_STACK)
+        fi = fi &+ 1
     }
     dynFreeSlots(slot, 0)
 }

@@ -42,12 +42,12 @@ static gShrinkers: sync.StaticCell[[MAX_SHRINKERS]ShrinkerSlot] = sync.StaticCel
 public func pcacheAttachPager(_ objId: UInt32, _ ops: PagerOps) {
     if objId == 0 || objId.to[Int]() > mem_vmobj.MAX_VM_OBJS { return }
     gPcacheLock.lock()
+    defer { gPcacheLock.unlock() }
     // Safety: gPcacheLock serializes pager binding table.
     with RawMemory {
         var sp = MutSpan.raw(gPagers.ptr().cast[PagerOps]().offset(by: (objId &- 1).to[Int]()), count: 1)
         sp[0] = ops
     }
-    gPcacheLock.unlock()
 }
 
 public func pcacheDetachPager(_ objId: UInt32) {
@@ -59,13 +59,12 @@ func getPager(_ objId: UInt32) -> PagerOps {
         return PagerOps.empty()
     }
     gPcacheLock.lock()
+    defer { gPcacheLock.unlock() }
     // Safety: reads pager descriptor under gPcacheLock.
-    let ops: PagerOps = with RawMemory {
+    with RawMemory {
         let sp = Span.raw(gPagers.ptr().cast[PagerOps]().offset(by: (objId &- 1).to[Int]()), count: 1)
         sp[0]
     }
-    gPcacheLock.unlock()
-    ops
 }
 
 func fetchPageViaPager(_ objId: UInt32, pageIdx: UInt64, pager: PagerOps) using exec_sched.Sleepable throws(errno.Errno) {
@@ -246,6 +245,7 @@ public func pcacheReclaimClean(_ objId: UInt32, targetPages: Int) -> Int {
 
 public func shrinkerRegister(ctx: UInt64, shrink: fn(UInt64, Int) -> Int) -> Bool {
     gPcacheLock.lock()
+    defer { gPcacheLock.unlock() }
     var ok = false
     // Safety: gPcacheLock serializes gShrinkers.
     with RawMemory {
@@ -263,7 +263,6 @@ public func shrinkerRegister(ctx: UInt64, shrink: fn(UInt64, Int) -> Int) -> Boo
             i = i &+ 1
         }
     }
-    gPcacheLock.unlock()
     ok
 }
 
@@ -273,22 +272,22 @@ public func pageDaemonReclaim(targetPages: Int) -> Int {
     var ctxs: [16]UInt64 = [0; 16]
     var count: Int = 0
 
-    gPcacheLock.lock()
-    // Safety: snapshots shrinker callbacks under gPcacheLock so they run unlocked.
-    with RawMemory {
-        let base = gShrinkers.ptr().cast[ShrinkerSlot]()
-        var i: Int = 0
-        while i < MAX_SHRINKERS {
-            let sp = Span.raw(base.offset(by: i), count: 1)
-            if sp[0].inUse {
-                fns[count] = sp[0].shrink
-                ctxs[count] = sp[0].ctx
-                count = count &+ 1
+    gPcacheLock.withLock({
+        // Safety: snapshots shrinker callbacks under gPcacheLock so they run unlocked.
+        with RawMemory {
+            let base = gShrinkers.ptr().cast[ShrinkerSlot]()
+            var i: Int = 0
+            while i < MAX_SHRINKERS {
+                let sp = Span.raw(base.offset(by: i), count: 1)
+                if sp[0].inUse {
+                    fns[count] = sp[0].shrink
+                    ctxs[count] = sp[0].ctx
+                    count = count &+ 1
+                }
+                i = i &+ 1
             }
-            i = i &+ 1
         }
-    }
-    gPcacheLock.unlock()
+    })
 
     var reclaimed: Int = 0
     var k: Int = 0

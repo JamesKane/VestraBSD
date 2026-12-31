@@ -49,12 +49,7 @@ func buildMachineGraph(_ info: boot_info.BootInfo, _ g: inout graph.Graph) -> Bo
     // 1. Check EFI System Table for ACPI 2.0 RSDP (preferred on amd64 & arm64) or FDT.
     var efiDtbPa = types.PhysAddr(raw: 0)
     if info.hasFwHandle && info.fwHandle != 0 {
-        let tabs: acpi.EfiTables? = do {
-            try acpi.efiFindTables(rd, efiSystab: types.PhysAddr(raw: info.fwHandle))
-        } catch _ {
-            nil
-        }
-        if let t = tabs {
+        if let t = try? acpi.efiFindTables(rd, efiSystab: types.PhysAddr(raw: info.fwHandle)) {
             efiDtbPa = t.dtbPa
             if t.rsdpPa.raw != 0 {
                 let ok: Bool = do {

@@ -98,8 +98,7 @@ public func runM3UnbindSelfTest() using exec_sched.Sleepable -> Bool {
     log.logLine("  [OK] virtio-rng entropy read (64 bytes)")
 
     // 2. Memory disk (md0) creation, read/write round-trip, and orphan teardown
-    let mdPidOpt: UInt32? = do { try graph.geomCreateMd(sizeBytes: 65536) } catch _ { nil }
-    let mdPid = if let p = mdPidOpt { p } else { log.logLine("FAIL: geomCreateMd"); return false }
+    let mdPid = if let p = try? graph.geomCreateMd(sizeBytes: 65536) { p } else { log.logLine("FAIL: geomCreateMd"); return false }
     var wblk: [512]UInt8 = [0; 512]
     var rblk: [512]UInt8 = [0; 512]
     i = 0
@@ -167,17 +166,14 @@ public func runM3UnbindSelfTest() using exec_sched.Sleepable -> Bool {
     var tSlots: [3]UInt16 = [0; 3]
     var w: Int = 0
     while w < 3 {
-        let sOpt: UInt16? = do {
-            try exec_sched.threadSpawn(
-                name: "vblk-io",
-                entry: unbindIoWorker,
-                arg: w.to[UInt64](),
-                priority: exec_sched.PRIO_NORMAL,
-                cpuBinding: types.CPU_NONE,
-                joinable: true
-            )
-        } catch _ { nil }
-        if let ts = sOpt { tSlots[w] = ts } else { log.logLine("FAIL: spawn worker"); return false }
+        if let ts = try? exec_sched.threadSpawn(
+            name: "vblk-io",
+            entry: unbindIoWorker,
+            arg: w.to[UInt64](),
+            priority: exec_sched.PRIO_NORMAL,
+            cpuBinding: types.CPU_NONE,
+            joinable: true
+        ) { tSlots[w] = ts } else { log.logLine("FAIL: spawn worker"); return false }
         w = w &+ 1
     }
 

@@ -67,26 +67,26 @@ public func irqRegister(
     handler: fn(UInt64) -> Bool,
     ctx: UInt64
 ) throws(errno.Errno) -> UInt32 {
-    gExtIrqLock.lock()
     var slotId: UInt32 = 0
-    // Safety: gExtIrqLock serializes mutations to gExtIrqs.
-    with RawMemory {
-        let base = gExtIrqs.ptr().cast[ExtIrqSlot]()
-        var i: Int = 0
-        while i < MAX_EXT_IRQS {
-            var sp = MutSpan.raw(base.offset(by: i), count: 1)
-            if sp[0].active.load(order: .relaxed) == 0 && sp[0].inFlight.load(order: .acquire) == 0 {
-                sp[0].irqNum = irqNum
-                sp[0].ctx = ctx
-                sp[0].handler = handler
-                sp[0].active.store(1, order: .release)
-                slotId = (i &+ 1).toWrapping[UInt32]()
-                break
+    gExtIrqLock.withLock({
+        // Safety: gExtIrqLock serializes mutations to gExtIrqs.
+        with RawMemory {
+            let base = gExtIrqs.ptr().cast[ExtIrqSlot]()
+            var i: Int = 0
+            while i < MAX_EXT_IRQS {
+                var sp = MutSpan.raw(base.offset(by: i), count: 1)
+                if sp[0].active.load(order: .relaxed) == 0 && sp[0].inFlight.load(order: .acquire) == 0 {
+                    sp[0].irqNum = irqNum
+                    sp[0].ctx = ctx
+                    sp[0].handler = handler
+                    sp[0].active.store(1, order: .release)
+                    slotId = (i &+ 1).toWrapping[UInt32]()
+                    break
+                }
+                i = i &+ 1
             }
-            i = i &+ 1
         }
-    }
-    gExtIrqLock.unlock()
+    })
     if slotId == 0 {
         throw errno.ENOMEM
     }
@@ -101,26 +101,26 @@ public func irqUnregisterAndDrain(_ slotId: UInt32) {
     let idx = (slotId &- 1).to[Int]()
     var irqToCheck: UInt32 = 0
     var stillShared = false
-    gExtIrqLock.lock()
-    // Safety: gExtIrqLock serializes deactivation of external IRQ handler slot.
-    with RawMemory {
-        let base = gExtIrqs.ptr().cast[ExtIrqSlot]()
-        var sp = MutSpan.raw(base.offset(by: idx), count: 1)
-        if sp[0].active.load(order: .relaxed) != 0 {
-            irqToCheck = sp[0].irqNum
-            sp[0].active.store(0, order: .seqCst)
-            var i: Int = 0
-            while i < MAX_EXT_IRQS {
-                let o = Span.raw(base.offset(by: i), count: 1)
-                if o[0].active.load(order: .acquire) != 0 && o[0].irqNum == irqToCheck {
-                    stillShared = true
-                    break
+    gExtIrqLock.withLock({
+        // Safety: gExtIrqLock serializes deactivation of external IRQ handler slot.
+        with RawMemory {
+            let base = gExtIrqs.ptr().cast[ExtIrqSlot]()
+            var sp = MutSpan.raw(base.offset(by: idx), count: 1)
+            if sp[0].active.load(order: .relaxed) != 0 {
+                irqToCheck = sp[0].irqNum
+                sp[0].active.store(0, order: .seqCst)
+                var i: Int = 0
+                while i < MAX_EXT_IRQS {
+                    let o = Span.raw(base.offset(by: i), count: 1)
+                    if o[0].active.load(order: .acquire) != 0 && o[0].irqNum == irqToCheck {
+                        stillShared = true
+                        break
+                    }
+                    i = i &+ 1
                 }
-                i = i &+ 1
             }
         }
-    }
-    gExtIrqLock.unlock()
+    })
 
     if irqToCheck != 0 && !stillShared {
         platform_hw.archIntcDisableIrq(irqToCheck)
@@ -139,6 +139,7 @@ public func irqUnregisterAndDrain(_ slotId: UInt32) {
         console.platformCpuRelax()
     }
     gExtIrqLock.lock()
+    defer { gExtIrqLock.unlock() }
     // Safety: inFlight == 0 and active == 0, safe to clear handler pointer.
     with RawMemory {
         var sp = MutSpan.raw(gExtIrqs.ptr().cast[ExtIrqSlot]().offset(by: idx), count: 1)
@@ -146,7 +147,6 @@ public func irqUnregisterAndDrain(_ slotId: UInt32) {
         sp[0].ctx = 0
         sp[0].irqNum = 0
     }
-    gExtIrqLock.unlock()
 }
 
 func dispatchExternalIrq(_ irqNum: UInt32) {

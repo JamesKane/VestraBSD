@@ -220,9 +220,8 @@ func e1kRxWorker(_ arg: UInt64) using exec_sched.Sleepable {
         if !alive || lid == lease.LEASE_NONE { return }
 
         var gotAny = false
-        let gateTokOpt: lease_core.GateToken? = do {
-            try lease.leaseEnter(lid)
-        } catch _ { nil }
+        // VB-WORKAROUND-09 (BUG-M6-01): `try?` on linear return trips MIR rule 6.
+        let gateTokOpt: lease_core.GateToken? = do { try lease.leaseEnter(lid) } catch _ { nil }
         if let gateTok = sink gateTokOpt {
             defer { lease.leaseLeave(gateTok) }
             var budget: Int = 32
@@ -283,9 +282,8 @@ func e1kTxRaw(_ ctx: UInt64, _ frame: Span[UInt8], _ len: Int) -> errno.Errno? {
     })
     if lid == lease.LEASE_NONE { return errno.ENXIO }
 
-    let gateTokOpt: lease_core.GateToken? = do {
-        try lease.leaseEnter(lid)
-    } catch _ { nil }
+    // VB-WORKAROUND-09 (BUG-M6-01): `try?` on linear return trips MIR rule 6.
+    let gateTokOpt: lease_core.GateToken? = do { try lease.leaseEnter(lid) } catch _ { nil }
     let gateTok = if let g = sink gateTokOpt { g } else { return errno.ENXIO }
     defer { lease.leaseLeave(gateTok) }
 
@@ -426,19 +424,17 @@ public func e1000Attach(_ d: pci_types.PciDev) using exec_sched.Sleepable throws
             mac[4] = (rah0 & 0xff).toWrapping[UInt8]()
             mac[5] = ((rah0 >> 8) & 0xff).toWrapping[UInt8]()
         } else {
-            if let w0 = e1kReadEeprom(regs, addr: 0) {
-                if let w1 = e1kReadEeprom(regs, addr: 1) {
-                    if let w2 = e1kReadEeprom(regs, addr: 2) {
-                        if w0 != 0 || w1 != 0 || w2 != 0 {
-                            mac[0] = (w0 & 0xff).toWrapping[UInt8]()
-                            mac[1] = (w0 >> 8).toWrapping[UInt8]()
-                            mac[2] = (w1 & 0xff).toWrapping[UInt8]()
-                            mac[3] = (w1 >> 8).toWrapping[UInt8]()
-                            mac[4] = (w2 & 0xff).toWrapping[UInt8]()
-                            mac[5] = (w2 >> 8).toWrapping[UInt8]()
-                        }
+            match (e1kReadEeprom(regs, addr: 0), e1kReadEeprom(regs, addr: 1), e1kReadEeprom(regs, addr: 2)) {
+                case (let w0?, let w1?, let w2?):
+                    if w0 != 0 || w1 != 0 || w2 != 0 {
+                        mac[0] = (w0 & 0xff).toWrapping[UInt8]()
+                        mac[1] = (w0 >> 8).toWrapping[UInt8]()
+                        mac[2] = (w1 & 0xff).toWrapping[UInt8]()
+                        mac[3] = (w1 >> 8).toWrapping[UInt8]()
+                        mac[4] = (w2 & 0xff).toWrapping[UInt8]()
+                        mac[5] = (w2 >> 8).toWrapping[UInt8]()
                     }
-                }
+                case _: ()
             }
         }
         let wRal: UInt32 = mac[0].to[UInt32]() | (mac[1].to[UInt32]() << 8) | (mac[2].to[UInt32]() << 16) | (mac[3].to[UInt32]() << 24)

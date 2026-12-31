@@ -487,9 +487,8 @@ func xhciKbdWorker(_ arg: UInt64) using exec_sched.Sleepable {
         })
         if !alive || lid == lease.LEASE_NONE { return }
 
-        let gateTokOpt: lease_core.GateToken? = do {
-            try lease.leaseEnter(lid)
-        } catch _ { nil }
+        // VB-WORKAROUND-09 (BUG-M6-01): `try?` on linear return trips MIR rule 6.
+        let gateTokOpt: lease_core.GateToken? = do { try lease.leaseEnter(lid) } catch _ { nil }
         if let gateTok = sink gateTokOpt {
             defer { lease.leaseLeave(gateTok) }
             let (regs, dbOff, bufDma): (mmio.RegHandle, UInt, dma.DmaCoherentHandle) = gXhci.withLock({ tbl =>
@@ -670,9 +669,8 @@ func xhciMsdDoIo(
     })
     if !valid || lid == lease.LEASE_NONE { return errno.ENXIO }
 
-    let gateTokOpt: lease_core.GateToken? = do {
-        try lease.leaseEnter(lid)
-    } catch _ { nil }
+    // VB-WORKAROUND-09 (BUG-M6-01): `try?` on linear return trips MIR rule 6.
+    let gateTokOpt: lease_core.GateToken? = do { try lease.leaseEnter(lid) } catch _ { nil }
     let gateTok = if let g = sink gateTokOpt { g } else { return errno.ENXIO }
     defer { lease.leaseLeave(gateTok) }
 
@@ -695,9 +693,8 @@ func xhciMsdDoIo(
         var chunk = len &- done
         if chunk > 32768 { chunk = 32768 }
         let dir: dma.DmaDir = if op == block.BLK_OP_WRITE { .toDevice } else { .fromDevice }
-        let loanOpt: dma.DmaLoan? = do {
-            try dma.dmaAllocLoan(leaseId: lid, view: view, byteLen: chunk, dir: dir)
-        } catch _ { nil }
+        // VB-WORKAROUND-09 (BUG-M6-01): `try?` on linear return trips MIR rule 6.
+        let loanOpt: dma.DmaLoan? = do { try dma.dmaAllocLoan(leaseId: lid, view: view, byteLen: chunk, dir: dir) } catch _ { nil }
         let loan = if let l = sink loanOpt { l } else { return errno.ENOMEM }
         if op == block.BLK_OP_WRITE {
             loan.writeFrom(src, offset: done, len: chunk)

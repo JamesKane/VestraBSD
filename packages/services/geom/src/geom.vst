@@ -271,8 +271,7 @@ func enterProvider(_ id: UInt32) throws(errno.Errno) -> (lease_core.GateToken, P
         if !st.providers[idx].inUse || st.providers[idx].orphaned {
             return nil
         }
-        let cpuOpt: UInt32? = do { try st.providers[idx].gate.enter(cpu: 0) } catch _ { nil }
-        if let c = cpuOpt {
+        if let c = try? st.providers[idx].gate.enter(cpu: 0) {
             (c, st.providers[idx].info.clone())
         } else {
             nil
@@ -324,19 +323,15 @@ public func geomRead(
         let _ = bio.complete(errno.EINVAL)
         throw errno.EINVAL
     }
-    let entered: (lease_core.GateToken, ProviderInfo)? = do {
-        try enterProvider(providerId)
-    } catch _ { nil }
+    // VB-WORKAROUND-09 (BUG-M6-01): `try?` on linear return trips MIR rule 6.
+    let entered: (lease_core.GateToken, ProviderInfo)? = do { try enterProvider(providerId) } catch _ { nil }
     let (tok, info) = if let pair = sink entered { pair } else {
         let _ = bio.complete(errno.ENXIO)
         throw errno.ENXIO
     }
     defer { leaveProvider(tok) }
 
-    let resolved: (ProviderInfo, UInt64)? = do {
-        try resolveRoot(info, relOff: offset, len: len.to[UInt64]())
-    } catch _ { nil }
-    let (root, absOff) = if let pair = sink resolved { pair } else {
+    let (root, absOff) = if let pair = try? resolveRoot(info, relOff: offset, len: len.to[UInt64]()) { pair } else {
         let _ = bio.complete(errno.EINVAL)
         throw errno.EINVAL
     }
@@ -395,9 +390,8 @@ public func geomWrite(
         let _ = bio.complete(errno.EINVAL)
         throw errno.EINVAL
     }
-    let entered: (lease_core.GateToken, ProviderInfo)? = do {
-        try enterProvider(providerId)
-    } catch _ { nil }
+    // VB-WORKAROUND-09 (BUG-M6-01): `try?` on linear return trips MIR rule 6.
+    let entered: (lease_core.GateToken, ProviderInfo)? = do { try enterProvider(providerId) } catch _ { nil }
     let (tok, info) = if let pair = sink entered { pair } else {
         let _ = bio.complete(errno.ENXIO)
         throw errno.ENXIO
@@ -409,10 +403,7 @@ public func geomWrite(
         throw errno.EROFS
     }
 
-    let resolved: (ProviderInfo, UInt64)? = do {
-        try resolveRoot(info, relOff: offset, len: len.to[UInt64]())
-    } catch _ { nil }
-    let (root, absOff) = if let pair = sink resolved { pair } else {
+    let (root, absOff) = if let pair = try? resolveRoot(info, relOff: offset, len: len.to[UInt64]()) { pair } else {
         let _ = bio.complete(errno.EINVAL)
         throw errno.EINVAL
     }
@@ -450,19 +441,15 @@ public func geomWrite(
 
 public func geomFlush(_ providerId: UInt32) using exec_sched.Sleepable throws(errno.Errno) {
     let bio = BioRequest.start(providerId: providerId, cmd: .flush, offset: 0, length: 0)
-    let entered: (lease_core.GateToken, ProviderInfo)? = do {
-        try enterProvider(providerId)
-    } catch _ { nil }
+    // VB-WORKAROUND-09 (BUG-M6-01): `try?` on linear return trips MIR rule 6.
+    let entered: (lease_core.GateToken, ProviderInfo)? = do { try enterProvider(providerId) } catch _ { nil }
     let (tok, info) = if let pair = sink entered { pair } else {
         let _ = bio.complete(errno.ENXIO)
         throw errno.ENXIO
     }
     defer { leaveProvider(tok) }
 
-    let resolved: (ProviderInfo, UInt64)? = do {
-        try resolveRoot(info, relOff: 0, len: 0)
-    } catch _ { nil }
-    let (root, _) = if let pair = sink resolved { pair } else {
+    let (root, _) = if let pair = try? resolveRoot(info, relOff: 0, len: 0) { pair } else {
         let _ = bio.complete(errno.ENXIO)
         throw errno.ENXIO
     }
@@ -587,8 +574,7 @@ public func geomTaste(_ diskProviderId: UInt32) using exec_sched.Sleepable {
         pInfo.name = pname
         pInfo.nameLen = plen
 
-        let partPidOpt: UInt32? = do { try allocProvider(info: pInfo) } catch _ { nil }
-        if let partPid = partPidOpt {
+        if let partPid = try? allocProvider(info: pInfo) {
             var lb = log.LogBuf.empty()
             lb.appendStr("  geom: ")
             var k: Int = 0
@@ -703,8 +689,7 @@ func onBlockAttach(_ devId: UInt32) using exec_sched.Sleepable {
     }
     pInfo.nameLen = k
 
-    let pidOpt: UInt32? = do { try allocProvider(info: pInfo) } catch _ { nil }
-    if let pid = pidOpt {
+    if let pid = try? allocProvider(info: pInfo) {
         geomTaste(pid)
     }
 }

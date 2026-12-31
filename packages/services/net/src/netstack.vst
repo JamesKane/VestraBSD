@@ -1456,10 +1456,7 @@ func processL2Frame(ifIndex: UInt32, frame: Span[UInt8], len: Int, alreadyTapped
 
         // Auto-reply to ICMPv4 Echo Request for our address
         if ip4.proto == netparse.IPPROTO_ICMP && l4Len >= netparse.ICMP4_HLEN {
-            let icmpOpt: netparse.Icmp4Hdr? = do {
-                try netparse.parseIcmp4(frame, l4Off, l4Len, checkCksum: true)
-            } catch _ { nil }
-            if let icmp = icmpOpt {
+            if let icmp = try? netparse.parseIcmp4(frame, l4Off, l4Len, checkCksum: true) {
                 if icmp.msgType == netparse.ICMP4_ECHO_REQUEST {
                     let mine: Bool = gStack.withLock({ ns => isLocalAddr4Locked(ns, ip4.dst) })
                     if mine && l4Len <= 1500 {
@@ -1496,10 +1493,7 @@ func processL2Frame(ifIndex: UInt32, frame: Span[UInt8], len: Int, alreadyTapped
         let l4Len = ip6.payloadLen.to[Int]()
 
         if ip6.nextHdr == netparse.IPPROTO_ICMPV6 && l4Len >= netparse.ICMP6_HLEN {
-            let icmp6Opt: netparse.Icmp6Hdr? = do {
-                try netparse.parseIcmp6(frame, l4Off, l4Len, src6: ip6.src, dst6: ip6.dst, checkCksum: true)
-            } catch _ { nil }
-            if let ic6 = icmp6Opt {
+            if let ic6 = try? netparse.parseIcmp6(frame, l4Off, l4Len, src6: ip6.src, dst6: ip6.dst, checkCksum: true) {
                 if ic6.msgType == netparse.ICMP6_NEIGHBOR_SOLICIT && l4Len >= 24 {
                     var target: [16]UInt8 = [0; 16]
                     var i: Int = 0

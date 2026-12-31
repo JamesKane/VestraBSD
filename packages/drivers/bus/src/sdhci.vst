@@ -201,9 +201,8 @@ func sdhciDoIo(
         return errno.EINVAL
     }
 
-    let gateTokOpt: lease_core.GateToken? = do {
-        try lease.leaseEnter(lid)
-    } catch _ { nil }
+    // VB-WORKAROUND-09 (BUG-M6-01): `try?` on linear return trips MIR rule 6.
+    let gateTokOpt: lease_core.GateToken? = do { try lease.leaseEnter(lid) } catch _ { nil }
     let gateTok = if let g = sink gateTokOpt { g } else { return errno.ENXIO }
     defer { lease.leaseLeave(gateTok) }
 

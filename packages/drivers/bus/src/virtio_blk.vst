@@ -267,22 +267,16 @@ func vblkDoIo(
     }
 
     // Enter lease Gate (linear GateToken MUST be consumed on every return path!).
-    let gateTokOpt: lease_core.GateToken? = do {
-        try lease.leaseEnter(lid)
-    } catch _ {
-        nil
-    }
+    // VB-WORKAROUND-09 (BUG-M6-01): `try?` on linear return trips MIR rule 6.
+    let gateTokOpt: lease_core.GateToken? = do { try lease.leaseEnter(lid) } catch _ { nil }
     let gateTok = if let g = sink gateTokOpt { g } else { return errno.ENXIO }
     defer { lease.leaseLeave(gateTok) }
 
     // For data transfers, allocate a linear DmaLoan bounce buffer so compiler proves zero DMA leaks!
     if op != block.BLK_OP_FLUSH {
         let dir: dma.DmaDir = if op == block.BLK_OP_WRITE { .toDevice } else { .fromDevice }
-        let loanOpt: dma.DmaLoan? = do {
-            try dma.dmaAllocLoan(leaseId: lid, view: view, byteLen: len, dir: dir)
-        } catch _ {
-            nil
-        }
+        // VB-WORKAROUND-09 (BUG-M6-01): `try?` on linear return trips MIR rule 6.
+        let loanOpt: dma.DmaLoan? = do { try dma.dmaAllocLoan(leaseId: lid, view: view, byteLen: len, dir: dir) } catch _ { nil }
         let loan = if let l = sink loanOpt { l } else { return errno.ENOMEM }
         if op == block.BLK_OP_WRITE {
             loan.writeFrom(src, offset: 0, len: len)

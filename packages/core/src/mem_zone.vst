@@ -176,14 +176,18 @@ func pushSlabLocked(_ z: inout Zone, _ item: UInt64) using RawMemory {
 }
 
 public func zoneCreate(size: UInt64, align: UInt64) -> Int32 {
-    gZonesLock.lock()
-    let id = gZoneCount.load(order: .relaxed).to[Int]()
-    if id >= MAX_ZONES {
-        gZonesLock.unlock()
+    let id: Int = gZonesLock.withLock({
+        let cur = gZoneCount.load(order: .relaxed).to[Int]()
+        if cur >= MAX_ZONES {
+            -1
+        } else {
+            gZoneCount.store((cur &+ 1).toWrapping[UInt32](), order: .release)
+            cur
+        }
+    })
+    if id < 0 {
         return -1
     }
-    gZoneCount.store((id &+ 1).toWrapping[UInt32](), order: .release)
-    gZonesLock.unlock()
 
     let a: UInt64 = if align < 8 { 8 } else { align }
     let s: UInt64 = if size < 8 { 8 } else { size }

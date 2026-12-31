@@ -159,12 +159,7 @@ public func pciSetupIrq(
         let devId: UInt32 = (d.bus.to[UInt32]() << 8) | (d.dev.to[UInt32]() << 3) | d.funcNum.to[UInt32]()
         if bir < 6 && !d.barIsIo[bir] && d.barPa[bir] != 0 {
             if let msi = exec_platform.busMsiAlloc(devId) {
-                let mRegsOpt: mmio.RegHandle? = do {
-                    try lease.leaseGrantRegs(leaseId, pa: types.PhysAddr(raw: d.barPa[bir] &+ tblOff), size: 4096)
-                } catch _ {
-                    nil
-                }
-                if let mRegs = mRegsOpt {
+                if let mRegs = try? lease.leaseGrantRegs(leaseId, pa: types.PhysAddr(raw: d.barPa[bir] &+ tblOff), size: 4096) {
                     let irqOk: Bool = do {
                         let _ = try lease.leaseGrantIrq(leaseId, irqNum: msi.irqToken, handler: handler, ctx: ctx)
                         true

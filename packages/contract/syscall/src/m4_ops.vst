@@ -382,8 +382,7 @@ public func sysPpoll(fdsPtr: UInt64, nfds: Int, tsPtr: UInt64, maskPtr: UInt64) 
             let events = (raw1 & 0xffff).toWrapping[UInt16]()
             var revents: UInt16 = 0
             if fdNum >= 0 {
-                let fidOpt: UInt32? = do { try table.procFdLookup(fdNum, requiring: 0) } catch _ { nil }
-                if let fid = fidOpt {
+                if let fid = try? table.procFdLookup(fdNum, requiring: 0) {
                     let fl = event.eventPollFile(fid)
                     revents = (fl & events) | (fl & (event.POLLHUP | event.POLLERR | event.POLLNVAL))
                 } else {

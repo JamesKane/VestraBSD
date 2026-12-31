@@ -1067,10 +1067,7 @@ func parseTermList(_ st: inout AmlState, bytes: Span[UInt8], start: Int, limit: 
             let nl = readNameString(bytes, pos: &pos, limit: limit, out: &nb)
             if nl <= 0 { return }
             let nid = resolvePath(&st, scope: scope, path: nb.span(), pathLen: nl, create: true)
-            let vOpt: AmlVal? = do {
-                try evalExpr(&st, code: bytes, pos: &pos, limit: limit, scope: scope, frame: &dummyFrame, depth: depth &+ 1)
-            } catch _ { nil }
-            if let v = vOpt {
+            if let v = try? evalExpr(&st, code: bytes, pos: &pos, limit: limit, scope: scope, frame: &dummyFrame, depth: depth &+ 1) {
                 if nid != AML_NODE_NONE {
                     storeValInNode(&st, nodeIdx: nid, val: v)
                 }
@@ -1231,14 +1228,10 @@ func parseTermList(_ st: inout AmlState, bytes: Span[UInt8], start: Int, limit: 
                 if nl <= 0 || pos >= limit { return }
                 let spRaw = bytes.get(pos) ?? 0
                 pos = pos &+ 1
-                let offValOpt: AmlVal? = do {
-                    try evalExpr(&st, code: bytes, pos: &pos, limit: limit, scope: scope, frame: &dummyFrame, depth: depth &+ 1)
-                } catch _ { nil }
-                let lenValOpt: AmlVal? = do {
-                    try evalExpr(&st, code: bytes, pos: &pos, limit: limit, scope: scope, frame: &dummyFrame, depth: depth &+ 1)
-                } catch _ { nil }
-                if let ov = offValOpt {
-                    if let lv = lenValOpt {
+                let offVal = try? evalExpr(&st, code: bytes, pos: &pos, limit: limit, scope: scope, frame: &dummyFrame, depth: depth &+ 1)
+                let lenVal = try? evalExpr(&st, code: bytes, pos: &pos, limit: limit, scope: scope, frame: &dummyFrame, depth: depth &+ 1)
+                if let ov = offVal {
+                    if let lv = lenVal {
                         let nid = resolvePath(&st, scope: scope, path: nb.span(), pathLen: nl, create: true)
                         if nid != AML_NODE_NONE {
                             let ni = nid.to[Int]()

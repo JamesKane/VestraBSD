@@ -922,20 +922,14 @@ func resolveComponent(
             throw errno.ENOENT
         }
     } else if fsKind == FS_UFS {
-        let childInoOpt: UInt32? = do {
-            try ufs_fs.ufsLookup(dirIno: ufsDirIno, name: path, nameOff: segStart, nameLen: segLen)
-        } catch _ { nil }
-        if let cIno = childInoOpt {
+        if let cIno = try? ufs_fs.ufsLookup(dirIno: ufsDirIno, name: path, nameOff: segStart, nameLen: segLen) {
             child = try getOrCacheUfsVnode(ufsIno: cIno, parentId: curDir)
         } else {
             namecache.ncEnter(parentId: curDir, name: path, nameOff: segStart, nameLen: segLen, targetId: 0)
             throw errno.ENOENT
         }
     } else if fsKind == FS_MSDOS {
-        let infoOpt: msdos_fs.MsdosNodeInfo? = do {
-            try msdos_fs.msdosLookup(dirClus: msdosDirClus, name: path, nameOff: segStart, nameLen: segLen)
-        } catch _ { nil }
-        if let minfo = infoOpt {
+        if let minfo = try? msdos_fs.msdosLookup(dirClus: msdosDirClus, name: path, nameOff: segStart, nameLen: segLen) {
             child = try getOrCacheMsdosVnode(info: minfo, parentId: curDir)
         } else {
             throw errno.ENOENT
@@ -1148,10 +1142,7 @@ public func vfsCreateReg(
     })
 
     if fsKind == FS_UFS {
-        let existingOpt: UInt32? = do {
-            try ufs_fs.ufsLookup(dirIno: parUfsIno, name: comp.span(), nameOff: 0, nameLen: compLen)
-        } catch _ { nil }
-        if let exIno = existingOpt {
+        if let exIno = try? ufs_fs.ufsLookup(dirIno: parUfsIno, name: comp.span(), nameOff: 0, nameLen: compLen) {
             if excl { throw errno.EEXIST }
             return try getOrCacheUfsVnode(ufsIno: exIno, parentId: parId)
         }
@@ -1780,10 +1771,7 @@ public func vfsReadDirEntry(_ dirId: UInt32, index: Int) using exec_sched.Sleepa
     if kind != VDIR { return nil }
 
     if fsKind == FS_UFS {
-        let uEntOpt: ufs_fs.UfsDirIterEntry? = do {
-            try ufs_fs.ufsReaddir(dirIno: ufsIno, entryIndex: index)
-        } catch _ { nil }
-        if let uEnt = uEntOpt {
+        if let uEnt = (try? ufs_fs.ufsReaddir(dirIno: ufsIno, entryIndex: index)) ?? nil {
             var e = VDirEntry.empty()
             e.ino = uEnt.ino.to[UInt64]()
             e.kind = if uEnt.dtype == fs_ufs.UFS_DT_DIR { VDIR }

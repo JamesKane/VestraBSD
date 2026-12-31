@@ -385,6 +385,7 @@ public func frameAllocOrder(order: UInt32, use: UInt8) -> types.PhysAddr? {
     }
 
     gFrameLock.lock()
+    defer { gFrameLock.unlock() }
     // Safety: guarded by gFrameLock (rank 50).
     let got: UInt32? = with RawMemory {
         if let idx = buddyAllocLocked(order) {
@@ -401,7 +402,6 @@ public func frameAllocOrder(order: UInt32, use: UInt8) -> types.PhysAddr? {
             nil
         }
     }
-    gFrameLock.unlock()
 
     if let idx = got {
         types.PhysAddr(raw: gMinRam.load(order: .acquire) &+ idx.to[UInt64]() * 4096)
@@ -456,13 +456,14 @@ public func frameFreeOrder(_ pa: types.PhysAddr, order: UInt32, expectedUse: UIn
             return
         }
         gFrameLock.lock()
+        defer { gFrameLock.unlock() }
         // Safety: guarded by gFrameLock (rank 50).
         with RawMemory { buddyFreeLocked(idx.toWrapping[UInt32](), 0) }
-        gFrameLock.unlock()
         return
     }
 
     gFrameLock.lock()
+    defer { gFrameLock.unlock() }
     // Safety: guarded by gFrameLock (rank 50).
     with RawMemory {
         var i: UInt64 = 0
@@ -478,7 +479,6 @@ public func frameFreeOrder(_ pa: types.PhysAddr, order: UInt32, expectedUse: UIn
         }
         buddyFreeLocked(idx.toWrapping[UInt32](), order)
     }
-    gFrameLock.unlock()
 }
 
 public func frameFree(_ pa: types.PhysAddr, expectedUse: UInt8) {
@@ -509,6 +509,7 @@ public func frameLend(order: UInt32, leaseId: UInt32) -> types.PhysAddr? {
         return nil
     }
     gFrameLock.lock()
+    defer { gFrameLock.unlock() }
     // Safety: guarded by gFrameLock (rank 50).
     let got: UInt32? = with RawMemory {
         if let idx = buddyAllocLocked(order) {
@@ -526,7 +527,6 @@ public func frameLend(order: UInt32, leaseId: UInt32) -> types.PhysAddr? {
             nil
         }
     }
-    gFrameLock.unlock()
 
     if let idx = got {
         types.PhysAddr(raw: gMinRam.load(order: .acquire) &+ idx.to[UInt64]() * 4096)
@@ -552,6 +552,7 @@ public func frameReturnLent(_ pa: types.PhysAddr, order: UInt32, leaseId: UInt32
     let exp = framePackState(kind: FRAME_LENT, sub: leaseId)
 
     gFrameLock.lock()
+    defer { gFrameLock.unlock() }
     // Safety: guarded by gFrameLock (rank 50).
     with RawMemory {
         let _ = gLentFrames.fetchSub(count, order: .relaxed)
@@ -570,10 +571,11 @@ public func frameReturnLent(_ pa: types.PhysAddr, order: UInt32, leaseId: UInt32
             buddyFreeLocked(idx.toWrapping[UInt32](), order)
         } else {
             let qState = framePackState(kind: FRAME_QUARANTINED, sub: leaseId)
-            var i: UInt64 = 0
-            while i < count {
+            var i: Int = 0
+            let cnt = count.to[Int]()
+            while i < cnt {
                 frameStateCas(
-                    idx &+ i,
+                    idx &+ i.to[UInt64](),
                     expectedKind: FRAME_LENT,
                     newState: qState,
                     checkExact: true,
@@ -584,5 +586,4 @@ public func frameReturnLent(_ pa: types.PhysAddr, order: UInt32, leaseId: UInt32
             let _ = gQuarantinedFrames.fetchAdd(count, order: .relaxed)
         }
     }
-    gFrameLock.unlock()
 }

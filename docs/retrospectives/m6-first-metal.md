@@ -12,7 +12,7 @@
 
 Milestone M6 added **+7,624 LOC** of pure-Vestra kernel and verification code, bringing VestraBSD to **65,891 LOC across 32 packages + `check/`** with **zero `.S` assembly files** and **49,847 LOC (75.7%) strictly zero-unsafe** (`forbid = ["RawMemory", "Mmio", "Asm", "Extern"]`).
 
-- **Compiler stability:** **0 ICEs and 0 new compiler bugs** across all of M6 — including a 1,512-line native ACPI AML interpreter (`packages/lib/aml`), three hardware IOMMU backends (`packages/core/src/mem_iommu.vst`), and six real hardware drivers (`nvme`, `e1000`, `rge`, `xhci`, `sdhci`, `platform_bus`).
+- **Compiler stability:** **0 ICEs during M6 bring-up** across a 1,512-line native ACPI AML interpreter (`packages/lib/aml`), three hardware IOMMU backends (`packages/core/src/mem_iommu.vst`), and six real hardware drivers (`nvme`, `e1000`, `rge`, `xhci`, `sdhci`, `platform_bus`); **1 MIR codegen bug (`BUG-M6-01`)** found during post-M6 `try?` cleanup on `linear` return types (worked around with `VB-WORKAROUND-09`).
 - **Unsafe budget:** Every single M6 Layer 2 library (`lib/aml`, `lib/sched`, `machine` ACPI/FDT extensions), **all six Layer 4 metal drivers** (`packages/drivers/bus/src/{nvme,e1000,rge,xhci,sdhci,platform_bus}.vst`), and all Layer 5/6 projections (`/dev/pci`, `/dev/ukbd0`, `hw.acpi.*`, `hw.iommu.*`, `hw.usb.*`, `kern.sched.*`, forced unbind sysctls) carry **0 unsafe discharges**. Only `packages/core/src/mem_iommu.vst` added **11 audited `RawMemory` lines** (0 `Mmio` discharges — hardware IOMMU registers themselves are accessed exclusively through lease-granted `LiveRegs`!) to walk 4-level I/O page tables.
 - **Verification bar:**
   - `./vb metaltest` passed on **all 3 ISAs** (`amd64` with both Intel VT-d AND AMD-Vi, `arm64` with ARM SMMUv3, `riscv64` with FDT): NVMe root `nda0` + secondary `nda1`, Intel `e1000e` `em0` DHCPv4/IPv6 SLAAC/`ping`/`ping6`/`fetch`/`pkg-static install vbhello`, USB 3.0 `xhci0` + live QEMU HMP `sendkey` into `ukbd0` verified in console `/bin/sh` + BOT/SCSI `da0` R/W, SDHCI `mmcsd0` R/W, live ACPI AML evaluation (`270` nodes / `40` devices on `amd64`, `247` nodes / `53` devices on `arm64`), `pciconf -l`/`devinfo`/`gpart show`, and forced `nvme1` + `xhci0` unbinds emptying their lease ledgers (`ledger_rem=0`).
@@ -25,7 +25,7 @@ Milestone M6 added **+7,624 LOC** of pure-Vestra kernel and verification code, b
 ## 2. What Went Well (Preserve These Vestra Strengths!)
 
 1. **Zero-unsafe real metal drivers actually work cleanly at scale.** Writing NVMe 1.4 (`nda`), Intel `e1000e`/`igb`/`igc` (`em`/`igb`/`igc`), Realtek RTL8125/8126 (`rge`), USB 3.0 xHCI + HID boot keyboard (`ukbd0`) + BOT/SCSI (`da0`), SDHCI 3.0 (`mmcsd0`), and DW-I²C/GPIO/SCMI v2.0 under `forbid RawMemory, Mmio, Asm, Extern` was completely natural once `LiveRegs` and `DmaLoan`/`DmaCoherentHandle` were in place. Not a single metal driver needed a pointer cast or raw MMIO escape hatch.
-2. **Compiler caught a real spinlock-leak bug in `mem_iommu.vst` before first boot.** Inside `iommuAttachPci` and `iommuMapPages`, we initially wrote early `return` statements inside `with RawMemory { ... }` while holding `gIommuLock`. Because `return` exits the enclosing function (requiring the return type) rather than the `with` block, `vestrac` rejected those returns immediately — forcing structured `if/else` control flow that also prevented bypassing `gIommuLock.unlock()`!
+2. **`defer` and `RawSpinLock.withLock` are required to protect manual spinlocks — `vestrac` does not guard manual `lock()`/`unlock()` pairs.** *(Correction from language team review)*: Inside `iommuAttachPci` and `iommuMapPages`, `vestrac` rejected a bare `return` inside `with RawMemory` only because the enclosing function returns a value — `return 0` while holding a manual `RawSpinLock` IS accepted and leaves the lock held. Auditing every manual `RawSpinLock` pair across the repository uncovered 3 real lock-leak bugs (`vmObjSetSize` in `mem_vmobj.vst`, plus `vmSpaceMunmap` and `vmSpaceMprotect` in `mem_vmspace.vst`, where early `return` bypassed `unlock()`). All safe manual pairs were converted to `defer { lock.unlock() }` or `RawSpinLock.withLock`.
 3. **Exclusivity checking (`§5.4`) caught a stale `LiveRegs` borrow across `&mut` mutation.** In `initSmmuv3`, `lr = ic.regs.live()` was kept alive across `smmuSubmitCmd(&ic, ...)`; `vestrac` rejected reusing `lr` after mutating `ic` and forced re-acquiring a fresh `LiveRegs` borrow.
 4. **Linear `DmaLoan` eliminated DMA unmap leaks across NVMe multi-page PRP transfers and xHCI BOT/SCSI transfers.** Every error path in `nvmeIoChunk` and `xhciMsdDoIo` is statically forced to call `loan.retire(...)` (which runs `iommuUnmapPages` + synchronous IOTLB flush before returning frames to the buddy allocator).
 5. **Fast incremental workflow after `ERG-M4-01` fix.** Three-ISA `./vb check` (including full `vestrac audit --unsafe --asm --linkage` across `amd64`, `arm64`, and `riscv64`) now runs in ~20 seconds even at 65.9k LOC.
@@ -34,7 +34,11 @@ Milestone M6 added **+7,624 LOC** of pure-Vestra kernel and verification code, b
 
 ## 3. Compiler Bugs Found
 
-**None (0 ICEs, 0 miscompilations, 0 regressions).** Every single bug encountered during M6 bring-up was a kernel/hardware protocol bug (e.g., hoisting NVMe CQ1 head doorbell and xHCI ERDP/IMAN writes outside `SpinLock.withLock` caused a level-triggered INTx storm on `arm64` SMMUv3; missing `CTLFLAG_WR` bit in `CTL_SYSCTL_OIDFMT`; and missing `CTL_SYSCTL_NAME` entries for new M6 OIDs).
+| ID | Summary | Details & Workaround |
+| :--- | :--- | :--- |
+| **`BUG-M6-01`** | **`try?` on a `linear` return type trips MIR rule 6 (`_N is left holding a value`)** | Discovered during post-M6 `try?` cleanup: calling `try?` on any function returning a `linear` type (`lease.leaseEnter` → `GateToken`, `dma.dmaAllocLoan` → `DmaLoan`, `enterProvider` → `(GateToken, ProviderInfo)`) passes `vestrac check`/`audit` cleanly, but fails MIR verification during codegen (`internal error: MIR rule 6 in ...: _N is left holding a value`), whether written directly as `if let g = try? f()` or split into `let opt = try? f(); if let g = sink opt`. Non-linear `try?` (35 sites) compiles cleanly. **Workaround (`VB-WORKAROUND-09`):** keep `let xOpt: T? = do { try f() } catch _ { nil }` + `sink xOpt` at the 19 `linear`-returning call sites. |
+
+Every other issue encountered during M6 bring-up was a kernel/hardware protocol bug (e.g., hoisting NVMe CQ1 head doorbell and xHCI ERDP/IMAN writes outside `SpinLock.withLock` caused a level-triggered INTx storm on `arm64` SMMUv3; missing `CTLFLAG_WR` bit in `CTL_SYSCTL_OIDFMT`; and missing `CTL_SYSCTL_NAME` entries for new M6 OIDs).
 
 ---
 
@@ -42,15 +46,15 @@ Milestone M6 added **+7,624 LOC** of pure-Vestra kernel and verification code, b
 
 | ID | Priority | Summary | Concrete Kernel Example |
 | :--- | :--- | :--- | :--- |
-| **`ERG-M6-01`** | P2 | **Multi-binding `if let`** (`if let a = f(), let b = g()`) is not supported; requires nested `if let` pyramid | In `packages/drivers/bus/src/e1000.vst` when reading 3 EEPROM words (`w0`, `w1`, `w2`) to assemble a MAC address, nested `if let` adds 3 indentation levels. |
-| **`ERG-M6-02`** | P2 | **Dot-leading line continuation (`§3`) clashes with implicit enum case as block tail expression** | In `packages/core/src/exec_sched.vst`: `if normCap >= 896 { sawPerf = true \n .perf }` parsed `.perf` as member access on `true` (`true.perf`), requiring explicit `schedlib.CpuClass.perf`. A diagnostic hint noting §3 dot-continuation (or stopping dot-continuation after an assignment `=`) would eliminate this surprise. |
-| **`ERG-M6-03`** | P1 | **Optional inference in `if let r = do { try ... } catch _ { nil }`** | In `packages/drivers/bus/src/platform_bus.vst`, `if let r = do { try lease.leaseGrantRegs(...) } catch _ { nil }` fails because `do` infers `RegHandle` from the `try` branch before seeing `nil` in `catch` and the surrounding `if let`. Requiring an intermediate `let rOpt: mmio.RegHandle? = do { ... } catch _ { nil }` is noisy across driver probe paths; bidirectional Optional promotion in `do`/`catch` (or a stdlib `try?` sugar) would tighten probe code dramatically. |
+| **`ERG-M6-01`** | P2 (no change planned) | **Multi-binding `if let`** (`if let a = f(), let b = g()`) is not supported | In `packages/drivers/bus/src/e1000.vst`, reading 3 EEPROM words (`w0`, `w1`, `w2`) can be flattened with `match (f(), g(), h()) { case (let a?, let b?, let c?): ... case _: () }` (note: this evaluates all three calls even if the first returns `nil`). |
+| **`ERG-M6-02`** | Intended (`§3`) | **Dot-leading line continuation (`§3`) with implicit enum case as block tail expression** | In `packages/core/src/exec_sched.vst`, putting `;` before the dot (`sawPerf = true; .perf`) separates the statements cleanly without spelling out `schedlib.CpuClass.perf`; `vestrac`'s diagnostic already suggests this. |
+| **`ERG-M6-03`** | ~~P1~~ **Withdrawn** | ~~Optional inference in `if let r = do { try ... } catch _ { nil }`~~ | Vestra already provides `try?` (`SPEC §8`), e.g. `if let r = try? lease.leaseGrantRegs(...) { ... }`. All 35 non-linear single-`try` `do { try ... } catch _ { nil }` sites have been replaced with `try?` and their helper `*Opt` bindings removed (the remaining 19 `linear`-returning sites are blocked on `BUG-M6-01` / `VB-WORKAROUND-09`). |
 
 ---
 
 ## 5. Active Workarounds
 
-No new compiler workarounds (`VB-WORKAROUND-*`) were introduced in M6.
+- **`VB-WORKAROUND-09` (`BUG-M6-01`):** 19 `linear`-returning call sites (`GateToken`, `DmaLoan`, `(GateToken, ProviderInfo)`) retain `do { try ... } catch _ { nil }` + `sink` instead of `try?` because `try?` on a `linear` return type fails MIR rule 6 during codegen.
 
 ---
 
@@ -68,5 +72,5 @@ Interleaved A/B/A/B NVMe benchmarks (`./vb bench`, see [`docs/benchmarks/m6-base
 
 ## 7. Recommendations for the Vestra Team (Next Milestone: M7 Power Proof)
 
-1. **`ERG-M6-03` (`try?` or bidirectional `Optional` inference in `if let x = do { try ... } catch _ { nil }`):** M7 will introduce `linear struct PowerHold` and `nonescaping struct LiveRegs` across many fallible SCMI/thermal/island calls; smooth `Optional` + `throws` ergonomics will directly benefit M7 driver and power-island code.
+1. **Kernel-side idiom hygiene for M7:** Use `try?` (`SPEC §8`) for single-`try` fallible calls, prefer `defer { lock.unlock() }` / `RawSpinLock.withLock` over manual `lock()`/`unlock()` pairs, use `; .case` when a block tail expression is an implicit enum case, and use `match (f(), g(), h())` when flattening independent `Optional` checks.
 2. **Preserve `forbid`, `linear`, `LiveRegs` exclusivity, and `vestrac audit` performance:** All four paid massive dividends during M6 real-hardware bring-up.

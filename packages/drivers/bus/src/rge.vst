@@ -204,9 +204,8 @@ func rgeRxWorker(_ arg: UInt64) using exec_sched.Sleepable {
         if !alive || lid == lease.LEASE_NONE { return }
 
         var gotAny = false
-        let gateTokOpt: lease_core.GateToken? = do {
-            try lease.leaseEnter(lid)
-        } catch _ { nil }
+        // VB-WORKAROUND-09 (BUG-M6-01): `try?` on linear return trips MIR rule 6.
+        let gateTokOpt: lease_core.GateToken? = do { try lease.leaseEnter(lid) } catch _ { nil }
         if let gateTok = sink gateTokOpt {
             defer { lease.leaseLeave(gateTok) }
             var budget: Int = 32
@@ -260,9 +259,8 @@ func rgeTxRaw(_ ctx: UInt64, _ frame: Span[UInt8], _ len: Int) -> errno.Errno? {
     })
     if lid == lease.LEASE_NONE { return errno.ENXIO }
 
-    let gateTokOpt: lease_core.GateToken? = do {
-        try lease.leaseEnter(lid)
-    } catch _ { nil }
+    // VB-WORKAROUND-09 (BUG-M6-01): `try?` on linear return trips MIR rule 6.
+    let gateTokOpt: lease_core.GateToken? = do { try lease.leaseEnter(lid) } catch _ { nil }
     let gateTok = if let g = sink gateTokOpt { g } else { return errno.ENXIO }
     defer { lease.leaseLeave(gateTok) }
 

@@ -196,26 +196,26 @@ public func vmSpaceCreate() -> UInt32 {
         return VMSPACE_NONE
     }
 
-    gVmSpaceLock.lock()
     var allocated: UInt32 = VMSPACE_NONE
-    // Safety: gVmSpaceLock serializes gVmSpaces allocation.
-    with RawMemory {
-        let base = gVmSpaces.ptr().cast[VmSpaceSlot]()
-        var i: Int = 0
-        while i < MAX_VMSPACES {
-            var v = MutSpan.raw(base.offset(by: i), count: 1)
-            if !v[0].inUse {
-                v[0].inUse = true
-                v[0].refs = 1
-                v[0].rootPa.store(rootPa, order: .release)
-                v[0].mapFramePa = mapPa
-                allocated = (i &+ 1).toWrapping[UInt32]()
-                break
+    gVmSpaceLock.withLock({
+        // Safety: gVmSpaceLock serializes gVmSpaces allocation.
+        with RawMemory {
+            let base = gVmSpaces.ptr().cast[VmSpaceSlot]()
+            var i: Int = 0
+            while i < MAX_VMSPACES {
+                var v = MutSpan.raw(base.offset(by: i), count: 1)
+                if !v[0].inUse {
+                    v[0].inUse = true
+                    v[0].refs = 1
+                    v[0].rootPa.store(rootPa, order: .release)
+                    v[0].mapFramePa = mapPa
+                    allocated = (i &+ 1).toWrapping[UInt32]()
+                    break
+                }
+                i = i &+ 1
             }
-            i = i &+ 1
         }
-    }
-    gVmSpaceLock.unlock()
+    })
 
     if allocated == VMSPACE_NONE {
         // Safety: frees orphaned page tables when VmSpace table is full.
@@ -229,6 +229,7 @@ public func vmSpaceCreate() -> UInt32 {
 public func vmSpaceRetain(_ id: UInt32) {
     if !validSpace(id) { return }
     gVmSpaceLock.lock()
+    defer { gVmSpaceLock.unlock() }
     // Safety: guarded by gVmSpaceLock.
     with RawMemory {
         var v = MutSpan.raw(gVmSpaces.ptr().cast[VmSpaceSlot]().offset(by: (id &- 1).to[Int]()), count: 1)
@@ -236,7 +237,6 @@ public func vmSpaceRetain(_ id: UInt32) {
             v[0].refs = v[0].refs &+ 1
         }
     }
-    gVmSpaceLock.unlock()
 }
 
 public func vmSpaceRelease(_ id: UInt32) {
@@ -244,22 +244,22 @@ public func vmSpaceRelease(_ id: UInt32) {
     var rootToFree: UInt64 = 0
     var mapToFree: UInt64 = 0
 
-    gVmSpaceLock.lock()
-    // Safety: guarded by gVmSpaceLock.
-    with RawMemory {
-        var v = MutSpan.raw(gVmSpaces.ptr().cast[VmSpaceSlot]().offset(by: (id &- 1).to[Int]()), count: 1)
-        if v[0].inUse && v[0].refs > 0 {
-            v[0].refs = v[0].refs &- 1
-            if v[0].refs == 0 {
-                rootToFree = v[0].rootPa.load(order: .acquire)
-                mapToFree = v[0].mapFramePa
-                v[0].rootPa.store(0, order: .release)
-                v[0].inUse = false
-                v[0].mapFramePa = 0
+    gVmSpaceLock.withLock({
+        // Safety: guarded by gVmSpaceLock.
+        with RawMemory {
+            var v = MutSpan.raw(gVmSpaces.ptr().cast[VmSpaceSlot]().offset(by: (id &- 1).to[Int]()), count: 1)
+            if v[0].inUse && v[0].refs > 0 {
+                v[0].refs = v[0].refs &- 1
+                if v[0].refs == 0 {
+                    rootToFree = v[0].rootPa.load(order: .acquire)
+                    mapToFree = v[0].mapFramePa
+                    v[0].rootPa.store(0, order: .release)
+                    v[0].inUse = false
+                    v[0].mapFramePa = 0
+                }
             }
         }
-    }
-    gVmSpaceLock.unlock()
+    })
 
     if mapToFree != 0 {
         // Release all VmObjects referenced by RangeMap before freeing map frames.
@@ -345,76 +345,76 @@ public func vmSpaceMmap(
     var needShootdown = false
     var errOut = errno.OK
 
-    gVmSpaceLock.lock()
-    // Safety: guarded by gVmSpaceLock.
-    with RawMemory {
-        let v = Span.raw(gVmSpaces.ptr().cast[VmSpaceSlot]().offset(by: (id &- 1).to[Int]()), count: 1)
-        if !v[0].inUse {
-            errOut = errno.EINVAL
-        } else {
-            var mp = MutSpan.raw(mapPtr(v[0].mapFramePa), count: 1)
-            var targetVa: UInt64 = 0
-            var haveTarget = false
-            if fixed {
-                if (vaHint & 4095) != 0 || vaHint < mp[0].minVa {
-                    errOut = errno.EINVAL
-                } else {
-                    let (endVa, ovf) = vaHint.addingChecked(alignedLen)
-                    if ovf || endVa > mp[0].maxVa {
+    gVmSpaceLock.withLock({
+        // Safety: guarded by gVmSpaceLock.
+        with RawMemory {
+            let v = Span.raw(gVmSpaces.ptr().cast[VmSpaceSlot]().offset(by: (id &- 1).to[Int]()), count: 1)
+            if !v[0].inUse {
+                errOut = errno.EINVAL
+            } else {
+                var mp = MutSpan.raw(mapPtr(v[0].mapFramePa), count: 1)
+                var targetVa: UInt64 = 0
+                var haveTarget = false
+                if fixed {
+                    if (vaHint & 4095) != 0 || vaHint < mp[0].minVa {
                         errOut = errno.EINVAL
                     } else {
-                        var ops = mem_kspace.KernelPtOps()
-                        let lay = mmu_ops.archMmuActiveLayout()
-                        walker.ptUnmap(lay, &ops, rootPa: types.PhysAddr(raw: v[0].rootPa.load(order: .acquire)), va: types.KernVAddr(raw: vaHint), size: alignedLen)
-                        needShootdown = true
-                        let remOk: Bool = do {
-                            try maps.mapRemoveRange(&mp[0], start: vaHint, end: endVa)
-                            true
-                        } catch let e {
-                            errOut = e
-                            false
-                        }
-                        if remOk {
-                            targetVa = vaHint
-                            haveTarget = true
+                        let (endVa, ovf) = vaHint.addingChecked(alignedLen)
+                        if ovf || endVa > mp[0].maxVa {
+                            errOut = errno.EINVAL
+                        } else {
+                            var ops = mem_kspace.KernelPtOps()
+                            let lay = mmu_ops.archMmuActiveLayout()
+                            walker.ptUnmap(lay, &ops, rootPa: types.PhysAddr(raw: v[0].rootPa.load(order: .acquire)), va: types.KernVAddr(raw: vaHint), size: alignedLen)
+                            needShootdown = true
+                            let remOk: Bool = do {
+                                try maps.mapRemoveRange(&mp[0], start: vaHint, end: endVa)
+                                true
+                            } catch let e {
+                                errOut = e
+                                false
+                            }
+                            if remOk {
+                                targetVa = vaHint
+                                haveTarget = true
+                            }
                         }
                     }
-                }
-            } else {
-                if let found = maps.mapFindSpace(mp[0], len: alignedLen, hint: vaHint, align: 4096) {
-                    targetVa = found
-                    haveTarget = true
                 } else {
-                    errOut = errno.ENOMEM
+                    if let found = maps.mapFindSpace(mp[0], len: alignedLen, hint: vaHint, align: 4096) {
+                        targetVa = found
+                        haveTarget = true
+                    } else {
+                        errOut = errno.ENOMEM
+                    }
                 }
-            }
 
-            if haveTarget {
-                let entry = maps.MapEntry(
-                    start: targetVa,
-                    end: targetVa &+ alignedLen,
-                    objId: useObj,
-                    offset: offset,
-                    prot: prot,
-                    maxProt: maxProt,
-                    isShared: isShared,
-                    needsCopy: !isShared && !createdObj,
-                    isStack: isStack
-                )
-                let insOk: Bool = do {
-                    try maps.mapInsert(&mp[0], entry)
-                    true
-                } catch let e {
-                    errOut = e
-                    false
-                }
-                if insOk {
-                    mappedVa = targetVa
+                if haveTarget {
+                    let entry = maps.MapEntry(
+                        start: targetVa,
+                        end: targetVa &+ alignedLen,
+                        objId: useObj,
+                        offset: offset,
+                        prot: prot,
+                        maxProt: maxProt,
+                        isShared: isShared,
+                        needsCopy: !isShared && !createdObj,
+                        isStack: isStack
+                    )
+                    let insOk: Bool = do {
+                        try maps.mapInsert(&mp[0], entry)
+                        true
+                    } catch let e {
+                        errOut = e
+                        false
+                    }
+                    if insOk {
+                        mappedVa = targetVa
+                    }
                 }
             }
         }
-    }
-    gVmSpaceLock.unlock()
+    })
 
     if errOut != errno.OK {
         mem_vmobj.vmObjRelease(useObj)
@@ -437,29 +437,29 @@ public func vmSpaceMunmap(_ id: UInt32, va: UInt64, len: UInt64) throws(errno.Er
     }
 
     var errOut = errno.OK
-    gVmSpaceLock.lock()
-    // Safety: guarded by gVmSpaceLock.
-    with RawMemory {
-        let v = Span.raw(gVmSpaces.ptr().cast[VmSpaceSlot]().offset(by: (id &- 1).to[Int]()), count: 1)
-        if !v[0].inUse {
-            errOut = errno.EINVAL
-            return
+    gVmSpaceLock.withLock({
+        // Safety: guarded by gVmSpaceLock.
+        with RawMemory {
+            let v = Span.raw(gVmSpaces.ptr().cast[VmSpaceSlot]().offset(by: (id &- 1).to[Int]()), count: 1)
+            if !v[0].inUse {
+                errOut = errno.EINVAL
+            } else {
+                var mp = MutSpan.raw(mapPtr(v[0].mapFramePa), count: 1)
+                let _ = do {
+                    try maps.mapRemoveRange(&mp[0], start: va, end: endVa)
+                    true
+                } catch let e {
+                    errOut = e
+                    false
+                }
+                if errOut == errno.OK {
+                    var ops = mem_kspace.KernelPtOps()
+                    let lay = mmu_ops.archMmuActiveLayout()
+                    walker.ptUnmap(lay, &ops, rootPa: types.PhysAddr(raw: v[0].rootPa.load(order: .acquire)), va: types.KernVAddr(raw: va), size: alignedLen)
+                }
+            }
         }
-        var mp = MutSpan.raw(mapPtr(v[0].mapFramePa), count: 1)
-        let _ = do {
-            try maps.mapRemoveRange(&mp[0], start: va, end: endVa)
-            true
-        } catch let e {
-            errOut = e
-            false
-        }
-        if errOut == errno.OK {
-            var ops = mem_kspace.KernelPtOps()
-            let lay = mmu_ops.archMmuActiveLayout()
-            walker.ptUnmap(lay, &ops, rootPa: types.PhysAddr(raw: v[0].rootPa.load(order: .acquire)), va: types.KernVAddr(raw: va), size: alignedLen)
-        }
-    }
-    gVmSpaceLock.unlock()
+    })
 
     if errOut != errno.OK {
         throw errOut
@@ -478,29 +478,29 @@ public func vmSpaceMprotect(_ id: UInt32, va: UInt64, len: UInt64, prot: UInt8) 
     }
 
     var errOut = errno.OK
-    gVmSpaceLock.lock()
-    // Safety: guarded by gVmSpaceLock.
-    with RawMemory {
-        let v = Span.raw(gVmSpaces.ptr().cast[VmSpaceSlot]().offset(by: (id &- 1).to[Int]()), count: 1)
-        if !v[0].inUse {
-            errOut = errno.EINVAL
-            return
+    gVmSpaceLock.withLock({
+        // Safety: guarded by gVmSpaceLock.
+        with RawMemory {
+            let v = Span.raw(gVmSpaces.ptr().cast[VmSpaceSlot]().offset(by: (id &- 1).to[Int]()), count: 1)
+            if !v[0].inUse {
+                errOut = errno.EINVAL
+            } else {
+                var mp = MutSpan.raw(mapPtr(v[0].mapFramePa), count: 1)
+                let _ = do {
+                    try maps.mapProtectRange(&mp[0], start: va, end: endVa, prot: prot)
+                    true
+                } catch let e {
+                    errOut = e
+                    false
+                }
+                if errOut == errno.OK {
+                    var ops = mem_kspace.KernelPtOps()
+                    let lay = mmu_ops.archMmuActiveLayout()
+                    walker.ptUnmap(lay, &ops, rootPa: types.PhysAddr(raw: v[0].rootPa.load(order: .acquire)), va: types.KernVAddr(raw: va), size: alignedLen)
+                }
+            }
         }
-        var mp = MutSpan.raw(mapPtr(v[0].mapFramePa), count: 1)
-        let _ = do {
-            try maps.mapProtectRange(&mp[0], start: va, end: endVa, prot: prot)
-            true
-        } catch let e {
-            errOut = e
-            false
-        }
-        if errOut == errno.OK {
-            var ops = mem_kspace.KernelPtOps()
-            let lay = mmu_ops.archMmuActiveLayout()
-            walker.ptUnmap(lay, &ops, rootPa: types.PhysAddr(raw: v[0].rootPa.load(order: .acquire)), va: types.KernVAddr(raw: va), size: alignedLen)
-        }
-    }
-    gVmSpaceLock.unlock()
+    })
 
     if errOut != errno.OK {
         throw errOut
@@ -520,34 +520,34 @@ public func vmSpaceFork(_ parentId: UInt32) throws(errno.Errno) -> UInt32 {
     }
 
     let lay = mmu_ops.archMmuActiveLayout()
-    gVmSpaceLock.lock()
-    // Safety: guarded by gVmSpaceLock; clones parent RangeMap and downgrades parent PTEs for COW.
-    with RawMemory {
-        let base = gVmSpaces.ptr().cast[VmSpaceSlot]()
-        let pv = Span.raw(base.offset(by: (parentId &- 1).to[Int]()), count: 1)
-        let cv = Span.raw(base.offset(by: (childId &- 1).to[Int]()), count: 1)
-        var pMap = MutSpan.raw(mapPtr(pv[0].mapFramePa), count: 1)
-        var cMap = MutSpan.raw(mapPtr(cv[0].mapFramePa), count: 1)
+    gVmSpaceLock.withLock({
+        // Safety: guarded by gVmSpaceLock; clones parent RangeMap and downgrades parent PTEs for COW.
+        with RawMemory {
+            let base = gVmSpaces.ptr().cast[VmSpaceSlot]()
+            let pv = Span.raw(base.offset(by: (parentId &- 1).to[Int]()), count: 1)
+            let cv = Span.raw(base.offset(by: (childId &- 1).to[Int]()), count: 1)
+            var pMap = MutSpan.raw(mapPtr(pv[0].mapFramePa), count: 1)
+            var cMap = MutSpan.raw(mapPtr(cv[0].mapFramePa), count: 1)
 
-        maps.mapCloneForFork(&pMap[0], dst: &cMap[0])
+            maps.mapCloneForFork(&pMap[0], dst: &cMap[0])
 
-        var i: Int = 0
-        while i < cMap[0].count {
-            let oid = cMap[0].entries[i].objId
-            if oid != maps.VM_OBJ_NONE {
-                mem_vmobj.vmObjRetain(oid)
-                mem_vmobj.vmObjMarkShared(oid)
+            var i: Int = 0
+            while i < cMap[0].count {
+                let oid = cMap[0].entries[i].objId
+                if oid != maps.VM_OBJ_NONE {
+                    mem_vmobj.vmObjRetain(oid)
+                    mem_vmobj.vmObjMarkShared(oid)
+                }
+                i = i &+ 1
             }
-            i = i &+ 1
-        }
 
-        // Clear all user PTEs in parent so any subsequent write triggers COW cleanly,
-        // then re-map the read-only shared page.
-        let pRoot = pv[0].rootPa.load(order: .acquire)
-        freeUserPtLevel(lay, pRoot, lay.topLevel, topUserEntries())
-        let _ = mapSharedPageInto(lay, rootPa: pRoot)
-    }
-    gVmSpaceLock.unlock()
+            // Clear all user PTEs in parent so any subsequent write triggers COW cleanly,
+            // then re-map the read-only shared page.
+            let pRoot = pv[0].rootPa.load(order: .acquire)
+            freeUserPtLevel(lay, pRoot, lay.topLevel, topUserEntries())
+            let _ = mapSharedPageInto(lay, rootPa: pRoot)
+        }
+    })
 
     // Flush TLB on all CPUs so stale writable parent PTEs cannot bypass COW.
     mem_shootdown.tlbShootdown(types.KernVAddr(raw: address_map.userMinVa()), pages: 64)
@@ -566,96 +566,95 @@ public func vmSpaceFault(_ id: UInt32, faultVa: UInt64, isWrite: Bool, isExec: B
     if pageVa == address_map.userSharedPageVa() {
         if isWrite { return false }
         gVmSpaceLock.lock()
+        defer { gVmSpaceLock.unlock() }
         // Safety: maps read-only shared page into user root under gVmSpaceLock.
-        let ok: Bool = with RawMemory {
+        return with RawMemory {
             let v = Span.raw(gVmSpaces.ptr().cast[VmSpaceSlot]().offset(by: (id &- 1).to[Int]()), count: 1)
             if !v[0].inUse { false } else { mapSharedPageInto(lay, rootPa: v[0].rootPa.load(order: .acquire)) }
         }
-        gVmSpaceLock.unlock()
-        return ok
     }
 
     var needShadowShootdown = false
     var resolved = false
 
-    gVmSpaceLock.lock()
-    // Safety: guarded by gVmSpaceLock; resolves MapEntry, shadow COW object, and user PTE.
-    with RawMemory {
-        let v = Span.raw(gVmSpaces.ptr().cast[VmSpaceSlot]().offset(by: (id &- 1).to[Int]()), count: 1)
-        if v[0].inUse {
-            var mp = MutSpan.raw(mapPtr(v[0].mapFramePa), count: 1)
-            if let idx = maps.mapLookup(mp[0], va: pageVa) {
-                let prot = mp[0].entries[idx].prot
-                let permOk = prot != maps.PROT_NONE
-                    && (!isWrite || (prot & maps.PROT_WRITE) != 0)
-                    && (!isExec || (prot & maps.PROT_EXEC) != 0)
-                if permOk {
-                    var objId = mp[0].entries[idx].objId
-                    var shadowOk = true
-                    if isWrite && mp[0].entries[idx].needsCopy && !mp[0].entries[idx].isShared {
-                        if mem_vmobj.vmObjTryClaimSole(objId) {
-                            mp[0].entries[idx].needsCopy = false
-                        } else {
-                            let shadow = mem_vmobj.vmObjCreate(initialBytes: mem_vmobj.vmObjGetSize(objId), backing: objId)
-                            if shadow == mem_vmobj.VM_OBJ_NONE {
-                                shadowOk = false
-                            } else {
-                                mem_vmobj.vmObjRelease(objId)
-                                mp[0].entries[idx].objId = shadow
+    gVmSpaceLock.withLock({
+        // Safety: guarded by gVmSpaceLock; resolves MapEntry, shadow COW object, and user PTE.
+        with RawMemory {
+            let v = Span.raw(gVmSpaces.ptr().cast[VmSpaceSlot]().offset(by: (id &- 1).to[Int]()), count: 1)
+            if v[0].inUse {
+                var mp = MutSpan.raw(mapPtr(v[0].mapFramePa), count: 1)
+                if let idx = maps.mapLookup(mp[0], va: pageVa) {
+                    let prot = mp[0].entries[idx].prot
+                    let permOk = prot != maps.PROT_NONE
+                        && (!isWrite || (prot & maps.PROT_WRITE) != 0)
+                        && (!isExec || (prot & maps.PROT_EXEC) != 0)
+                    if permOk {
+                        var objId = mp[0].entries[idx].objId
+                        var shadowOk = true
+                        if isWrite && mp[0].entries[idx].needsCopy && !mp[0].entries[idx].isShared {
+                            if mem_vmobj.vmObjTryClaimSole(objId) {
                                 mp[0].entries[idx].needsCopy = false
-                                objId = shadow
-                            }
-                        }
-                    }
-
-                    if shadowOk {
-                        let pgIdx = (mp[0].entries[idx].offset &+ (pageVa &- mp[0].entries[idx].start)) >> 12
-                        var targetPa: UInt64 = 0
-                        var pteProt: UInt8 = mmu.PROT_RO
-
-                        if isWrite {
-                            targetPa = mem_vmobj.vmObjResolveForWrite(objId, pageIdx: pgIdx)
-                            pteProt = mmu.PROT_RW
-                            needShadowShootdown = true
-                        } else {
-                            let (pa, writable) = mem_vmobj.vmObjResolveForRead(objId, pageIdx: pgIdx)
-                            targetPa = pa
-                            if (prot & maps.PROT_EXEC) != 0 {
-                                pteProt = mmu.PROT_RX
-                            } else if (prot & maps.PROT_WRITE) != 0 && writable && !mp[0].entries[idx].needsCopy {
-                                pteProt = mmu.PROT_RW
                             } else {
-                                pteProt = mmu.PROT_RO
+                                let shadow = mem_vmobj.vmObjCreate(initialBytes: mem_vmobj.vmObjGetSize(objId), backing: objId)
+                                if shadow == mem_vmobj.VM_OBJ_NONE {
+                                    shadowOk = false
+                                } else {
+                                    mem_vmobj.vmObjRelease(objId)
+                                    mp[0].entries[idx].objId = shadow
+                                    mp[0].entries[idx].needsCopy = false
+                                    objId = shadow
+                                }
                             }
                         }
 
-                        if targetPa != 0 {
-                            var ops = mem_kspace.KernelPtOps()
-                            let mapOk: Bool = do {
-                                try walker.ptMap(
-                                    lay,
-                                    &ops,
-                                    rootPa: types.PhysAddr(raw: v[0].rootPa.load(order: .acquire)),
-                                    va: types.KernVAddr(raw: pageVa),
-                                    pa: types.PhysAddr(raw: targetPa),
-                                    size: 4096,
-                                    prot: pteProt,
-                                    memtype: mmu.MEM_NORMAL,
-                                    user: true,
-                                    global: false
-                                )
-                                true
-                            } catch _ {
-                                false
+                        if shadowOk {
+                            let pgIdx = (mp[0].entries[idx].offset &+ (pageVa &- mp[0].entries[idx].start)) >> 12
+                            var targetPa: UInt64 = 0
+                            var pteProt: UInt8 = mmu.PROT_RO
+
+                            if isWrite {
+                                targetPa = mem_vmobj.vmObjResolveForWrite(objId, pageIdx: pgIdx)
+                                pteProt = mmu.PROT_RW
+                                needShadowShootdown = true
+                            } else {
+                                let (pa, writable) = mem_vmobj.vmObjResolveForRead(objId, pageIdx: pgIdx)
+                                targetPa = pa
+                                if (prot & maps.PROT_EXEC) != 0 {
+                                    pteProt = mmu.PROT_RX
+                                } else if (prot & maps.PROT_WRITE) != 0 && writable && !mp[0].entries[idx].needsCopy {
+                                    pteProt = mmu.PROT_RW
+                                } else {
+                                    pteProt = mmu.PROT_RO
+                                }
                             }
-                            resolved = mapOk
+
+                            if targetPa != 0 {
+                                var ops = mem_kspace.KernelPtOps()
+                                let mapOk: Bool = do {
+                                    try walker.ptMap(
+                                        lay,
+                                        &ops,
+                                        rootPa: types.PhysAddr(raw: v[0].rootPa.load(order: .acquire)),
+                                        va: types.KernVAddr(raw: pageVa),
+                                        pa: types.PhysAddr(raw: targetPa),
+                                        size: 4096,
+                                        prot: pteProt,
+                                        memtype: mmu.MEM_NORMAL,
+                                        user: true,
+                                        global: false
+                                    )
+                                    true
+                                } catch _ {
+                                    false
+                                }
+                                resolved = mapOk
+                            }
                         }
                     }
                 }
             }
         }
-    }
-    gVmSpaceLock.unlock()
+    })
 
     if resolved {
         if needShootdownNeeded(needShadowShootdown) {
@@ -684,19 +683,19 @@ public func vmSpaceWriteBytes(_ id: UInt32, va: UInt64, src: Span[UInt8], len: I
 
         var objId: UInt32 = mem_vmobj.VM_OBJ_NONE
         var objOff: UInt64 = 0
-        gVmSpaceLock.lock()
-        // Safety: looks up MapEntry under gVmSpaceLock.
-        with RawMemory {
-            let v = Span.raw(gVmSpaces.ptr().cast[VmSpaceSlot]().offset(by: (id &- 1).to[Int]()), count: 1)
-            if v[0].inUse {
-                let mp = Span.raw(mapPtr(v[0].mapFramePa), count: 1)
-                if let idx = maps.mapLookup(mp[0], va: pageVa) {
-                    objId = mp[0].entries[idx].objId
-                    objOff = mp[0].entries[idx].offset &+ (curVa &- mp[0].entries[idx].start)
+        gVmSpaceLock.withLock({
+            // Safety: looks up MapEntry under gVmSpaceLock.
+            with RawMemory {
+                let v = Span.raw(gVmSpaces.ptr().cast[VmSpaceSlot]().offset(by: (id &- 1).to[Int]()), count: 1)
+                if v[0].inUse {
+                    let mp = Span.raw(mapPtr(v[0].mapFramePa), count: 1)
+                    if let idx = maps.mapLookup(mp[0], va: pageVa) {
+                        objId = mp[0].entries[idx].objId
+                        objOff = mp[0].entries[idx].offset &+ (curVa &- mp[0].entries[idx].start)
+                    }
                 }
             }
-        }
-        gVmSpaceLock.unlock()
+        })
 
         if objId == mem_vmobj.VM_OBJ_NONE {
             return false
@@ -722,6 +721,7 @@ public struct VmRegionInfo {
 public func vmSpaceRegionCount(_ id: UInt32) -> Int {
     if !validSpace(id) { return 0 }
     gVmSpaceLock.lock()
+    defer { gVmSpaceLock.unlock() }
     var cnt: Int = 0
     // Safety: reads region count from mapFramePa under gVmSpaceLock.
     with RawMemory {
@@ -731,13 +731,13 @@ public func vmSpaceRegionCount(_ id: UInt32) -> Int {
             cnt = mp[0].count
         }
     }
-    gVmSpaceLock.unlock()
     cnt
 }
 
 public func vmSpaceGetRegion(_ id: UInt32, index: Int) -> VmRegionInfo? {
     if !validSpace(id) || index < 0 { return nil }
     gVmSpaceLock.lock()
+    defer { gVmSpaceLock.unlock() }
     var out: VmRegionInfo? = nil
     // Safety: reads region `index` from mapFramePa under gVmSpaceLock.
     with RawMemory {
@@ -757,13 +757,13 @@ public func vmSpaceGetRegion(_ id: UInt32, index: Int) -> VmRegionInfo? {
             }
         }
     }
-    gVmSpaceLock.unlock()
     out
 }
 
 public func vmSpaceTotalBytes(_ id: UInt32) -> UInt64 {
     if !validSpace(id) { return 0 }
     gVmSpaceLock.lock()
+    defer { gVmSpaceLock.unlock() }
     var total: UInt64 = 0
     // Safety: sums mapped region lengths under gVmSpaceLock.
     with RawMemory {
@@ -777,13 +777,13 @@ public func vmSpaceTotalBytes(_ id: UInt32) -> UInt64 {
             }
         }
     }
-    gVmSpaceLock.unlock()
     total
 }
 
 public func vmSpaceLookupSharedKey(_ id: UInt32, va: UInt64) -> (UInt32, UInt64)? {
     if !validSpace(id) { return nil }
     gVmSpaceLock.lock()
+    defer { gVmSpaceLock.unlock() }
     var res: (UInt32, UInt64)? = nil
     // Safety: resolves shared VmObject key for cross-process umtx under gVmSpaceLock.
     with RawMemory {
@@ -798,6 +798,5 @@ public func vmSpaceLookupSharedKey(_ id: UInt32, va: UInt64) -> (UInt32, UInt64)
             }
         }
     }
-    gVmSpaceLock.unlock()
     res
 }

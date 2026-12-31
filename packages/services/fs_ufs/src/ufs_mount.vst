@@ -1433,10 +1433,7 @@ public func ufsRename(
     let dtype: UInt8 = if isDir { fs_ufs.UFS_DT_DIR } else if (targetDi.mode & 0o170000) == 0o120000 { fs_ufs.UFS_DT_LNK } else { fs_ufs.UFS_DT_REG }
 
     // If destination already exists, remove it first and free if unreferenced.
-    let replacedOpt: UInt32? = do {
-        try dirRemoveLocked(dirIno: newDirIno, name: newName, nameOff: newOff, nameLen: newLen)
-    } catch _ { nil }
-    if let repIno = replacedOpt {
+    if let repIno = try? dirRemoveLocked(dirIno: newDirIno, name: newName, nameOff: newOff, nameLen: newLen) {
         if repIno != srcIno {
             var rdi = try readDinodeLocked(ino: repIno)
             let repIsDir = (rdi.mode & 0o170000) == 0o040000

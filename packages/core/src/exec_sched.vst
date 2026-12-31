@@ -329,6 +329,7 @@ public func threadBasePriority(_ slot: UInt16) -> UInt8 {
 
 public func schedGlobalInit() {
     gThreadsLock.lock()
+    defer { gThreadsLock.unlock() }
     // Safety: boot-time initialization of thread/dead/reaper globals.
     with RawMemory {
         gDeadHead.ptr().store(THREAD_NONE)
@@ -341,7 +342,6 @@ public func schedGlobalInit() {
             i = i &+ 1
         }
     }
-    gThreadsLock.unlock()
 }
 
 public func schedInitCpu(cpuId: UInt32, idleSlot: UInt16, idleStackTop: UInt64) {
@@ -550,14 +550,11 @@ public func schedInitTopology(_ g: graph.Graph) {
             schedlib.SCHED_CAP_MAX
         }
         let cls: schedlib.CpuClass = if normCap >= 896 {
-            sawPerf = true
-            schedlib.CpuClass.perf
+            sawPerf = true; .perf
         } else if normCap >= 512 {
-            sawMid = true
-            schedlib.CpuClass.mid
+            sawMid = true; .mid
         } else {
-            sawEff = true
-            schedlib.CpuClass.eff
+            sawEff = true; .eff
         }
         st.cpus[k] = schedlib.SchedCpuInfo(
             cpuId: k.toWrapping[UInt32](),
@@ -660,6 +657,7 @@ public func schedMakeReady(_ slot: UInt16) {
     let enqueued: Bool = with RawMemory {
         var rq = MutSpan.raw(rqPtr(target), count: 1)
         rq[0].lock.lock()
+        defer { rq[0].lock.unlock() }
         var tv = MutSpan.raw(threadPtr(slot), count: 1)
         let (claimed, _) = tv[0].queuedOn.compareExchange(
             expected: types.CPU_NONE,
@@ -672,7 +670,6 @@ public func schedMakeReady(_ slot: UInt16) {
             rqInsertSortedLocked(&rq[0], slot)
             let _ = rq[0].readyCount.fetchAdd(1, order: .seqCst)
         }
-        rq[0].lock.unlock()
         claimed
     }
     if !enqueued {
@@ -721,13 +718,13 @@ public func threadSetPriority(_ slot: UInt16, _ newPrio: UInt8) {
         with RawMemory {
             var rq = MutSpan.raw(rqPtr(qcpu), count: 1)
             rq[0].lock.lock()
+            defer { rq[0].lock.unlock() }
             let tv = Span.raw(threadPtr(slot), count: 1)
             if tv[0].queuedOn.load(order: .relaxed) == qcpu {
                 rqRemoveLocked(&rq[0], slot)
                 rqInsertSortedLocked(&rq[0], slot)
                 rq[0].needsResched.store(1, order: .release)
             }
-            rq[0].lock.unlock()
         }
         if qcpu != percpu.archCpuId() {
             // Safety: sends reschedule IPI to notify remote CPU of priority boost.
@@ -760,6 +757,7 @@ func pickNextFromRq(myCpu: UInt32, rqCpu: UInt32) -> UInt16 {
     with RawMemory {
         var rq = MutSpan.raw(rqPtr(rqCpu), count: 1)
         rq[0].lock.lock()
+        defer { rq[0].lock.unlock() }
         var chosen: UInt16 = THREAD_NONE
         let randMode = gRandomPreempt.load(order: .relaxed) != 0
         let skip: Int = if randMode { (nextRand64() & 3).to[Int]() } else { 0 }
@@ -788,7 +786,6 @@ func pickNextFromRq(myCpu: UInt32, rqCpu: UInt32) -> UInt16 {
             cv[0].queuedOn.store(types.CPU_NONE, order: .seqCst)
             let _ = rq[0].readyCount.fetchSub(1, order: .seqCst)
         }
-        rq[0].lock.unlock()
         chosen
     }
 }
@@ -797,59 +794,59 @@ func wakeJoinersAndReaper(_ deadSlot: UInt16) {
     var toWake: [16]UInt16 = [THREAD_NONE; 16]
     var nWake: Int = 0
 
-    gThreadsLock.lock()
-    // Safety: guarded by gThreadsLock (rank 90). Collects joiners + reaper to wake outside lock!
-    with RawMemory {
-        var dv = MutSpan.raw(threadPtr(deadSlot), count: 1)
-        dv[0].exited = true
+    gThreadsLock.withLock({
+        // Safety: guarded by gThreadsLock (rank 90). Collects joiners + reaper to wake outside lock!
+        with RawMemory {
+            var dv = MutSpan.raw(threadPtr(deadSlot), count: 1)
+            dv[0].exited = true
 
-        var w = dv[0].joinHead
-        dv[0].joinHead = THREAD_NONE
-        while w != THREAD_NONE && nWake < 16 {
-            var wv = MutSpan.raw(threadPtr(w), count: 1)
-            let nxt = wv[0].waitNext
-            wv[0].waitNext = THREAD_NONE
-            let (ok, _) = wv[0].waitState.compareExchange(
-                expected: WAIT_WAITING,
-                desired: WAIT_WOKEN,
-                success: .acqRel,
-                failure: .acquire
-            )
-            if ok {
-                toWake[nWake] = w
-                nWake = nWake &+ 1
+            var w = dv[0].joinHead
+            dv[0].joinHead = THREAD_NONE
+            while w != THREAD_NONE && nWake < 16 {
+                var wv = MutSpan.raw(threadPtr(w), count: 1)
+                let nxt = wv[0].waitNext
+                wv[0].waitNext = THREAD_NONE
+                let (ok, _) = wv[0].waitState.compareExchange(
+                    expected: WAIT_WAITING,
+                    desired: WAIT_WOKEN,
+                    success: .acqRel,
+                    failure: .acquire
+                )
+                if ok {
+                    toWake[nWake] = w
+                    nWake = nWake &+ 1
+                }
+                w = nxt
             }
-            w = nxt
+
+            // Push deadSlot onto gDeadHead list.
+            let oldDead = gDeadHead.ptr().load()
+            dv[0].deadNext = oldDead
+            gDeadHead.ptr().store(deadSlot)
+
+            // Pop reaper waiter if sleeping.
+            var rw = MutSpan.raw(gReaperWait.ptr(), count: 1)
+            if rw[0].head != THREAD_NONE && nWake < 16 {
+                let rSlot = rw[0].head
+                var rv = MutSpan.raw(threadPtr(rSlot), count: 1)
+                rw[0].head = rv[0].waitNext
+                if rw[0].head == THREAD_NONE {
+                    rw[0].tail = THREAD_NONE
+                }
+                rv[0].waitNext = THREAD_NONE
+                let (ok, _) = rv[0].waitState.compareExchange(
+                    expected: WAIT_WAITING,
+                    desired: WAIT_WOKEN,
+                    success: .acqRel,
+                    failure: .acquire
+                )
+                if ok {
+                    toWake[nWake] = rSlot
+                    nWake = nWake &+ 1
+                }
+            }
         }
-
-        // Push deadSlot onto gDeadHead list.
-        let oldDead = gDeadHead.ptr().load()
-        dv[0].deadNext = oldDead
-        gDeadHead.ptr().store(deadSlot)
-
-        // Pop reaper waiter if sleeping.
-        var rw = MutSpan.raw(gReaperWait.ptr(), count: 1)
-        if rw[0].head != THREAD_NONE && nWake < 16 {
-            let rSlot = rw[0].head
-            var rv = MutSpan.raw(threadPtr(rSlot), count: 1)
-            rw[0].head = rv[0].waitNext
-            if rw[0].head == THREAD_NONE {
-                rw[0].tail = THREAD_NONE
-            }
-            rv[0].waitNext = THREAD_NONE
-            let (ok, _) = rv[0].waitState.compareExchange(
-                expected: WAIT_WAITING,
-                desired: WAIT_WOKEN,
-                success: .acqRel,
-                failure: .acquire
-            )
-            if ok {
-                toWake[nWake] = rSlot
-                nWake = nWake &+ 1
-            }
-        }
-    }
-    gThreadsLock.unlock()
+    })
 
     // Wake outside gThreadsLock (rank 90 -> rank 80 would invert!).
     var i: Int = 0
@@ -917,6 +914,7 @@ public func schedReschedule(_ reason: UInt8) {
             with RawMemory {
                 var rq = MutSpan.raw(rqPtr(cid), count: 1)
                 rq[0].lock.lock()
+                defer { rq[0].lock.unlock() }
                 var cv = MutSpan.raw(threadPtr(cur), count: 1)
                 let (claimed, _) = cv[0].queuedOn.compareExchange(
                     expected: types.CPU_NONE,
@@ -929,7 +927,6 @@ public func schedReschedule(_ reason: UInt8) {
                     rqInsertSortedLocked(&rq[0], cur)
                     let _ = rq[0].readyCount.fetchAdd(1, order: .seqCst)
                 }
-                rq[0].lock.unlock()
             }
         } else if reason == SCHED_BLOCK {
             // Safety: transitions current thread state to BLOCKED with interrupts masked.
@@ -1201,23 +1198,27 @@ func timerSiftDownLocked(_ th: inout CpuTimerHeap, _ startIdx: Int) using RawMem
 public func timerArmThread(_ slot: UInt16, deadline: UInt64) {
     let cid = percpu.archCpuId()
     // Safety: locks current CPU's timer heap (rank 70) and inserts `slot`.
-    with RawMemory {
+    let overflow: Bool = with RawMemory {
         var th = MutSpan.raw(timerPtr(cid), count: 1)
         th[0].lock.lock()
+        defer { th[0].lock.unlock() }
         let cnt = th[0].count.to[Int]()
         if cnt >= MAX_CPU_TIMERS {
-            th[0].lock.unlock()
-            debug.corePanic("per-CPU timer heap overflow")
+            true
+        } else {
+            var tv = MutSpan.raw(threadPtr(slot), count: 1)
+            tv[0].timerDeadline = deadline
+            tv[0].timerCpu = cid
+            tv[0].hasTimer = true
+            th[0].heap[cnt] = slot
+            th[0].count = th[0].count &+ 1
+            timerSiftUpLocked(&th[0], cnt)
+            rearmHwLocked(th[0])
+            false
         }
-        var tv = MutSpan.raw(threadPtr(slot), count: 1)
-        tv[0].timerDeadline = deadline
-        tv[0].timerCpu = cid
-        tv[0].hasTimer = true
-        th[0].heap[cnt] = slot
-        th[0].count = th[0].count &+ 1
-        timerSiftUpLocked(&th[0], cnt)
-        rearmHwLocked(th[0])
-        th[0].lock.unlock()
+    }
+    if overflow {
+        debug.corePanic("per-CPU timer heap overflow")
     }
 }
 
@@ -1234,6 +1235,7 @@ public func timerCancelThread(_ slot: UInt16) {
     with RawMemory {
         var th = MutSpan.raw(timerPtr(cid), count: 1)
         th[0].lock.lock()
+        defer { th[0].lock.unlock() }
         var tv = MutSpan.raw(threadPtr(slot), count: 1)
         if tv[0].hasTimer {
             let cnt = th[0].count.to[Int]()
@@ -1256,7 +1258,6 @@ public func timerCancelThread(_ slot: UInt16) {
                 rearmHwLocked(th[0])
             }
         }
-        th[0].lock.unlock()
     }
 }
 
@@ -1271,6 +1272,7 @@ public func timersIrq() {
     with RawMemory {
         var th = MutSpan.raw(timerPtr(cid), count: 1)
         th[0].lock.lock()
+        defer { th[0].lock.unlock() }
         while th[0].count > 0 {
             let topSlot = th[0].heap[0]
             let dl = Span.raw(threadPtr(topSlot), count: 1)[0].timerDeadline
@@ -1297,7 +1299,6 @@ public func timersIrq() {
             }
         }
         rearmHwLocked(th[0])
-        th[0].lock.unlock()
     }
 
     var i: Int = 0
@@ -1780,6 +1781,7 @@ public func threadRelease(_ slot: UInt16) {
         return
     }
     gThreadsLock.lock()
+    defer { gThreadsLock.unlock() }
     // Safety: guarded by gThreadsLock (rank 90).
     with RawMemory {
         var tv = MutSpan.raw(threadPtr(slot), count: 1)
@@ -1787,7 +1789,6 @@ public func threadRelease(_ slot: UInt16) {
         tv[0].state = TH_UNUSED
         tv[0].entry = nil
     }
-    gThreadsLock.unlock()
 }
 
 public func threadExit() -> Never {
@@ -1812,49 +1813,49 @@ public func threadSpawn(
 ) throws(errno.Errno) -> UInt16 {
     let stackTop = try mem_kspace.kstackAlloc()
 
-    gThreadsLock.lock()
-    // Safety: scans fixed 128-slot thread pool under gThreadsLock (rank 90).
-    let slot: UInt16 = with RawMemory {
-        var found = THREAD_NONE
-        // Slots 0..64 are reserved for boot thread + per-CPU idle threads; dynamic slots start at 65.
-        var i: Int = 65
-        while i < MAX_THREADS {
-            if !Span.raw(gThreads.ptr().cast[Thread]().offset(by: i), count: 1)[0].inUse {
-                found = i.toWrapping[UInt16]()
-                var tv = MutSpan.raw(threadPtr(found), count: 1)
-                tv[0].inUse = true
-                tv[0].refs = sync.RefCount.make(if joinable { 2 } else { 1 })
-                tv[0].tid = gNextTid.fetchAdd(1, order: .relaxed)
-                tv[0].stackTop = stackTop
-                tv[0].entry = entry
-                tv[0].entryArg = arg
-                tv[0].isIdle = false
-                tv[0].isReaper = false
-                tv[0].onCpu.store(types.CPU_NONE, order: .relaxed)
-                tv[0].waitState.store(WAIT_NONE, order: .relaxed)
-                tv[0].queuedOn.store(types.CPU_NONE, order: .relaxed)
-                tv[0].priority.store(priority.to[UInt32](), order: .relaxed)
-                tv[0].basePriority = priority
-                tv[0].state = TH_NEW
-                tv[0].exited = false
-                tv[0].hasTimer = false
-                tv[0].pinCount = 0
-                tv[0].cpuBinding = cpuBinding
-                tv[0].rqNext = THREAD_NONE
-                tv[0].rqPrev = THREAD_NONE
-                tv[0].waitNext = THREAD_NONE
-                tv[0].deadNext = THREAD_NONE
-                tv[0].joinHead = THREAD_NONE
-                tv[0].waitingLock = SLOCK_NONE
-                tv[0].lockWaitNext = THREAD_NONE
-                tv[0].ownedLocksHead = SLOCK_NONE
-                break
+    let slot: UInt16 = gThreadsLock.withLock({
+        // Safety: scans fixed 128-slot thread pool under gThreadsLock (rank 90).
+        with RawMemory {
+            var found = THREAD_NONE
+            // Slots 0..64 are reserved for boot thread + per-CPU idle threads; dynamic slots start at 65.
+            var i: Int = 65
+            while i < MAX_THREADS {
+                if !Span.raw(gThreads.ptr().cast[Thread]().offset(by: i), count: 1)[0].inUse {
+                    found = i.toWrapping[UInt16]()
+                    var tv = MutSpan.raw(threadPtr(found), count: 1)
+                    tv[0].inUse = true
+                    tv[0].refs = sync.RefCount.make(if joinable { 2 } else { 1 })
+                    tv[0].tid = gNextTid.fetchAdd(1, order: .relaxed)
+                    tv[0].stackTop = stackTop
+                    tv[0].entry = entry
+                    tv[0].entryArg = arg
+                    tv[0].isIdle = false
+                    tv[0].isReaper = false
+                    tv[0].onCpu.store(types.CPU_NONE, order: .relaxed)
+                    tv[0].waitState.store(WAIT_NONE, order: .relaxed)
+                    tv[0].queuedOn.store(types.CPU_NONE, order: .relaxed)
+                    tv[0].priority.store(priority.to[UInt32](), order: .relaxed)
+                    tv[0].basePriority = priority
+                    tv[0].state = TH_NEW
+                    tv[0].exited = false
+                    tv[0].hasTimer = false
+                    tv[0].pinCount = 0
+                    tv[0].cpuBinding = cpuBinding
+                    tv[0].rqNext = THREAD_NONE
+                    tv[0].rqPrev = THREAD_NONE
+                    tv[0].waitNext = THREAD_NONE
+                    tv[0].deadNext = THREAD_NONE
+                    tv[0].joinHead = THREAD_NONE
+                    tv[0].waitingLock = SLOCK_NONE
+                    tv[0].lockWaitNext = THREAD_NONE
+                    tv[0].ownedLocksHead = SLOCK_NONE
+                    break
+                }
+                i = i &+ 1
             }
-            i = i &+ 1
+            found
         }
-        found
-    }
-    gThreadsLock.unlock()
+    })
 
     if slot == THREAD_NONE {
         mem_kspace.kstackFree(stackTop)
@@ -2034,6 +2035,7 @@ public func wchanSleepTicks(key: UInt64, deadlineTicks: UInt64) using Sleepable 
     }
     var timedOut = false
     gWchanLock.lock()
+    defer { gWchanLock.unlock() }
     // Safety: reads waitState and clears wchanKey after wakeup.
     with RawMemory {
         var tv = MutSpan.raw(threadPtr(cur), count: 1)
@@ -2043,7 +2045,6 @@ public func wchanSleepTicks(key: UInt64, deadlineTicks: UInt64) using Sleepable 
         tv[0].wchanKey = 0
         tv[0].waitState.store(WAIT_NONE, order: .relaxed)
     }
-    gWchanLock.unlock()
     timedOut
 }
 
@@ -2063,29 +2064,29 @@ public func wchanWakeAll(key: UInt64) {
     var toWake: [32]UInt16 = [THREAD_NONE; 32]
     var nWake: Int = 0
 
-    gWchanLock.lock()
-    // Safety: scans active thread slots for matching `wchanKey` under gWchanLock.
-    with RawMemory {
-        var i: Int = 0
-        while i < MAX_THREADS && nWake < 32 {
-            var tv = MutSpan.raw(gThreads.ptr().cast[Thread]().offset(by: i), count: 1)
-            if tv[0].inUse && tv[0].wchanKey == key {
-                let (ok, _) = tv[0].waitState.compareExchange(
-                    expected: WAIT_WAITING,
-                    desired: WAIT_WOKEN,
-                    success: .acqRel,
-                    failure: .acquire
-                )
-                if ok {
-                    tv[0].wchanKey = 0
-                    toWake[nWake] = i.toWrapping[UInt16]()
-                    nWake = nWake &+ 1
+    gWchanLock.withLock({
+        // Safety: scans active thread slots for matching `wchanKey` under gWchanLock.
+        with RawMemory {
+            var i: Int = 0
+            while i < MAX_THREADS && nWake < 32 {
+                var tv = MutSpan.raw(gThreads.ptr().cast[Thread]().offset(by: i), count: 1)
+                if tv[0].inUse && tv[0].wchanKey == key {
+                    let (ok, _) = tv[0].waitState.compareExchange(
+                        expected: WAIT_WAITING,
+                        desired: WAIT_WOKEN,
+                        success: .acqRel,
+                        failure: .acquire
+                    )
+                    if ok {
+                        tv[0].wchanKey = 0
+                        toWake[nWake] = i.toWrapping[UInt16]()
+                        nWake = nWake &+ 1
+                    }
                 }
+                i = i &+ 1
             }
-            i = i &+ 1
         }
-    }
-    gWchanLock.unlock()
+    })
 
     var k: Int = 0
     while k < nWake {

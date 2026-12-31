@@ -24,12 +24,12 @@ static gTagHandlers: sync.StaticCell[[8](fn(UInt32) -> Unit)?] = sync.StaticCell
 public func epochInit() {
     let cpus = exec_platform.onlineCpuCount().to[Int]()
     gEpochLock.lock()
+    defer { gEpochLock.unlock() }
     // Safety: gEpochLock serializes reset during boot.
     with RawMemory {
         var view = MutSpan.raw(gEpochCore.ptr(), count: 1)
         view[0].reset(cpuCount: cpus)
     }
-    gEpochLock.unlock()
 }
 
 public func epochRegisterTag(tag: UInt32, onReclaim: fn(UInt32) -> Unit) {
@@ -38,12 +38,12 @@ public func epochRegisterTag(tag: UInt32, onReclaim: fn(UInt32) -> Unit) {
         return
     }
     gEpochLock.lock()
+    defer { gEpochLock.unlock() }
     // Safety: gEpochLock serializes handler table updates.
     with RawMemory {
         var sp = MutSpan.raw(gTagHandlers.ptr(), count: 1)
         sp[0][idx] = onReclaim
     }
-    gEpochLock.unlock()
 }
 
 // Enters a lock-free epoch read section: pins thread to current CPU and publishes
@@ -98,8 +98,9 @@ public func epochRetire(tag: UInt32, slotId: UInt32) -> Bool {
     // Poll first if retire ring is filling up.
     let _ = epochPoll()
     gEpochLock.lock()
+    defer { gEpochLock.unlock() }
     // Safety: gEpochLock serializes retire ring append.
-    let ok: Bool = with RawMemory {
+    with RawMemory {
         var view = MutSpan.raw(gEpochCore.ptr(), count: 1)
         let cpus = exec_platform.onlineCpuCount().to[Int]()
         if cpus > view[0].cpuCount {
@@ -107,8 +108,6 @@ public func epochRetire(tag: UInt32, slotId: UInt32) -> Bool {
         }
         view[0].retire(tag: tag, slotId: slotId)
     }
-    gEpochLock.unlock()
-    ok
 }
 
 public func epochPoll() -> Int {
@@ -116,30 +115,30 @@ public func epochPoll() -> Int {
     var batchSlots: [32]UInt32 = [0; 32]
     var count: Int = 0
 
-    gEpochLock.lock()
-    // Safety: gEpochLock serializes retire ring poll; callbacks run AFTER unlock.
-    with RawMemory {
-        var view = MutSpan.raw(gEpochCore.ptr(), count: 1)
-        let cpus = exec_platform.onlineCpuCount().to[Int]()
-        if cpus > view[0].cpuCount {
-            view[0].cpuCount = cpus
-        }
-        let minActive = view[0].minActiveEpoch()
-        var i: Int = 0
-        while i < epoch_smr.EPOCH_MAX_RETIRED && count < 32 {
-            if view[0].retired[i].inUse && view[0].retired[i].retireEpoch < minActive {
-                batchTags[count] = view[0].retired[i].tag
-                batchSlots[count] = view[0].retired[i].slotId
-                view[0].retired[i] = epoch_smr.RetiredItem.empty()
-                if view[0].pendingCount > 0 {
-                    view[0].pendingCount = view[0].pendingCount &- 1
-                }
-                count = count &+ 1
+    gEpochLock.withLock({
+        // Safety: gEpochLock serializes retire ring poll; callbacks run AFTER unlock.
+        with RawMemory {
+            var view = MutSpan.raw(gEpochCore.ptr(), count: 1)
+            let cpus = exec_platform.onlineCpuCount().to[Int]()
+            if cpus > view[0].cpuCount {
+                view[0].cpuCount = cpus
             }
-            i = i &+ 1
+            let minActive = view[0].minActiveEpoch()
+            var i: Int = 0
+            while i < epoch_smr.EPOCH_MAX_RETIRED && count < 32 {
+                if view[0].retired[i].inUse && view[0].retired[i].retireEpoch < minActive {
+                    batchTags[count] = view[0].retired[i].tag
+                    batchSlots[count] = view[0].retired[i].slotId
+                    view[0].retired[i] = epoch_smr.RetiredItem.empty()
+                    if view[0].pendingCount > 0 {
+                        view[0].pendingCount = view[0].pendingCount &- 1
+                    }
+                    count = count &+ 1
+                }
+                i = i &+ 1
+            }
         }
-    }
-    gEpochLock.unlock()
+    })
 
     var k: Int = 0
     while k < count {
@@ -151,13 +150,12 @@ public func epochPoll() -> Int {
 
 public func epochPendingCount() -> Int {
     gEpochLock.lock()
+    defer { gEpochLock.unlock() }
     // Safety: reads pendingCount under gEpochLock.
-    let n: Int = with RawMemory {
+    with RawMemory {
         let view = Span.raw(gEpochCore.ptr(), count: 1)
         view[0].pendingCount
     }
-    gEpochLock.unlock()
-    n
 }
 
 public func epochDrain() using exec_sched.Sleepable {

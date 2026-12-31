@@ -1319,12 +1319,7 @@ public func sysPoll(fdsPtr: UInt64, nfds: Int, timeoutMs: Int32) using exec_sche
             let events = (evWord & 0xffff).toWrapping[UInt16]()
             var revents: UInt16 = 0
             if fdRaw >= 0 {
-                let fidOpt: UInt32? = do {
-                    try table.procFdLookup(fdRaw.to[Int](), requiring: 0)
-                } catch _ {
-                    nil
-                }
-                if let fid = fidOpt {
+                if let fid = try? table.procFdLookup(fdRaw.to[Int](), requiring: 0) {
                     let fl = event.eventPollFile(fid)
                     revents = (fl & events) | (fl & (event.POLLHUP | event.POLLERR | event.POLLNVAL))
                 } else {
