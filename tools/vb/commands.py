@@ -10,6 +10,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
@@ -563,13 +564,39 @@ def cmd_check(ws: WorkspaceEnv, args: Sequence[str]) -> int:
             print("error: packages exist but vestrac is not built (`./vb vestrac build`)", file=sys.stderr)
             return 1
         env = child_env(ws)
+        img_pkg = (ws.root / "packages" / "image").resolve()
+        audited_pairs = {(img_pkg, f"vestrabsd-{isa}") for isa in ALL_ISAS} if img_pkg.is_dir() else set()
+
         for pkg in check_pkgs:
             rel = pkg.relative_to(ws.root)
-            print(f"==> vestrac check --all-targets --package {rel}")
-            rc = _run_stream([str(ws.vestrac.path), "check", "--all-targets", "--package", str(pkg)], cwd=ws.root, env=env)
-            if rc != 0:
-                return rc
+            pkg_res = pkg.resolve()
+            manifest_data = tomllib.loads((pkg / "Vestra.toml").read_text(errors="replace"))
+            pkg_targets = list(manifest_data.get("package", {}).get("targets", []))
+            if pkg_targets and all((pkg_res, t) in audited_pairs for t in pkg_targets):
+                continue
+            if pkg_targets and any((pkg_res, t) in audited_pairs for t in pkg_targets):
+                for t in pkg_targets:
+                    if (pkg_res, t) in audited_pairs:
+                        continue
+                    print(f"==> vestrac check --target {t} --package {rel}")
+                    rc = _run_stream(
+                        [str(ws.vestrac.path), "check", "--target", t, "--package", str(pkg)],
+                        cwd=ws.root,
+                        env=env,
+                    )
+                    if rc != 0:
+                        return rc
+            else:
+                print(f"==> vestrac check --all-targets --package {rel}")
+                rc = _run_stream(
+                    [str(ws.vestrac.path), "check", "--all-targets", "--package", str(pkg)],
+                    cwd=ws.root,
+                    env=env,
+                )
+                if rc != 0:
+                    return rc
 
+        print("==> vestrac audit (--unsafe --asm --linkage) across 3 ISAs (includes full check)")
         audit_tsv = _summarize_audit(ws)
         if audit_tsv is None:
             return 1

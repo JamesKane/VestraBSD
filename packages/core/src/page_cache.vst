@@ -36,8 +36,8 @@ struct ShrinkerSlot {
 
 const MAX_SHRINKERS: Int = 16
 static gPcacheLock: sync.RawSpinLock = sync.RawSpinLock.make(rank: sync.RANK_DEFAULT)
-static gPagers: sync.StaticCell[[4096]PagerOps] = sync.StaticCell[[4096]PagerOps].make([PagerOps.empty(); 4096])
-static gShrinkers: sync.StaticCell[[16]ShrinkerSlot] = sync.StaticCell[[16]ShrinkerSlot].make([ShrinkerSlot.empty(); 16])
+static gPagers: sync.StaticCell[[mem_vmobj.MAX_VM_OBJS]PagerOps] = sync.StaticCell[[mem_vmobj.MAX_VM_OBJS]PagerOps].make([PagerOps.empty(); mem_vmobj.MAX_VM_OBJS])
+static gShrinkers: sync.StaticCell[[MAX_SHRINKERS]ShrinkerSlot] = sync.StaticCell[[MAX_SHRINKERS]ShrinkerSlot].make([ShrinkerSlot.empty(); MAX_SHRINKERS])
 
 public func pcacheAttachPager(_ objId: UInt32, _ ops: PagerOps) {
     if objId == 0 || objId.to[Int]() > mem_vmobj.MAX_VM_OBJS { return }
