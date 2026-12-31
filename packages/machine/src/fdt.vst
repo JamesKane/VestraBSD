@@ -384,6 +384,7 @@ struct FdtNodeProps {
     var irqParent: UInt32
     var regShift: UInt32
     var freqHz: UInt64
+    var capacityDmips: UInt16
     var disabled: Bool
     var isIntc: Bool
 
@@ -405,6 +406,7 @@ struct FdtNodeProps {
             irqParent: 0,
             regShift: 0,
             freqHz: 0,
+            capacityDmips: 0,
             disabled: false,
             isIntc: false
         )
@@ -547,7 +549,7 @@ func commitFdtNode(
                         hwId: hwId,
                         acpiUid: hwId.toWrapping[UInt32](),
                         clusterId: 0,
-                        capacity: 0,
+                        capacity: n.capacityDmips,
                         canStart: true,
                         isBootCpu: hwId == bootHwCpu
                     )
@@ -603,6 +605,22 @@ func commitFdtNode(
         }
     } else if n.compatOff >= 0 && compatContains(dtb, n.compatOff, n.compatLen, "pci-host-ecam-generic") {
         kind = graph.BLK_PCI_HOST
+    } else if n.compatOff >= 0 && compatContains(dtb, n.compatOff, n.compatLen, "arm,smmu-v3") {
+        kind = graph.BLK_IOMMU
+        subModel = graph.IOMMU_ARM_SMMUV3
+    } else if n.compatOff >= 0
+        && (compatContains(dtb, n.compatOff, n.compatLen, "arm,scmi-smc")
+            || compatContains(dtb, n.compatOff, n.compatLen, "arm,scmi"))
+    {
+        kind = graph.BLK_PEER
+        subModel = graph.PEER_SCMI
+    } else if n.compatOff >= 0 && compatContains(dtb, n.compatOff, n.compatLen, "snps,designware-i2c") {
+        kind = graph.BLK_I2C
+    } else if n.compatOff >= 0
+        && (compatContains(dtb, n.compatOff, n.compatLen, "arm,pl061")
+            || compatContains(dtb, n.compatOff, n.compatLen, "snps,dw-apb-gpio"))
+    {
+        kind = graph.BLK_GPIO
     } else if n.isIntc {
         kind = graph.BLK_INTC
     } else {
@@ -944,6 +962,8 @@ public func graphFromFdt(
                     cur.isIntc = true
                 } else if spanEqualsStr(dtb, pOff, pLen, "reg-shift") && plen == 4 {
                     cur.regShift = readBE32(dtb, at: valOff)
+                } else if spanEqualsStr(dtb, pOff, pLen, "capacity-dmips-mhz") && plen == 4 {
+                    cur.capacityDmips = (readBE32(dtb, at: valOff) & 0xffff).toWrapping[UInt16]()
                 } else if spanEqualsStr(dtb, pOff, pLen, "timebase-frequency")
                     || spanEqualsStr(dtb, pOff, pLen, "clock-frequency")
                 {

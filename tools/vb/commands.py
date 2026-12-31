@@ -28,6 +28,7 @@ from env import (
     run_capture,
     save_env_file,
 )
+from metal_harness import metalimg_one_isa, metaltest_one_isa, run_bench
 from net_harness import nettest_one_isa
 from qemu_harness import (
     boot_one_isa,
@@ -838,6 +839,42 @@ def cmd_nettest(ws: WorkspaceEnv, args: Sequence[str]) -> int:
     return 0
 
 
+def cmd_metaltest(ws: WorkspaceEnv, args: Sequence[str]) -> int:
+    isas = _parse_isas(args)
+    if isas is None:
+        return 1
+    if cmd_check(ws, []) != 0:
+        return 1
+    for isa in isas:
+        rc = metaltest_one_isa(ws, isa)
+        if rc != 0:
+            return rc
+    print("==> metaltest passed")
+    return 0
+
+
+def cmd_bench(ws: WorkspaceEnv, args: Sequence[str]) -> int:
+    isas = _parse_isas(args)
+    if isas is None:
+        return 1
+    if cmd_check(ws, []) != 0:
+        return 1
+    return run_bench(ws, isas)
+
+
+def cmd_metalimg(ws: WorkspaceEnv, args: Sequence[str]) -> int:
+    isas = _parse_isas(args)
+    if isas is None:
+        return 1
+    if cmd_check(ws, []) != 0:
+        return 1
+    for isa in isas:
+        rc = metalimg_one_isa(ws, isa)
+        if rc != 0:
+            return rc
+    return 0
+
+
 def cmd_multiuser(ws: WorkspaceEnv, args: Sequence[str]) -> int:
     isas = _parse_isas(args)
     if isas is None:
@@ -888,6 +925,7 @@ def cmd_test(ws: WorkspaceEnv, _args: Sequence[str]) -> int:
         ("native Vestra M3 unit + 100k fuzz (tests/host_m3)", Path("tests/host_m3")),
         ("native Vestra M4 unit tests (tests/host_m4)", Path("tests/host_m4")),
         ("native Vestra M5 net/TCP + 100k fuzz (tests/host_m5)", Path("tests/host_m5")),
+        ("native Vestra M6 AML/50k-fuzz/sched (tests/host_m6)", Path("tests/host_m6")),
         ("zero-unsafe stateless model checker (check/)", Path("check")),
     ):
         pkg_dir = ws.root / pkg_rel

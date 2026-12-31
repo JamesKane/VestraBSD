@@ -1,0 +1,559 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Layer 4 Zero-Unsafe Intel PCIe Ethernet Driver:
+//   - e1000e (82574L 0x10d3, 82540EM/82545EM 0x100e/0x100f) -> em<n>
+//   - igb    (82576 0x10c9, I210 0x1533)                     -> igb<n>
+//   - igc    (I225/I226 0x15f2/0x15f3/0x125b/0x125c)         -> igc<n>
+// Operates strictly inside L3 leases and IOMMU-backed coherent DMA rings with
+// a dedicated RX worker thread. Zero unsafe!
+
+module drivers.e1000
+forbid RawMemory, Mmio, Asm, Extern
+
+import core.dma
+import core.exec_sched
+import core.lease
+import drivers.net
+import drivers.pci_types
+import foundation.errno
+import foundation.log
+import foundation.mmio
+import foundation.sync
+import foundation.types
+import lease_core
+
+const E1K_MAX_UNITS: Int = 4
+const E1K_RING_SIZE: UInt16 = 64
+const E1K_SLOT_BYTES: Int = 2048
+const E1K_RX_WCHAN_BASE: UInt64 = 0x5642_4531_4b52_0000
+
+// Common Intel MAC registers
+const E1K_CTRL: UInt = 0x0000
+const E1K_STATUS: UInt = 0x0008
+const E1K_EERD: UInt = 0x0014
+const E1K_ICR: UInt = 0x00c0
+const E1K_IMS: UInt = 0x00d0
+const E1K_IMC: UInt = 0x00d8
+const E1K_EIAC: UInt = 0x00dc
+const E1K_IVAR: UInt = 0x00e4
+const E1K_RCTL: UInt = 0x0100
+const E1K_TCTL: UInt = 0x0400
+const E1K_TIPG: UInt = 0x0410
+const E1K_MTA: UInt = 0x5200
+const E1K_RAL0: UInt = 0x5400
+const E1K_RAH0: UInt = 0x5404
+
+// igb/igc extended IRQ registers
+const IGB_EIMS: UInt = 0x1524
+const IGB_EIMC: UInt = 0x1528
+const IGB_IVAR0: UInt = 0x1700
+
+struct E1kUnit {
+    var inUse: Bool
+    var unit: UInt32
+    var pci: pci_types.PciDev
+    var leaseId: UInt32
+    var netDevId: UInt32
+    var view: dma.MemView
+    var regs: mmio.RegHandle
+    var rxqBase: UInt
+    var txqBase: UInt
+    var isIgb: Bool
+    var isMsix: Bool
+    var mac: [6]UInt8
+
+    var rxRingDma: dma.DmaCoherentHandle
+    var txRingDma: dma.DmaCoherentHandle
+    var rxBufsDma: dma.DmaCoherentHandle
+    var txBufsDma: dma.DmaCoherentHandle
+
+    var rxCur: UInt16
+    var txTail: UInt16
+    var stopped: Bool
+
+    comptime static func empty() -> E1kUnit {
+        E1kUnit(
+            inUse: false,
+            unit: 0,
+            pci: pci_types.PciDev.empty(),
+            leaseId: lease.LEASE_NONE,
+            netDevId: 0,
+            view: dma.MemView.default64(),
+            regs: mmio.RegHandle.empty(),
+            rxqBase: 0x2800,
+            txqBase: 0x3800,
+            isIgb: false,
+            isMsix: false,
+            mac: [0; 6],
+            rxRingDma: dma.DmaCoherentHandle.empty(),
+            txRingDma: dma.DmaCoherentHandle.empty(),
+            rxBufsDma: dma.DmaCoherentHandle.empty(),
+            txBufsDma: dma.DmaCoherentHandle.empty(),
+            rxCur: 0,
+            txTail: 0,
+            stopped: false
+        )
+    }
+}
+
+struct E1kTable {
+    var units: [4]E1kUnit
+    var nextEm: UInt32
+    var nextIgb: UInt32
+    var nextIgc: UInt32
+
+    comptime static func empty() -> E1kTable {
+        E1kTable(units: [E1kUnit.empty(); 4], nextEm: 0, nextIgb: 0, nextIgc: 0)
+    }
+}
+
+static gE1k: sync.SpinLock[E1kTable] = sync.SpinLock[E1kTable].make(E1kTable.empty())
+
+func e1kCopyToDma(_ h: dma.DmaCoherentHandle, baseOff: Int, src: Span[UInt8], len: Int) {
+    var i: Int = 0
+    while i &+ 4 <= len {
+        let w: UInt32 = (src.get(i) ?? 0).to[UInt32]()
+            | ((src.get(i &+ 1) ?? 0).to[UInt32]() << 8)
+            | ((src.get(i &+ 2) ?? 0).to[UInt32]() << 16)
+            | ((src.get(i &+ 3) ?? 0).to[UInt32]() << 24)
+        dma.dmaWriteU32(h, at: baseOff &+ i, w)
+        i = i &+ 4
+    }
+    while i < len {
+        dma.dmaWriteU8(h, at: baseOff &+ i, src.get(i) ?? 0)
+        i = i &+ 1
+    }
+}
+
+func e1kCopyFromDma(_ h: dma.DmaCoherentHandle, baseOff: Int, dst: inout MutSpan[UInt8], len: Int) {
+    var i: Int = 0
+    while i &+ 4 <= len {
+        let w = dma.dmaReadU32(h, at: baseOff &+ i)
+        dst[i] = (w & 0xff).toWrapping[UInt8]()
+        dst[i &+ 1] = ((w >> 8) & 0xff).toWrapping[UInt8]()
+        dst[i &+ 2] = ((w >> 16) & 0xff).toWrapping[UInt8]()
+        dst[i &+ 3] = ((w >> 24) & 0xff).toWrapping[UInt8]()
+        i = i &+ 4
+    }
+    while i < len {
+        dst[i] = dma.dmaReadU8(h, at: baseOff &+ i)
+        i = i &+ 1
+    }
+}
+
+func e1kPubRevoke(_ ctx: UInt64) {
+    let u = ctx.to[Int]()
+    if u < 0 || u >= E1K_MAX_UNITS { return }
+    let ndevId: UInt32 = gE1k.withLock({ tbl =>
+        let id = tbl.units[u].netDevId
+        tbl.units[u].netDevId = 0
+        id
+    })
+    if ndevId != 0 {
+        net.netNotifyDetach(ndevId)
+    }
+}
+
+func e1kStop(_ leaseId: UInt32, _ ctx: UInt64, _ cause: lease_core.EndCause) {
+    let _ = leaseId; let _ = cause
+    let u = ctx.to[Int]()
+    if u < 0 || u >= E1K_MAX_UNITS { return }
+    let regs = gE1k.withLock({ tbl =>
+        if tbl.units[u].inUse { tbl.units[u].regs } else { mmio.RegHandle.empty() }
+    })
+    if regs.isValid() {
+        let lr = regs.live()
+        lr.write32(mmio.RegRW32(offset: E1K_IMC), 0xffff_ffff)
+        lr.write32(mmio.RegRW32(offset: E1K_RCTL), 0)
+        lr.write32(mmio.RegRW32(offset: E1K_TCTL), 0)
+    }
+}
+
+func e1kBusIsolate(_ ctx: UInt64) -> Bool {
+    let u = ctx.to[Int]()
+    if u < 0 || u >= E1K_MAX_UNITS { return true }
+    let pd = gE1k.withLock({ tbl => tbl.units[u].pci.clone() })
+    pci_types.pciIsolateConfig(pd)
+}
+
+func e1kFailInflight(_ leaseId: UInt32, _ ctx: UInt64, _ err: errno.Errno) {
+    let _ = leaseId; let _ = err
+    let u = ctx.to[Int]()
+    if u < 0 || u >= E1K_MAX_UNITS { return }
+    gE1k.withLock({ tbl =>
+        if tbl.units[u].inUse { tbl.units[u].stopped = true }
+    })
+    exec_sched.wchanWakeAll(key: E1K_RX_WCHAN_BASE &+ ctx)
+}
+
+func e1kDestroy(_ ctx: UInt64) {
+    let u = ctx.to[Int]()
+    if u < 0 || u >= E1K_MAX_UNITS { return }
+    gE1k.withLock({ tbl => tbl.units[u] = E1kUnit.empty() })
+}
+
+func e1kIrqHandler(_ ctx: UInt64) -> Bool {
+    let u = ctx.to[Int]()
+    if u < 0 || u >= E1K_MAX_UNITS { return false }
+    let (valid, regs, isMsix): (Bool, mmio.RegHandle, Bool) = gE1k.withLock({ tbl =>
+        if tbl.units[u].inUse { (true, tbl.units[u].regs, tbl.units[u].isMsix) }
+        else { (false, mmio.RegHandle.empty(), false) }
+    })
+    if !valid || !regs.isValid() { return false }
+    let icr = regs.live().read32(mmio.RegRO32(offset: E1K_ICR))
+    if icr == 0 && !isMsix { return false }
+    exec_sched.wchanWakeAll(key: E1K_RX_WCHAN_BASE &+ ctx)
+    true
+}
+
+func e1kRxWorker(_ arg: UInt64) using exec_sched.Sleepable {
+    let u = arg.to[Int]()
+    if u < 0 || u >= E1K_MAX_UNITS { return }
+    var frameBuf: [2048]UInt8 = [0; 2048]
+
+    while true {
+        let (alive, lid, ndevId): (Bool, UInt32, UInt32) = gE1k.withLock({ tbl =>
+            if !tbl.units[u].inUse || tbl.units[u].stopped { (false, lease.LEASE_NONE, 0) }
+            else { (true, tbl.units[u].leaseId, tbl.units[u].netDevId) }
+        })
+        if !alive || lid == lease.LEASE_NONE { return }
+
+        var gotAny = false
+        let gateTokOpt: lease_core.GateToken? = do {
+            try lease.leaseEnter(lid)
+        } catch _ { nil }
+        if let gateTok = sink gateTokOpt {
+            defer { lease.leaseLeave(gateTok) }
+            var budget: Int = 32
+            while budget > 0 {
+                budget = budget &- 1
+                var fSpan = frameBuf.mutSpan()
+                let (flen, regs, rdtOff, slot): (Int, mmio.RegHandle, UInt, UInt16) = gE1k.withLock({ tbl =>
+                    if !tbl.units[u].inUse || tbl.units[u].stopped {
+                        return (0, mmio.RegHandle.empty(), 0, 0)
+                    }
+                    let rxRing = tbl.units[u].rxRingDma
+                    let rxBufs = tbl.units[u].rxBufsDma
+                    let cur = tbl.units[u].rxCur
+                    let off = cur.to[Int]() * 16
+                    dma.dmaFence()
+                    let st = dma.dmaReadU8(rxRing, at: off &+ 12)
+                    if (st & 1) == 0 {
+                        return (-1, mmio.RegHandle.empty(), 0, 0)
+                    }
+                    let pktLen = dma.dmaReadU16(rxRing, at: off &+ 8).to[Int]()
+                    let errs = dma.dmaReadU8(rxRing, at: off &+ 13)
+                    var outLen: Int = 0
+                    if errs == 0 && pktLen > 0 && pktLen <= E1K_SLOT_BYTES {
+                        e1kCopyFromDma(rxBufs, baseOff: cur.to[Int]() * E1K_SLOT_BYTES, dst: &fSpan, len: pktLen)
+                        outLen = pktLen
+                    }
+                    dma.dmaWriteU16(rxRing, at: off &+ 8, 0)
+                    dma.dmaWriteU8(rxRing, at: off &+ 13, 0)
+                    dma.dmaWriteU8(rxRing, at: off &+ 12, 0)
+                    dma.dmaFence()
+                    tbl.units[u].rxCur = (cur &+ 1) % E1K_RING_SIZE
+                    (outLen, tbl.units[u].regs, tbl.units[u].rxqBase &+ 0x18, cur)
+                })
+                if flen < 0 { break }
+                gotAny = true
+                if regs.isValid() {
+                    regs.live().write32(mmio.RegRW32(offset: rdtOff), slot.to[UInt32]())
+                }
+                if flen > 0 && ndevId != 0 {
+                    net.netDeliverRx(ndevId, frameBuf.span(), flen)
+                }
+            }
+        } else {
+            return
+        }
+        if !gotAny {
+            exec_sched.wchanSleep(key: E1K_RX_WCHAN_BASE &+ arg, timeoutMs: 10)
+        }
+    }
+}
+
+func e1kTxRaw(_ ctx: UInt64, _ frame: Span[UInt8], _ len: Int) -> errno.Errno? {
+    let u = ctx.to[Int]()
+    if u < 0 || u >= E1K_MAX_UNITS { return errno.ENXIO }
+    if len <= 0 || len > E1K_SLOT_BYTES { return errno.EMSGSIZE }
+    let lid: UInt32 = gE1k.withLock({ tbl =>
+        if tbl.units[u].inUse && !tbl.units[u].stopped { tbl.units[u].leaseId } else { lease.LEASE_NONE }
+    })
+    if lid == lease.LEASE_NONE { return errno.ENXIO }
+
+    let gateTokOpt: lease_core.GateToken? = do {
+        try lease.leaseEnter(lid)
+    } catch _ { nil }
+    let gateTok = if let g = sink gateTokOpt { g } else { return errno.ENXIO }
+    defer { lease.leaseLeave(gateTok) }
+
+    let (ok, regs, tdtOff, nextTail): (Bool, mmio.RegHandle, UInt, UInt16) = gE1k.withLock({ tbl =>
+        if !tbl.units[u].inUse || tbl.units[u].stopped {
+            return (false, mmio.RegHandle.empty(), 0, 0)
+        }
+        let txRing = tbl.units[u].txRingDma
+        let txBufs = tbl.units[u].txBufsDma
+        let slot = tbl.units[u].txTail
+        let off = slot.to[Int]() * 16
+
+        var spins: Int = 0
+        while (dma.dmaReadU8(txRing, at: off &+ 12) & 1) == 0 && spins < 100_000 {
+            spins = spins &+ 1
+        }
+        if (dma.dmaReadU8(txRing, at: off &+ 12) & 1) == 0 {
+            return (false, mmio.RegHandle.empty(), 0, 0)
+        }
+
+        e1kCopyToDma(txBufs, baseOff: slot.to[Int]() * E1K_SLOT_BYTES, src: frame, len: len)
+        dma.dmaWriteU64(txRing, at: off &+ 0, txBufs.busAddr &+ (slot.to[Int]() * E1K_SLOT_BYTES).to[UInt64]())
+        dma.dmaWriteU16(txRing, at: off &+ 8, len.toWrapping[UInt16]())
+        dma.dmaWriteU8(txRing, at: off &+ 10, 0)
+        dma.dmaWriteU8(txRing, at: off &+ 11, 0x0b) // EOP | IFCS | RS
+        dma.dmaWriteU8(txRing, at: off &+ 12, 0)
+        dma.dmaWriteU8(txRing, at: off &+ 13, 0)
+        dma.dmaWriteU16(txRing, at: off &+ 14, 0)
+        dma.dmaFence()
+
+        let nt = (slot &+ 1) % E1K_RING_SIZE
+        tbl.units[u].txTail = nt
+        (true, tbl.units[u].regs, tbl.units[u].txqBase &+ 0x18, nt)
+    })
+    if !ok { return errno.ENOBUFS }
+    if regs.isValid() {
+        regs.live().write32(mmio.RegRW32(offset: tdtOff), nextTail.to[UInt32]())
+    }
+    nil
+}
+
+func e1kReadEeprom(_ regs: mmio.RegHandle, addr: UInt8) -> UInt16? {
+    let lr = regs.live()
+    lr.write32(mmio.RegRW32(offset: E1K_EERD), (addr.to[UInt32]() << 2) | 1)
+    var i: Int = 0
+    while i < 50_000 {
+        let v = lr.read32(mmio.RegRO32(offset: E1K_EERD))
+        if (v & 2) != 0 {
+            return (v >> 16).toWrapping[UInt16]()
+        }
+        i = i &+ 1
+    }
+    nil
+}
+
+public func e1000Attach(_ d: pci_types.PciDev) using exec_sched.Sleepable throws(errno.Errno) {
+    if d.barIsIo[0] || d.barPa[0] == 0 {
+        throw errno.ENOENT
+    }
+    let isIgc = d.deviceId == 0x15f2 || d.deviceId == 0x15f3 || d.deviceId == 0x125b || d.deviceId == 0x125c
+    let isIgb = isIgc || d.deviceId == 0x10c9 || d.deviceId == 0x1533
+
+    let (slotIdx, unitNum): (Int, UInt32) = gE1k.withLock({ tbl =>
+        var idx: Int = -1
+        var i: Int = 0
+        while i < E1K_MAX_UNITS {
+            if !tbl.units[i].inUse { idx = i; break }
+            i = i &+ 1
+        }
+        if idx < 0 { return (-1, 0) }
+        let u: UInt32 = if isIgc {
+            let v = tbl.nextIgc; tbl.nextIgc = v &+ 1; v
+        } else if isIgb {
+            let v = tbl.nextIgb; tbl.nextIgb = v &+ 1; v
+        } else {
+            let v = tbl.nextEm; tbl.nextEm = v &+ 1; v
+        }
+        tbl.units[idx] = E1kUnit.empty()
+        tbl.units[idx].inUse = true
+        tbl.units[idx].unit = u
+        tbl.units[idx].pci = d.clone()
+        tbl.units[idx].isIgb = isIgb
+        tbl.units[idx].rxqBase = if isIgb { 0xc000 } else { 0x2800 }
+        tbl.units[idx].txqBase = if isIgb { 0xe000 } else { 0x3800 }
+        (idx, u)
+    })
+    if slotIdx < 0 { throw errno.ENOMEM }
+    let ctx = slotIdx.to[UInt64]()
+    let prefix: Str = if isIgc { "igc" } else if isIgb { "igb" } else { "em" }
+
+    let ops = lease.LeaseOps(
+        stop: e1kStop,
+        failInflight: e1kFailInflight,
+        destroy: e1kDestroy,
+        busIsolate: e1kBusIsolate
+    )
+    let lid = try lease.leaseCreate(
+        name: "e1000e",
+        parentId: d.busLeaseId,
+        ops: ops,
+        drvCtx: ctx,
+        busCtx: ctx
+    )
+
+    let initOk: Bool = do {
+        let barSz: UInt64 = if d.barSize[0] >= 131072 { 131072 } else { 65536 }
+        let regs = try lease.leaseGrantRegs(lid, pa: types.PhysAddr(raw: d.barPa[0]), size: barSz)
+        let view = dma.MemView.forPci(bus: d.bus, dev: d.dev, funcNum: d.funcNum)
+        let rxqBase: UInt = if isIgb { 0xc000 } else { 0x2800 }
+        let txqBase: UInt = if isIgb { 0xe000 } else { 0x3800 }
+
+        let lr = regs.live()
+        // 1. Disable interrupts & reset MAC
+        lr.write32(mmio.RegRW32(offset: E1K_IMC), 0xffff_ffff)
+        if isIgb { lr.write32(mmio.RegRW32(offset: IGB_EIMC), 0xffff_ffff) }
+        lr.write32(mmio.RegRW32(offset: E1K_RCTL), 0)
+        lr.write32(mmio.RegRW32(offset: E1K_TCTL), 0)
+        let ctrl0 = lr.read32(mmio.RegRO32(offset: E1K_CTRL))
+        lr.write32(mmio.RegRW32(offset: E1K_CTRL), ctrl0 | (1 << 26))
+        var sp: Int = 0
+        while sp < 50_000 { sp = sp &+ 1 }
+        lr.write32(mmio.RegRW32(offset: E1K_IMC), 0xffff_ffff)
+        let _ = lr.read32(mmio.RegRO32(offset: E1K_ICR))
+
+        // Set Link Up (SLU) + ASDE
+        let ctrl1 = lr.read32(mmio.RegRO32(offset: E1K_CTRL))
+        lr.write32(mmio.RegRW32(offset: E1K_CTRL), (ctrl1 | (1 << 6) | (1 << 5)) & ~((1 << 3) | (1 << 30) | (1 << 31)))
+
+        // 2. Read MAC address from RAL0/RAH0 (with EEPROM fallback)
+        var mac: [6]UInt8 = [0x52, 0x54, 0x00, 0x10, 0xd3, (0x01 &+ unitNum).toWrapping[UInt8]()]
+        let ral0 = lr.read32(mmio.RegRO32(offset: E1K_RAL0))
+        let rah0 = lr.read32(mmio.RegRO32(offset: E1K_RAH0))
+        if ral0 != 0 || (rah0 & 0xffff) != 0 {
+            mac[0] = (ral0 & 0xff).toWrapping[UInt8]()
+            mac[1] = ((ral0 >> 8) & 0xff).toWrapping[UInt8]()
+            mac[2] = ((ral0 >> 16) & 0xff).toWrapping[UInt8]()
+            mac[3] = ((ral0 >> 24) & 0xff).toWrapping[UInt8]()
+            mac[4] = (rah0 & 0xff).toWrapping[UInt8]()
+            mac[5] = ((rah0 >> 8) & 0xff).toWrapping[UInt8]()
+        } else {
+            if let w0 = e1kReadEeprom(regs, addr: 0) {
+                if let w1 = e1kReadEeprom(regs, addr: 1) {
+                    if let w2 = e1kReadEeprom(regs, addr: 2) {
+                        if w0 != 0 || w1 != 0 || w2 != 0 {
+                            mac[0] = (w0 & 0xff).toWrapping[UInt8]()
+                            mac[1] = (w0 >> 8).toWrapping[UInt8]()
+                            mac[2] = (w1 & 0xff).toWrapping[UInt8]()
+                            mac[3] = (w1 >> 8).toWrapping[UInt8]()
+                            mac[4] = (w2 & 0xff).toWrapping[UInt8]()
+                            mac[5] = (w2 >> 8).toWrapping[UInt8]()
+                        }
+                    }
+                }
+            }
+        }
+        let wRal: UInt32 = mac[0].to[UInt32]() | (mac[1].to[UInt32]() << 8) | (mac[2].to[UInt32]() << 16) | (mac[3].to[UInt32]() << 24)
+        let wRah: UInt32 = mac[4].to[UInt32]() | (mac[5].to[UInt32]() << 8) | (1 << 31)
+        lr.write32(mmio.RegRW32(offset: E1K_RAL0), wRal)
+        lr.write32(mmio.RegRW32(offset: E1K_RAH0), wRah)
+
+        var mi: UInt = 0
+        while mi < 128 {
+            lr.write32(mmio.RegRW32(offset: E1K_MTA &+ mi * 4), 0)
+            mi = mi &+ 1
+        }
+
+        // 3. Allocate coherent RX & TX descriptor rings and buffers (64 * 2 KiB = 128 KiB each)
+        let rxRingDma = try dma.dmaAllocCoherent(leaseId: lid, view: view, byteLen: 4096)
+        let txRingDma = try dma.dmaAllocCoherent(leaseId: lid, view: view, byteLen: 4096)
+        let rxBufsDma = try dma.dmaAllocCoherent(leaseId: lid, view: view, byteLen: E1K_RING_SIZE.to[Int]() * E1K_SLOT_BYTES)
+        let txBufsDma = try dma.dmaAllocCoherent(leaseId: lid, view: view, byteLen: E1K_RING_SIZE.to[Int]() * E1K_SLOT_BYTES)
+
+        var i: Int = 0
+        while i < E1K_RING_SIZE.to[Int]() {
+            dma.dmaWriteU64(rxRingDma, at: i * 16, rxBufsDma.busAddr &+ (i * E1K_SLOT_BYTES).to[UInt64]())
+            dma.dmaWriteU8(rxRingDma, at: i * 16 &+ 12, 0)
+            dma.dmaWriteU64(txRingDma, at: i * 16, txBufsDma.busAddr &+ (i * E1K_SLOT_BYTES).to[UInt64]())
+            dma.dmaWriteU8(txRingDma, at: i * 16 &+ 12, 1) // DD=1: initially available
+            i = i &+ 1
+        }
+        dma.dmaFence()
+
+        // 4. Program RX & TX rings
+        lr.write32(mmio.RegRW32(offset: rxqBase &+ 0x00), (rxRingDma.busAddr & 0xffff_ffff).toWrapping[UInt32]())
+        lr.write32(mmio.RegRW32(offset: rxqBase &+ 0x04), (rxRingDma.busAddr >> 32).toWrapping[UInt32]())
+        lr.write32(mmio.RegRW32(offset: rxqBase &+ 0x08), (E1K_RING_SIZE.to[UInt32]() * 16))
+        lr.write32(mmio.RegRW32(offset: rxqBase &+ 0x10), 0)
+        lr.write32(mmio.RegRW32(offset: rxqBase &+ 0x18), (E1K_RING_SIZE &- 1).to[UInt32]())
+        if isIgb {
+            lr.write32(mmio.RegRW32(offset: rxqBase &+ 0x0c), 2)
+            lr.write32(mmio.RegRW32(offset: rxqBase &+ 0x28), 1 << 25)
+        }
+
+        lr.write32(mmio.RegRW32(offset: txqBase &+ 0x00), (txRingDma.busAddr & 0xffff_ffff).toWrapping[UInt32]())
+        lr.write32(mmio.RegRW32(offset: txqBase &+ 0x04), (txRingDma.busAddr >> 32).toWrapping[UInt32]())
+        lr.write32(mmio.RegRW32(offset: txqBase &+ 0x08), (E1K_RING_SIZE.to[UInt32]() * 16))
+        lr.write32(mmio.RegRW32(offset: txqBase &+ 0x10), 0)
+        lr.write32(mmio.RegRW32(offset: txqBase &+ 0x18), 0)
+        if isIgb {
+            lr.write32(mmio.RegRW32(offset: txqBase &+ 0x28), 1 << 25)
+        }
+
+        gE1k.withLock({ tbl =>
+            tbl.units[slotIdx].leaseId = lid
+            tbl.units[slotIdx].view = view
+            tbl.units[slotIdx].regs = regs
+            tbl.units[slotIdx].mac = mac
+            tbl.units[slotIdx].rxRingDma = rxRingDma
+            tbl.units[slotIdx].txRingDma = txRingDma
+            tbl.units[slotIdx].rxBufsDma = rxBufsDma
+            tbl.units[slotIdx].txBufsDma = txBufsDma
+        })
+
+        // 5. Setup IRQ and enable RX/TX engines
+        let isMsix = try pci_types.pciSetupIrq(d, leaseId: lid, handler: e1kIrqHandler, ctx: ctx)
+        gE1k.withLock({ tbl => tbl.units[slotIdx].isMsix = isMsix })
+
+        if isIgb {
+            lr.write32(mmio.RegRW32(offset: IGB_IVAR0), 0x80 | (0x80 << 8))
+            lr.write32(mmio.RegRW32(offset: IGB_EIMS), 1)
+        } else if isMsix {
+            lr.write32(mmio.RegRW32(offset: E1K_IVAR), 0x8000_0000 | 0x08 | (0x08 << 8) | (0x08 << 16))
+            lr.write32(mmio.RegRW32(offset: E1K_EIAC), 0)
+        }
+        lr.write32(mmio.RegRW32(offset: E1K_IMS), 0x01f0_00dc)
+        lr.write32(mmio.RegRW32(offset: E1K_TIPG), 0x0060_200a)
+        lr.write32(mmio.RegRW32(offset: E1K_RCTL), (1 << 1) | (1 << 15) | (1 << 26))
+        lr.write32(mmio.RegRW32(offset: E1K_TCTL), (1 << 1) | (1 << 3) | (0x10 << 4) | (0x40 << 12))
+
+        let _ = try lease.leaseGrantPublish(lid, onRevoke: e1kPubRevoke, ctx: ctx)
+        lease.leaseMarkLive(lid)
+
+        let ndevId = try net.netRegister(
+            prefix: prefix,
+            unit: unitNum,
+            leaseId: lid,
+            mtu: 1500,
+            mac: mac,
+            drvCtx: ctx,
+            txFn: e1kTxRaw
+        )
+        gE1k.withLock({ tbl => tbl.units[slotIdx].netDevId = ndevId })
+        let _ = try exec_sched.threadSpawn(
+            name: "e1k-rx",
+            entry: e1kRxWorker,
+            arg: ctx,
+            priority: 24,
+            cpuBinding: types.CPU_NONE,
+            joinable: false
+        )
+
+        var lb = log.LogBuf.empty()
+        lb.appendStr("  intel-nic: ")
+        lb.appendStr(prefix)
+        lb.appendDec(unitNum.to[UInt64]())
+        lb.appendStr(" (")
+        lb.appendStr(if isMsix { "MSI-X" } else { "INTx" })
+        if view.hasIommu { lb.appendStr(", IOMMU") }
+        lb.appendStr(")")
+        lb.flush()
+        true
+    } catch _ {
+        false
+    }
+
+    if !initOk {
+        let _ = lease.leaseEnd(lid, cause: .failed)
+        gE1k.withLock({ tbl => tbl.units[slotIdx] = E1kUnit.empty() })
+        throw errno.EIO
+    }
+}

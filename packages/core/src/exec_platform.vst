@@ -528,8 +528,9 @@ public func execInit(_ g: graph.Graph) throws(errno.Errno) {
         }
     }
 
-    // Initialize scheduler, CPU 0 idle & boot threads, INTC, timer, WITNESS, and reaper.
+    // Initialize scheduler, CPU topology/classes, CPU 0 idle & boot threads, INTC, timer, WITNESS, and reaper.
     exec_sched.schedGlobalInit()
+    exec_sched.schedInitTopology(g)
     let idle0Stack = try mem_kspace.kstackAlloc()
     exec_sched.schedInitCpu(cpuId: 0, idleSlot: idleSlotFor(0), idleStackTop: idle0Stack)
     exec_sched.schedPrepareIdleContext(idleSlot: idleSlotFor(0), idleStackTop: idle0Stack)

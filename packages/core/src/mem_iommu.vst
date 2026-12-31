@@ -1,0 +1,804 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Layer 3 Hardware IOMMU Implementation: Intel VT-d (DMAR), AMD-Vi (IVRS), and
+// ARM SMMUv3 (IORT/FDT) backends using lease-granted LiveRegs MMIO and 4-level
+// I/O page tables (docs/lld/iommu.md). Zero Mmio discharges in this module!
+
+module core.mem_iommu
+
+import arch.address_map
+import core.lease
+import core.mem_frames
+import foundation.errno
+import foundation.log
+import foundation.mmio
+import foundation.sync
+import foundation.types
+import lease_core
+import machine.graph
+
+public const IOMMU_MAX_DOMAINS: Int = 32
+const IOMMU_IOVA_BASE: UInt64 = 0x0000_0001_0000_0000 // Above 4 GiB: never collides with MSI doorbells
+const IOMMU_IOVA_LIMIT: UInt64 = 0x0000_0040_0000_0000 // Fits both 39-bit and 48-bit AGAW
+
+public const IOMMU_BACKEND_NONE: UInt8 = 0
+public const IOMMU_BACKEND_VTD: UInt8 = 1
+public const IOMMU_BACKEND_AMDVI: UInt8 = 2
+public const IOMMU_BACKEND_SMMUV3: UInt8 = 3
+
+// Intel VT-d Registers
+const VTD_VER: mmio.RegRO32 = mmio.RegRO32(offset: 0x000)
+const VTD_CAP: mmio.RegRO64 = mmio.RegRO64(offset: 0x008)
+const VTD_ECAP: mmio.RegRO64 = mmio.RegRO64(offset: 0x010)
+const VTD_GCMD: mmio.RegWO32 = mmio.RegWO32(offset: 0x018)
+const VTD_GSTS: mmio.RegRO32 = mmio.RegRO32(offset: 0x01c)
+const VTD_RTADDR: mmio.RegRW64 = mmio.RegRW64(offset: 0x020)
+const VTD_CCMD: mmio.RegRW64 = mmio.RegRW64(offset: 0x028)
+
+// AMD-Vi Registers
+const AMDVI_DEVTAB_BASE: mmio.RegRW64 = mmio.RegRW64(offset: 0x0000)
+const AMDVI_CMDBUF_BASE: mmio.RegRW64 = mmio.RegRW64(offset: 0x0008)
+const AMDVI_EVTLOG_BASE: mmio.RegRW64 = mmio.RegRW64(offset: 0x0010)
+const AMDVI_CONTROL: mmio.RegRW64 = mmio.RegRW64(offset: 0x0018)
+const AMDVI_CMD_HEAD: mmio.RegRW64 = mmio.RegRW64(offset: 0x2000)
+const AMDVI_CMD_TAIL: mmio.RegRW64 = mmio.RegRW64(offset: 0x2008)
+const AMDVI_EVT_HEAD: mmio.RegRW64 = mmio.RegRW64(offset: 0x2010)
+const AMDVI_EVT_TAIL: mmio.RegRW64 = mmio.RegRW64(offset: 0x2018)
+
+// ARM SMMUv3 Registers
+const SMMU_IDR0: mmio.RegRO32 = mmio.RegRO32(offset: 0x000)
+const SMMU_IDR5: mmio.RegRO32 = mmio.RegRO32(offset: 0x014)
+const SMMU_CR0: mmio.RegRW32 = mmio.RegRW32(offset: 0x020)
+const SMMU_CR0ACK: mmio.RegRO32 = mmio.RegRO32(offset: 0x024)
+const SMMU_CR1: mmio.RegRW32 = mmio.RegRW32(offset: 0x028)
+const SMMU_CR2: mmio.RegRW32 = mmio.RegRW32(offset: 0x02c)
+const SMMU_STRTAB_BASE: mmio.RegRW64 = mmio.RegRW64(offset: 0x080)
+const SMMU_STRTAB_CFG: mmio.RegRW32 = mmio.RegRW32(offset: 0x088)
+const SMMU_CMDQ_BASE: mmio.RegRW64 = mmio.RegRW64(offset: 0x090)
+const SMMU_CMDQ_PROD: mmio.RegRW32 = mmio.RegRW32(offset: 0x098)
+const SMMU_CMDQ_CONS: mmio.RegRW32 = mmio.RegRW32(offset: 0x09c)
+const SMMU_EVENTQ_BASE: mmio.RegRW64 = mmio.RegRW64(offset: 0x0a0)
+const SMMU_EVENTQ_PROD: mmio.RegRW32 = mmio.RegRW32(offset: 0x100a8)
+const SMMU_EVENTQ_CONS: mmio.RegRW32 = mmio.RegRW32(offset: 0x100ac)
+
+public struct IommuStats {
+    public var backend: UInt8
+    public var enabled: Bool
+    public var regBase: UInt64
+    public var activeDomains: UInt32
+    public var mappedPages: UInt64
+    public var unmappedPages: UInt64
+    public var iotlbFlushes: UInt64
+
+    public comptime static func empty() -> IommuStats {
+        IommuStats(
+            backend: IOMMU_BACKEND_NONE,
+            enabled: false,
+            regBase: 0,
+            activeDomains: 0,
+            mappedPages: 0,
+            unmappedPages: 0,
+            iotlbFlushes: 0
+        )
+    }
+}
+
+struct IommuDomain {
+    var active: Bool
+    var domainId: UInt16
+    var ptRootPa: UInt64
+    var cdPa: UInt64
+    var nextIova: UInt64
+    var mappedPages: UInt64
+
+    comptime static func empty() -> IommuDomain {
+        IommuDomain(active: false, domainId: 0, ptRootPa: 0, cdPa: 0, nextIova: IOMMU_IOVA_BASE, mappedPages: 0)
+    }
+}
+
+struct IommuCtrl {
+    var backend: UInt8
+    var enabled: Bool
+    var regBase: UInt64
+    var leaseId: UInt32
+    var regs: mmio.RegHandle
+
+    // Intel VT-d
+    var vtdRootPa: UInt64
+    var vtdCtxPa: [8]UInt64
+    var vtdIotlbOff: UInt32
+    var vtdAgaw: UInt32
+
+    // AMD-Vi
+    var amdDevtabPa: UInt64
+    var amdCmdbufPa: UInt64
+    var amdEvtlogPa: UInt64
+    var amdCmdTail: UInt32
+
+    // ARM SMMUv3
+    var smmuStrtabPa: UInt64
+    var smmuCmdqPa: UInt64
+    var smmuEvtqPa: UInt64
+    var smmuItsDoorbellPa: UInt64
+    var smmuCmdqProd: UInt32
+    var smmuOas: UInt32
+
+    var domains: [32]IommuDomain
+    var bdfDomain: [256]UInt16
+
+    var mappedPages: UInt64
+    var unmappedPages: UInt64
+    var iotlbFlushes: UInt64
+
+    comptime static func empty() -> IommuCtrl {
+        IommuCtrl(
+            backend: IOMMU_BACKEND_NONE,
+            enabled: false,
+            regBase: 0,
+            leaseId: lease.LEASE_NONE,
+            regs: mmio.RegHandle.empty(),
+            vtdRootPa: 0,
+            vtdCtxPa: [0; 8],
+            vtdIotlbOff: 0,
+            vtdAgaw: 2,
+            amdDevtabPa: 0,
+            amdCmdbufPa: 0,
+            amdEvtlogPa: 0,
+            amdCmdTail: 0,
+            smmuStrtabPa: 0,
+            smmuCmdqPa: 0,
+            smmuEvtqPa: 0,
+            smmuItsDoorbellPa: 0,
+            smmuCmdqProd: 0,
+            smmuOas: 0,
+            domains: [IommuDomain.empty(); 32],
+            bdfDomain: [0; 256],
+            mappedPages: 0,
+            unmappedPages: 0,
+            iotlbFlushes: 0
+        )
+    }
+}
+
+static gIommuLock: sync.RawSpinLock = sync.RawSpinLock.make(rank: sync.RANK_IOMMU)
+static gIommu: sync.StaticCell[IommuCtrl] = sync.StaticCell[IommuCtrl].make(IommuCtrl.empty())
+
+// MARK: - Audited Physical Page-Table Access Helpers
+
+func readPhysU64(_ pa: UInt64, index: Int) -> UInt64 {
+    let va = address_map.physToDirect(types.PhysAddr(raw: pa)).raw &+ (index * 8).to[UInt64]()
+    // Safety: reads 64-bit hardware IOMMU table entry from direct-mapped page-table frame.
+    with RawMemory {
+        Ptr[UInt64].fromAddress(va.toWrapping[UInt]()).load()
+    }
+}
+
+func writePhysU64(_ pa: UInt64, index: Int, _ val: UInt64) {
+    let va = address_map.physToDirect(types.PhysAddr(raw: pa)).raw &+ (index * 8).to[UInt64]()
+    // Safety: writes 64-bit hardware IOMMU table entry into direct-mapped page-table frame.
+    with RawMemory {
+        MutPtr[UInt64].fromAddress(va.toWrapping[UInt]()).store(val)
+    }
+}
+
+func writePhysU32(_ pa: UInt64, index: Int, _ val: UInt32) {
+    let va = address_map.physToDirect(types.PhysAddr(raw: pa)).raw &+ (index * 4).to[UInt64]()
+    // Safety: writes 32-bit AMD-Vi command descriptor into direct-mapped command buffer frame.
+    with RawMemory {
+        MutPtr[UInt32].fromAddress(va.toWrapping[UInt]()).store(val)
+    }
+}
+
+func allocZeroPages(order: UInt32) -> UInt64 {
+    let pa = if let p = mem_frames.frameAllocOrder(order: order, use: mem_frames.USE_PAGETABLE) { p.raw } else { return 0 }
+    let qwords = ((1 << order.to[Int]()) * 4096) / 8
+    let va = address_map.physToDirect(types.PhysAddr(raw: pa)).raw
+    // Safety: zeroes freshly allocated hardware IOMMU page-table frames via direct map.
+    with RawMemory {
+        let p = MutPtr[UInt64].fromAddress(va.toWrapping[UInt]())
+        var i: Int = 0
+        while i < qwords {
+            p.offset(by: i).store(0)
+            i = i &+ 1
+        }
+    }
+    pa
+}
+
+// MARK: - Hardware IOTLB & Queue Helpers
+
+func vtdFlushContextAndIotlb(_ ic: IommuCtrl) {
+    let lr = ic.regs.live()
+    lr.write64(VTD_CCMD, (1 << 63) | (1 << 61)) // Global context invalidation
+    var i: Int = 0
+    while i < 100_000 {
+        if (lr.readRW64(VTD_CCMD) & (1 << 63)) == 0 { break }
+        i = i &+ 1
+    }
+    let iotlbReg = mmio.RegRW64(offset: (ic.vtdIotlbOff &+ 8).to[UInt]())
+    lr.write64(iotlbReg, (1 << 63) | (1 << 60) | (1 << 49) | (1 << 48))
+    i = 0
+    while i < 100_000 {
+        if (lr.readRW64(iotlbReg) & (1 << 63)) == 0 { break }
+        i = i &+ 1
+    }
+}
+
+func amdviSubmitCmd(_ ic: inout IommuCtrl, _ dw0: UInt32, _ dw1: UInt32, _ dw2: UInt32, _ dw3: UInt32) {
+    let idx = ((ic.amdCmdTail / 16) & 255).to[Int]()
+    writePhysU32(ic.amdCmdbufPa, index: idx * 4, dw0)
+    writePhysU32(ic.amdCmdbufPa, index: idx * 4 &+ 1, dw1)
+    writePhysU32(ic.amdCmdbufPa, index: idx * 4 &+ 2, dw2)
+    writePhysU32(ic.amdCmdbufPa, index: idx * 4 &+ 3, dw3)
+    atomicFence(.seqCst)
+    ic.amdCmdTail = (ic.amdCmdTail &+ 16) & 4095
+    let lr = ic.regs.live()
+    lr.write64(AMDVI_CMD_TAIL, ic.amdCmdTail.to[UInt64]())
+    var i: Int = 0
+    while i < 100_000 {
+        if (lr.readRW64(AMDVI_CMD_HEAD) & 0x7fff0) == ic.amdCmdTail.to[UInt64]() { break }
+        i = i &+ 1
+    }
+}
+
+func smmuSubmitCmd(_ ic: inout IommuCtrl, _ dw0: UInt64, _ dw1: UInt64) {
+    let idx = (ic.smmuCmdqProd & 255).to[Int]()
+    writePhysU64(ic.smmuCmdqPa, index: idx * 2, dw0)
+    writePhysU64(ic.smmuCmdqPa, index: idx * 2 &+ 1, dw1)
+    atomicFence(.seqCst)
+    ic.smmuCmdqProd = (ic.smmuCmdqProd &+ 1) & 511
+    let lr = ic.regs.live()
+    lr.write32(SMMU_CMDQ_PROD, ic.smmuCmdqProd)
+    var i: Int = 0
+    while i < 100_000 {
+        if (lr.readRW32(SMMU_CMDQ_CONS) & 511) == ic.smmuCmdqProd { break }
+        i = i &+ 1
+    }
+}
+
+func iommuFlushIotlbLocked(_ ic: inout IommuCtrl, domId: UInt16) {
+    atomicFence(.seqCst)
+    if ic.backend == IOMMU_BACKEND_VTD {
+        vtdFlushContextAndIotlb(ic)
+    } else if ic.backend == IOMMU_BACKEND_AMDVI {
+        amdviSubmitCmd(&ic, 0, (0x03 << 28) | domId.to[UInt32](), 0xffff_f003, 0x7fff_ffff)
+    } else if ic.backend == IOMMU_BACKEND_SMMUV3 {
+        smmuSubmitCmd(&ic, 0x10, 0) // CMD_TLBI_NH_ALL
+        smmuSubmitCmd(&ic, 0x46, 0) // CMD_SYNC
+    } else {
+        return
+    }
+    ic.iotlbFlushes = ic.iotlbFlushes &+ 1
+}
+
+// MARK: - 4-Level I/O Page Table Walker
+
+func makeDirPte(_ be: UInt8, _ nextPa: UInt64) -> UInt64 {
+    let base = nextPa & ~0xfff
+    if be == IOMMU_BACKEND_VTD { return base | 0x3 }
+    if be == IOMMU_BACKEND_AMDVI { return base | 1 | (1 << 61) | (1 << 62) }
+    if be == IOMMU_BACKEND_SMMUV3 { return base | 0x3 }
+    0
+}
+
+func makeLeafPte(_ be: UInt8, _ framePa: UInt64, allowR: Bool, allowW: Bool) -> UInt64 {
+    let base = framePa & ~0xfff
+    if be == IOMMU_BACKEND_VTD {
+        return base | (if allowR { 1 } else { 0 }) | (if allowW { 2 } else { 0 })
+    }
+    if be == IOMMU_BACKEND_AMDVI {
+        return base | 1 | (if allowR { 1 << 61 } else { 0 }) | (if allowW { 1 << 62 } else { 0 })
+    }
+    if be == IOMMU_BACKEND_SMMUV3 {
+        return base | 0x3 | (1 << 10) | (3 << 8) | (1 << 6) | (if !allowW { 2 << 6 } else { 0 })
+    }
+    0
+}
+
+func iommuPtSet4k(
+    _ be: UInt8,
+    levels: Int,
+    rootPa: UInt64,
+    iova: UInt64,
+    leafPte: UInt64,
+    allocMissing: Bool
+) -> Bool {
+    var curPa = rootPa
+    var lvl = levels &- 1
+    while lvl >= 1 {
+        let shift = (12 &+ lvl * 9).to[UInt64]()
+        let idx = ((iova >> shift) & 0x1ff).to[Int]()
+        let entry = readPhysU64(curPa, index: idx)
+        if (entry & 1) == 0 {
+            if !allocMissing { return true }
+            let nxt = allocZeroPages(order: 0)
+            if nxt == 0 { return false }
+            var dpte = makeDirPte(be, nxt)
+            if be == IOMMU_BACKEND_AMDVI {
+                dpte = dpte | (lvl.to[UInt64]() << 9)
+            }
+            writePhysU64(curPa, index: idx, dpte)
+            curPa = nxt
+        } else {
+            curPa = entry & 0x000f_ffff_ffff_f000
+        }
+        lvl = lvl &- 1
+    }
+    let lidx = ((iova >> 12) & 0x1ff).to[Int]()
+    writePhysU64(curPa, index: lidx, leafPte)
+    true
+}
+
+// MARK: - Backend Hardware Initialization
+
+func initVtd(_ ic: inout IommuCtrl) -> Bool {
+    let lr = ic.regs.live()
+    let ver = lr.read32(VTD_VER)
+    let cap = lr.read64(VTD_CAP)
+    let ecap = lr.read64(VTD_ECAP)
+    if ver == 0xffff_ffff || cap == 0xffff_ffff_ffff_ffff { return false }
+    ic.vtdIotlbOff = (((ecap >> 8) & 0x3ff) * 16).toWrapping[UInt32]()
+    let sagaw = ((cap >> 8) & 0x1f).toWrapping[UInt32]()
+    if (sagaw & (1 << 2)) != 0 {
+        ic.vtdAgaw = 2 // 48-bit 4-level
+    } else if (sagaw & (1 << 1)) != 0 {
+        ic.vtdAgaw = 1 // 39-bit 3-level
+    } else {
+        return false
+    }
+    let rpa = allocZeroPages(order: 0)
+    if rpa == 0 { return false }
+    ic.vtdRootPa = rpa
+
+    lr.write64(VTD_RTADDR, rpa)
+    lr.writeWO32(VTD_GCMD, 1 << 30) // SRTP
+    var i: Int = 0
+    while i < 100_000 {
+        if (lr.read32(VTD_GSTS) & (1 << 30)) != 0 { break }
+        i = i &+ 1
+    }
+    vtdFlushContextAndIotlb(ic)
+    lr.writeWO32(VTD_GCMD, 1 << 31) // TE
+    i = 0
+    while i < 100_000 {
+        if (lr.read32(VTD_GSTS) & (1 << 31)) != 0 { break }
+        i = i &+ 1
+    }
+    let tes = (lr.read32(VTD_GSTS) & (1 << 31)) != 0
+    if tes {
+        var lb = log.LogBuf.empty()
+        lb.appendStr("  iommu: Intel VT-d enabled (base=")
+        lb.appendHex(ic.regBase)
+        lb.appendStr(" agaw=")
+        lb.appendDec(if ic.vtdAgaw == 2 { 4 } else { 3 })
+        lb.appendStr("-level)")
+        lb.flush()
+    }
+    tes
+}
+
+func initAmdVi(_ ic: inout IommuCtrl) -> Bool {
+    let dt = allocZeroPages(order: 2) // 16 KiB (512 entries)
+    let cb = allocZeroPages(order: 0)
+    let el = allocZeroPages(order: 0)
+    if dt == 0 || cb == 0 || el == 0 { return false }
+    ic.amdDevtabPa = dt
+    ic.amdCmdbufPa = cb
+    ic.amdEvtlogPa = el
+    ic.amdCmdTail = 0
+
+    let lr = ic.regs.live()
+    lr.write64(AMDVI_CONTROL, 0)
+    lr.write64(AMDVI_DEVTAB_BASE, (dt & ~0xfff) | 3)
+    lr.write64(AMDVI_CMDBUF_BASE, (cb & ~0xfff) | (8 << 56))
+    lr.write64(AMDVI_EVTLOG_BASE, (el & ~0xfff) | (8 << 56))
+    lr.write64(AMDVI_CMD_HEAD, 0)
+    lr.write64(AMDVI_CMD_TAIL, 0)
+    lr.write64(AMDVI_EVT_HEAD, 0)
+    lr.write64(AMDVI_EVT_TAIL, 0)
+    lr.write64(AMDVI_CONTROL, (1 << 0) | (1 << 2) | (1 << 12)) // IommuEn | EventLogEn | CmdBufEn
+
+    var lb = log.LogBuf.empty()
+    lb.appendStr("  iommu: AMD-Vi enabled (base=")
+    lb.appendHex(ic.regBase)
+    lb.appendStr(" 4-level)")
+    lb.flush()
+    true
+}
+
+func initSmmuv3(_ ic: inout IommuCtrl) -> Bool {
+    let lr = ic.regs.live()
+    let idr0 = lr.read32(SMMU_IDR0)
+    let idr5 = lr.read32(SMMU_IDR5)
+    if idr0 == 0xffff_ffff || (idr0 & (1 << 1)) == 0 { return false }
+    let oas = idr5 & 7
+    ic.smmuOas = if oas > 5 { 5 } else { oas }
+
+    let st = allocZeroPages(order: 2) // 256 STEs * 64B = 16 KiB
+    let cq = allocZeroPages(order: 0)
+    let eq = allocZeroPages(order: 0)
+    if st == 0 || cq == 0 || eq == 0 { return false }
+    ic.smmuStrtabPa = st
+    ic.smmuCmdqPa = cq
+    ic.smmuEvtqPa = eq
+    ic.smmuCmdqProd = 0
+
+    lr.write32(SMMU_CR0, 0)
+    var i: Int = 0
+    while i < 100_000 {
+        if lr.read32(SMMU_CR0ACK) == 0 { break }
+        i = i &+ 1
+    }
+    lr.write32(SMMU_CR1, (3 << 10) | (1 << 8) | (1 << 6) | (3 << 4) | (1 << 2) | 1)
+    lr.write32(SMMU_CR2, (1 << 2) | (1 << 1))
+    lr.write64(SMMU_STRTAB_BASE, (1 << 62) | st)
+    lr.write32(SMMU_STRTAB_CFG, 8) // Linear, LOG2SIZE=8 (256 STEs)
+    lr.write64(SMMU_CMDQ_BASE, (1 << 62) | cq | 8)
+    lr.write32(SMMU_CMDQ_PROD, 0)
+    lr.write32(SMMU_CMDQ_CONS, 0)
+    lr.write64(SMMU_EVENTQ_BASE, (1 << 62) | eq | 7)
+    lr.write32(SMMU_EVENTQ_PROD, 0)
+    lr.write32(SMMU_EVENTQ_CONS, 0)
+
+    let cr0q: UInt32 = (1 << 3) | (1 << 2) // CMDQEN | EVENTQEN
+    lr.write32(SMMU_CR0, cr0q)
+    i = 0
+    while i < 100_000 {
+        if lr.read32(SMMU_CR0ACK) == cr0q { break }
+        i = i &+ 1
+    }
+    smmuSubmitCmd(&ic, 0x04, 31) // CMD_CFGI_ALL
+    smmuSubmitCmd(&ic, 0x10, 0)  // CMD_TLBI_NH_ALL
+    smmuSubmitCmd(&ic, 0x46, 0)  // CMD_SYNC
+
+    let lr2 = ic.regs.live()
+    let cr0en = cr0q | 1 // SMMUEN
+    lr2.write32(SMMU_CR0, cr0en)
+    i = 0
+    while i < 100_000 {
+        if lr2.read32(SMMU_CR0ACK) == cr0en { break }
+        i = i &+ 1
+    }
+    let ok = (lr2.read32(SMMU_CR0ACK) & 1) != 0
+    if ok {
+        var lb = log.LogBuf.empty()
+        lb.appendStr("  iommu: ARM SMMUv3 enabled (base=")
+        lb.appendHex(ic.regBase)
+        lb.appendStr(" 256-STE oas=")
+        lb.appendDec(ic.smmuOas.to[UInt64]())
+        lb.appendStr(")")
+        lb.flush()
+    }
+    ok
+}
+
+// MARK: - Public L3 IOMMU API
+
+public func iommuInit(_ g: graph.Graph) {
+    let bid = graph.graphFindFirst(g, kind: graph.BLK_IOMMU, subModel: 0)
+    if bid == graph.BLOCK_NONE { return }
+    let bi = bid.to[Int]()
+    let rangeCount = g.blocks[bi].rangeCount
+    let firstRange = g.blocks[bi].firstRange
+    let subModel = g.blocks[bi].subModel
+    if rangeCount == 0 { return }
+    let rrBase = g.ranges[firstRange.to[Int]()].base
+    let rrSize = g.ranges[firstRange.to[Int]()].size
+    if rrBase == 0 || rrSize < 0x1000 { return }
+
+    let lid: UInt32 = do {
+        try lease.leaseCreate(
+            name: "iommu",
+            parentId: lease.LEASE_NONE,
+            ops: lease.LeaseOps.empty(),
+            drvCtx: 0,
+            busCtx: 0
+        )
+    } catch _ { return }
+    let regH: mmio.RegHandle = do {
+        try lease.leaseGrantRegs(lid, pa: types.PhysAddr(raw: rrBase), size: rrSize)
+    } catch _ {
+        let _ = lease.leaseEnd(lid, cause: .failed)
+        return
+    }
+    lease.leaseMarkLive(lid)
+
+    var itsDb: UInt64 = 0
+    if subModel == graph.IOMMU_ARM_SMMUV3 {
+        let itsBid = graph.graphFindFirst(g, kind: graph.BLK_INTC, subModel: graph.INTC_GICV3_ITS)
+        if itsBid != graph.BLOCK_NONE && g.blocks[itsBid.to[Int]()].rangeCount > 0 {
+            let irBase = g.ranges[g.blocks[itsBid.to[Int]()].firstRange.to[Int]()].base
+            if irBase != 0 { itsDb = (irBase &+ 0x10000) & ~0xfff }
+        }
+    }
+
+    gIommuLock.lock()
+    // Safety: gIommuLock serializes global IOMMU controller state.
+    with RawMemory {
+        var ic = MutSpan.raw(gIommu.ptr(), count: 1)
+        ic[0].leaseId = lid
+        ic[0].regs = regH
+        ic[0].regBase = rrBase
+        ic[0].enabled = false
+        ic[0].backend = IOMMU_BACKEND_NONE
+        var ok = false
+        if subModel == graph.IOMMU_INTEL_VTD {
+            ic[0].backend = IOMMU_BACKEND_VTD
+            ok = initVtd(&ic[0])
+        } else if subModel == graph.IOMMU_AMD_VI {
+            ic[0].backend = IOMMU_BACKEND_AMDVI
+            ok = initAmdVi(&ic[0])
+        } else if subModel == graph.IOMMU_ARM_SMMUV3 {
+            ic[0].backend = IOMMU_BACKEND_SMMUV3
+            ic[0].smmuItsDoorbellPa = itsDb
+            ok = initSmmuv3(&ic[0])
+        }
+        ic[0].enabled = ok
+        if !ok { ic[0].backend = IOMMU_BACKEND_NONE }
+    }
+    gIommuLock.unlock()
+}
+
+public func iommuActive() -> Bool {
+    gIommuLock.lock()
+    // Safety: guarded by gIommuLock.
+    let en: Bool = with RawMemory { Span.raw(gIommu.ptr(), count: 1)[0].enabled }
+    gIommuLock.unlock()
+    en
+}
+
+public func iommuAttachPci(bus: UInt8, dev: UInt8, funcNum: UInt8) throws(errno.Errno) -> UInt16 {
+    gIommuLock.lock()
+    var outDom: UInt16 = 0
+    var err = errno.OK
+    // Safety: guarded by gIommuLock.
+    with RawMemory {
+        var ic = MutSpan.raw(gIommu.ptr(), count: 1)
+        if ic[0].enabled {
+            let devfn = ((dev.to[UInt16]() << 3) | (funcNum.to[UInt16]() & 7)).to[Int]()
+            if bus == 0 && ic[0].bdfDomain[devfn] != 0 {
+                outDom = ic[0].bdfDomain[devfn]
+            } else {
+                var slot: Int = -1
+                var i: Int = 1
+                while i < IOMMU_MAX_DOMAINS {
+                    if !ic[0].domains[i].active { slot = i; break }
+                    i = i &+ 1
+                }
+                if slot < 0 {
+                    err = errno.ENOMEM
+                } else {
+                    let ptRoot = allocZeroPages(order: 0)
+                    if ptRoot == 0 {
+                        err = errno.ENOMEM
+                    } else {
+                        let domId = slot.toWrapping[UInt16]()
+                        ic[0].domains[slot] = IommuDomain(
+                            active: true,
+                            domainId: domId,
+                            ptRootPa: ptRoot,
+                            cdPa: 0,
+                            nextIova: IOMMU_IOVA_BASE,
+                            mappedPages: 0
+                        )
+                        var setupOk = true
+                        if ic[0].backend == IOMMU_BACKEND_VTD && bus < 8 {
+                            let lvls: Int = if ic[0].vtdAgaw == 1 { 3 } else { 4 }
+                            let msiPte = makeLeafPte(IOMMU_BACKEND_VTD, 0xfee0_0000, allowR: false, allowW: true)
+                            let _ = iommuPtSet4k(IOMMU_BACKEND_VTD, levels: lvls, rootPa: ptRoot, iova: 0xfee0_0000, leafPte: msiPte, allocMissing: true)
+                            let bIdx = bus.to[Int]()
+                            if ic[0].vtdCtxPa[bIdx] == 0 {
+                                let cpa = allocZeroPages(order: 0)
+                                if cpa == 0 {
+                                    ic[0].domains[slot].active = false
+                                    err = errno.ENOMEM
+                                    setupOk = false
+                                } else {
+                                    ic[0].vtdCtxPa[bIdx] = cpa
+                                    writePhysU64(ic[0].vtdRootPa, index: bIdx * 2, (cpa & ~0xfff) | 1)
+                                    writePhysU64(ic[0].vtdRootPa, index: bIdx * 2 &+ 1, 0)
+                                }
+                            }
+                            if setupOk {
+                                let cpa = ic[0].vtdCtxPa[bIdx]
+                                writePhysU64(cpa, index: devfn * 2, (ptRoot & ~0xfff) | 1)
+                                writePhysU64(cpa, index: devfn * 2 &+ 1, (ic[0].vtdAgaw.to[UInt64]() & 7) | (domId.to[UInt64]() << 8))
+                                vtdFlushContextAndIotlb(ic[0])
+                            }
+                        } else if ic[0].backend == IOMMU_BACKEND_AMDVI {
+                            let msiPte = makeLeafPte(IOMMU_BACKEND_AMDVI, 0xfee0_0000, allowR: false, allowW: true)
+                            let _ = iommuPtSet4k(IOMMU_BACKEND_AMDVI, levels: 4, rootPa: ptRoot, iova: 0xfee0_0000, leafPte: msiPte, allocMissing: true)
+                            let devid = (bus.to[Int]() << 8) | devfn
+                            if devid < 512 {
+                                let d0: UInt64 = 1 | (1 << 1) | (4 << 9) | (ptRoot & 0x000f_ffff_ffff_f000) | (1 << 61) | (1 << 62)
+                                writePhysU64(ic[0].amdDevtabPa, index: devid * 4, d0)
+                                writePhysU64(ic[0].amdDevtabPa, index: devid * 4 &+ 1, domId.to[UInt64]())
+                                writePhysU64(ic[0].amdDevtabPa, index: devid * 4 &+ 2, 0)
+                                writePhysU64(ic[0].amdDevtabPa, index: devid * 4 &+ 3, 0)
+                                amdviSubmitCmd(&ic[0], devid.toWrapping[UInt32](), 0x02 << 28, 0, 0)
+                            }
+                        } else if ic[0].backend == IOMMU_BACKEND_SMMUV3 {
+                            if ic[0].smmuItsDoorbellPa != 0 {
+                                let msiPte = makeLeafPte(IOMMU_BACKEND_SMMUV3, ic[0].smmuItsDoorbellPa, allowR: false, allowW: true)
+                                let _ = iommuPtSet4k(IOMMU_BACKEND_SMMUV3, levels: 4, rootPa: ptRoot, iova: ic[0].smmuItsDoorbellPa, leafPte: msiPte, allocMissing: true)
+                            }
+                            let sid = (bus.to[Int]() << 8) | devfn
+                            if sid < 256 {
+                                let cdPa = allocZeroPages(order: 0)
+                                if cdPa == 0 {
+                                    ic[0].domains[slot].active = false
+                                    err = errno.ENOMEM
+                                    setupOk = false
+                                } else {
+                                    ic[0].domains[slot].cdPa = cdPa
+                                    writePhysU64(cdPa, index: 1, ptRoot & 0x000f_ffff_ffff_f000)
+                                    writePhysU64(cdPa, index: 2, 0)
+                                    writePhysU64(cdPa, index: 3, 0xff)
+                                    atomicFence(.seqCst)
+                                    let cd0: UInt64 = 16 | (1 << 8) | (1 << 10) | (3 << 12) | (1 << 30) | (1 << 31)
+                                        | (ic[0].smmuOas.to[UInt64]() << 32) | (1 << 35) | (1 << 41) | (1 << 45)
+                                        | (1 << 46) | (1 << 47) | (domId.to[UInt64]() << 48)
+                                    writePhysU64(cdPa, index: 0, cd0)
+
+                                    writePhysU64(ic[0].smmuStrtabPa, index: sid * 8 &+ 1, (1 << 2) | (1 << 4) | (3 << 6))
+                                    var w: Int = 2
+                                    while w < 8 { writePhysU64(ic[0].smmuStrtabPa, index: sid * 8 &+ w, 0); w = w &+ 1 }
+                                    atomicFence(.seqCst)
+                                    writePhysU64(ic[0].smmuStrtabPa, index: sid * 8, 1 | (5 << 1) | (cdPa & 0x000f_ffff_ffff_ffc0))
+                                    atomicFence(.seqCst)
+                                    smmuSubmitCmd(&ic[0], 0x03 | (sid.to[UInt64]() << 32), 1)
+                                    smmuSubmitCmd(&ic[0], 0x05 | (sid.to[UInt64]() << 32), 1)
+                                    smmuSubmitCmd(&ic[0], 0x46, 0)
+                                }
+                            }
+                        }
+                        if setupOk {
+                            if bus == 0 { ic[0].bdfDomain[devfn] = domId }
+                            outDom = domId
+                        }
+                    }
+                }
+            }
+        }
+    }
+    gIommuLock.unlock()
+    if err != errno.OK { throw err }
+    outDom
+}
+
+public func iommuDetachPci(bus: UInt8, dev: UInt8, funcNum: UInt8) {
+    gIommuLock.lock()
+    // Safety: guarded by gIommuLock.
+    with RawMemory {
+        var ic = MutSpan.raw(gIommu.ptr(), count: 1)
+        if ic[0].enabled {
+            let devfn = ((dev.to[UInt16]() << 3) | (funcNum.to[UInt16]() & 7)).to[Int]()
+            let domId: UInt16 = if bus == 0 { ic[0].bdfDomain[devfn] } else { 0 }
+            if ic[0].backend == IOMMU_BACKEND_VTD && bus < 8 && ic[0].vtdCtxPa[bus.to[Int]()] != 0 {
+                let cpa = ic[0].vtdCtxPa[bus.to[Int]()]
+                writePhysU64(cpa, index: devfn * 2, 0)
+                writePhysU64(cpa, index: devfn * 2 &+ 1, 0)
+            } else if ic[0].backend == IOMMU_BACKEND_AMDVI {
+                let devid = (bus.to[Int]() << 8) | devfn
+                if devid < 512 {
+                    writePhysU64(ic[0].amdDevtabPa, index: devid * 4, 0)
+                    writePhysU64(ic[0].amdDevtabPa, index: devid * 4 &+ 1, 0)
+                    amdviSubmitCmd(&ic[0], devid.toWrapping[UInt32](), 0x02 << 28, 0, 0)
+                }
+            } else if ic[0].backend == IOMMU_BACKEND_SMMUV3 {
+                let sid = (bus.to[Int]() << 8) | devfn
+                if sid < 256 {
+                    writePhysU64(ic[0].smmuStrtabPa, index: sid * 8, 0)
+                    writePhysU64(ic[0].smmuStrtabPa, index: sid * 8 &+ 1, 0)
+                    smmuSubmitCmd(&ic[0], 0x03 | (sid.to[UInt64]() << 32), 1)
+                }
+            }
+            iommuFlushIotlbLocked(&ic[0], domId: domId)
+            if bus == 0 { ic[0].bdfDomain[devfn] = 0 }
+        }
+    }
+    gIommuLock.unlock()
+}
+
+public func iommuMapPages(
+    domainId: UInt16,
+    pa: UInt64,
+    npages: Int,
+    allowRead: Bool,
+    allowWrite: Bool
+) throws(errno.Errno) -> UInt64 {
+    if npages <= 0 || domainId == 0 || domainId.to[Int]() >= IOMMU_MAX_DOMAINS {
+        throw errno.EINVAL
+    }
+    gIommuLock.lock()
+    var outIova: UInt64 = 0
+    var err = errno.OK
+    // Safety: guarded by gIommuLock.
+    with RawMemory {
+        var ic = MutSpan.raw(gIommu.ptr(), count: 1)
+        let di = domainId.to[Int]()
+        if !ic[0].enabled || !ic[0].domains[di].active {
+            err = errno.ENODEV
+        } else {
+            let bytes = npages.to[UInt64]() * 4096
+            if ic[0].domains[di].nextIova &+ bytes &+ 4096 >= IOMMU_IOVA_LIMIT {
+                ic[0].domains[di].nextIova = IOMMU_IOVA_BASE
+            }
+            let iova = ic[0].domains[di].nextIova
+            // Leave one 4 KiB unmapped guard page between DMA allocations!
+            ic[0].domains[di].nextIova = iova &+ bytes &+ 4096
+
+            let levels: Int = if ic[0].backend == IOMMU_BACKEND_VTD && ic[0].vtdAgaw == 1 { 3 } else { 4 }
+            let rootPa = ic[0].domains[di].ptRootPa
+            var i: Int = 0
+            while i < npages {
+                let pte = makeLeafPte(ic[0].backend, pa &+ i.to[UInt64]() * 4096, allowR: allowRead, allowW: allowWrite)
+                if !iommuPtSet4k(ic[0].backend, levels: levels, rootPa: rootPa, iova: iova &+ i.to[UInt64]() * 4096, leafPte: pte, allocMissing: true) {
+                    err = errno.ENOMEM
+                    break
+                }
+                i = i &+ 1
+            }
+            if err == errno.OK {
+                ic[0].domains[di].mappedPages = ic[0].domains[di].mappedPages &+ npages.to[UInt64]()
+                ic[0].mappedPages = ic[0].mappedPages &+ npages.to[UInt64]()
+                iommuFlushIotlbLocked(&ic[0], domId: domainId)
+                outIova = iova
+            }
+        }
+    }
+    gIommuLock.unlock()
+    if err != errno.OK { throw err }
+    outIova
+}
+
+public func iommuUnmapPages(domainId: UInt16, iova: UInt64, npages: Int) {
+    if npages <= 0 || domainId == 0 || domainId.to[Int]() >= IOMMU_MAX_DOMAINS || iova == 0 {
+        return
+    }
+    gIommuLock.lock()
+    // Safety: guarded by gIommuLock.
+    with RawMemory {
+        var ic = MutSpan.raw(gIommu.ptr(), count: 1)
+        let di = domainId.to[Int]()
+        if ic[0].enabled && ic[0].domains[di].active {
+            let levels: Int = if ic[0].backend == IOMMU_BACKEND_VTD && ic[0].vtdAgaw == 1 { 3 } else { 4 }
+            let rootPa = ic[0].domains[di].ptRootPa
+            var i: Int = 0
+            while i < npages {
+                let _ = iommuPtSet4k(ic[0].backend, levels: levels, rootPa: rootPa, iova: iova &+ i.to[UInt64]() * 4096, leafPte: 0, allocMissing: false)
+                i = i &+ 1
+            }
+            ic[0].unmappedPages = ic[0].unmappedPages &+ npages.to[UInt64]()
+            // Synchronous IOTLB flush BEFORE caller frees physical frames!
+            iommuFlushIotlbLocked(&ic[0], domId: domainId)
+        }
+    }
+    gIommuLock.unlock()
+}
+
+public func iommuGetStats() -> IommuStats {
+    gIommuLock.lock()
+    // Safety: guarded by gIommuLock.
+    let st: IommuStats = with RawMemory {
+        let ic = Span.raw(gIommu.ptr(), count: 1)
+        var doms: UInt32 = 0
+        var i: Int = 1
+        while i < IOMMU_MAX_DOMAINS {
+            if ic[0].domains[i].active { doms = doms &+ 1 }
+            i = i &+ 1
+        }
+        IommuStats(
+            backend: ic[0].backend,
+            enabled: ic[0].enabled,
+            regBase: ic[0].regBase,
+            activeDomains: doms,
+            mappedPages: ic[0].mappedPages,
+            unmappedPages: ic[0].unmappedPages,
+            iotlbFlushes: ic[0].iotlbFlushes
+        )
+    }
+    gIommuLock.unlock()
+    st
+}

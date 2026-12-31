@@ -1,0 +1,424 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Layer 4 Zero-Unsafe SDHCI 3.0 Host Controller Driver (PCI sdhci-pci & MMIO).
+// Initializes SD/SDHC cards (CMD0/8/55+41/2/3/9/7/16) and exposes mmcsd<n>
+// block devices to GEOM via PIO data-port transfers. Zero unsafe!
+
+module drivers.sdhci
+forbid RawMemory, Mmio, Asm, Extern
+
+import core.exec_sched
+import core.lease
+import drivers.block
+import drivers.pci_types
+import foundation.errno
+import foundation.log
+import foundation.mmio
+import foundation.sync
+import foundation.types
+import lease_core
+
+const SDHCI_MAX_UNITS: Int = 4
+
+const SDHCI_BLKSIZE: UInt = 0x04
+const SDHCI_BLKCNT: UInt = 0x06
+const SDHCI_ARG: UInt = 0x08
+const SDHCI_XFERMODE: UInt = 0x0c
+const SDHCI_CMD: UInt = 0x0e
+const SDHCI_RESP0: UInt = 0x10
+const SDHCI_RESP1: UInt = 0x14
+const SDHCI_RESP2: UInt = 0x18
+const SDHCI_RESP3: UInt = 0x1c
+const SDHCI_DATA: UInt = 0x20
+const SDHCI_PRESENT: UInt = 0x24
+const SDHCI_PWRCTL: UInt = 0x29
+const SDHCI_CLKCTL: UInt = 0x2c
+const SDHCI_TMOUT: UInt = 0x2e
+const SDHCI_SWRST: UInt = 0x2f
+const SDHCI_INTSTS: UInt = 0x30
+const SDHCI_ERRSTS: UInt = 0x32
+const SDHCI_INTEN: UInt = 0x34
+const SDHCI_ERREN: UInt = 0x36
+
+struct SdhciUnit {
+    var inUse: Bool
+    var unit: UInt32
+    var pci: pci_types.PciDev
+    var isPci: Bool
+    var leaseId: UInt32
+    var blkDevId: UInt32
+    var regs: mmio.RegHandle
+    var rca: UInt32
+    var sdhc: Bool
+    var mediaSize: UInt64
+
+    comptime static func empty() -> SdhciUnit {
+        SdhciUnit(
+            inUse: false, unit: 0, pci: pci_types.PciDev.empty(), isPci: false,
+            leaseId: lease.LEASE_NONE, blkDevId: 0, regs: mmio.RegHandle.empty(),
+            rca: 0, sdhc: false, mediaSize: 0
+        )
+    }
+}
+
+struct SdhciTable {
+    var units: [4]SdhciUnit
+    var nextUnit: UInt32
+
+    comptime static func empty() -> SdhciTable {
+        SdhciTable(units: [SdhciUnit.empty(); 4], nextUnit: 0)
+    }
+}
+
+static gSdhci: sync.SpinLock[SdhciTable] = sync.SpinLock[SdhciTable].make(SdhciTable.empty())
+
+func sdhciSendCmd(_ regs: mmio.RegHandle, cmdIdx: UInt8, arg: UInt32, flags: UInt16, resp: inout [4]UInt32) -> Bool {
+    let lr = regs.live()
+    var i: Int = 0
+    while i < 200_000 {
+        if (lr.read32(mmio.RegRO32(offset: SDHCI_PRESENT)) & 0x03) == 0 { break }
+        i = i &+ 1
+    }
+    lr.write16(mmio.RegRW16(offset: SDHCI_INTSTS), 0xffff)
+    lr.write16(mmio.RegRW16(offset: SDHCI_ERRSTS), 0xffff)
+    lr.write32(mmio.RegRW32(offset: SDHCI_ARG), arg)
+    lr.write16(mmio.RegRW16(offset: SDHCI_CMD), (cmdIdx.to[UInt16]() << 8) | flags)
+
+    i = 0
+    while i < 500_000 {
+        let ists = lr.read16(mmio.RegRO16(offset: SDHCI_INTSTS))
+        let ests = lr.read16(mmio.RegRO16(offset: SDHCI_ERRSTS))
+        if ests != 0 {
+            lr.write16(mmio.RegRW16(offset: SDHCI_ERRSTS), ests)
+            lr.write8(mmio.RegRW8(offset: SDHCI_SWRST), 0x06)
+            return false
+        }
+        if (ists & 0x0001) != 0 {
+            lr.write16(mmio.RegRW16(offset: SDHCI_INTSTS), 0x0001)
+            resp[0] = lr.read32(mmio.RegRO32(offset: SDHCI_RESP0))
+            resp[1] = lr.read32(mmio.RegRO32(offset: SDHCI_RESP1))
+            resp[2] = lr.read32(mmio.RegRO32(offset: SDHCI_RESP2))
+            resp[3] = lr.read32(mmio.RegRO32(offset: SDHCI_RESP3))
+            return true
+        }
+        i = i &+ 1
+    }
+    false
+}
+
+func sdhciRwSector(
+    _ regs: mmio.RegHandle,
+    sdhc: Bool,
+    isWrite: Bool,
+    lba: UInt64,
+    dst: inout MutSpan[UInt8],
+    src: Span[UInt8],
+    off: Int
+) -> Bool {
+    let lr = regs.live()
+    let addr: UInt32 = if sdhc { lba.toWrapping[UInt32]() } else { (lba * 512).toWrapping[UInt32]() }
+    lr.write16(mmio.RegRW16(offset: SDHCI_BLKSIZE), 512)
+    lr.write16(mmio.RegRW16(offset: SDHCI_BLKCNT), 1)
+    lr.write16(mmio.RegRW16(offset: SDHCI_XFERMODE), if isWrite { 0x0000 } else { 0x0010 })
+
+    var resp: [4]UInt32 = [0; 4]
+    let cmd: UInt8 = if isWrite { 24 } else { 17 }
+    if !sdhciSendCmd(regs, cmdIdx: cmd, arg: addr, flags: 0x003a, resp: &resp) { return false }
+
+    let waitBit: UInt16 = if isWrite { 0x0010 } else { 0x0020 }
+    var ready = false
+    var i: Int = 0
+    while i < 500_000 {
+        let ists = lr.read16(mmio.RegRO16(offset: SDHCI_INTSTS))
+        let ests = lr.read16(mmio.RegRO16(offset: SDHCI_ERRSTS))
+        if ests != 0 {
+            lr.write16(mmio.RegRW16(offset: SDHCI_ERRSTS), ests)
+            return false
+        }
+        if (ists & waitBit) != 0 {
+            lr.write16(mmio.RegRW16(offset: SDHCI_INTSTS), waitBit)
+            ready = true
+            break
+        }
+        i = i &+ 1
+    }
+    if !ready { return false }
+
+    if isWrite {
+        var w: Int = 0
+        while w < 128 {
+            let b = off &+ w * 4
+            let word: UInt32 = (src.get(b) ?? 0).to[UInt32]()
+                | ((src.get(b &+ 1) ?? 0).to[UInt32]() << 8)
+                | ((src.get(b &+ 2) ?? 0).to[UInt32]() << 16)
+                | ((src.get(b &+ 3) ?? 0).to[UInt32]() << 24)
+            lr.write32(mmio.RegRW32(offset: SDHCI_DATA), word)
+            w = w &+ 1
+        }
+    } else {
+        var w: Int = 0
+        while w < 128 {
+            let word = lr.read32(mmio.RegRO32(offset: SDHCI_DATA))
+            let b = off &+ w * 4
+            dst[b] = (word & 0xff).toWrapping[UInt8]()
+            dst[b &+ 1] = ((word >> 8) & 0xff).toWrapping[UInt8]()
+            dst[b &+ 2] = ((word >> 16) & 0xff).toWrapping[UInt8]()
+            dst[b &+ 3] = ((word >> 24) & 0xff).toWrapping[UInt8]()
+            w = w &+ 1
+        }
+    }
+
+    i = 0
+    while i < 500_000 {
+        let ists = lr.read16(mmio.RegRO16(offset: SDHCI_INTSTS))
+        if (ists & 0x0002) != 0 {
+            lr.write16(mmio.RegRW16(offset: SDHCI_INTSTS), 0x0002)
+            return true
+        }
+        i = i &+ 1
+    }
+    false
+}
+
+func sdhciDoIo(
+    _ ctx: UInt64,
+    op: UInt8,
+    byteOff: UInt64,
+    dst: inout MutSpan[UInt8],
+    src: Span[UInt8],
+    len: Int
+) using exec_sched.Sleepable -> errno.Errno? {
+    let u = ctx.to[Int]()
+    if u < 0 || u >= SDHCI_MAX_UNITS { return errno.ENXIO }
+    if op == block.BLK_OP_FLUSH { return nil }
+    let (valid, lid, mediaSz): (Bool, UInt32, UInt64) = gSdhci.withLock({ tbl =>
+        if tbl.units[u].inUse { (true, tbl.units[u].leaseId, tbl.units[u].mediaSize) }
+        else { (false, lease.LEASE_NONE, 0) }
+    })
+    if !valid || lid == lease.LEASE_NONE { return errno.ENXIO }
+    if len <= 0 || (byteOff & 511) != 0 || (len & 511) != 0 || byteOff &+ len.to[UInt64]() > mediaSz {
+        return errno.EINVAL
+    }
+
+    let gateTokOpt: lease_core.GateToken? = do {
+        try lease.leaseEnter(lid)
+    } catch _ { nil }
+    let gateTok = if let g = sink gateTokOpt { g } else { return errno.ENXIO }
+    defer { lease.leaseLeave(gateTok) }
+
+    let ok: Bool = gSdhci.withLock({ tbl =>
+        if !tbl.units[u].inUse || !tbl.units[u].regs.isValid() { return false }
+        let regs = tbl.units[u].regs
+        let sdhc = tbl.units[u].sdhc
+        var off: Int = 0
+        while off < len {
+            let lba = (byteOff &+ off.to[UInt64]()) / 512
+            if !sdhciRwSector(regs, sdhc: sdhc, isWrite: op == block.BLK_OP_WRITE, lba: lba, dst: &dst, src: src, off: off) {
+                return false
+            }
+            off = off &+ 512
+        }
+        true
+    })
+    if ok { nil } else { errno.EIO }
+}
+
+func sdhciPubRevoke(_ ctx: UInt64) {
+    let u = ctx.to[Int]()
+    if u < 0 || u >= SDHCI_MAX_UNITS { return }
+    let bdevId: UInt32 = gSdhci.withLock({ tbl =>
+        let id = tbl.units[u].blkDevId
+        tbl.units[u].blkDevId = 0
+        id
+    })
+    if bdevId != 0 { block.blockNotifyDetach(bdevId) }
+}
+
+func sdhciBusIsolate(_ ctx: UInt64) -> Bool {
+    let u = ctx.to[Int]()
+    if u < 0 || u >= SDHCI_MAX_UNITS { return true }
+    let (isPci, pd): (Bool, pci_types.PciDev) = gSdhci.withLock({ tbl => (tbl.units[u].isPci, tbl.units[u].pci.clone()) })
+    if isPci { pci_types.pciIsolateConfig(pd) } else { true }
+}
+
+func sdhciDestroy(_ ctx: UInt64) {
+    let u = ctx.to[Int]()
+    if u < 0 || u >= SDHCI_MAX_UNITS { return }
+    gSdhci.withLock({ tbl => tbl.units[u] = SdhciUnit.empty() })
+}
+
+func sdhciInitCommon(slotIdx: Int, unitNum: UInt32, lid: UInt32, basePa: UInt64, size: UInt64) using exec_sched.Sleepable -> Bool {
+    let ctx = slotIdx.to[UInt64]()
+    do {
+        let mapSz: UInt64 = if size < 4096 { 4096 } else { size }
+        let regs = try lease.leaseGrantRegs(lid, pa: types.PhysAddr(raw: basePa), size: mapSz)
+        let lr = regs.live()
+
+        lr.write8(mmio.RegRW8(offset: SDHCI_SWRST), 0x01)
+        var i: Int = 0
+        while i < 100_000 {
+            if (lr.read8(mmio.RegRO8(offset: SDHCI_SWRST)) & 0x01) == 0 { break }
+            i = i &+ 1
+        }
+        lr.write8(mmio.RegRW8(offset: SDHCI_PWRCTL), 0x0f)
+        lr.write16(mmio.RegRW16(offset: SDHCI_CLKCTL), 0x0001)
+        i = 0
+        while i < 100_000 {
+            if (lr.read16(mmio.RegRO16(offset: SDHCI_CLKCTL)) & 0x0002) != 0 { break }
+            i = i &+ 1
+        }
+        lr.write16(mmio.RegRW16(offset: SDHCI_CLKCTL), 0x0007)
+        lr.write8(mmio.RegRW8(offset: SDHCI_TMOUT), 0x0e)
+        lr.write16(mmio.RegRW16(offset: SDHCI_INTEN), 0xffff)
+        lr.write16(mmio.RegRW16(offset: SDHCI_ERREN), 0xffff)
+
+        if (lr.read32(mmio.RegRO32(offset: SDHCI_PRESENT)) & (1 << 16)) == 0 {
+            return false // No card inserted
+        }
+
+        var resp: [4]UInt32 = [0; 4]
+        if !sdhciSendCmd(regs, cmdIdx: 0, arg: 0, flags: 0x0000, resp: &resp) { return false }
+        let _ = sdhciSendCmd(regs, cmdIdx: 8, arg: 0x0000_01aa, flags: 0x001a, resp: &resp)
+
+        var ocr: UInt32 = 0
+        i = 0
+        while i < 200 {
+            if !sdhciSendCmd(regs, cmdIdx: 55, arg: 0, flags: 0x001a, resp: &resp) { return false }
+            if sdhciSendCmd(regs, cmdIdx: 41, arg: 0x40ff_8000, flags: 0x0002, resp: &resp) {
+                ocr = resp[0]
+                if (ocr & (1 << 31)) != 0 { break }
+            }
+            i = i &+ 1
+        }
+        if (ocr & (1 << 31)) == 0 { return false }
+        let sdhc = (ocr & (1 << 30)) != 0
+
+        if !sdhciSendCmd(regs, cmdIdx: 2, arg: 0, flags: 0x0009, resp: &resp) { return false }
+        if !sdhciSendCmd(regs, cmdIdx: 3, arg: 0, flags: 0x001a, resp: &resp) { return false }
+        let rca = resp[0] & 0xffff_0000
+
+        var mediaSz: UInt64 = 0
+        if sdhciSendCmd(regs, cmdIdx: 9, arg: rca, flags: 0x0009, resp: &resp) {
+            let csdVer = (resp[3] >> 22) & 0x03
+            if csdVer == 1 {
+                let cSize: UInt64 = ((resp[2] & 0x3f).to[UInt64]() << 16) | ((resp[1] >> 16) & 0xffff).to[UInt64]()
+                mediaSz = (cSize &+ 1) * 512 * 1024
+            } else {
+                let rdBl = (resp[2] >> 8) & 0x0f
+                let cSize = ((resp[2] & 0x03) << 10) | ((resp[1] >> 22) & 0x3ff)
+                let cMult = (resp[1] >> 7) & 0x07
+                mediaSz = (cSize.to[UInt64]() &+ 1) * (1 << (cMult &+ 2).to[UInt64]()) * (1 << rdBl.to[UInt64]())
+            }
+        }
+        if mediaSz == 0 { mediaSz = 16 * 1024 * 1024 }
+
+        if !sdhciSendCmd(regs, cmdIdx: 7, arg: rca, flags: 0x001b, resp: &resp) { return false }
+        let _ = sdhciSendCmd(regs, cmdIdx: 16, arg: 512, flags: 0x001a, resp: &resp)
+
+        gSdhci.withLock({ tbl =>
+            tbl.units[slotIdx].leaseId = lid
+            tbl.units[slotIdx].regs = regs
+            tbl.units[slotIdx].rca = rca
+            tbl.units[slotIdx].sdhc = sdhc
+            tbl.units[slotIdx].mediaSize = mediaSz
+        })
+
+        let _ = try lease.leaseGrantPublish(lid, onRevoke: sdhciPubRevoke, ctx: ctx)
+        lease.leaseMarkLive(lid)
+
+        var lb = log.LogBuf.empty()
+        lb.appendStr("  sdhci: mmcsd")
+        lb.appendDec(unitNum.to[UInt64]())
+        lb.appendStr(if sdhc { " SDHC (" } else { " SD (" })
+        lb.appendDec(mediaSz >> 20)
+        lb.appendStr(" MiB, 512B)")
+        lb.flush()
+
+        let bdevId = try block.blockRegister(
+            prefix: "mmcsd",
+            unit: unitNum,
+            leaseId: lid,
+            sectorSize: 512,
+            mediaSize: mediaSz,
+            readOnly: false,
+            drvCtx: ctx,
+            ioFn: sdhciDoIo
+        )
+        gSdhci.withLock({ tbl => tbl.units[slotIdx].blkDevId = bdevId })
+        true
+    } catch _ {
+        false
+    }
+}
+
+public func sdhciAttachPci(_ d: pci_types.PciDev) using exec_sched.Sleepable throws(errno.Errno) {
+    if d.barIsIo[0] || d.barPa[0] == 0 { throw errno.ENOENT }
+    let (slotIdx, unitNum): (Int, UInt32) = gSdhci.withLock({ tbl =>
+        var idx: Int = -1
+        var i: Int = 0
+        while i < SDHCI_MAX_UNITS {
+            if !tbl.units[i].inUse { idx = i; break }
+            i = i &+ 1
+        }
+        if idx < 0 { return (-1, 0) }
+        let u = tbl.nextUnit
+        tbl.nextUnit = u &+ 1
+        tbl.units[idx] = SdhciUnit.empty()
+        tbl.units[idx].inUse = true
+        tbl.units[idx].unit = u
+        tbl.units[idx].pci = d.clone()
+        tbl.units[idx].isPci = true
+        (idx, u)
+    })
+    if slotIdx < 0 { throw errno.ENOMEM }
+    let ctx = slotIdx.to[UInt64]()
+    let ops = lease.LeaseOps(stop: nil, failInflight: nil, destroy: sdhciDestroy, busIsolate: sdhciBusIsolate)
+    let lid = try lease.leaseCreate(name: "sdhci", parentId: d.busLeaseId, ops: ops, drvCtx: ctx, busCtx: ctx)
+    if !sdhciInitCommon(slotIdx: slotIdx, unitNum: unitNum, lid: lid, basePa: d.barPa[0], size: d.barSize[0]) {
+        let _ = lease.leaseEnd(lid, cause: .failed)
+        gSdhci.withLock({ tbl => tbl.units[slotIdx] = SdhciUnit.empty() })
+        throw errno.ENOENT
+    }
+}
+
+public func sdhciAttachMmio(basePa: UInt64, size: UInt64, parentLease: UInt32) using exec_sched.Sleepable throws(errno.Errno) {
+    if basePa == 0 { throw errno.ENOENT }
+    let (slotIdx, unitNum): (Int, UInt32) = gSdhci.withLock({ tbl =>
+        var idx: Int = -1
+        var i: Int = 0
+        while i < SDHCI_MAX_UNITS {
+            if !tbl.units[i].inUse { idx = i; break }
+            i = i &+ 1
+        }
+        if idx < 0 { return (-1, 0) }
+        let u = tbl.nextUnit
+        tbl.nextUnit = u &+ 1
+        tbl.units[idx] = SdhciUnit.empty()
+        tbl.units[idx].inUse = true
+        tbl.units[idx].unit = u
+        tbl.units[idx].isPci = false
+        (idx, u)
+    })
+    if slotIdx < 0 { throw errno.ENOMEM }
+    let ctx = slotIdx.to[UInt64]()
+    let ops = lease.LeaseOps(stop: nil, failInflight: nil, destroy: sdhciDestroy, busIsolate: nil)
+    let lid = try lease.leaseCreate(name: "sdhci", parentId: parentLease, ops: ops, drvCtx: ctx, busCtx: ctx)
+    if !sdhciInitCommon(slotIdx: slotIdx, unitNum: unitNum, lid: lid, basePa: basePa, size: size) {
+        let _ = lease.leaseEnd(lid, cause: .failed)
+        gSdhci.withLock({ tbl => tbl.units[slotIdx] = SdhciUnit.empty() })
+        throw errno.ENOENT
+    }
+}
+
+public func sdhciCount() -> Int {
+    gSdhci.withLock({ tbl =>
+        var c: Int = 0
+        var i: Int = 0
+        while i < SDHCI_MAX_UNITS {
+            if tbl.units[i].inUse { c = c &+ 1 }
+            i = i &+ 1
+        }
+        c
+    })
+}

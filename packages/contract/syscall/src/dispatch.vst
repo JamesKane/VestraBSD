@@ -23,9 +23,12 @@ import core.exec_sched
 import core.mem_vmobj
 import core.mem_vmspace
 import drivers.pci
+import drivers.platform_bus
+import drivers.xhci
 import foundation.errno
 import foundation.log
 import foundation.sync
+import machine.graph
 import maps
 import proc.exec
 import proc.table
@@ -959,12 +962,14 @@ func bufMatches(_ b: [32]UInt8, _ len: Int, _ s: Str) -> Bool {
     true
 }
 
-public func bootstrapSystem(_ info: boot_info.BootInfo) using exec_sched.Sleepable throws(errno.Errno) -> UInt8 {
-    // Always bring up Epoch/SMR, GEOM, VFS, and PCIe drivers (virtio-blk, virtio-rng).
+public func bootstrapSystem(_ info: boot_info.BootInfo, _ mg: machine.graph.Graph) using exec_sched.Sleepable throws(errno.Errno) -> UInt8 {
+    // Always bring up Epoch/SMR, GEOM, VFS, USB keyboard TTY hook, PCIe + platform bus drivers.
     epoch.epochInit()
-    graph.geomInit()
+    svc_geom.graph.geomInit()
     vnode.vfsInit()
+    xhci.usbSetKbdCallback(tty.ttyPushInputByte)
     let _ = do { try pci.pciProbeAll(); true } catch _ { false }
+    platform_bus.platformBusInit(mg)
 
     // Check explicit loader.conf test mode (`vestrabsd.mode`).
     var mbuf: [32]UInt8 = [0; 32]
@@ -979,16 +984,16 @@ public func bootstrapSystem(_ info: boot_info.BootInfo) using exec_sched.Sleepab
         }
     }
 
-    // Check whether we have mfs_root OR a persistent UFS2 root partition on virtio-blk.
+    // Check whether we have mfs_root OR a persistent UFS2 root partition on NVMe/virtio-blk.
     let hasMfs = info.hasMfsRoot && info.mfsRootAddr != 0 && info.mfsRootSize > 0
     let ufsRootPid: UInt32 = if !hasMfs {
-        let byLbl = graph.geomFindByName("gpt/rootfs")
-        if byLbl != graph.GEOM_NONE { byLbl } else { graph.geomFindFirstUfsPartition() }
+        let byLbl = svc_geom.graph.geomFindByName("gpt/rootfs")
+        if byLbl != svc_geom.graph.GEOM_NONE { byLbl } else { svc_geom.graph.geomFindFirstUfsPartition() }
     } else {
-        graph.GEOM_NONE
+        svc_geom.graph.GEOM_NONE
     }
 
-    if !hasMfs && ufsRootPid == graph.GEOM_NONE {
+    if !hasMfs && ufsRootPid == svc_geom.graph.GEOM_NONE {
         return BOOT_MODE_M1_SELFTEST
     }
 
@@ -1012,8 +1017,8 @@ public func bootstrapSystem(_ info: boot_info.BootInfo) using exec_sched.Sleepab
     } else {
         try vnode.vfsMountRootUfs(ufsRootPid)
         // Mount EFI System Partition (msdosfs) at /boot/efi if present.
-        let efiPid = graph.geomFindFirstEfiPartition()
-        if efiPid != graph.GEOM_NONE {
+        let efiPid = svc_geom.graph.geomFindFirstEfiPartition()
+        if efiPid != svc_geom.graph.GEOM_NONE {
             let _ = do {
                 try vnode.vfsMountMsdosAt(mountPath: "/boot/efi", providerId: efiPid)
                 true

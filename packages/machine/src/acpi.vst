@@ -7,12 +7,29 @@
 module machine.acpi
 forbid RawMemory, Mmio, Asm, Extern
 
+import aml
 import foundation.errno
+import foundation.sync
 import foundation.types
 import machine.graph
 import machine.resolve
 
-const ACPI_MAX_TABLE_LEN: Int = 8192
+const ACPI_MAX_TABLE_LEN: Int = 65536
+
+struct AcpiAmlGlobal {
+    var tblBuf: [65536]UInt8
+    var amlSt: aml.AmlState
+
+    comptime static func empty() -> AcpiAmlGlobal {
+        AcpiAmlGlobal(tblBuf: [0; 65536], amlSt: aml.AmlState.empty())
+    }
+}
+
+static gAcpiAml: sync.SpinLock[AcpiAmlGlobal] = sync.SpinLock[AcpiAmlGlobal].make(AcpiAmlGlobal.empty())
+
+public func acpiAmlStats() -> aml.AmlStats {
+    gAcpiAml.withLock({ st => aml.amlStats(st.amlSt) })
+}
 
 func readLE16(_ s: Span[UInt8], at off: Int) -> UInt16 {
     let b0 = (s.get(off) ?? 0).to[UInt16]()
@@ -351,6 +368,15 @@ func parseMadt(_ g: inout graph.Graph, _ tbl: Span[UInt8], _ len: Int, _ bootHwC
 }
 
 func parseFadt(_ g: inout graph.Graph, _ tbl: Span[UInt8], _ len: Int) {
+    // DSDT (32-bit at offset 40) and X_DSDT (64-bit at offset 140)
+    if len >= 148 {
+        let xdsdt = readLE64(tbl, at: 140)
+        if xdsdt != 0 { g.dsdtPa = xdsdt }
+    }
+    if g.dsdtPa == 0 && len >= 44 {
+        let dsdt32 = readLE32(tbl, at: 40).to[UInt64]()
+        if dsdt32 != 0 { g.dsdtPa = dsdt32 }
+    }
     // PM_TMR_BLK at offset 76
     if len >= 80 {
         let pmTmr = readLE32(tbl, at: 76).to[UInt64]()
@@ -385,6 +411,137 @@ func parseFadt(_ g: inout graph.Graph, _ tbl: Span[UInt8], _ len: Int) {
                 compat: "arm,psci-1.0"
             )
         }
+    }
+}
+
+// Intel VT-d DMAR (header 48B; DRHD type=0, Register Base Address at +8)
+public func parseDmar(_ g: inout graph.Graph, _ tbl: Span[UInt8], _ len: Int) {
+    var pos: Int = 48
+    while pos &+ 4 <= len {
+        let etype = readLE16(tbl, at: pos)
+        let elen = readLE16(tbl, at: pos &+ 2).to[Int]()
+        if elen < 4 || pos &+ elen > len { break }
+        if etype == 0 && elen >= 16 {
+            let base = readLE64(tbl, at: pos &+ 8)
+            if base != 0 {
+                let bid = graph.graphAddBlockStr(
+                    &g,
+                    kind: graph.BLK_IOMMU,
+                    subModel: graph.IOMMU_INTEL_VTD,
+                    name: "intel-vtd",
+                    compat: "intel,vtd"
+                )
+                if bid != graph.BLOCK_NONE {
+                    let _ = graph.graphAddRange(
+                        &g,
+                        blockId: bid,
+                        range: graph.RegRange(base: base, size: 0x1000, regShift: 0, isIoPort: false)
+                    )
+                }
+            }
+        }
+        pos = pos &+ elen
+    }
+}
+
+// AMD-Vi IVRS (header 48B; IVHD types 0x10/0x11/0x40 have MMIO base at +8)
+public func parseIvrs(_ g: inout graph.Graph, _ tbl: Span[UInt8], _ len: Int) {
+    var pos: Int = 48
+    var seenBases: [4]UInt64 = [0; 4]
+    var seenCnt: Int = 0
+    while pos &+ 4 <= len {
+        let etype = tbl.get(pos) ?? 0
+        let elen = readLE16(tbl, at: pos &+ 2).to[Int]()
+        if elen < 4 || pos &+ elen > len { break }
+        if (etype == 0x10 || etype == 0x11 || etype == 0x40) && elen >= 24 {
+            let base = readLE64(tbl, at: pos &+ 8)
+            if base != 0 {
+                var dup = false
+                var si: Int = 0
+                while si < seenCnt {
+                    if seenBases[si] == base { dup = true; break }
+                    si = si &+ 1
+                }
+                if !dup {
+                    if seenCnt < 4 { seenBases[seenCnt] = base; seenCnt = seenCnt &+ 1 }
+                    let bid = graph.graphAddBlockStr(
+                        &g,
+                        kind: graph.BLK_IOMMU,
+                        subModel: graph.IOMMU_AMD_VI,
+                        name: "amd-vi",
+                        compat: "amd,iommu-v2"
+                    )
+                    if bid != graph.BLOCK_NONE {
+                        let _ = graph.graphAddRange(
+                            &g,
+                            blockId: bid,
+                            range: graph.RegRange(base: base, size: 0x4000, regShift: 0, isIoPort: false)
+                        )
+                    }
+                }
+            }
+        }
+        pos = pos &+ elen
+    }
+}
+
+// ARM IORT (header 48B; nodeCount at +36, nodeOffset at +40; SMMUv3 node type=4, base at +16)
+public func parseIort(_ g: inout graph.Graph, _ tbl: Span[UInt8], _ len: Int) {
+    if len < 48 { return }
+    let ncount = readLE32(tbl, at: 36)
+    var pos = readLE32(tbl, at: 40).to[Int]()
+    var ni: UInt32 = 0
+    while ni < ncount && pos &+ 4 <= len {
+        let ntype = tbl.get(pos) ?? 0
+        let nlen = readLE16(tbl, at: pos &+ 1).to[Int]()
+        if nlen < 4 || pos &+ nlen > len { break }
+        if ntype == 4 && nlen >= 24 { // SMMUv3
+            let base = readLE64(tbl, at: pos &+ 16)
+            if base != 0 {
+                let bid = graph.graphAddBlockStr(
+                    &g,
+                    kind: graph.BLK_IOMMU,
+                    subModel: graph.IOMMU_ARM_SMMUV3,
+                    name: "arm-smmuv3",
+                    compat: "arm,smmu-v3"
+                )
+                if bid != graph.BLOCK_NONE {
+                    let _ = graph.graphAddRange(
+                        &g,
+                        blockId: bid,
+                        range: graph.RegRange(base: base, size: 0x20000, regShift: 0, isIoPort: false)
+                    )
+                }
+            }
+        }
+        pos = pos &+ nlen
+        ni = ni &+ 1
+    }
+}
+
+// ACPI PPTT (header 36B; assign CPU clusterId from Processor Hierarchy Node parent offsets)
+public func parsePptt(_ g: inout graph.Graph, _ tbl: Span[UInt8], _ len: Int) {
+    var pos: Int = 36
+    while pos &+ 20 <= len {
+        let ntype = tbl.get(pos) ?? 0
+        let nlen = (tbl.get(pos &+ 1) ?? 0).to[Int]()
+        if nlen < 4 || pos &+ nlen > len { break }
+        if ntype == 0 && nlen >= 20 {
+            let flags = readLE32(tbl, at: pos &+ 4)
+            let parentOff = readLE32(tbl, at: pos &+ 8)
+            let acpiUid = readLE32(tbl, at: pos &+ 12)
+            if (flags & 2) != 0 { // ACPI Processor ID valid
+                var ci: Int = 0
+                let ccnt = g.cpuCount.to[Int]()
+                while ci < ccnt {
+                    if g.cpus[ci].acpiUid == acpiUid {
+                        g.cpus[ci].clusterId = (parentOff & 0xffff).toWrapping[UInt16]()
+                    }
+                    ci = ci &+ 1
+                }
+            }
+        }
+        pos = pos &+ nlen
     }
 }
 
@@ -591,7 +748,10 @@ public func graphFromAcpi[R: graph.FwReader](
     }
     out.machineId.len = midLen.toWrapping[UInt8]()
 
-    var tblBuf: [8192]UInt8 = [0; 8192]
+    gAcpiAml.withLock({ st =>
+        aml.amlInit(&st.amlSt, ops: aml.AmlHostOps.empty())
+    })
+
     let nTables = (xlen &- 36) / 8
     var ti: Int = 0
     while ti < nTables {
@@ -600,36 +760,73 @@ public func graphFromAcpi[R: graph.FwReader](
         if tpa == 0 {
             continue
         }
-        var tblSpan = tblBuf.mutSpan()
-        if !readSlice(rd, types.PhysAddr(raw: tpa), &tblSpan, 36) {
+        var hdr36: [36]UInt8 = [0; 36]
+        var hsp = hdr36.mutSpan()
+        if !readSlice(rd, types.PhysAddr(raw: tpa), &hsp, 36) {
             continue
         }
-        let tlen = readLE32(tblBuf.span(), at: 4).to[Int]()
+        let tlen = readLE32(hdr36.span(), at: 4).to[Int]()
         if tlen < 36 || tlen > ACPI_MAX_TABLE_LEN {
             continue
         }
-        var tblSpan2 = tblBuf.mutSpan()
-        if !readSlice(rd, types.PhysAddr(raw: tpa), &tblSpan2, tlen) {
+        let okRead: Bool = gAcpiAml.withLock({ st =>
+            var sp = st.tblBuf.mutSpan()
+            if !readSlice(rd, types.PhysAddr(raw: tpa), &sp, tlen) { return false }
+            acpiChecksumOk(st.tblBuf.span(), len: tlen)
+        })
+        if !okRead {
             continue
         }
-        let tb = tblBuf.span()
-        if !acpiChecksumOk(tb, len: tlen) {
-            continue
-        }
-        if sigMatches(tb, at: 0, "APIC") {
-            parseMadt(&out, tb, tlen, bootHwCpu)
-        } else if sigMatches(tb, at: 0, "FACP") {
-            parseFadt(&out, tb, tlen)
-        } else if sigMatches(tb, at: 0, "GTDT") {
-            parseGtdt(&out, tb, tlen)
-        } else if sigMatches(tb, at: 0, "HPET") {
-            parseHpet(&out, tb, tlen)
-        } else if sigMatches(tb, at: 0, "MCFG") {
-            parseMcfg(&out, tb, tlen)
-        } else if sigMatches(tb, at: 0, "SPCR") {
-            parseSpcr(&out, tb, tlen)
+        gAcpiAml.withLock({ st =>
+            let tb = st.tblBuf.span()
+            if sigMatches(tb, at: 0, "APIC") {
+                parseMadt(&out, tb, tlen, bootHwCpu)
+            } else if sigMatches(tb, at: 0, "FACP") {
+                parseFadt(&out, tb, tlen)
+            } else if sigMatches(tb, at: 0, "GTDT") {
+                parseGtdt(&out, tb, tlen)
+            } else if sigMatches(tb, at: 0, "HPET") {
+                parseHpet(&out, tb, tlen)
+            } else if sigMatches(tb, at: 0, "MCFG") {
+                parseMcfg(&out, tb, tlen)
+            } else if sigMatches(tb, at: 0, "SPCR") {
+                parseSpcr(&out, tb, tlen)
+            } else if sigMatches(tb, at: 0, "DMAR") {
+                parseDmar(&out, tb, tlen)
+            } else if sigMatches(tb, at: 0, "IVRS") {
+                parseIvrs(&out, tb, tlen)
+            } else if sigMatches(tb, at: 0, "IORT") {
+                parseIort(&out, tb, tlen)
+            } else if sigMatches(tb, at: 0, "PPTT") {
+                parsePptt(&out, tb, tlen)
+            } else if sigMatches(tb, at: 0, "SSDT") {
+                let _ = do { try aml.amlLoadTable(&st.amlSt, bytes: tb, len: tlen); true } catch _ { false }
+            }
+        })
+    }
+
+    // Load DSDT referenced by FADT into native Vestra AML namespace (Charter D7)
+    if out.dsdtPa != 0 {
+        var dhdr: [36]UInt8 = [0; 36]
+        var dsp = dhdr.mutSpan()
+        if readSlice(rd, types.PhysAddr(raw: out.dsdtPa), &dsp, 36) {
+            let dlen = readLE32(dhdr.span(), at: 4).to[Int]()
+            if dlen >= 36 && dlen <= ACPI_MAX_TABLE_LEN {
+                gAcpiAml.withLock({ st =>
+                    var sp = st.tblBuf.mutSpan()
+                    if readSlice(rd, types.PhysAddr(raw: out.dsdtPa), &sp, dlen) {
+                        let _ = do { try aml.amlLoadTable(&st.amlSt, bytes: st.tblBuf.span(), len: dlen); true } catch _ { false }
+                    }
+                })
+            }
         }
     }
+    let amlSt = acpiAmlStats()
+    out.amlTables = amlSt.tableCount
+    out.amlNodes = amlSt.nodeCount
+    out.amlDevices = amlSt.deviceCount
+    out.amlMethods = amlSt.methodCount
+    out.amlS5SlpTyp = amlSt.s5SlpTyp
 
     // Default COM1 console on amd64 when LAPIC is present and no SPCR overrides it.
     if out.consoleBlock == graph.BLOCK_NONE

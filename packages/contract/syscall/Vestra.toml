@@ -20,6 +20,7 @@ auth       = { path = "../../lib/auth" }
 lease_core = { path = "../../lib/lease" }
 netparse   = { path = "../../lib/netparse" }
 tcplib     = { path = "../../lib/tcp" }
+machine    = { path = "../../machine" }
 arch       = { path = "../../arch" }
 core       = { path = "../../core" }
 drivers    = { path = "../../drivers/bus" }

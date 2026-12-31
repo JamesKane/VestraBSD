@@ -32,6 +32,8 @@ public const FILE_PROCDESC: UInt8 = 11
 public const FILE_DEVCTL: UInt8 = 12
 public const FILE_SHM: UInt8 = 13
 public const FILE_BPF: UInt8 = 14
+public const FILE_PCI: UInt8 = 15
+public const FILE_UKBD: UInt8 = 16
 
 // Open flags (FreeBSD sys/fcntl.h)
 public const O_RDONLY: UInt32 = 0x0000

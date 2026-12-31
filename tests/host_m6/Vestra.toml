@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: BSD-2-Clause
+# Copyright (c) 2026, James R Kane
+#
+# Native host unit tests & 50k AML/table fuzzer for M6 zero-unsafe libraries:
+#   - aml (ACPI AML interpreter, namespace, methods, _CRS, _S5, OpRegion/Field, 50k fuzz)
+#   - schedlib (hybrid P/M/E topology, thermal throttling, ISA filtering, interactivity, misfit steal)
+#   - machine (DMAR/IVRS/IORT/PPTT + FDT SMMUv3/SCMI/capacity parsing)
+
+[package]
+name = "host_m6"
+targets = ["x86_64-linux", "aarch64-macos"]
+
+[dependencies]
+platform   = { path = "../../packages/platform" }
+foundation = { path = "../../packages/foundation" }
+aml        = { path = "../../packages/lib/aml" }
+schedlib   = { path = "../../packages/lib/sched" }
+std        = { toolchain = true }
+
+[modules]
+"host_m6" = ["src/main.vst"]
+
+[[image]]
+name = "test_m6"
+kind = "program"
+main = "host_m6.main"
+panic = "abort"

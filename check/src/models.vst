@@ -1563,3 +1563,232 @@ extension NetTcpTeardownModel: engine.Model {
         true
     }
 }
+
+// =========================================================================
+// Model 19 (M6): IOMMU IOVA Unmap + Synchronous IOTLB Flush vs Frame Reuse
+// =========================================================================
+
+public struct IommuIovaRaceModel {
+    public let bugFreeBeforeFlush: Bool
+}
+
+// Words:
+//   0: pteValid   (1=mapped, 0=cleared)
+//   1: iotlbValid (1=device IOTLB still caches translation, 0=flushed)
+//   2: frameOwner (1=DMA_LENT, 0=FREED_OR_REUSED)
+//   3: violation  (1=device accessed freed/reused frame via stale IOTLB!)
+extension IommuIovaRaceModel: engine.Model {
+    public func initWorld(_ w: inout engine.WorldState) {
+        w.actorCount = 2
+        w.actors[0].cpu = 0 // CPU unmapping DMA buffer
+        w.actors[1].cpu = 1 // PCIe device issuing rogue DMA through IOMMU
+        let _ = engine.wordAlloc(&w, initial: 1) // 0: pteValid
+        let _ = engine.wordAlloc(&w, initial: 1) // 1: iotlbValid
+        let _ = engine.wordAlloc(&w, initial: 1) // 2: frameOwner
+        let _ = engine.wordAlloc(&w, initial: 0) // 3: violation
+    }
+
+    public func stepActor(_ w: inout engine.WorldState, actorId: Int) -> UInt8 {
+        let pc = w.actors[actorId].pc
+        let cpu = w.actors[actorId].cpu
+        if actorId == 0 {
+            if pc == 0 {
+                // Step 1: clear IOMMU PTE
+                engine.wordStore(&w, cpu: cpu, 0, value: 0, mo: engine.MO_SEQ_CST)
+                w.actors[0].pc = 1
+                return engine.STEP_CONT
+            } else if pc == 1 {
+                if self.bugFreeBeforeFlush {
+                    // BUG: return frame to buddy allocator BEFORE synchronous IOTLB flush!
+                    engine.wordStore(&w, cpu: cpu, 2, value: 0, mo: engine.MO_SEQ_CST)
+                } else {
+                    // Correct: synchronous IOTLB invalidation BEFORE returning frame
+                    engine.wordStore(&w, cpu: cpu, 1, value: 0, mo: engine.MO_SEQ_CST)
+                }
+                w.actors[0].pc = 2
+                return engine.STEP_CONT
+            } else {
+                if self.bugFreeBeforeFlush {
+                    engine.wordStore(&w, cpu: cpu, 1, value: 0, mo: engine.MO_SEQ_CST)
+                } else {
+                    engine.wordStore(&w, cpu: cpu, 2, value: 0, mo: engine.MO_SEQ_CST)
+                }
+                return engine.STEP_DONE
+            }
+        } else {
+            // Device attempts DMA using cached IOTLB entry
+            let cached = engine.wordLoad(&w, cpu: cpu, 1, mo: engine.MO_SEQ_CST)
+            if cached != 0 {
+                // Device translation succeeds! Frame MUST still be DMA-lent, never freed/reused!
+                if engine.wordLoad(&w, cpu: cpu, 2, mo: engine.MO_SEQ_CST) == 0 {
+                    engine.wordStore(&w, cpu: cpu, 3, value: 1, mo: engine.MO_SEQ_CST)
+                }
+            }
+            return engine.STEP_DONE
+        }
+    }
+
+    public func checkInvariant(_ w: engine.WorldState, atEnd: Bool) -> Bool {
+        if engine.wordPeek(w, 3) != 0 { return false }
+        if atEnd && (engine.wordPeek(w, 0) != 0 || engine.wordPeek(w, 1) != 0 || engine.wordPeek(w, 2) != 0) {
+            return false
+        }
+        true
+    }
+}
+
+// =========================================================================
+// Model 20 (M6): xHCI TRB Submission vs Forced Unbind (Lease Gate + Ring Free)
+// =========================================================================
+
+public struct XhciTrbUnbindModel {
+    public let bugSubmitSkipGate: Bool
+}
+
+// Words:
+//   0: gateClosing (0=OPEN, 1=CLOSING)
+//   1: activeRefs  (count of threads inside xHCI gate)
+//   2: ringAlive   (1=DMA ring allocated, 0=freed by Step 6)
+//   3: violation   (1=TRB written to freed ring)
+extension XhciTrbUnbindModel: engine.Model {
+    public func initWorld(_ w: inout engine.WorldState) {
+        w.actorCount = 2
+        w.actors[0].cpu = 0 // USB MSD / HID thread submitting TRB
+        w.actors[1].cpu = 1 // Unbind thread ending xHCI lease
+        let _ = engine.wordAlloc(&w, initial: 0) // 0: gateClosing
+        let _ = engine.wordAlloc(&w, initial: 0) // 1: activeRefs
+        let _ = engine.wordAlloc(&w, initial: 1) // 2: ringAlive
+        let _ = engine.wordAlloc(&w, initial: 0) // 3: violation
+    }
+
+    public func stepActor(_ w: inout engine.WorldState, actorId: Int) -> UInt8 {
+        let pc = w.actors[actorId].pc
+        let cpu = w.actors[actorId].cpu
+        if actorId == 0 {
+            if self.bugSubmitSkipGate {
+                // BUG: writes TRB without entering lease Gate!
+                if engine.wordLoad(&w, cpu: cpu, 2, mo: engine.MO_SEQ_CST) == 0 {
+                    engine.wordStore(&w, cpu: cpu, 3, value: 1, mo: engine.MO_SEQ_CST)
+                }
+                return engine.STEP_DONE
+            }
+            if pc == 0 {
+                // Gate.enter: increment activeRefs, then check gateClosing
+                let r = engine.wordLoad(&w, cpu: cpu, 1, mo: engine.MO_SEQ_CST)
+                engine.wordStore(&w, cpu: cpu, 1, value: r &+ 1, mo: engine.MO_SEQ_CST)
+                w.actors[0].pc = 1
+                return engine.STEP_CONT
+            } else if pc == 1 {
+                if engine.wordLoad(&w, cpu: cpu, 0, mo: engine.MO_SEQ_CST) != 0 {
+                    let r = engine.wordLoad(&w, cpu: cpu, 1, mo: engine.MO_SEQ_CST)
+                    engine.wordStore(&w, cpu: cpu, 1, value: r &- 1, mo: engine.MO_SEQ_CST)
+                    return engine.STEP_DONE
+                }
+                // Ring MUST still be alive while inside Gate!
+                if engine.wordLoad(&w, cpu: cpu, 2, mo: engine.MO_SEQ_CST) == 0 {
+                    engine.wordStore(&w, cpu: cpu, 3, value: 1, mo: engine.MO_SEQ_CST)
+                }
+                w.actors[0].pc = 2
+                return engine.STEP_CONT
+            } else {
+                let r = engine.wordLoad(&w, cpu: cpu, 1, mo: engine.MO_SEQ_CST)
+                engine.wordStore(&w, cpu: cpu, 1, value: r &- 1, mo: engine.MO_SEQ_CST)
+                return engine.STEP_DONE
+            }
+        } else {
+            if pc == 0 {
+                engine.wordStore(&w, cpu: cpu, 0, value: 1, mo: engine.MO_SEQ_CST)
+                w.actors[1].pc = 1
+                return engine.STEP_CONT
+            } else {
+                if engine.wordLoad(&w, cpu: cpu, 1, mo: engine.MO_SEQ_CST) != 0 {
+                    return engine.STEP_CONT
+                }
+                engine.wordStore(&w, cpu: cpu, 2, value: 0, mo: engine.MO_SEQ_CST)
+                return engine.STEP_DONE
+            }
+        }
+    }
+
+    public func checkInvariant(_ w: engine.WorldState, atEnd: Bool) -> Bool {
+        if engine.wordPeek(w, 3) != 0 { return false }
+        if atEnd && (engine.wordPeek(w, 2) != 0 || engine.wordPeek(w, 1) != 0) {
+            return false
+        }
+        true
+    }
+}
+
+// =========================================================================
+// Model 21 (M6): Hybrid Scheduler Work-Steal vs Thermal Ceiling Update
+// =========================================================================
+
+public struct SchedStealThermalModel {
+    public let bugStealWithoutLock: Bool
+}
+
+// Words:
+//   0: rqLock     (0=free, 1=held)
+//   1: donorCount (1=task on E-core, 0=stolen)
+//   2: taskOnCpu  (0=on E-core, 1=migrated to P-core, 2=double-run!)
+//   3: violation  (1=task ran simultaneously on two CPUs or lost)
+extension SchedStealThermalModel: engine.Model {
+    public func initWorld(_ w: inout engine.WorldState) {
+        w.actorCount = 2
+        w.actors[0].cpu = 0 // E-core dequeuing local task
+        w.actors[1].cpu = 1 // Idle P-core stealing misfit task
+        let _ = engine.wordAlloc(&w, initial: 0) // 0: rqLock
+        let _ = engine.wordAlloc(&w, initial: 1) // 1: donorCount
+        let _ = engine.wordAlloc(&w, initial: 0) // 2: taskClaimed (count of CPUs that ran task)
+        let _ = engine.wordAlloc(&w, initial: 0) // 3: violation
+    }
+
+    public func stepActor(_ w: inout engine.WorldState, actorId: Int) -> UInt8 {
+        let cpu = w.actors[actorId].cpu
+        if actorId == 0 {
+            if !engine.wordCas(&w, cpu: cpu, 0, expected: 0, desired: 1, mo: engine.MO_ACQ_REL) {
+                return engine.STEP_CONT
+            }
+            if engine.wordLoad(&w, cpu: cpu, 1, mo: engine.MO_ACQUIRE) == 1 {
+                engine.wordStore(&w, cpu: cpu, 1, value: 0, mo: engine.MO_RELEASE)
+                let c = engine.wordLoad(&w, cpu: cpu, 2, mo: engine.MO_SEQ_CST)
+                engine.wordStore(&w, cpu: cpu, 2, value: c &+ 1, mo: engine.MO_SEQ_CST)
+            }
+            engine.wordStore(&w, cpu: cpu, 0, value: 0, mo: engine.MO_RELEASE)
+            return engine.STEP_DONE
+        } else {
+            if self.bugStealWithoutLock {
+                // BUG: P-core steals task without acquiring donor rqLock!
+                let pc = w.actors[1].pc
+                if pc == 0 {
+                    if engine.wordLoad(&w, cpu: cpu, 1, mo: engine.MO_RELAXED) == 1 {
+                        w.actors[1].pc = 1
+                        return engine.STEP_CONT
+                    }
+                    return engine.STEP_DONE
+                } else {
+                    engine.wordStore(&w, cpu: cpu, 1, value: 0, mo: engine.MO_RELAXED)
+                    let c = engine.wordLoad(&w, cpu: cpu, 2, mo: engine.MO_SEQ_CST)
+                    engine.wordStore(&w, cpu: cpu, 2, value: c &+ 1, mo: engine.MO_SEQ_CST)
+                    return engine.STEP_DONE
+                }
+            }
+            if !engine.wordCas(&w, cpu: cpu, 0, expected: 0, desired: 1, mo: engine.MO_ACQ_REL) {
+                return engine.STEP_CONT
+            }
+            if engine.wordLoad(&w, cpu: cpu, 1, mo: engine.MO_ACQUIRE) == 1 {
+                engine.wordStore(&w, cpu: cpu, 1, value: 0, mo: engine.MO_RELEASE)
+                let c = engine.wordLoad(&w, cpu: cpu, 2, mo: engine.MO_SEQ_CST)
+                engine.wordStore(&w, cpu: cpu, 2, value: c &+ 1, mo: engine.MO_SEQ_CST)
+            }
+            engine.wordStore(&w, cpu: cpu, 0, value: 0, mo: engine.MO_RELEASE)
+            return engine.STEP_DONE
+        }
+    }
+
+    public func checkInvariant(_ w: engine.WorldState, atEnd: Bool) -> Bool {
+        if engine.wordPeek(w, 2) > 1 { return false }
+        if atEnd && engine.wordPeek(w, 2) != 1 { return false }
+        true
+    }
+}

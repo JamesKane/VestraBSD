@@ -2,7 +2,7 @@
 
 *Draft of 2026-12-30.* What is built, in what order, which low-level designs (LLDs) are written just-in-time before coding, and when each **Milestone Retrospective** is delivered to the Vestra language team. This is the single source of truth for milestone state.
 
-**Now: M6 (First metal). M5 (Network) completed on 2026-12-30:** 100% pure-Vestra Unix kernel (58,267 LOC across 30 kernel packages + `check/`, 60,999 LOC including host tests & probes, zero `.S` assembly files, **zero new unsafe discharges in M5** — **43,256 LOC [74.2%] zero-unsafe** across `platform`/`abi`/all 14 `lib/*` including `lib/netparse` and `lib/tcp`/`machine`/`drivers/bus` including `virtio-net`/all 7 `services/*` including dual-stack `services/net`/`contract/syscall`/`check`) passes `./vb nettest` on `amd64`, `arm64`, and `riscv64` against an offline L2 mirror and stock FreeBSD 16.0-CURRENT oracle (100% parity across stock `dhclient`, IPv6 SLAAC, `ping`, `ping6`, `netstat -rn`, `arp -an`, `ndp -an`, `fetch`, `pkg bootstrap` + `pkg install`, `tcpdump`, `/vb/m5_net_suite`, and unmodified FreeBSD `/usr/tests` `socket_afinet` & `udp6`; forced `vtnet0` unbind emptying the lease ledger `ledger_rem=0`; and Stage 2 dual-VM VestraBSD <-> stock FreeBSD 16 bidirectional 128 KiB TCP under deterministic 5% loss + 5% reordering for both CUBIC and NewReno), plus `check/` 18/18 clean / 25/25 planted bugs caught, `tests/host_m5` (+ 100k parser fuzz + simulated impaired TCP), full M0–M4 regression parity (`./vb test`, `./vb boot`, `./vb disktest`, `./vb multiuser` on all 3 ISAs), and [M5 Retrospective](retrospectives/m5-network.md) published (Charter D17). VestraBSD mirrors [ModernBSD's](../../ModernBSD/docs/roadmap.md) milestone sequence (M0–M11 and Tracks C, G, H, K, Z).
+**Now: M7 (Power proof). M6 (First metal) completed on 2026-12-30:** 100% pure-Vestra Unix kernel (65,891 LOC across 32 kernel packages + `check/`, zero `.S` assembly files, **49,847 LOC [75.7%] zero-unsafe** across `platform`/`abi`/all 16 `lib/*` including `lib/aml` & `lib/sched`/`machine`/all L4 metal drivers `nvme`+`e1000`+`rge`+`xhci`+`sdhci`+`platform_bus`/all 7 `services/*`/`contract/syscall`/`check`, with only 11 audited `RawMemory` lines [0 `Mmio`] in `core.mem_iommu`) passes `./vb metaltest` on `amd64` (Intel VT-d + AMD-Vi), `arm64` (ARM SMMUv3), and `riscv64` (FDT) — booting on NVMe root `nda0` + secondary `nda1`, Intel `e1000e` `em0` DHCP/ping/ping6/fetch/`pkg install vbhello`, USB 3.0 `xhci0` + live QEMU HMP `sendkey` to `ukbd0` + BOT/SCSI `da0` R/W, SDHCI `mmcsd0` R/W, live ACPI AML, `pciconf -l`/`devinfo`/`gpart show`, and forced `nvme1`/`xhci0` unbinds (`ledger_rem=0`), plus `check/` 21/21 clean / 28/28 planted bugs caught, `tests/host_m6` (+ 50k AML fuzz), interleaved NVMe benchmarks ([`docs/benchmarks/m6-baseline.md`](benchmarks/m6-baseline.md)), 3-ISA flashable UEFI GPT images (`./vb metalimg`, [`docs/bringup/m6-first-metal.md`](bringup/m6-first-metal.md)), full M0–M5 regression parity, and [M6 Retrospective](retrospectives/m6-first-metal.md) published (Charter D17). VestraBSD mirrors [ModernBSD's](../../ModernBSD/docs/roadmap.md) milestone sequence (M0–M11 and Tracks C, G, H, K, Z).
 
 ## How to read this
 
@@ -184,20 +184,20 @@ D1–D5, D6 (first half: UFS2 first), D7 (native Vestra AML), D8–D12, D16 (out
 
 **Exit test.** *Passed on 2026-12-30:* `./vb test`, `./vb nettest` across all 3 ISAs (`amd64`, `arm64`, `riscv64` — stock `dhclient`, IPv6 SLAAC, `ping`, `ping6`, `netstat -rn`, `arp -an`, `ndp -an`, `fetch`, `pkg bootstrap` + `pkg install`, `tcpdump`, `/vb/m5_net_suite`, and unmodified FreeBSD `/usr/tests` `socket_afinet` & `udp6` matching stock FreeBSD 16 oracle 100%; forced `vtnet0` unbind emptying lease ledger `ledger_rem=0`; dual-VM VestraBSD <-> stock FreeBSD 16 128 KiB bidirectional TCP surviving 5% loss + 5% reordering in both CUBIC and NewReno), full M0–M4 regression parity (`./vb boot`, `./vb disktest`, `./vb multiuser` on all 3 ISAs), `unsafe-audit.tsv` locked at 151 entries (**0 new unsafe discharges in M5**, **74.2%** zero-unsafe across 58,267 kernel+check LOC, 0 `.S` files), and [`docs/retrospectives/m5-network.md`](retrospectives/m5-network.md) published.
 
-## M6: First metal
+## M6: First metal *(Complete — 2026-12-30)*
 
 **Goal.** Real hardware bring-up on Orange Pi 6 Plus (Sky1, ARM64) and X870E (x86-64), plus first interleaved benchmarks vs stock FreeBSD and ModernBSD.
 
-| Work | LLD first? |
-|---|---|
-| Native Vestra ACPI AML interpreter (`lib.aml`, `forbid unsafe`, Charter D7) | ✎ **`aml`** (D) |
-| IOMMU backends: SMMUv3 (`IORT`), AMD-Vi (`IVRS`), Intel VT-d (`DMAR`) | ✎ **`iommu`** (I, C, D) |
-| USB 3.0 xHCI, hubs, HID boot keyboards (`ukbd0`), BOT/SCSI mass storage (`da0`) | ✎ **`usb`** (I, C) |
-| CPU classes & energy/fairness scheduler policy (`lib.sched`) | ✎ **`scheduler`** (C, P) |
-| NVMe (`nda`), Intel `e1000e`/`igb`/`igc`, Realtek `rge`, SDHCI (`mmcsd0`), UARTs, GPIO, DW-I²C, minimal SCMI v2.0 peer, interleaved benchmarks (`docs/benchmarks/m6-baseline.md`), flashable UEFI metal images (`./vb metalimg`) | — |
-| M6 Retrospective (`docs/retrospectives/m6-first-metal.md`) | — |
+| Work | LLD first? | Status |
+|---|---|---|
+| Native Vestra ACPI AML interpreter (`packages/lib/aml`, zero-unsafe, Charter D7) + `DMAR`/`IVRS`/`IORT`/`PPTT`/`DSDT`/`SSDT` & FDT `arm,smmu-v3`/`arm,scmi`/I²C/GPIO/capacity parsing | ✎ [**`aml`**](lld/aml.md) (D) | **Done (2026-12-30)** |
+| IOMMU backends: Intel VT-d (`DMAR`), AMD-Vi (`IVRS`), ARM SMMUv3 (`IORT`/FDT) wired transparently into `core.dma` + `core.lease` Step 5 isolation | ✎ [**`iommu`**](lld/iommu.md) (I, C, D) | **Done (2026-12-30)** |
+| Zero-unsafe USB 3.0 xHCI, hubs, HID boot keyboard (`ukbd0` -> console TTY + `/dev/ukbd0`), BOT/SCSI mass storage (`da0` -> GEOM) | ✎ [**`usb`**](lld/usb.md) (I, C) | **Done (2026-12-30)** |
+| Zero-unsafe CPU-class & energy/fairness scheduler policy (`packages/lib/sched`) wired into `core.exec_sched` | ✎ [**`scheduler`**](lld/scheduler.md) (C, P) | **Done (2026-12-30)** |
+| Zero-unsafe NVMe (`nda`), Intel `e1000e`/`igb`/`igc` (`em`/`igb`/`igc`), Realtek `rge`, SDHCI (`mmcsd0`), Platform Bus (UARTs/GPIO/DW-I²C/SCMI v2.0), `/dev/pci` (`pciconf -l`), `check/` 21/21 & 28/28, `tests/host_m6` (+ 50k AML fuzz), interleaved benchmarks ([`docs/benchmarks/m6-baseline.md`](benchmarks/m6-baseline.md)), flashable UEFI metal images (`./vb metalimg`, [`docs/bringup/m6-first-metal.md`](bringup/m6-first-metal.md)) | — | **Done (2026-12-30)** |
+| M6 Retrospective ([`docs/retrospectives/m6-first-metal.md`](retrospectives/m6-first-metal.md)) | — [Retrospectives](retrospectives/README.md) | **Done (2026-12-30)** |
 
-**Exit test.** Boots from NVMe with Ethernet and USB keyboard through hardware IOMMUs and live AML on 3 ISAs + target boards; interleaved benchmarks recorded vs stock FreeBSD and ModernBSD; M6 retrospective published.
+**Exit test.** *Passed on 2026-12-30:* `./vb test`, `./vb metaltest` across all 3 ISAs (`amd64` Intel VT-d + AMD-Vi, `arm64` ARM SMMUv3, `riscv64` FDT — NVMe root `nda0` + `nda1`, Intel `e1000e` `em0` DHCP/ping/ping6/fetch/`pkg install vbhello`, USB 3.0 `xhci0` + live QEMU HMP `sendkey` to `ukbd0` + `da0` R/W, SDHCI `mmcsd0` R/W, live ACPI AML, `pciconf -l`/`devinfo`/`gpart show`, forced `nvme1`/`xhci0` unbinds `ledger_rem=0`), `./vb bench` published in [`docs/benchmarks/m6-baseline.md`](benchmarks/m6-baseline.md), `./vb metalimg` built for all 3 ISAs, full M0–M5 regressions green, `unsafe-audit.tsv` locked (**75.7%** zero-unsafe across 65,891 kernel+check LOC, 0 unsafe in all 6 metal drivers, 0 `.S` files), and [`docs/retrospectives/m6-first-metal.md`](retrospectives/m6-first-metal.md) published.
 
 ## M7: Power proof
 

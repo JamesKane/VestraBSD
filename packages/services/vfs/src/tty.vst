@@ -131,167 +131,168 @@ func pushReady(_ st: inout TtyState, _ b: UInt8) {
     st.readyCount = st.readyCount &+ 1
 }
 
-// Called from L3 timer tick (IRQ context — must NEVER sleep!).
-public func ttyPollRx() {
-    var processed = 0
-    while processed < 64 {
-        var gotByte = false
-        var wake = false
-        var sigToPost: Int = 0
-        var sigPgrp: UInt32 = 0
-        var sigCb: (fn(UInt32, Int) -> Unit)? = nil
+func ttyFeedByte(_ ch: UInt8) {
+    var wake = false
+    var sigToPost: Int = 0
+    var sigPgrp: UInt32 = 0
+    var sigCb: (fn(UInt32, Int) -> Unit)? = nil
 
-        gTty.withLock({ st =>
-            let raw = console.consoleGetcNonblock()
-            if raw < 0 {
-                return
+    gTty.withLock({ st =>
+        let iflag = st.termios.iflag
+        let lflag = st.termios.lflag
+        let isCanon = (lflag & ICANON) != 0
+        let isEcho = (lflag & ECHO) != 0
+        let isIsig = (lflag & ISIG) != 0
+
+        var b = ch
+        if (iflag & ICRNL) != 0 && b == b'\r' {
+            b = b'\n'
+        }
+
+        // Ctrl-C (VINTR), Ctrl-\ (VQUIT), Ctrl-Z (VSUSP)
+        if isIsig && b == st.termios.cc[VINTR] {
+            st.editLen = 0
+            if isEcho {
+                console.earlyPutc(b'^')
+                console.earlyPutc(b'C')
+                console.earlyPutc(b'\r')
+                console.earlyPutc(b'\n')
             }
-            gotByte = true
-            let ch = (raw & 0xff).toWrapping[UInt8]()
-            let iflag = st.termios.iflag
-            let lflag = st.termios.lflag
-            let isCanon = (lflag & ICANON) != 0
-            let isEcho = (lflag & ECHO) != 0
-            let isIsig = (lflag & ISIG) != 0
-
-            var b = ch
-            if (iflag & ICRNL) != 0 && b == b'\r' {
-                b = b'\n'
+            sigToPost = 2 // SIGINT
+            sigPgrp = st.fgPgrp
+            sigCb = st.onSignalPgrp
+            wake = true
+            return
+        }
+        if isIsig && b == st.termios.cc[VQUIT] {
+            st.editLen = 0
+            if isEcho {
+                console.earlyPutc(b'^')
+                console.earlyPutc(b'\\')
+                console.earlyPutc(b'\r')
+                console.earlyPutc(b'\n')
             }
+            sigToPost = 3 // SIGQUIT
+            sigPgrp = st.fgPgrp
+            sigCb = st.onSignalPgrp
+            wake = true
+            return
+        }
+        if isIsig && b == st.termios.cc[VSUSP] {
+            st.editLen = 0
+            if isEcho {
+                console.earlyPutc(b'^')
+                console.earlyPutc(b'Z')
+                console.earlyPutc(b'\r')
+                console.earlyPutc(b'\n')
+            }
+            sigToPost = 18 // SIGTSTP
+            sigPgrp = st.fgPgrp
+            sigCb = st.onSignalPgrp
+            wake = true
+            return
+        }
 
-            // Ctrl-C (VINTR) or Ctrl-\ (VQUIT)
-            if isIsig && b == st.termios.cc[VINTR] {
-                st.editLen = 0
-                if isEcho {
-                    console.earlyPutc(b'^')
-                    console.earlyPutc(b'C')
+        if !isCanon {
+            pushReady(&st, b)
+            if isEcho {
+                if b == b'\n' {
                     console.earlyPutc(b'\r')
                     console.earlyPutc(b'\n')
-                }
-                sigToPost = 2 // SIGINT
-                sigPgrp = st.fgPgrp
-                sigCb = st.onSignalPgrp
-                wake = true
-                return
-            }
-            if isIsig && b == st.termios.cc[VQUIT] {
-                st.editLen = 0
-                if isEcho {
-                    console.earlyPutc(b'^')
-                    console.earlyPutc(b'\\')
-                    console.earlyPutc(b'\r')
-                    console.earlyPutc(b'\n')
-                }
-                sigToPost = 3 // SIGQUIT
-                sigPgrp = st.fgPgrp
-                sigCb = st.onSignalPgrp
-                wake = true
-                return
-            }
-            if isIsig && b == st.termios.cc[VSUSP] {
-                st.editLen = 0
-                if isEcho {
-                    console.earlyPutc(b'^')
-                    console.earlyPutc(b'Z')
-                    console.earlyPutc(b'\r')
-                    console.earlyPutc(b'\n')
-                }
-                sigToPost = 18 // SIGTSTP
-                sigPgrp = st.fgPgrp
-                sigCb = st.onSignalPgrp
-                wake = true
-                return
-            }
-
-            if !isCanon {
-                pushReady(&st, b)
-                if isEcho {
-                    if b == b'\n' {
-                        console.earlyPutc(b'\r')
-                        console.earlyPutc(b'\n')
-                    } else {
-                        console.earlyPutc(b)
-                    }
-                }
-                wake = true
-                return
-            }
-
-            // Canonical mode line editing
-            if b == st.termios.cc[VERASE] || b == 0x08 || b == 0x7f {
-                if st.editLen > 0 {
-                    st.editLen = st.editLen &- 1
-                    if isEcho && (lflag & ECHOE) != 0 {
-                        console.earlyPutc(0x08)
-                        console.earlyPutc(b' ')
-                        console.earlyPutc(0x08)
-                    }
-                }
-                return
-            }
-            if b == st.termios.cc[VKILL] {
-                while st.editLen > 0 {
-                    st.editLen = st.editLen &- 1
-                    if isEcho && (lflag & ECHOE) != 0 {
-                        console.earlyPutc(0x08)
-                        console.earlyPutc(b' ')
-                        console.earlyPutc(0x08)
-                    }
-                }
-                return
-            }
-            if b == st.termios.cc[VEOF] {
-                if st.editLen > 0 {
-                    var i: Int = 0
-                    while i < st.editLen {
-                        pushReady(&st, st.editBuf[i])
-                        i = i &+ 1
-                    }
-                    st.editLen = 0
                 } else {
-                    st.eofPending = true
+                    console.earlyPutc(b)
                 }
-                wake = true
-                return
             }
-            if b == b'\n' {
+            wake = true
+            return
+        }
+
+        // Canonical mode line editing
+        if b == st.termios.cc[VERASE] || b == 0x08 || b == 0x7f {
+            if st.editLen > 0 {
+                st.editLen = st.editLen &- 1
+                if isEcho && (lflag & ECHOE) != 0 {
+                    console.earlyPutc(0x08)
+                    console.earlyPutc(b' ')
+                    console.earlyPutc(0x08)
+                }
+            }
+            return
+        }
+        if b == st.termios.cc[VKILL] {
+            while st.editLen > 0 {
+                st.editLen = st.editLen &- 1
+                if isEcho && (lflag & ECHOE) != 0 {
+                    console.earlyPutc(0x08)
+                    console.earlyPutc(b' ')
+                    console.earlyPutc(0x08)
+                }
+            }
+            return
+        }
+        if b == st.termios.cc[VEOF] {
+            if st.editLen > 0 {
                 var i: Int = 0
                 while i < st.editLen {
                     pushReady(&st, st.editBuf[i])
                     i = i &+ 1
                 }
                 st.editLen = 0
-                pushReady(&st, b'\n')
-                if isEcho {
-                    console.earlyPutc(b'\r')
-                    console.earlyPutc(b'\n')
-                }
-                wake = true
-                return
+            } else {
+                st.eofPending = true
             }
-            if st.editLen < 255 {
-                st.editBuf[st.editLen] = b
-                st.editLen = st.editLen &+ 1
-                if isEcho {
-                    console.earlyPutc(b)
-                }
+            wake = true
+            return
+        }
+        if b == b'\n' {
+            var i: Int = 0
+            while i < st.editLen {
+                pushReady(&st, st.editBuf[i])
+                i = i &+ 1
             }
-        })
+            st.editLen = 0
+            pushReady(&st, b'\n')
+            if isEcho {
+                console.earlyPutc(b'\r')
+                console.earlyPutc(b'\n')
+            }
+            wake = true
+            return
+        }
+        if st.editLen < 255 {
+            st.editBuf[st.editLen] = b
+            st.editLen = st.editLen &+ 1
+            if isEcho {
+                console.earlyPutc(b)
+            }
+        }
+    })
 
-        if !gotByte {
-            break
+    if sigToPost != 0 {
+        if let cb = sigCb {
+            cb(sigPgrp, sigToPost)
         }
+    }
+    if wake {
+        exec_sched.wchanWakeAll(key: WCHAN_TTY_RX)
+        let wcb = gTty.withLock({ st => st.onEventWake })
+        if let f = wcb { f() }
+    }
+}
+
+// Feed a byte from USB HID keyboard (ukbd0) into the console TTY line discipline.
+public func ttyPushInputByte(_ ch: UInt8) {
+    ttyFeedByte(ch)
+}
+
+// Called from L3 timer tick (IRQ context — must NEVER sleep!).
+public func ttyPollRx() {
+    var processed = 0
+    while processed < 64 {
+        let raw = console.consoleGetcNonblock()
+        if raw < 0 { break }
+        ttyFeedByte((raw & 0xff).toWrapping[UInt8]())
         processed = processed &+ 1
-        if sigToPost != 0 {
-            if let cb = sigCb {
-                cb(sigPgrp, sigToPost)
-            }
-        }
-        if wake {
-            exec_sched.wchanWakeAll(key: WCHAN_TTY_RX)
-            let wcb = gTty.withLock({ st => st.onEventWake })
-            if let f = wcb { f() }
-        }
     }
 }
 

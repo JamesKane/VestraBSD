@@ -7,8 +7,10 @@
 module drivers.pci_types
 forbid RawMemory, Mmio, Asm, Extern
 
+import core.dma
 import core.exec_platform
 import core.lease
+import core.mem_iommu
 import foundation.errno
 import foundation.mmio
 import foundation.types
@@ -129,7 +131,7 @@ public func pciFindVirtioCap(_ d: PciDev, cfgType: UInt8) -> VirtioCap? {
 }
 
 // Step 5 bus isolation: clear Bus Master Enable (bit 2) & Memory Space (bit 1),
-// disable INTx (bit 10). Guarantees hardware cannot issue further DMA transactions.
+// disable INTx (bit 10), and detach from hardware IOMMU with synchronous IOTLB flush.
 public func pciIsolateConfig(_ d: PciDev) -> Bool {
     if !d.cfgRegs.isValid() {
         return false
@@ -137,6 +139,7 @@ public func pciIsolateConfig(_ d: PciDev) -> Bool {
     let cmd = pciCfgRead16(d, off: 0x04)
     let next: UInt16 = (cmd & ~0x0006) | 0x0400
     pciCfgWrite16(d, off: 0x04, val: next)
+    mem_iommu.iommuDetachPci(bus: d.bus, dev: d.dev, funcNum: d.funcNum)
     true
 }
 

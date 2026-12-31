@@ -11,6 +11,7 @@ import arch.address_map
 import arch.platform_hw
 import core.lease
 import core.mem_frames
+import core.mem_iommu
 import foundation.errno
 import foundation.types
 
@@ -20,19 +21,32 @@ public enum DmaDir: UInt8 {
     case bidirectional = 2
 }
 
+derive(Eq) for DmaDir
+
 public struct MemView {
     public let busOffset: UInt64
     public let maxAddr: UInt64
     public let cacheCoherent: Bool
     public let hasIommu: Bool
+    public let iommuDomain: UInt16
 
-    public static func default64() -> MemView {
-        MemView(busOffset: 0, maxAddr: UInt64.max, cacheCoherent: true, hasIommu: false)
+    public comptime static func default64() -> MemView {
+        MemView(busOffset: 0, maxAddr: UInt64.max, cacheCoherent: true, hasIommu: false, iommuDomain: 0)
+    }
+
+    public static func forPci(bus: UInt8, dev: UInt8, funcNum: UInt8) -> MemView {
+        let dom: UInt16 = do {
+            try mem_iommu.iommuAttachPci(bus: bus, dev: dev, funcNum: funcNum)
+        } catch _ { 0 }
+        if dom != 0 {
+            return MemView(busOffset: 0, maxAddr: UInt64.max, cacheCoherent: true, hasIommu: true, iommuDomain: dom)
+        }
+        MemView.default64()
     }
 }
 
 func orderForBytes(_ byteLen: Int) -> UInt32? {
-    if byteLen <= 0 || byteLen > 65536 {
+    if byteLen <= 0 || byteLen > 131072 {
         return nil
     }
     let pages = (byteLen &+ 4095) / 4096
@@ -69,6 +83,7 @@ public linear struct DmaLoan {
     private let byteLen: Int
     private let dir: DmaDir
     private let coherent: Bool
+    private let iommuDomain: UInt16
 
     public func deviceAddress() -> types.BusAddr { self.busAddr }
     public func length() -> Int { self.byteLen }
@@ -99,12 +114,16 @@ public linear struct DmaLoan {
             leaseId: lid,
             grantId: gid,
             physAddr: pa,
-            busAddr: _,
+            busAddr: baddr,
             order: ord,
             byteLen: blen,
             dir: _,
-            coherent: coh
+            coherent: coh,
+            iommuDomain: dom
         ) = self
+        if dom != 0 {
+            mem_iommu.iommuUnmapPages(domainId: dom, iova: baddr.raw, npages: 1 << ord.to[Int]())
+        }
         let va = address_map.physToDirect(pa).raw
         platform_hw.archDmaCacheSync(va: va, len: blen, coherent: coh)
         let n = if len < blen { len } else { blen }
@@ -129,12 +148,16 @@ public linear struct DmaLoan {
             leaseId: lid,
             grantId: gid,
             physAddr: pa,
-            busAddr: _,
+            busAddr: baddr,
             order: ord,
             byteLen: blen,
             dir: _,
-            coherent: coh
+            coherent: coh,
+            iommuDomain: dom
         ) = self
+        if dom != 0 {
+            mem_iommu.iommuUnmapPages(domainId: dom, iova: baddr.raw, npages: 1 << ord.to[Int]())
+        }
         let va = address_map.physToDirect(pa).raw
         platform_hw.archDmaCacheSync(va: va, len: blen, coherent: coh)
         if lease.leaseLedgerRemoveDma(lid, grantId: gid) {
@@ -151,14 +174,29 @@ public func dmaAllocLoan(
 ) throws(errno.Errno) -> DmaLoan {
     let ord = if let o = orderForBytes(byteLen) { o } else { throw errno.EINVAL }
     let pa = if let p = mem_frames.frameLend(order: ord, leaseId: leaseId) { p } else { throw errno.ENOMEM }
-    let bus = pa.raw &+ view.busOffset
+    var bus = pa.raw &+ view.busOffset
+    var dom: UInt16 = 0
+    if view.hasIommu && view.iommuDomain != 0 {
+        let allowR = dir == .toDevice || dir == .bidirectional
+        let allowW = dir == .fromDevice || dir == .bidirectional
+        let iova: UInt64 = do {
+            try mem_iommu.iommuMapPages(domainId: view.iommuDomain, pa: pa.raw, npages: 1 << ord.to[Int](), allowRead: allowR, allowWrite: allowW)
+        } catch let e {
+            mem_frames.frameReturnLent(pa, order: ord, leaseId: leaseId, isolated: true)
+            throw e
+        }
+        bus = iova
+        dom = view.iommuDomain
+    }
     if bus &+ byteLen.to[UInt64]() &- 1 > view.maxAddr {
+        if dom != 0 { mem_iommu.iommuUnmapPages(domainId: dom, iova: bus, npages: 1 << ord.to[Int]()) }
         mem_frames.frameReturnLent(pa, order: ord, leaseId: leaseId, isolated: true)
         throw errno.ENOMEM
     }
     let gid: UInt32 = do {
         try lease.leaseLedgerAddDma(leaseId, pa: pa.raw, order: ord)
     } catch let e {
+        if dom != 0 { mem_iommu.iommuUnmapPages(domainId: dom, iova: bus, npages: 1 << ord.to[Int]()) }
         mem_frames.frameReturnLent(pa, order: ord, leaseId: leaseId, isolated: true)
         throw e
     }
@@ -171,7 +209,8 @@ public func dmaAllocLoan(
         order: ord,
         byteLen: byteLen,
         dir: dir,
-        coherent: view.cacheCoherent
+        coherent: view.cacheCoherent,
+        iommuDomain: dom
     )
 }
 
@@ -185,9 +224,10 @@ public struct DmaCoherentHandle {
     public let busAddr: UInt64
     public let order: UInt32
     public let byteLen: Int
+    public let iommuDomain: UInt16
 
     public comptime static func empty() -> DmaCoherentHandle {
-        DmaCoherentHandle(leaseId: 0, grantId: 0, physAddr: 0, busAddr: 0, order: 0, byteLen: 0)
+        DmaCoherentHandle(leaseId: 0, grantId: 0, physAddr: 0, busAddr: 0, order: 0, byteLen: 0, iommuDomain: 0)
     }
 
     public func isValid() -> Bool {
@@ -202,14 +242,27 @@ public func dmaAllocCoherent(
 ) throws(errno.Errno) -> DmaCoherentHandle {
     let ord = if let o = orderForBytes(byteLen) { o } else { throw errno.EINVAL }
     let pa = if let p = mem_frames.frameLend(order: ord, leaseId: leaseId) { p } else { throw errno.ENOMEM }
-    let bus = pa.raw &+ view.busOffset
+    var bus = pa.raw &+ view.busOffset
+    var dom: UInt16 = 0
+    if view.hasIommu && view.iommuDomain != 0 {
+        let iova: UInt64 = do {
+            try mem_iommu.iommuMapPages(domainId: view.iommuDomain, pa: pa.raw, npages: 1 << ord.to[Int](), allowRead: true, allowWrite: true)
+        } catch let e {
+            mem_frames.frameReturnLent(pa, order: ord, leaseId: leaseId, isolated: true)
+            throw e
+        }
+        bus = iova
+        dom = view.iommuDomain
+    }
     if bus &+ byteLen.to[UInt64]() &- 1 > view.maxAddr {
+        if dom != 0 { mem_iommu.iommuUnmapPages(domainId: dom, iova: bus, npages: 1 << ord.to[Int]()) }
         mem_frames.frameReturnLent(pa, order: ord, leaseId: leaseId, isolated: true)
         throw errno.ENOMEM
     }
     let gid: UInt32 = do {
         try lease.leaseLedgerAddDma(leaseId, pa: pa.raw, order: ord)
     } catch let e {
+        if dom != 0 { mem_iommu.iommuUnmapPages(domainId: dom, iova: bus, npages: 1 << ord.to[Int]()) }
         mem_frames.frameReturnLent(pa, order: ord, leaseId: leaseId, isolated: true)
         throw e
     }
@@ -220,13 +273,17 @@ public func dmaAllocCoherent(
         physAddr: pa.raw,
         busAddr: bus,
         order: ord,
-        byteLen: byteLen
+        byteLen: byteLen,
+        iommuDomain: dom
     )
 }
 
 public func dmaFreeCoherent(_ h: DmaCoherentHandle, isolated: Bool) {
     if !h.isValid() {
         return
+    }
+    if h.iommuDomain != 0 {
+        mem_iommu.iommuUnmapPages(domainId: h.iommuDomain, iova: h.busAddr, npages: 1 << h.order.to[Int]())
     }
     if lease.leaseLedgerRemoveDma(h.leaseId, grantId: h.grantId) {
         mem_frames.frameReturnLent(types.PhysAddr(raw: h.physAddr), order: h.order, leaseId: h.leaseId, isolated: isolated)
@@ -259,6 +316,12 @@ public func dmaReadU32(_ h: DmaCoherentHandle, at off: Int) -> UInt32 {
     with RawMemory, Mmio {
         volatileLoad(Ptr[UInt32].fromAddress(va.toWrapping[UInt]()))
     }
+}
+
+public func dmaReadU64(_ h: DmaCoherentHandle, at off: Int) -> UInt64 {
+    let lo = dmaReadU32(h, at: off).to[UInt64]()
+    let hi = dmaReadU32(h, at: off &+ 4).to[UInt64]()
+    lo | (hi << 32)
 }
 
 public func dmaWriteU8(_ h: DmaCoherentHandle, at off: Int, _ val: UInt8) {

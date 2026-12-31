@@ -1,0 +1,439 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Layer 4 Zero-Unsafe Realtek PCIe 2.5GbE/5GbE Driver (RTL8125 0x10ec:0x8125 &
+// RTL8126 0x10ec:0x8126 -> rge0..rgeN) for Orange Pi 6 Plus & X870E metal.
+// Operates strictly inside L3 leases and IOMMU-backed DMA views. Zero unsafe!
+
+module drivers.rge
+forbid RawMemory, Mmio, Asm, Extern
+
+import core.dma
+import core.exec_sched
+import core.lease
+import drivers.net
+import drivers.pci_types
+import foundation.errno
+import foundation.log
+import foundation.mmio
+import foundation.sync
+import foundation.types
+import lease_core
+
+const RGE_MAX_UNITS: Int = 4
+const RGE_RING_SIZE: UInt16 = 64
+const RGE_SLOT_BYTES: Int = 2048
+const RGE_RX_WCHAN_BASE: UInt64 = 0x5642_5247_4552_0000
+
+const RGE_IDR0: UInt = 0x0000
+const RGE_IDR4: UInt = 0x0004
+const RGE_TNPDS_LO: UInt = 0x0020
+const RGE_TNPDS_HI: UInt = 0x0024
+const RGE_CMD: UInt = 0x0037
+const RGE_IMR0: UInt = 0x0038
+const RGE_ISR0: UInt = 0x003c
+const RGE_TXCFG: UInt = 0x0040
+const RGE_RXCFG: UInt = 0x0044
+const RGE_TPPOLL: UInt = 0x0090
+const RGE_RMS: UInt = 0x00da
+const RGE_RDSAR_LO: UInt = 0x00e4
+const RGE_RDSAR_HI: UInt = 0x00e8
+
+const RGE_DESC_OWN: UInt32 = 0x8000_0000
+const RGE_DESC_EOR: UInt32 = 0x4000_0000
+const RGE_DESC_FS: UInt32 = 0x2000_0000
+const RGE_DESC_LS: UInt32 = 0x1000_0000
+
+struct RgeUnit {
+    var inUse: Bool
+    var unit: UInt32
+    var pci: pci_types.PciDev
+    var leaseId: UInt32
+    var netDevId: UInt32
+    var view: dma.MemView
+    var regs: mmio.RegHandle
+    var isMsix: Bool
+    var mac: [6]UInt8
+
+    var rxRingDma: dma.DmaCoherentHandle
+    var txRingDma: dma.DmaCoherentHandle
+    var rxBufsDma: dma.DmaCoherentHandle
+    var txBufsDma: dma.DmaCoherentHandle
+
+    var rxCur: UInt16
+    var txCur: UInt16
+    var stopped: Bool
+
+    comptime static func empty() -> RgeUnit {
+        RgeUnit(
+            inUse: false,
+            unit: 0,
+            pci: pci_types.PciDev.empty(),
+            leaseId: lease.LEASE_NONE,
+            netDevId: 0,
+            view: dma.MemView.default64(),
+            regs: mmio.RegHandle.empty(),
+            isMsix: false,
+            mac: [0; 6],
+            rxRingDma: dma.DmaCoherentHandle.empty(),
+            txRingDma: dma.DmaCoherentHandle.empty(),
+            rxBufsDma: dma.DmaCoherentHandle.empty(),
+            txBufsDma: dma.DmaCoherentHandle.empty(),
+            rxCur: 0,
+            txCur: 0,
+            stopped: false
+        )
+    }
+}
+
+struct RgeTable {
+    var units: [4]RgeUnit
+    var nextUnit: UInt32
+
+    comptime static func empty() -> RgeTable {
+        RgeTable(units: [RgeUnit.empty(); 4], nextUnit: 0)
+    }
+}
+
+static gRge: sync.SpinLock[RgeTable] = sync.SpinLock[RgeTable].make(RgeTable.empty())
+
+func rgeCopyToDma(_ h: dma.DmaCoherentHandle, baseOff: Int, src: Span[UInt8], len: Int) {
+    var i: Int = 0
+    while i &+ 4 <= len {
+        let w: UInt32 = (src.get(i) ?? 0).to[UInt32]()
+            | ((src.get(i &+ 1) ?? 0).to[UInt32]() << 8)
+            | ((src.get(i &+ 2) ?? 0).to[UInt32]() << 16)
+            | ((src.get(i &+ 3) ?? 0).to[UInt32]() << 24)
+        dma.dmaWriteU32(h, at: baseOff &+ i, w)
+        i = i &+ 4
+    }
+    while i < len {
+        dma.dmaWriteU8(h, at: baseOff &+ i, src.get(i) ?? 0)
+        i = i &+ 1
+    }
+}
+
+func rgeCopyFromDma(_ h: dma.DmaCoherentHandle, baseOff: Int, dst: inout MutSpan[UInt8], len: Int) {
+    var i: Int = 0
+    while i &+ 4 <= len {
+        let w = dma.dmaReadU32(h, at: baseOff &+ i)
+        dst[i] = (w & 0xff).toWrapping[UInt8]()
+        dst[i &+ 1] = ((w >> 8) & 0xff).toWrapping[UInt8]()
+        dst[i &+ 2] = ((w >> 16) & 0xff).toWrapping[UInt8]()
+        dst[i &+ 3] = ((w >> 24) & 0xff).toWrapping[UInt8]()
+        i = i &+ 4
+    }
+    while i < len {
+        dst[i] = dma.dmaReadU8(h, at: baseOff &+ i)
+        i = i &+ 1
+    }
+}
+
+func rgePubRevoke(_ ctx: UInt64) {
+    let u = ctx.to[Int]()
+    if u < 0 || u >= RGE_MAX_UNITS { return }
+    let ndevId: UInt32 = gRge.withLock({ tbl =>
+        let id = tbl.units[u].netDevId
+        tbl.units[u].netDevId = 0
+        id
+    })
+    if ndevId != 0 { net.netNotifyDetach(ndevId) }
+}
+
+func rgeStop(_ leaseId: UInt32, _ ctx: UInt64, _ cause: lease_core.EndCause) {
+    let _ = leaseId; let _ = cause
+    let u = ctx.to[Int]()
+    if u < 0 || u >= RGE_MAX_UNITS { return }
+    let regs = gRge.withLock({ tbl =>
+        if tbl.units[u].inUse { tbl.units[u].regs } else { mmio.RegHandle.empty() }
+    })
+    if regs.isValid() {
+        let lr = regs.live()
+        lr.write32(mmio.RegRW32(offset: RGE_IMR0), 0)
+        lr.write8(mmio.RegRW8(offset: RGE_CMD), 0)
+    }
+}
+
+func rgeBusIsolate(_ ctx: UInt64) -> Bool {
+    let u = ctx.to[Int]()
+    if u < 0 || u >= RGE_MAX_UNITS { return true }
+    let pd = gRge.withLock({ tbl => tbl.units[u].pci.clone() })
+    pci_types.pciIsolateConfig(pd)
+}
+
+func rgeFailInflight(_ leaseId: UInt32, _ ctx: UInt64, _ err: errno.Errno) {
+    let _ = leaseId; let _ = err
+    let u = ctx.to[Int]()
+    if u < 0 || u >= RGE_MAX_UNITS { return }
+    gRge.withLock({ tbl => if tbl.units[u].inUse { tbl.units[u].stopped = true } })
+    exec_sched.wchanWakeAll(key: RGE_RX_WCHAN_BASE &+ ctx)
+}
+
+func rgeDestroy(_ ctx: UInt64) {
+    let u = ctx.to[Int]()
+    if u < 0 || u >= RGE_MAX_UNITS { return }
+    gRge.withLock({ tbl => tbl.units[u] = RgeUnit.empty() })
+}
+
+func rgeIrqHandler(_ ctx: UInt64) -> Bool {
+    let u = ctx.to[Int]()
+    if u < 0 || u >= RGE_MAX_UNITS { return false }
+    let (valid, regs, isMsix): (Bool, mmio.RegHandle, Bool) = gRge.withLock({ tbl =>
+        if tbl.units[u].inUse { (true, tbl.units[u].regs, tbl.units[u].isMsix) }
+        else { (false, mmio.RegHandle.empty(), false) }
+    })
+    if !valid || !regs.isValid() { return false }
+    let lr = regs.live()
+    let isr = lr.read32(mmio.RegRO32(offset: RGE_ISR0))
+    if isr == 0 && !isMsix { return false }
+    lr.write32(mmio.RegRW32(offset: RGE_ISR0), isr)
+    exec_sched.wchanWakeAll(key: RGE_RX_WCHAN_BASE &+ ctx)
+    true
+}
+
+func rgeRxWorker(_ arg: UInt64) using exec_sched.Sleepable {
+    let u = arg.to[Int]()
+    if u < 0 || u >= RGE_MAX_UNITS { return }
+    var frameBuf: [2048]UInt8 = [0; 2048]
+
+    while true {
+        let (alive, lid, ndevId): (Bool, UInt32, UInt32) = gRge.withLock({ tbl =>
+            if !tbl.units[u].inUse || tbl.units[u].stopped { (false, lease.LEASE_NONE, 0) }
+            else { (true, tbl.units[u].leaseId, tbl.units[u].netDevId) }
+        })
+        if !alive || lid == lease.LEASE_NONE { return }
+
+        var gotAny = false
+        let gateTokOpt: lease_core.GateToken? = do {
+            try lease.leaseEnter(lid)
+        } catch _ { nil }
+        if let gateTok = sink gateTokOpt {
+            defer { lease.leaseLeave(gateTok) }
+            var budget: Int = 32
+            while budget > 0 {
+                budget = budget &- 1
+                var fSpan = frameBuf.mutSpan()
+                let flen: Int = gRge.withLock({ tbl =>
+                    if !tbl.units[u].inUse || tbl.units[u].stopped { return -1 }
+                    let rxRing = tbl.units[u].rxRingDma
+                    let rxBufs = tbl.units[u].rxBufsDma
+                    let cur = tbl.units[u].rxCur
+                    let off = cur.to[Int]() * 16
+                    dma.dmaFence()
+                    let cs = dma.dmaReadU32(rxRing, at: off)
+                    if (cs & RGE_DESC_OWN) != 0 { return -1 }
+                    let rawLen = (cs & 0x3fff).to[Int]()
+                    var outLen: Int = 0
+                    if rawLen > 4 && rawLen <= RGE_SLOT_BYTES {
+                        outLen = rawLen &- 4 // strip Ethernet FCS
+                        rgeCopyFromDma(rxBufs, baseOff: cur.to[Int]() * RGE_SLOT_BYTES, dst: &fSpan, len: outLen)
+                    }
+                    let eor: UInt32 = if cur &+ 1 == RGE_RING_SIZE { RGE_DESC_EOR } else { 0 }
+                    dma.dmaWriteU32(rxRing, at: off &+ 4, 0)
+                    dma.dmaWriteU64(rxRing, at: off &+ 8, rxBufs.busAddr &+ (cur.to[Int]() * RGE_SLOT_BYTES).to[UInt64]())
+                    dma.dmaFence()
+                    dma.dmaWriteU32(rxRing, at: off, RGE_DESC_OWN | RGE_SLOT_BYTES.toWrapping[UInt32]() | eor)
+                    tbl.units[u].rxCur = (cur &+ 1) % RGE_RING_SIZE
+                    outLen
+                })
+                if flen < 0 { break }
+                gotAny = true
+                if flen > 0 && ndevId != 0 {
+                    net.netDeliverRx(ndevId, frameBuf.span(), flen)
+                }
+            }
+        } else {
+            return
+        }
+        if !gotAny {
+            exec_sched.wchanSleep(key: RGE_RX_WCHAN_BASE &+ arg, timeoutMs: 10)
+        }
+    }
+}
+
+func rgeTxRaw(_ ctx: UInt64, _ frame: Span[UInt8], _ len: Int) -> errno.Errno? {
+    let u = ctx.to[Int]()
+    if u < 0 || u >= RGE_MAX_UNITS { return errno.ENXIO }
+    if len <= 0 || len > RGE_SLOT_BYTES { return errno.EMSGSIZE }
+    let lid: UInt32 = gRge.withLock({ tbl =>
+        if tbl.units[u].inUse && !tbl.units[u].stopped { tbl.units[u].leaseId } else { lease.LEASE_NONE }
+    })
+    if lid == lease.LEASE_NONE { return errno.ENXIO }
+
+    let gateTokOpt: lease_core.GateToken? = do {
+        try lease.leaseEnter(lid)
+    } catch _ { nil }
+    let gateTok = if let g = sink gateTokOpt { g } else { return errno.ENXIO }
+    defer { lease.leaseLeave(gateTok) }
+
+    let (ok, regs): (Bool, mmio.RegHandle) = gRge.withLock({ tbl =>
+        if !tbl.units[u].inUse || tbl.units[u].stopped {
+            return (false, mmio.RegHandle.empty())
+        }
+        let txRing = tbl.units[u].txRingDma
+        let txBufs = tbl.units[u].txBufsDma
+        let slot = tbl.units[u].txCur
+        let off = slot.to[Int]() * 16
+        if (dma.dmaReadU32(txRing, at: off) & RGE_DESC_OWN) != 0 {
+            return (false, mmio.RegHandle.empty())
+        }
+        rgeCopyToDma(txBufs, baseOff: slot.to[Int]() * RGE_SLOT_BYTES, src: frame, len: len)
+        let eor: UInt32 = if slot &+ 1 == RGE_RING_SIZE { RGE_DESC_EOR } else { 0 }
+        dma.dmaWriteU32(txRing, at: off &+ 4, 0)
+        dma.dmaWriteU64(txRing, at: off &+ 8, txBufs.busAddr &+ (slot.to[Int]() * RGE_SLOT_BYTES).to[UInt64]())
+        dma.dmaFence()
+        dma.dmaWriteU32(txRing, at: off, RGE_DESC_OWN | RGE_DESC_FS | RGE_DESC_LS | len.toWrapping[UInt32]() | eor)
+        tbl.units[u].txCur = (slot &+ 1) % RGE_RING_SIZE
+        (true, tbl.units[u].regs)
+    })
+    if !ok { return errno.ENOBUFS }
+    if regs.isValid() {
+        regs.live().write16(mmio.RegRW16(offset: RGE_TPPOLL), 0x0001)
+    }
+    nil
+}
+
+public func rgeAttach(_ d: pci_types.PciDev) using exec_sched.Sleepable throws(errno.Errno) {
+    let bar: Int = if !d.barIsIo[2] && d.barPa[2] != 0 { 2 } else { 0 }
+    if d.barIsIo[bar] || d.barPa[bar] == 0 {
+        throw errno.ENOENT
+    }
+    let (slotIdx, unitNum): (Int, UInt32) = gRge.withLock({ tbl =>
+        var idx: Int = -1
+        var i: Int = 0
+        while i < RGE_MAX_UNITS {
+            if !tbl.units[i].inUse { idx = i; break }
+            i = i &+ 1
+        }
+        if idx < 0 { return (-1, 0) }
+        let u = tbl.nextUnit
+        tbl.nextUnit = u &+ 1
+        tbl.units[idx] = RgeUnit.empty()
+        tbl.units[idx].inUse = true
+        tbl.units[idx].unit = u
+        tbl.units[idx].pci = d.clone()
+        (idx, u)
+    })
+    if slotIdx < 0 { throw errno.ENOMEM }
+    let ctx = slotIdx.to[UInt64]()
+
+    let ops = lease.LeaseOps(
+        stop: rgeStop,
+        failInflight: rgeFailInflight,
+        destroy: rgeDestroy,
+        busIsolate: rgeBusIsolate
+    )
+    let lid = try lease.leaseCreate(
+        name: "rge",
+        parentId: d.busLeaseId,
+        ops: ops,
+        drvCtx: ctx,
+        busCtx: ctx
+    )
+
+    let initOk: Bool = do {
+        let barSz: UInt64 = if d.barSize[bar] >= 65536 { 65536 } else { 16384 }
+        let regs = try lease.leaseGrantRegs(lid, pa: types.PhysAddr(raw: d.barPa[bar]), size: barSz)
+        let view = dma.MemView.forPci(bus: d.bus, dev: d.dev, funcNum: d.funcNum)
+
+        let lr = regs.live()
+        lr.write32(mmio.RegRW32(offset: RGE_IMR0), 0)
+        lr.write8(mmio.RegRW8(offset: RGE_CMD), 0x10)
+        var i: Int = 0
+        while i < 100_000 {
+            if (lr.read8(mmio.RegRO8(offset: RGE_CMD)) & 0x10) == 0 { break }
+            i = i &+ 1
+        }
+
+        let idr0 = lr.read32(mmio.RegRO32(offset: RGE_IDR0))
+        let idr4 = lr.read32(mmio.RegRO32(offset: RGE_IDR4))
+        let mac: [6]UInt8 = [
+            (idr0 & 0xff).toWrapping[UInt8](),
+            ((idr0 >> 8) & 0xff).toWrapping[UInt8](),
+            ((idr0 >> 16) & 0xff).toWrapping[UInt8](),
+            ((idr0 >> 24) & 0xff).toWrapping[UInt8](),
+            (idr4 & 0xff).toWrapping[UInt8](),
+            ((idr4 >> 8) & 0xff).toWrapping[UInt8](),
+        ]
+
+        let rxRingDma = try dma.dmaAllocCoherent(leaseId: lid, view: view, byteLen: 4096)
+        let txRingDma = try dma.dmaAllocCoherent(leaseId: lid, view: view, byteLen: 4096)
+        let rxBufsDma = try dma.dmaAllocCoherent(leaseId: lid, view: view, byteLen: RGE_RING_SIZE.to[Int]() * RGE_SLOT_BYTES)
+        let txBufsDma = try dma.dmaAllocCoherent(leaseId: lid, view: view, byteLen: RGE_RING_SIZE.to[Int]() * RGE_SLOT_BYTES)
+
+        i = 0
+        while i < RGE_RING_SIZE.to[Int]() {
+            let eor: UInt32 = if i &+ 1 == RGE_RING_SIZE.to[Int]() { RGE_DESC_EOR } else { 0 }
+            dma.dmaWriteU64(rxRingDma, at: i * 16 &+ 8, rxBufsDma.busAddr &+ (i * RGE_SLOT_BYTES).to[UInt64]())
+            dma.dmaWriteU32(rxRingDma, at: i * 16, RGE_DESC_OWN | RGE_SLOT_BYTES.toWrapping[UInt32]() | eor)
+            dma.dmaWriteU64(txRingDma, at: i * 16 &+ 8, txBufsDma.busAddr &+ (i * RGE_SLOT_BYTES).to[UInt64]())
+            dma.dmaWriteU32(txRingDma, at: i * 16, eor)
+            i = i &+ 1
+        }
+        dma.dmaFence()
+
+        lr.write32(mmio.RegRW32(offset: RGE_RDSAR_LO), (rxRingDma.busAddr & 0xffff_ffff).toWrapping[UInt32]())
+        lr.write32(mmio.RegRW32(offset: RGE_RDSAR_HI), (rxRingDma.busAddr >> 32).toWrapping[UInt32]())
+        lr.write32(mmio.RegRW32(offset: RGE_TNPDS_LO), (txRingDma.busAddr & 0xffff_ffff).toWrapping[UInt32]())
+        lr.write32(mmio.RegRW32(offset: RGE_TNPDS_HI), (txRingDma.busAddr >> 32).toWrapping[UInt32]())
+        lr.write16(mmio.RegRW16(offset: RGE_RMS), RGE_SLOT_BYTES.toWrapping[UInt16]())
+        lr.write32(mmio.RegRW32(offset: RGE_RXCFG), 0x0000_000e) // APM|AM|AB
+        lr.write32(mmio.RegRW32(offset: RGE_TXCFG), 0x0300_0700)
+
+        gRge.withLock({ tbl =>
+            tbl.units[slotIdx].leaseId = lid
+            tbl.units[slotIdx].view = view
+            tbl.units[slotIdx].regs = regs
+            tbl.units[slotIdx].mac = mac
+            tbl.units[slotIdx].rxRingDma = rxRingDma
+            tbl.units[slotIdx].txRingDma = txRingDma
+            tbl.units[slotIdx].rxBufsDma = rxBufsDma
+            tbl.units[slotIdx].txBufsDma = txBufsDma
+        })
+
+        let isMsix = try pci_types.pciSetupIrq(d, leaseId: lid, handler: rgeIrqHandler, ctx: ctx)
+        gRge.withLock({ tbl => tbl.units[slotIdx].isMsix = isMsix })
+        lr.write8(mmio.RegRW8(offset: RGE_CMD), 0x0c) // TE | RE
+        lr.write32(mmio.RegRW32(offset: RGE_IMR0), 0x0005) // ROK | TOK
+
+        let _ = try lease.leaseGrantPublish(lid, onRevoke: rgePubRevoke, ctx: ctx)
+        lease.leaseMarkLive(lid)
+
+        let ndevId = try net.netRegister(
+            prefix: "rge",
+            unit: unitNum,
+            leaseId: lid,
+            mtu: 1500,
+            mac: mac,
+            drvCtx: ctx,
+            txFn: rgeTxRaw
+        )
+        gRge.withLock({ tbl => tbl.units[slotIdx].netDevId = ndevId })
+        let _ = try exec_sched.threadSpawn(
+            name: "rge-rx",
+            entry: rgeRxWorker,
+            arg: ctx,
+            priority: 24,
+            cpuBinding: types.CPU_NONE,
+            joinable: false
+        )
+
+        var lb = log.LogBuf.empty()
+        lb.appendStr("  rge: rge")
+        lb.appendDec(unitNum.to[UInt64]())
+        lb.appendStr(" (")
+        lb.appendStr(if isMsix { "MSI-X" } else { "INTx" })
+        if view.hasIommu { lb.appendStr(", IOMMU") }
+        lb.appendStr(")")
+        lb.flush()
+        true
+    } catch _ {
+        false
+    }
+
+    if !initOk {
+        let _ = lease.leaseEnd(lid, cause: .failed)
+        gRge.withLock({ tbl => tbl.units[slotIdx] = RgeUnit.empty() })
+        throw errno.EIO
+    }
+}

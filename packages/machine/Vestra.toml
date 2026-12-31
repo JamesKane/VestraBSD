@@ -12,6 +12,7 @@ forbid = ["RawMemory", "Mmio", "Asm", "Extern"]
 [dependencies]
 platform   = { path = "../platform" }
 foundation = { path = "../foundation" }
+aml        = { path = "../lib/aml" }
 
 [modules]
 "machine.graph"   = ["src/graph.vst"]

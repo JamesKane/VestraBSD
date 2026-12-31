@@ -111,6 +111,18 @@ public func main() -> Int32 {
     if !checkClean("net-tcp-teardown-gate", models.NetTcpTeardownModel(bugFreeBeforeDrain: false), weak: false) { return 42 }
     if !checkBug("net-tcp-teardown-gate/free-before-drain", models.NetTcpTeardownModel(bugFreeBeforeDrain: true), weak: false) { return 43 }
 
-    io.print("VB_CHECK_OK (18/18 clean models passed, 25/25 planted bugs caught)")
+    // Model 19 (M6): IOMMU IOVA unmap + synchronous IOTLB flush vs frame reuse (clean + 1 planted bug)
+    if !checkClean("iommu-iova-race", models.IommuIovaRaceModel(bugFreeBeforeFlush: false), weak: true) { return 44 }
+    if !checkBug("iommu-iova-race/free-before-flush", models.IommuIovaRaceModel(bugFreeBeforeFlush: true), weak: true) { return 45 }
+
+    // Model 20 (M6): xHCI TRB submission vs forced unbind lease Gate (clean + 1 planted bug)
+    if !checkClean("xhci-trb-unbind", models.XhciTrbUnbindModel(bugSubmitSkipGate: false), weak: true) { return 46 }
+    if !checkBug("xhci-trb-unbind/submit-skip-gate", models.XhciTrbUnbindModel(bugSubmitSkipGate: true), weak: true) { return 47 }
+
+    // Model 21 (M6): Hybrid scheduler work-steal vs thermal ceiling update (clean + 1 planted bug)
+    if !checkClean("sched-steal-thermal", models.SchedStealThermalModel(bugStealWithoutLock: false), weak: false) { return 48 }
+    if !checkBug("sched-steal-thermal/steal-without-lock", models.SchedStealThermalModel(bugStealWithoutLock: true), weak: false) { return 49 }
+
+    io.print("VB_CHECK_OK (21/21 clean models passed, 28/28 planted bugs caught)")
     0
 }

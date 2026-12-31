@@ -59,6 +59,8 @@ public const DEV_PTY: UInt8 = 8
 public const DEV_DEVCTL: UInt8 = 9
 public const DEV_FD: UInt8 = 10
 public const DEV_BPF: UInt8 = 11
+public const DEV_PCI: UInt8 = 12
+public const DEV_UKBD: UInt8 = 13
 
 // POSIX S_IF* file type bits
 public const S_IFMT: UInt32 = 0o170000
@@ -581,6 +583,12 @@ public func vfsInit() {
         addDentStrLocked(&st, parentId: dev, childId: bpfDev, name: "bpf")
         addDentStrLocked(&st, parentId: dev, childId: bpfDev, name: "bpf0")
         st.vnodes[(bpfDev &- 1).to[Int]()].nlink = 2
+
+        let pciDev = allocVnodeLocked(&st, fsKind: FS_DEVFS, kind: VCHR, mode: 0o644, devKind: DEV_PCI, parentId: dev)
+        addDentStrLocked(&st, parentId: dev, childId: pciDev, name: "pci")
+
+        let ukbdDev = allocVnodeLocked(&st, fsKind: FS_DEVFS, kind: VCHR, mode: 0o600, devKind: DEV_UKBD, parentId: dev)
+        addDentStrLocked(&st, parentId: dev, childId: ukbdDev, name: "ukbd0")
 
         let vtNames: [8]Str = ["ttyv0", "ttyv1", "ttyv2", "ttyv3", "ttyv4", "ttyv5", "ttyv6", "ttyv7"]
         var vi: Int = 0

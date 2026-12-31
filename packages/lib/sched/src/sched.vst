@@ -1,0 +1,220 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Layer 2 Zero-Unsafe CPU-Class & Energy/Fairness Scheduler Policy Engine
+// (docs/lld/scheduler.md). Zero RawMemory/Mmio/Asm/Extern; zero floating point.
+
+module schedlib
+forbid RawMemory, Mmio, Asm, Extern
+
+public const SCHED_CAP_MAX: UInt16 = 1024
+public const SCHED_CPU_NONE: UInt32 = 0xffff_ffff
+
+public enum CpuClass: UInt8 {
+    case perf = 0
+    case mid = 1
+    case eff = 2
+}
+
+derive(Eq) for CpuClass
+
+public struct SchedCpuInfo {
+    public var cpuId: UInt32
+    public var clusterId: UInt32
+    public var cls: CpuClass
+    public var baseCapacity: UInt16
+    public var thermalCeiling: UInt16
+    public var isaFeatures: UInt64
+    public var loadNr: UInt32
+    public var online: Bool
+
+    public comptime static func empty() -> SchedCpuInfo {
+        SchedCpuInfo(
+            cpuId: 0,
+            clusterId: 0,
+            cls: .perf,
+            baseCapacity: SCHED_CAP_MAX,
+            thermalCeiling: SCHED_CAP_MAX,
+            isaFeatures: 0,
+            loadNr: 0,
+            online: false
+        )
+    }
+}
+
+public struct SchedTaskInfo {
+    public var basePrio: UInt8
+    public var utilAvg: UInt16
+    public var sleepTicks: UInt32
+    public var runTicks: UInt32
+    public var requiredIsa: UInt64
+    public var affinityMask: UInt64
+    public var lastCpu: UInt32
+    public var pinned: Bool
+
+    public comptime static func empty() -> SchedTaskInfo {
+        SchedTaskInfo(
+            basePrio: 120,
+            utilAvg: 0,
+            sleepTicks: 0,
+            runTicks: 0,
+            requiredIsa: 0,
+            affinityMask: 0,
+            lastCpu: 0,
+            pinned: false
+        )
+    }
+}
+
+public func schedEffCapacity(_ cpu: SchedCpuInfo) -> UInt16 {
+    let base: UInt16 = if cpu.baseCapacity == 0 { SCHED_CAP_MAX } else { cpu.baseCapacity }
+    let ceil: UInt16 = if cpu.thermalCeiling == 0 { SCHED_CAP_MAX } else { cpu.thermalCeiling }
+    if base < ceil { base } else { ceil }
+}
+
+// ULE-style interactivity score: 0..100 (lower = more interactive / I/O-bound).
+public func schedInteractivityScore(sleepTicks: UInt32, runTicks: UInt32) -> UInt8 {
+    if sleepTicks == 0 && runTicks == 0 {
+        return 50
+    }
+    if sleepTicks >= runTicks {
+        let denom: UInt64 = if sleepTicks > 0 { sleepTicks.to[UInt64]() } else { 1 }
+        let num = runTicks.to[UInt64]() * 50
+        return (num / denom).toWrapping[UInt8]()
+    }
+    let denom: UInt64 = if runTicks > 0 { runTicks.to[UInt64]() } else { 1 }
+    let num = sleepTicks.to[UInt64]() * 50
+    let sub = (num / denom).toWrapping[UInt32]()
+    if sub >= 100 { 0 } else { (100 &- sub).toWrapping[UInt8]() }
+}
+
+// Effective scheduling priority with bounded interactive boost (-16..0) and batch penalty (0..+8).
+public func schedEffectivePrio(basePrio: UInt8, sleepTicks: UInt32, runTicks: UInt32) -> UInt8 {
+    if basePrio < 64 || basePrio >= 240 {
+        return basePrio
+    }
+    let score = schedInteractivityScore(sleepTicks: sleepTicks, runTicks: runTicks)
+    if score < 32 {
+        let boost = ((32 &- score) / 2).toWrapping[UInt8]()
+        let floor = 64 &+ boost
+        return if basePrio > floor { basePrio &- boost } else { 64 }
+    }
+    if score > 75 {
+        let pen = ((score &- 75) / 3).toWrapping[UInt32]()
+        let adj = basePrio.to[UInt32]() &+ pen
+        return if adj > 220 { 220 } else { adj.toWrapping[UInt8]() }
+    }
+    basePrio
+}
+
+// Integer EWMA utilization update (7/8 old + 1/8 sample in 0..1024).
+public func schedUpdateUtil(prevUtil: UInt16, wasRunning: Bool) -> UInt16 {
+    let sample: UInt32 = if wasRunning { SCHED_CAP_MAX.to[UInt32]() } else { 0 }
+    let next = (prevUtil.to[UInt32]() * 7 &+ sample) / 8
+    if next > SCHED_CAP_MAX.to[UInt32]() { SCHED_CAP_MAX } else { next.toWrapping[UInt16]() }
+}
+
+func cpuAllowed(_ cpu: SchedCpuInfo, _ task: SchedTaskInfo) -> Bool {
+    if !cpu.online { return false }
+    if task.affinityMask != 0 && cpu.cpuId < 64 {
+        if (task.affinityMask & (1 << cpu.cpuId.to[UInt64]())) == 0 {
+            return false
+        }
+    }
+    if (cpu.isaFeatures & task.requiredIsa) != task.requiredIsa {
+        return false
+    }
+    true
+}
+
+// Capacity-, efficiency-, and thermal-aware target CPU placement.
+public func schedPickCpu(cpus: Span[SchedCpuInfo], ncpus: Int, task: SchedTaskInfo) -> UInt32 {
+    if ncpus <= 0 || ncpus > cpus.count { return 0 }
+    if task.pinned && task.lastCpu.to[Int]() < ncpus {
+        if let lc = cpus.get(task.lastCpu.to[Int]()) {
+            if lc.online { return task.lastCpu }
+        }
+    }
+
+    let heavy = task.utilAvg >= 512 || task.basePrio < 96
+    var bestCpu: UInt32 = SCHED_CPU_NONE
+    var bestScore: Int64 = -9_000_000_000_000_000_000
+
+    var i: Int = 0
+    while i < ncpus {
+        let cpu = cpus.get(i) ?? SchedCpuInfo.empty()
+        if cpuAllowed(cpu, task) {
+            let cap = schedEffCapacity(cpu).to[UInt32]()
+            let load = cpu.loadNr
+            var score: Int64 = 0
+            if heavy {
+                score = ((cap * 16) / (load &+ 1)).to[Int64]()
+                if cpu.cls == .perf {
+                    score = score &+ 128
+                }
+            } else {
+                score = 4096 &- load.to[Int64]() * 1024
+                if cap >= task.utilAvg.to[UInt32]() && cap >= 256 {
+                    score = score &+ 512
+                    if cpu.cls == .eff && load == 0 {
+                        score = score &+ 192
+                    }
+                } else {
+                    score = score &+ cap.to[Int64]()
+                }
+            }
+            if cpu.cpuId == task.lastCpu && load <= 1 {
+                score = score &+ 96
+            }
+            if score > bestScore {
+                bestScore = score
+                bestCpu = cpu.cpuId
+            }
+        }
+        i = i &+ 1
+    }
+
+    if bestCpu == SCHED_CPU_NONE {
+        var j: Int = 0
+        while j < ncpus {
+            let cpu = cpus.get(j) ?? SchedCpuInfo.empty()
+            if cpu.online { return cpu.cpuId }
+            j = j &+ 1
+        }
+        return 0
+    }
+    bestCpu
+}
+
+// Work-stealing & misfit migration donor selection for an idle CPU.
+public func schedPickStealDonor(cpus: Span[SchedCpuInfo], ncpus: Int, thiefCpu: UInt32) -> UInt32 {
+    if ncpus < 2 || ncpus > cpus.count || thiefCpu.to[Int]() >= ncpus {
+        return SCHED_CPU_NONE
+    }
+    let thief = cpus.get(thiefCpu.to[Int]()) ?? SchedCpuInfo.empty()
+    if !thief.online { return SCHED_CPU_NONE }
+    let thiefCap = schedEffCapacity(thief)
+
+    var bestDonor: UInt32 = SCHED_CPU_NONE
+    var bestMetric: UInt32 = 0
+
+    var i: Int = 0
+    while i < ncpus {
+        let donor = cpus.get(i) ?? SchedCpuInfo.empty()
+        if i.toWrapping[UInt32]() != thiefCpu && donor.online && donor.loadNr > 0 {
+            let donorCap = schedEffCapacity(donor)
+            let overloaded = donor.loadNr >= 2
+            let misfit = donor.loadNr >= 1 && thiefCap > donorCap &+ 128
+            if overloaded || misfit {
+                let extra: UInt32 = if misfit { (thiefCap &- donorCap).to[UInt32]() } else { 0 }
+                let metric = donor.loadNr * 1024 &+ extra
+                if metric > bestMetric {
+                    bestMetric = metric
+                    bestDonor = i.toWrapping[UInt32]()
+                }
+            }
+        }
+        i = i &+ 1
+    }
+    bestDonor
+}

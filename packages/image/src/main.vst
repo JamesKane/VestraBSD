@@ -15,6 +15,7 @@ import contract_syscall.dispatch
 import core.debug
 import core.exec_platform
 import core.exec_sched
+import core.mem_iommu
 import core.mem_kspace
 import core.m1_selftest
 import foundation.errno
@@ -212,6 +213,20 @@ func runEarlyBoot(
         if !apOk {
             return false
         }
+        // M6: Initialize hardware IOMMU (Intel VT-d, AMD-Vi, or ARM SMMUv3) before PCI/drivers attach!
+        mem_iommu.iommuInit(gv[0])
+        if gv[0].amlTables > 0 {
+            var alb = log.LogBuf.empty()
+            alb.appendStr("  acpi-aml: tables=")
+            alb.appendDec(gv[0].amlTables.to[UInt64]())
+            alb.appendStr(" nodes=")
+            alb.appendDec(gv[0].amlNodes.to[UInt64]())
+            alb.appendStr(" devices=")
+            alb.appendDec(gv[0].amlDevices.to[UInt64]())
+            alb.appendStr(" methods=")
+            alb.appendDec(gv[0].amlMethods.to[UInt64]())
+            alb.flush()
+        }
         // Safety: single-CPU boot stores immutable BootInfo before returning to kernelMain
         // so runEarlyBoot's stack frame is popped before @inline(.never) runM2Boot / runM1Boot.
         var bi = MutSpan.raw(gBootInfo.ptr(), count: 1)
@@ -223,12 +238,13 @@ func runEarlyBoot(
 }
 
 func runM2OrM3Boot() -> UInt8 {
-    // Safety: gBootInfo is immutable read-only state after runEarlyBoot.
+    // Safety: gBootInfo and gMachineGraph are immutable read-only state after runEarlyBoot.
     with RawMemory {
         let bi = Span.raw(gBootInfo.ptr(), count: 1)
+        let gv = Span.raw(gMachineGraph.ptr(), count: 1)
         exec_sched.withSleepable({
             do {
-                try dispatch.bootstrapSystem(bi[0])
+                try dispatch.bootstrapSystem(bi[0], gv[0])
             } catch let e {
                 logStepErr("ERROR: bootstrapSystem failed: ", e)
                 dispatch.BOOT_MODE_DONE_FAIL

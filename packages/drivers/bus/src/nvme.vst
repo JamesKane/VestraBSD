@@ -1,0 +1,916 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Layer 4 Zero-Unsafe NVMe 1.4 PCIe Storage Driver (nda0..nda3).
+// Operates strictly inside L3 leases and L3 IOMMU-backed DMA views with
+// Admin + I/O SQ/CQ rings, multi-page PRP1/PRP2 lists, pre-mapped 4 KiB
+// fast-path bounce slots, MSI-X/INTx completion, and 10-step lease ending
+// on forced unbind. Zero unsafe!
+
+module drivers.nvme
+forbid RawMemory, Mmio, Asm, Extern
+
+import core.dma
+import core.exec_sched
+import core.lease
+import drivers.block
+import drivers.pci_types
+import foundation.errno
+import foundation.log
+import foundation.mmio
+import foundation.sync
+import foundation.types
+import lease_core
+
+const NVME_MAX_UNITS: Int = 4
+const NVME_ADMIN_QSIZE: UInt16 = 32
+const NVME_IO_QSIZE: UInt16 = 64
+const NVME_MAX_SLOTS: Int = 16
+const NVME_MAX_CHUNK: Int = 65536
+const NVME_WCHAN_BASE: UInt64 = 0x5642_4e56_4d45_0000
+
+// NVMe Controller BAR0 Register Offsets
+const NVME_REG_CAP: UInt = 0x0000
+const NVME_REG_VS: UInt = 0x0008
+const NVME_REG_INTMS: UInt = 0x000c
+const NVME_REG_INTMC: UInt = 0x0010
+const NVME_REG_CC: UInt = 0x0014
+const NVME_REG_CSTS: UInt = 0x001c
+const NVME_REG_AQA: UInt = 0x0024
+const NVME_REG_ASQ: UInt = 0x0028
+const NVME_REG_ACQ: UInt = 0x0030
+
+struct NvmeSlot {
+    var inUse: Bool
+    var done: Bool
+    var errCode: Int32
+    var cid: UInt16
+
+    comptime static func empty() -> NvmeSlot {
+        NvmeSlot(inUse: false, done: false, errCode: 0, cid: 0)
+    }
+}
+
+struct NvmeUnit {
+    var inUse: Bool
+    var unit: UInt32
+    var pci: pci_types.PciDev
+    var leaseId: UInt32
+    var blkDevId: UInt32
+    var view: dma.MemView
+    var regs: mmio.RegHandle
+    var dstrdBytes: UInt32
+    var nsid: UInt32
+    var sectorSize: UInt32
+    var mediaSize: UInt64
+    var model: [44]UInt8
+    var modelLen: Int
+    var isMsix: Bool
+
+    var asqDma: dma.DmaCoherentHandle
+    var acqDma: dma.DmaCoherentHandle
+    var iosqDma: dma.DmaCoherentHandle
+    var iocqDma: dma.DmaCoherentHandle
+    var prpDma: dma.DmaCoherentHandle
+    var fastDma: dma.DmaCoherentHandle
+
+    var asqTail: UInt16
+    var acqHead: UInt16
+    var acqPhase: UInt16
+    var adminCid: UInt16
+
+    var iosqTail: UInt16
+    var iocqHead: UInt16
+    var iocqPhase: UInt16
+    var nextCid: UInt16
+    var stopped: Bool
+    var slots: [16]NvmeSlot
+
+    comptime static func empty() -> NvmeUnit {
+        NvmeUnit(
+            inUse: false,
+            unit: 0,
+            pci: pci_types.PciDev.empty(),
+            leaseId: lease.LEASE_NONE,
+            blkDevId: 0,
+            view: dma.MemView.default64(),
+            regs: mmio.RegHandle.empty(),
+            dstrdBytes: 4,
+            nsid: 1,
+            sectorSize: 512,
+            mediaSize: 0,
+            model: [0; 44],
+            modelLen: 0,
+            isMsix: false,
+            asqDma: dma.DmaCoherentHandle.empty(),
+            acqDma: dma.DmaCoherentHandle.empty(),
+            iosqDma: dma.DmaCoherentHandle.empty(),
+            iocqDma: dma.DmaCoherentHandle.empty(),
+            prpDma: dma.DmaCoherentHandle.empty(),
+            fastDma: dma.DmaCoherentHandle.empty(),
+            asqTail: 0,
+            acqHead: 0,
+            acqPhase: 1,
+            adminCid: 0,
+            iosqTail: 0,
+            iocqHead: 0,
+            iocqPhase: 1,
+            nextCid: 0,
+            stopped: false,
+            slots: [NvmeSlot.empty(); 16]
+        )
+    }
+}
+
+struct NvmeTable {
+    var units: [4]NvmeUnit
+    var nextUnit: UInt32
+
+    comptime static func empty() -> NvmeTable {
+        NvmeTable(units: [NvmeUnit.empty(); 4], nextUnit: 0)
+    }
+}
+
+static gNvme: sync.SpinLock[NvmeTable] = sync.SpinLock[NvmeTable].make(NvmeTable.empty())
+
+func nvmeSqDbOff(dstrdBytes: UInt32, qid: UInt16) -> UInt {
+    (0x1000 &+ (2 * qid.to[UInt32]()) * dstrdBytes).to[UInt]()
+}
+
+func nvmeCqDbOff(dstrdBytes: UInt32, qid: UInt16) -> UInt {
+    (0x1000 &+ (2 * qid.to[UInt32]() &+ 1) * dstrdBytes).to[UInt]()
+}
+
+func nvmeWriteSqe(
+    _ sq: dma.DmaCoherentHandle,
+    idx: UInt16,
+    cdw0: UInt32,
+    nsid: UInt32,
+    prp1: UInt64,
+    prp2: UInt64,
+    cdw10: UInt32,
+    cdw11: UInt32,
+    cdw12: UInt32
+) {
+    let base = idx.to[Int]() * 64
+    dma.dmaWriteU32(sq, at: base &+ 0, cdw0)
+    dma.dmaWriteU32(sq, at: base &+ 4, nsid)
+    dma.dmaWriteU32(sq, at: base &+ 8, 0)
+    dma.dmaWriteU32(sq, at: base &+ 12, 0)
+    dma.dmaWriteU64(sq, at: base &+ 16, 0)
+    dma.dmaWriteU64(sq, at: base &+ 24, prp1)
+    dma.dmaWriteU64(sq, at: base &+ 32, prp2)
+    dma.dmaWriteU32(sq, at: base &+ 40, cdw10)
+    dma.dmaWriteU32(sq, at: base &+ 44, cdw11)
+    dma.dmaWriteU32(sq, at: base &+ 48, cdw12)
+    dma.dmaWriteU32(sq, at: base &+ 52, 0)
+    dma.dmaWriteU32(sq, at: base &+ 56, 0)
+    dma.dmaWriteU32(sq, at: base &+ 60, 0)
+}
+
+func nvmeCopyToDma(_ h: dma.DmaCoherentHandle, dstOff: Int, src: Span[UInt8], srcOff: Int, len: Int) {
+    var i: Int = 0
+    while i &+ 4 <= len {
+        let w: UInt32 = (src.get(srcOff &+ i) ?? 0).to[UInt32]()
+            | ((src.get(srcOff &+ i &+ 1) ?? 0).to[UInt32]() << 8)
+            | ((src.get(srcOff &+ i &+ 2) ?? 0).to[UInt32]() << 16)
+            | ((src.get(srcOff &+ i &+ 3) ?? 0).to[UInt32]() << 24)
+        dma.dmaWriteU32(h, at: dstOff &+ i, w)
+        i = i &+ 4
+    }
+    while i < len {
+        dma.dmaWriteU8(h, at: dstOff &+ i, src.get(srcOff &+ i) ?? 0)
+        i = i &+ 1
+    }
+}
+
+func nvmeCopyFromDma(_ h: dma.DmaCoherentHandle, srcOff: Int, dst: inout MutSpan[UInt8], dstOff: Int, len: Int) {
+    var i: Int = 0
+    while i &+ 4 <= len {
+        let w = dma.dmaReadU32(h, at: srcOff &+ i)
+        dst[dstOff &+ i] = (w & 0xff).toWrapping[UInt8]()
+        dst[dstOff &+ i &+ 1] = ((w >> 8) & 0xff).toWrapping[UInt8]()
+        dst[dstOff &+ i &+ 2] = ((w >> 16) & 0xff).toWrapping[UInt8]()
+        dst[dstOff &+ i &+ 3] = ((w >> 24) & 0xff).toWrapping[UInt8]()
+        i = i &+ 4
+    }
+    while i < len {
+        dst[dstOff &+ i] = dma.dmaReadU8(h, at: srcOff &+ i)
+        i = i &+ 1
+    }
+}
+
+// MARK: - Lease Callbacks
+
+func nvmePubRevoke(_ ctx: UInt64) {
+    let u = ctx.to[Int]()
+    if u < 0 || u >= NVME_MAX_UNITS { return }
+    let bdevId: UInt32 = gNvme.withLock({ tbl =>
+        let id = tbl.units[u].blkDevId
+        tbl.units[u].blkDevId = 0
+        id
+    })
+    if bdevId != 0 {
+        block.blockNotifyDetach(bdevId)
+    }
+}
+
+func nvmeStop(_ leaseId: UInt32, _ ctx: UInt64, _ cause: lease_core.EndCause) {
+    let _ = leaseId; let _ = cause
+    let u = ctx.to[Int]()
+    if u < 0 || u >= NVME_MAX_UNITS { return }
+    let (regs, isMsix): (mmio.RegHandle, Bool) = gNvme.withLock({ tbl =>
+        if tbl.units[u].inUse { (tbl.units[u].regs, tbl.units[u].isMsix) } else { (mmio.RegHandle.empty(), false) }
+    })
+    if regs.isValid() {
+        let lr = regs.live()
+        if !isMsix {
+            lr.write32(mmio.RegRW32(offset: NVME_REG_INTMS), 0xffff_ffff)
+        }
+        lr.write32(mmio.RegRW32(offset: NVME_REG_CC), 0)
+    }
+}
+
+func nvmeBusIsolate(_ ctx: UInt64) -> Bool {
+    let u = ctx.to[Int]()
+    if u < 0 || u >= NVME_MAX_UNITS { return true }
+    let pd = gNvme.withLock({ tbl => tbl.units[u].pci.clone() })
+    pci_types.pciIsolateConfig(pd)
+}
+
+func nvmeFailInflight(_ leaseId: UInt32, _ ctx: UInt64, _ err: errno.Errno) {
+    let _ = leaseId
+    let u = ctx.to[Int]()
+    if u < 0 || u >= NVME_MAX_UNITS { return }
+    gNvme.withLock({ tbl =>
+        if tbl.units[u].inUse {
+            tbl.units[u].stopped = true
+            var s: Int = 0
+            while s < NVME_MAX_SLOTS {
+                if tbl.units[u].slots[s].inUse && !tbl.units[u].slots[s].done {
+                    tbl.units[u].slots[s].errCode = err.code
+                    tbl.units[u].slots[s].done = true
+                }
+                s = s &+ 1
+            }
+        }
+    })
+    exec_sched.wchanWakeAll(key: NVME_WCHAN_BASE &+ ctx)
+}
+
+func nvmeDestroy(_ ctx: UInt64) {
+    let u = ctx.to[Int]()
+    if u < 0 || u >= NVME_MAX_UNITS { return }
+    gNvme.withLock({ tbl =>
+        tbl.units[u] = NvmeUnit.empty()
+    })
+}
+
+// MARK: - Completion Polling & IRQ Handler
+
+func nvmePollIocq(_ u: Int, _ ctx: UInt64) -> Bool {
+    let (moved, woke): (Bool, Bool) = gNvme.withLock({ tbl =>
+        if !tbl.units[u].inUse { return (false, false) }
+        let cq = tbl.units[u].iocqDma
+        if !cq.isValid() { return (false, false) }
+        dma.dmaFence()
+        var m = false
+        var w = false
+        var iter: UInt16 = 0
+        while iter < NVME_IO_QSIZE {
+            let head = tbl.units[u].iocqHead
+            let st = dma.dmaReadU16(cq, at: head.to[Int]() * 16 &+ 14)
+            if (st & 1) != tbl.units[u].iocqPhase { break }
+            let cid = dma.dmaReadU16(cq, at: head.to[Int]() * 16 &+ 12)
+            let sc = st >> 1
+            var nextH = head &+ 1
+            if nextH >= NVME_IO_QSIZE {
+                nextH = 0
+                tbl.units[u].iocqPhase = tbl.units[u].iocqPhase ^ 1
+            }
+            tbl.units[u].iocqHead = nextH
+            m = true
+            var s: Int = 0
+            while s < NVME_MAX_SLOTS {
+                if tbl.units[u].slots[s].inUse && !tbl.units[u].slots[s].done && tbl.units[u].slots[s].cid == cid {
+                    tbl.units[u].slots[s].errCode = if sc == 0 { 0 } else { errno.EIO.code }
+                    tbl.units[u].slots[s].done = true
+                    w = true
+                    break
+                }
+                s = s &+ 1
+            }
+            iter = iter &+ 1
+        }
+        // Write CQ1 head doorbell BEFORE releasing lock (while IRQs are masked) so
+        // level-triggered INTx deasserts before EOI / IRQ re-enable!
+        if m && tbl.units[u].regs.isValid() {
+            let dbOff = nvmeCqDbOff(dstrdBytes: tbl.units[u].dstrdBytes, qid: 1)
+            tbl.units[u].regs.live().writeWO32(mmio.RegWO32(offset: dbOff), tbl.units[u].iocqHead.to[UInt32]())
+        }
+        (m, w)
+    })
+    if woke {
+        exec_sched.wchanWakeAll(key: NVME_WCHAN_BASE &+ ctx)
+    }
+    moved
+}
+
+func nvmeIrqHandler(_ ctx: UInt64) -> Bool {
+    let u = ctx.to[Int]()
+    if u < 0 || u >= NVME_MAX_UNITS { return false }
+    let isMsix: Bool = gNvme.withLock({ tbl =>
+        tbl.units[u].inUse && tbl.units[u].isMsix
+    })
+    let handled = nvmePollIocq(u, ctx)
+    handled || isMsix
+}
+
+// MARK: - Block Device I/O Path
+
+func nvmeIoChunk(
+    u: Int,
+    ctx: UInt64,
+    op: UInt8,
+    byteOff: UInt64,
+    dst: inout MutSpan[UInt8],
+    src: Span[UInt8],
+    bufOff: Int,
+    len: Int
+) using exec_sched.Sleepable -> errno.Errno? {
+    let (valid, lid, sectorSz, view, fastValid): (Bool, UInt32, UInt32, dma.MemView, Bool) = gNvme.withLock({ tbl =>
+        if tbl.units[u].inUse {
+            (true, tbl.units[u].leaseId, tbl.units[u].sectorSize, tbl.units[u].view, tbl.units[u].fastDma.isValid())
+        } else {
+            (false, lease.LEASE_NONE, 512, dma.MemView.default64(), false)
+        }
+    })
+    if !valid || lid == lease.LEASE_NONE { return errno.ENXIO }
+
+    let gateTokOpt: lease_core.GateToken? = do {
+        try lease.leaseEnter(lid)
+    } catch _ { nil }
+    let gateTok = if let g = sink gateTokOpt { g } else { return errno.ENXIO }
+    defer { lease.leaseLeave(gateTok) }
+
+    let hasData = op != block.BLK_OP_FLUSH
+    let useFast = hasData && len <= 4096 && fastValid
+
+    // Acquire a command slot
+    var slot: Int = -1
+    var cid: UInt16 = 0
+    while true {
+        let (got, gotCid, stopped): (Int, UInt16, Bool) = gNvme.withLock({ tbl =>
+            if !tbl.units[u].inUse || tbl.units[u].stopped {
+                return (-1, 0, true)
+            }
+            var i: Int = 0
+            while i < NVME_MAX_SLOTS {
+                if !tbl.units[u].slots[i].inUse {
+                    tbl.units[u].slots[i] = NvmeSlot(inUse: true, done: false, errCode: 0, cid: 0)
+                    var nextC = tbl.units[u].nextCid &+ 1
+                    if nextC == 0 { nextC = 1 }
+                    tbl.units[u].nextCid = nextC
+                    tbl.units[u].slots[i].cid = nextC
+                    return (i, nextC, false)
+                }
+                i = i &+ 1
+            }
+            (-1, 0, false)
+        })
+        if stopped { return errno.ENXIO }
+        if got >= 0 { slot = got; cid = gotCid; break }
+        exec_sched.wchanSleep(key: NVME_WCHAN_BASE &+ ctx, timeoutMs: 2)
+    }
+
+    if useFast {
+        let (regs, sqDbOff, newTail): (mmio.RegHandle, UInt, UInt16) = gNvme.withLock({ tbl =>
+            let fDma = tbl.units[u].fastDma
+            if op == block.BLK_OP_WRITE {
+                nvmeCopyToDma(fDma, dstOff: slot * 4096, src: src, srcOff: bufOff, len: len)
+            }
+            let prp1 = fDma.busAddr &+ (slot * 4096).to[UInt64]()
+            let opcode: UInt32 = if op == block.BLK_OP_WRITE { 0x01 } else { 0x02 }
+            let lba = byteOff / sectorSz.to[UInt64]()
+            let nlb = (len / sectorSz.to[Int]()).toWrapping[UInt32]()
+            let cdw12: UInt32 = if nlb > 0 { nlb &- 1 } else { 0 }
+            let tail = tbl.units[u].iosqTail
+            nvmeWriteSqe(
+                tbl.units[u].iosqDma,
+                idx: tail,
+                cdw0: opcode | (cid.to[UInt32]() << 16),
+                nsid: tbl.units[u].nsid,
+                prp1: prp1,
+                prp2: 0,
+                cdw10: (lba & 0xffff_ffff).toWrapping[UInt32](),
+                cdw11: (lba >> 32).toWrapping[UInt32](),
+                cdw12: cdw12
+            )
+            dma.dmaFence()
+            let nt = (tail &+ 1) % NVME_IO_QSIZE
+            tbl.units[u].iosqTail = nt
+            (tbl.units[u].regs, nvmeSqDbOff(dstrdBytes: tbl.units[u].dstrdBytes, qid: 1), nt)
+        })
+        if regs.isValid() {
+            regs.live().writeWO32(mmio.RegWO32(offset: sqDbOff), newTail.to[UInt32]())
+        }
+        let ioErr = nvmeWaitSlot(u: u, ctx: ctx, slot: slot)
+        if op == block.BLK_OP_READ && ioErr == nil {
+            let fDma = gNvme.withLock({ tbl => tbl.units[u].fastDma })
+            nvmeCopyFromDma(fDma, srcOff: slot * 4096, dst: &dst, dstOff: bufOff, len: len)
+        }
+        nvmeReleaseSlot(u: u, ctx: ctx, slot: slot)
+        return ioErr
+    }
+
+    if !hasData {
+        // NVMe Flush command (opcode 0x00)
+        let (regs, sqDbOff, newTail): (mmio.RegHandle, UInt, UInt16) = gNvme.withLock({ tbl =>
+            let tail = tbl.units[u].iosqTail
+            nvmeWriteSqe(
+                tbl.units[u].iosqDma,
+                idx: tail,
+                cdw0: cid.to[UInt32]() << 16,
+                nsid: tbl.units[u].nsid,
+                prp1: 0,
+                prp2: 0,
+                cdw10: 0,
+                cdw11: 0,
+                cdw12: 0
+            )
+            dma.dmaFence()
+            let nt = (tail &+ 1) % NVME_IO_QSIZE
+            tbl.units[u].iosqTail = nt
+            (tbl.units[u].regs, nvmeSqDbOff(dstrdBytes: tbl.units[u].dstrdBytes, qid: 1), nt)
+        })
+        if regs.isValid() {
+            regs.live().writeWO32(mmio.RegWO32(offset: sqDbOff), newTail.to[UInt32]())
+        }
+        let ioErr = nvmeWaitSlot(u: u, ctx: ctx, slot: slot)
+        nvmeReleaseSlot(u: u, ctx: ctx, slot: slot)
+        return ioErr
+    }
+
+    // Multi-page transfer using linear DmaLoan + PRP1/PRP2 list!
+    let dir: dma.DmaDir = if op == block.BLK_OP_WRITE { .toDevice } else { .fromDevice }
+    let loanOpt: dma.DmaLoan? = do {
+        try dma.dmaAllocLoan(leaseId: lid, view: view, byteLen: len, dir: dir)
+    } catch _ { nil }
+    let loan = if let l = sink loanOpt { l } else {
+        nvmeReleaseSlot(u: u, ctx: ctx, slot: slot)
+        return errno.ENOMEM
+    }
+    if op == block.BLK_OP_WRITE {
+        loan.writeFrom(src, offset: bufOff, len: len)
+    }
+    let iova = loan.deviceAddress().raw
+
+    let (regs, sqDbOff, newTail): (mmio.RegHandle, UInt, UInt16) = gNvme.withLock({ tbl =>
+        let opcode: UInt32 = if op == block.BLK_OP_WRITE { 0x01 } else { 0x02 }
+        let lba = byteOff / sectorSz.to[UInt64]()
+        let nlb = (len / sectorSz.to[Int]()).toWrapping[UInt32]()
+        let cdw12: UInt32 = if nlb > 0 { nlb &- 1 } else { 0 }
+
+        var prp2: UInt64 = 0
+        if len > 4096 {
+            let rem = len &- 4096
+            let nextPg = (iova & ~0xfff) &+ 4096
+            if rem <= 4096 {
+                prp2 = nextPg
+            } else {
+                let extraPages = (rem &+ 4095) / 4096
+                let prpH = tbl.units[u].prpDma
+                var p: Int = 0
+                while p < extraPages && p < 512 {
+                    dma.dmaWriteU64(prpH, at: slot * 4096 &+ p * 8, nextPg &+ p.to[UInt64]() * 4096)
+                    p = p &+ 1
+                }
+                prp2 = prpH.busAddr &+ (slot * 4096).to[UInt64]()
+            }
+        }
+
+        let tail = tbl.units[u].iosqTail
+        nvmeWriteSqe(
+            tbl.units[u].iosqDma,
+            idx: tail,
+            cdw0: opcode | (cid.to[UInt32]() << 16),
+            nsid: tbl.units[u].nsid,
+            prp1: iova,
+            prp2: prp2,
+            cdw10: (lba & 0xffff_ffff).toWrapping[UInt32](),
+            cdw11: (lba >> 32).toWrapping[UInt32](),
+            cdw12: cdw12
+        )
+        dma.dmaFence()
+        let nt = (tail &+ 1) % NVME_IO_QSIZE
+        tbl.units[u].iosqTail = nt
+        (tbl.units[u].regs, nvmeSqDbOff(dstrdBytes: tbl.units[u].dstrdBytes, qid: 1), nt)
+    })
+    if regs.isValid() {
+        regs.live().writeWO32(mmio.RegWO32(offset: sqDbOff), newTail.to[UInt32]())
+    }
+
+    let ioErr = nvmeWaitSlot(u: u, ctx: ctx, slot: slot)
+    nvmeReleaseSlot(u: u, ctx: ctx, slot: slot)
+    if op == block.BLK_OP_READ && ioErr == nil {
+        loan.retireInto(&dst, offset: bufOff, len: len, isolated: true)
+    } else {
+        loan.retire(isolated: true)
+    }
+    ioErr
+}
+
+func nvmeWaitSlot(u: Int, ctx: UInt64, slot: Int) using exec_sched.Sleepable -> errno.Errno? {
+    // Adaptive spin-poll for low-latency NVMe (covers typical ~40-200 us host NVMe completion
+    // without taking a timer tick wakeup) before sleeping on wchan.
+    var sp: Int = 0
+    while sp < 20_000 {
+        let _ = nvmePollIocq(u, ctx)
+        let (done, ec): (Bool, Int32) = gNvme.withLock({ tbl =>
+            if !tbl.units[u].inUse || tbl.units[u].stopped { return (true, errno.ENXIO.code) }
+            (tbl.units[u].slots[slot].done, tbl.units[u].slots[slot].errCode)
+        })
+        if done {
+            return if ec == 0 { nil } else { errno.Errno(code: ec) }
+        }
+        sp = sp &+ 1
+    }
+
+    var waits: Int = 0
+    while waits < 1000 {
+        let _ = nvmePollIocq(u, ctx)
+        let (done, ec): (Bool, Int32) = gNvme.withLock({ tbl =>
+            if !tbl.units[u].inUse || tbl.units[u].stopped { return (true, errno.ENXIO.code) }
+            (tbl.units[u].slots[slot].done, tbl.units[u].slots[slot].errCode)
+        })
+        if done {
+            return if ec == 0 { nil } else { errno.Errno(code: ec) }
+        }
+        exec_sched.wchanSleep(key: NVME_WCHAN_BASE &+ ctx, timeoutMs: 5)
+        waits = waits &+ 1
+    }
+    errno.ETIMEDOUT
+}
+
+func nvmeReleaseSlot(u: Int, ctx: UInt64, slot: Int) {
+    gNvme.withLock({ tbl =>
+        if tbl.units[u].inUse {
+            tbl.units[u].slots[slot] = NvmeSlot.empty()
+        }
+    })
+    exec_sched.wchanWakeAll(key: NVME_WCHAN_BASE &+ ctx)
+}
+
+func nvmeDoIo(
+    _ ctx: UInt64,
+    op: UInt8,
+    byteOff: UInt64,
+    dst: inout MutSpan[UInt8],
+    src: Span[UInt8],
+    len: Int
+) using exec_sched.Sleepable -> errno.Errno? {
+    let u = ctx.to[Int]()
+    if u < 0 || u >= NVME_MAX_UNITS { return errno.ENXIO }
+    if op == block.BLK_OP_FLUSH {
+        return nvmeIoChunk(u: u, ctx: ctx, op: op, byteOff: 0, dst: &dst, src: src, bufOff: 0, len: 0)
+    }
+    let (valid, sectorSz, mediaSz): (Bool, UInt32, UInt64) = gNvme.withLock({ tbl =>
+        if tbl.units[u].inUse {
+            (true, tbl.units[u].sectorSize, tbl.units[u].mediaSize)
+        } else {
+            (false, 512, 0)
+        }
+    })
+    if !valid { return errno.ENXIO }
+    let smask = (sectorSz &- 1).to[UInt64]()
+    if len <= 0 || (byteOff & smask) != 0 || (len.to[UInt64]() & smask) != 0
+        || byteOff &+ len.to[UInt64]() > mediaSz
+    {
+        return errno.EINVAL
+    }
+
+    var done: Int = 0
+    while done < len {
+        var chunk = len &- done
+        if chunk > NVME_MAX_CHUNK { chunk = NVME_MAX_CHUNK }
+        if let err = nvmeIoChunk(
+            u: u,
+            ctx: ctx,
+            op: op,
+            byteOff: byteOff &+ done.to[UInt64](),
+            dst: &dst,
+            src: src,
+            bufOff: done,
+            len: chunk
+        ) {
+            return err
+        }
+        done = done &+ chunk
+    }
+    nil
+}
+
+// MARK: - Admin Sync Command & Attach
+
+func nvmeAdminCmdSync(
+    regs: mmio.RegHandle,
+    dstrdBytes: UInt32,
+    asq: dma.DmaCoherentHandle,
+    acq: dma.DmaCoherentHandle,
+    asqTail: inout UInt16,
+    acqHead: inout UInt16,
+    acqPhase: inout UInt16,
+    adminCid: inout UInt16,
+    opcode: UInt32,
+    nsid: UInt32,
+    prp1: UInt64,
+    cdw10: UInt32,
+    cdw11: UInt32
+) -> Bool {
+    adminCid = adminCid &+ 1
+    let cdw0 = opcode | (adminCid.to[UInt32]() << 16)
+    nvmeWriteSqe(asq, idx: asqTail, cdw0: cdw0, nsid: nsid, prp1: prp1, prp2: 0, cdw10: cdw10, cdw11: cdw11, cdw12: 0)
+    dma.dmaFence()
+    asqTail = (asqTail &+ 1) % NVME_ADMIN_QSIZE
+    regs.live().writeWO32(mmio.RegWO32(offset: nvmeSqDbOff(dstrdBytes: dstrdBytes, qid: 0)), asqTail.to[UInt32]())
+
+    var spins: Int = 0
+    while spins < 2_000_000 {
+        dma.dmaFence()
+        let st = dma.dmaReadU16(acq, at: acqHead.to[Int]() * 16 &+ 14)
+        if (st & 1) == acqPhase {
+            let sc = st >> 1
+            acqHead = acqHead &+ 1
+            if acqHead >= NVME_ADMIN_QSIZE {
+                acqHead = 0
+                acqPhase = acqPhase ^ 1
+            }
+            regs.live().writeWO32(mmio.RegWO32(offset: nvmeCqDbOff(dstrdBytes: dstrdBytes, qid: 0)), acqHead.to[UInt32]())
+            return sc == 0
+        }
+        spins = spins &+ 1
+    }
+    false
+}
+
+public func nvmeAttach(_ d: pci_types.PciDev) using exec_sched.Sleepable throws(errno.Errno) {
+    if d.barIsIo[0] || d.barPa[0] == 0 {
+        throw errno.ENOENT
+    }
+    let (slotIdx, unitNum): (Int, UInt32) = gNvme.withLock({ tbl =>
+        var idx: Int = -1
+        var i: Int = 0
+        while i < NVME_MAX_UNITS {
+            if !tbl.units[i].inUse { idx = i; break }
+            i = i &+ 1
+        }
+        if idx < 0 { return (-1, 0) }
+        let u = tbl.nextUnit
+        tbl.nextUnit = tbl.nextUnit &+ 1
+        tbl.units[idx] = NvmeUnit.empty()
+        tbl.units[idx].inUse = true
+        tbl.units[idx].unit = u
+        tbl.units[idx].pci = d.clone()
+        (idx, u)
+    })
+    if slotIdx < 0 { throw errno.ENOMEM }
+    let ctx = slotIdx.to[UInt64]()
+
+    let ops = lease.LeaseOps(
+        stop: nvmeStop,
+        failInflight: nvmeFailInflight,
+        destroy: nvmeDestroy,
+        busIsolate: nvmeBusIsolate
+    )
+    let lid = try lease.leaseCreate(
+        name: "nvme",
+        parentId: d.busLeaseId,
+        ops: ops,
+        drvCtx: ctx,
+        busCtx: ctx
+    )
+
+    let initOk: Bool = do {
+        let barSz: UInt64 = if d.barSize[0] >= 16384 { 16384 } else { 8192 }
+        let regs = try lease.leaseGrantRegs(lid, pa: types.PhysAddr(raw: d.barPa[0]), size: barSz)
+        let view = dma.MemView.forPci(bus: d.bus, dev: d.dev, funcNum: d.funcNum)
+
+        let lr = regs.live()
+        let capLo = lr.read32(mmio.RegRO32(offset: NVME_REG_CAP)).to[UInt64]()
+        let capHi = lr.read32(mmio.RegRO32(offset: NVME_REG_CAP &+ 4)).to[UInt64]()
+        let cap = capLo | (capHi << 32)
+        let dstrd = ((cap >> 32) & 0xf).toWrapping[UInt32]()
+        let dstrdBytes: UInt32 = 4 << dstrd
+
+        // 1. Reset controller (CC.EN = 0) and wait for CSTS.RDY == 0.
+        lr.write32(mmio.RegRW32(offset: NVME_REG_CC), 0)
+        var rdyClr = false
+        var i: Int = 0
+        while i < 500_000 {
+            if (lr.read32(mmio.RegRO32(offset: NVME_REG_CSTS)) & 1) == 0 { rdyClr = true; break }
+            i = i &+ 1
+        }
+        if !rdyClr { throw errno.ETIMEDOUT }
+
+        // 2. Allocate coherent Admin & I/O rings, PRP list pages, fast 4K slots, Identify page.
+        let asqDma = try dma.dmaAllocCoherent(leaseId: lid, view: view, byteLen: 4096)
+        let acqDma = try dma.dmaAllocCoherent(leaseId: lid, view: view, byteLen: 4096)
+        let iosqDma = try dma.dmaAllocCoherent(leaseId: lid, view: view, byteLen: 4096)
+        let iocqDma = try dma.dmaAllocCoherent(leaseId: lid, view: view, byteLen: 4096)
+        let prpDma = try dma.dmaAllocCoherent(leaseId: lid, view: view, byteLen: NVME_MAX_SLOTS * 4096)
+        let fastDma = try dma.dmaAllocCoherent(leaseId: lid, view: view, byteLen: NVME_MAX_SLOTS * 4096)
+        let idDma = try dma.dmaAllocCoherent(leaseId: lid, view: view, byteLen: 4096)
+
+        // 3. Program AQA, ASQ, ACQ and enable controller (IOSQES=6, IOCQES=4, EN=1).
+        let aqa: UInt32 = (NVME_ADMIN_QSIZE &- 1).to[UInt32]() | ((NVME_ADMIN_QSIZE &- 1).to[UInt32]() << 16)
+        lr.write32(mmio.RegRW32(offset: NVME_REG_AQA), aqa)
+        lr.write32(mmio.RegRW32(offset: NVME_REG_ASQ), (asqDma.busAddr & 0xffff_ffff).toWrapping[UInt32]())
+        lr.write32(mmio.RegRW32(offset: NVME_REG_ASQ &+ 4), (asqDma.busAddr >> 32).toWrapping[UInt32]())
+        lr.write32(mmio.RegRW32(offset: NVME_REG_ACQ), (acqDma.busAddr & 0xffff_ffff).toWrapping[UInt32]())
+        lr.write32(mmio.RegRW32(offset: NVME_REG_ACQ &+ 4), (acqDma.busAddr >> 32).toWrapping[UInt32]())
+        lr.write32(mmio.RegRW32(offset: NVME_REG_CC), (6 << 16) | (4 << 20) | 1)
+
+        var rdySet = false
+        i = 0
+        while i < 500_000 {
+            let csts = lr.read32(mmio.RegRO32(offset: NVME_REG_CSTS))
+            if (csts & 2) != 0 { break } // CFS
+            if (csts & 1) != 0 { rdySet = true; break }
+            i = i &+ 1
+        }
+        if !rdySet { throw errno.EIO }
+
+        gNvme.withLock({ tbl =>
+            tbl.units[slotIdx].leaseId = lid
+            tbl.units[slotIdx].view = view
+            tbl.units[slotIdx].regs = regs
+            tbl.units[slotIdx].dstrdBytes = dstrdBytes
+            tbl.units[slotIdx].asqDma = asqDma
+            tbl.units[slotIdx].acqDma = acqDma
+            tbl.units[slotIdx].iosqDma = iosqDma
+            tbl.units[slotIdx].iocqDma = iocqDma
+            tbl.units[slotIdx].prpDma = prpDma
+            tbl.units[slotIdx].fastDma = fastDma
+        })
+
+        // 4. Setup MSI-X / INTx IRQ (mask INTx during polled admin init).
+        let isMsix = try pci_types.pciSetupIrq(d, leaseId: lid, handler: nvmeIrqHandler, ctx: ctx)
+        gNvme.withLock({ tbl => tbl.units[slotIdx].isMsix = isMsix })
+        if !isMsix {
+            lr.write32(mmio.RegRW32(offset: NVME_REG_INTMS), 0xffff_ffff)
+        }
+
+        // 5. Identify Controller (CNS=1) & Namespace 1 (CNS=0, NSID=1).
+        var asqTail: UInt16 = 0
+        var acqHead: UInt16 = 0
+        var acqPhase: UInt16 = 1
+        var adminCid: UInt16 = 0
+
+        if !nvmeAdminCmdSync(
+            regs: regs, dstrdBytes: dstrdBytes, asq: asqDma, acq: acqDma,
+            asqTail: &asqTail, acqHead: &acqHead, acqPhase: &acqPhase, adminCid: &adminCid,
+            opcode: 0x06, nsid: 0, prp1: idDma.busAddr, cdw10: 1, cdw11: 0
+        ) {
+            throw errno.EIO
+        }
+
+        var model: [44]UInt8 = [0; 44]
+        var mlen: Int = 40
+        while mlen > 0 {
+            let ch = dma.dmaReadU8(idDma, at: 24 &+ mlen &- 1)
+            if ch != 0x20 && ch != 0 { break }
+            mlen = mlen &- 1
+        }
+        var mi: Int = 0
+        while mi < mlen {
+            model[mi] = dma.dmaReadU8(idDma, at: 24 &+ mi)
+            mi = mi &+ 1
+        }
+
+        // Zero identify buffer before Namespace 1 query
+        var zi: Int = 0
+        while zi < 256 {
+            dma.dmaWriteU64(idDma, at: zi * 8, 0)
+            zi = zi &+ 1
+        }
+        if !nvmeAdminCmdSync(
+            regs: regs, dstrdBytes: dstrdBytes, asq: asqDma, acq: acqDma,
+            asqTail: &asqTail, acqHead: &acqHead, acqPhase: &acqPhase, adminCid: &adminCid,
+            opcode: 0x06, nsid: 1, prp1: idDma.busAddr, cdw10: 0, cdw11: 0
+        ) {
+            throw errno.EIO
+        }
+
+        let nsze = dma.dmaReadU64(idDma, at: 0)
+        let flbas = (dma.dmaReadU8(idDma, at: 26) & 0x0f).to[Int]()
+        let lbaf = dma.dmaReadU32(idDma, at: 128 &+ flbas * 4)
+        var lbads = (lbaf >> 16) & 0xff
+        if lbads < 9 || lbads > 12 { lbads = 9 }
+        let sectorSize: UInt32 = 1 << lbads
+        let mediaSize = nsze * sectorSize.to[UInt64]()
+        if mediaSize == 0 { throw errno.ENOENT }
+
+        // 6. Create I/O CQ (QID=1) and I/O SQ (QID=1).
+        let qszField: UInt32 = (NVME_IO_QSIZE &- 1).to[UInt32]() << 16
+        if !nvmeAdminCmdSync(
+            regs: regs, dstrdBytes: dstrdBytes, asq: asqDma, acq: acqDma,
+            asqTail: &asqTail, acqHead: &acqHead, acqPhase: &acqPhase, adminCid: &adminCid,
+            opcode: 0x05, nsid: 0, prp1: iocqDma.busAddr, cdw10: 1 | qszField, cdw11: 0x03
+        ) || !nvmeAdminCmdSync(
+            regs: regs, dstrdBytes: dstrdBytes, asq: asqDma, acq: acqDma,
+            asqTail: &asqTail, acqHead: &acqHead, acqPhase: &acqPhase, adminCid: &adminCid,
+            opcode: 0x01, nsid: 0, prp1: iosqDma.busAddr, cdw10: 1 | qszField, cdw11: (1 << 16) | 1
+        ) {
+            throw errno.EIO
+        }
+        // Release temporary Identify page immediately
+        dma.dmaFreeCoherent(idDma, isolated: true)
+
+        if !isMsix {
+            lr.write32(mmio.RegRW32(offset: NVME_REG_INTMC), 0xffff_ffff)
+        }
+
+        let vs = lr.read32(mmio.RegRO32(offset: NVME_REG_VS))
+        gNvme.withLock({ tbl =>
+            tbl.units[slotIdx].sectorSize = sectorSize
+            tbl.units[slotIdx].mediaSize = mediaSize
+            tbl.units[slotIdx].model = model
+            tbl.units[slotIdx].modelLen = mlen
+            tbl.units[slotIdx].asqTail = asqTail
+            tbl.units[slotIdx].acqHead = acqHead
+            tbl.units[slotIdx].acqPhase = acqPhase
+            tbl.units[slotIdx].adminCid = adminCid
+        })
+
+        let _ = try lease.leaseGrantPublish(lid, onRevoke: nvmePubRevoke, ctx: ctx)
+        lease.leaseMarkLive(lid)
+
+        var lb = log.LogBuf.empty()
+        lb.appendStr("  nvme: nda")
+        lb.appendDec(unitNum.to[UInt64]())
+        lb.appendStr(" v")
+        lb.appendDec((vs >> 16).to[UInt64]())
+        lb.appendStr(".")
+        lb.appendDec(((vs >> 8) & 0xff).to[UInt64]())
+        lb.appendStr(" (")
+        lb.appendDec(mediaSize >> 20)
+        lb.appendStr(" MiB, ")
+        lb.appendDec(sectorSize.to[UInt64]())
+        lb.appendStr("B, ")
+        lb.appendStr(if isMsix { "MSI-X" } else { "INTx" })
+        if view.hasIommu { lb.appendStr(", IOMMU") }
+        lb.appendStr(")")
+        lb.flush()
+
+        let bdevId = try block.blockRegister(
+            prefix: "nda",
+            unit: unitNum,
+            leaseId: lid,
+            sectorSize: sectorSize,
+            mediaSize: mediaSize,
+            readOnly: false,
+            drvCtx: ctx,
+            ioFn: nvmeDoIo
+        )
+        gNvme.withLock({ tbl => tbl.units[slotIdx].blkDevId = bdevId })
+        true
+    } catch _ {
+        false
+    }
+
+    if !initOk {
+        let _ = lease.leaseEnd(lid, cause: .failed)
+        gNvme.withLock({ tbl => tbl.units[slotIdx] = NvmeUnit.empty() })
+        throw errno.EIO
+    }
+}
+
+public func nvmeCount() -> Int {
+    gNvme.withLock({ tbl =>
+        var c: Int = 0
+        var i: Int = 0
+        while i < NVME_MAX_UNITS {
+            if tbl.units[i].inUse { c = c &+ 1 }
+            i = i &+ 1
+        }
+        c
+    })
+}
+
+public func nvmeForceUnbind(unit: UInt32) -> Int? {
+    let lid: UInt32 = gNvme.withLock({ tbl =>
+        var found = lease.LEASE_NONE
+        var i: Int = 0
+        while i < NVME_MAX_UNITS {
+            if tbl.units[i].inUse && tbl.units[i].unit == unit {
+                found = tbl.units[i].leaseId
+                break
+            }
+            i = i &+ 1
+        }
+        found
+    })
+    if lid == lease.LEASE_NONE { return nil }
+    let rep = lease.leaseEnd(lid, cause: .asked)
+    rep.leakedGrants
+}

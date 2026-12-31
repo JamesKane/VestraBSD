@@ -1,0 +1,294 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Layer 4 Zero-Unsafe Platform Bus Drivers: DesignWare APB I2C, PL061/DW-APB
+// GPIO, UART inventory, MMIO SDHCI binding, and minimal SCMI v2.0 mailbox peer.
+// Zero unsafe!
+
+module drivers.platform_bus
+forbid RawMemory, Mmio, Asm, Extern
+
+import core.exec_sched
+import core.lease
+import drivers.sdhci
+import foundation.errno
+import foundation.log
+import foundation.mmio
+import foundation.sync
+import foundation.types
+import machine.graph
+
+const PLAT_MAX_I2C: Int = 8
+const PLAT_MAX_GPIO: Int = 8
+
+struct PlatI2c {
+    var active: Bool
+    var regs: mmio.RegHandle
+
+    comptime static func empty() -> PlatI2c {
+        PlatI2c(active: false, regs: mmio.RegHandle.empty())
+    }
+}
+
+struct PlatGpio {
+    var active: Bool
+    var isPl061: Bool
+    var regs: mmio.RegHandle
+
+    comptime static func empty() -> PlatGpio {
+        PlatGpio(active: false, isPl061: false, regs: mmio.RegHandle.empty())
+    }
+}
+
+struct PlatScmi {
+    var active: Bool
+    var hasDoorbell: Bool
+    var shmem: mmio.RegHandle
+    var doorbell: mmio.RegHandle
+    var token: UInt16
+
+    comptime static func empty() -> PlatScmi {
+        PlatScmi(active: false, hasDoorbell: false, shmem: mmio.RegHandle.empty(), doorbell: mmio.RegHandle.empty(), token: 0)
+    }
+}
+
+struct PlatBusState {
+    var leaseId: UInt32
+    var i2c: [8]PlatI2c
+    var gpio: [8]PlatGpio
+    var scmi: PlatScmi
+    var i2cCount: UInt32
+    var gpioCount: UInt32
+    var uartCount: UInt32
+
+    comptime static func empty() -> PlatBusState {
+        PlatBusState(
+            leaseId: lease.LEASE_NONE,
+            i2c: [PlatI2c.empty(); 8],
+            gpio: [PlatGpio.empty(); 8],
+            scmi: PlatScmi.empty(),
+            i2cCount: 0,
+            gpioCount: 0,
+            uartCount: 0
+        )
+    }
+}
+
+static gPlatBus: sync.SpinLock[PlatBusState] = sync.SpinLock[PlatBusState].make(PlatBusState.empty())
+
+public struct PlatBusStats {
+    public var uarts: UInt32
+    public var i2cBuses: UInt32
+    public var gpioBanks: UInt32
+    public var scmiActive: Bool
+}
+
+public func scmiCall(
+    protoId: UInt8,
+    msgId: UInt8,
+    req: Span[UInt32],
+    resp: inout MutSpan[UInt32]
+) throws(errno.Errno) -> Int {
+    let (active, shmem, hasDb, db, tok): (Bool, mmio.RegHandle, Bool, mmio.RegHandle, UInt16) = gPlatBus.withLock({ st =>
+        if !st.scmi.active { return (false, mmio.RegHandle.empty(), false, mmio.RegHandle.empty(), 0) }
+        st.scmi.token = (st.scmi.token &+ 1) & 0x3ff
+        (true, st.scmi.shmem, st.scmi.hasDoorbell, st.scmi.doorbell, st.scmi.token)
+    })
+    if !active || !shmem.isValid() { throw errno.ENOENT }
+
+    let sl = shmem.live()
+    var freeOk = false
+    var i: Int = 0
+    while i < 100_000 {
+        if (sl.read32(mmio.RegRO32(offset: 0x04)) & 1) != 0 { freeOk = true; break }
+        i = i &+ 1
+    }
+    if !freeOk { throw errno.EBUSY }
+
+    let hdr: UInt32 = msgId.to[UInt32]() | (protoId.to[UInt32]() << 10) | (tok.to[UInt32]() << 18)
+    sl.write32(mmio.RegRW32(offset: 0x04), 0)
+    sl.write32(mmio.RegRW32(offset: 0x10), 0)
+    sl.write32(mmio.RegRW32(offset: 0x14), (4 &+ req.count * 4).toWrapping[UInt32]())
+    sl.write32(mmio.RegRW32(offset: 0x18), hdr)
+    i = 0
+    while i < req.count && i < 8 {
+        sl.write32(mmio.RegRW32(offset: (0x1c &+ i * 4).to[UInt]()), req.get(i) ?? 0)
+        i = i &+ 1
+    }
+    atomicFence(.seqCst)
+
+    if hasDb && db.isValid() {
+        db.live().write32(mmio.RegRW32(offset: 0x00), 1)
+    }
+
+    var done = false
+    i = 0
+    while i < 200_000 {
+        if (sl.read32(mmio.RegRO32(offset: 0x04)) & 1) != 0 { done = true; break }
+        i = i &+ 1
+    }
+    if !done { throw errno.ETIMEDOUT }
+
+    let rlen = sl.read32(mmio.RegRO32(offset: 0x14))
+    let status = sl.read32(mmio.RegRO32(offset: 0x1c))
+    if status != 0 { throw errno.EIO }
+    let payloadWords: Int = if rlen >= 8 { ((rlen &- 8) / 4).to[Int]() } else { 0 }
+    var copied: Int = 0
+    while copied < payloadWords && copied < resp.count && copied < 8 {
+        resp[copied] = sl.read32(mmio.RegRO32(offset: (0x20 &+ copied * 4).to[UInt]()))
+        copied = copied &+ 1
+    }
+    copied
+}
+
+public func i2cXfer(bus: Int, addr7: UInt16, tx: Span[UInt8], rx: inout MutSpan[UInt8]) throws(errno.Errno) {
+    let regs: mmio.RegHandle = gPlatBus.withLock({ st =>
+        if bus >= 0 && bus < PLAT_MAX_I2C && st.i2c[bus].active { st.i2c[bus].regs } else { mmio.RegHandle.empty() }
+    })
+    if !regs.isValid() { throw errno.ENOENT }
+    let lr = regs.live()
+    lr.write32(mmio.RegRW32(offset: 0x6c), 0) // IC_ENABLE = 0
+    lr.write32(mmio.RegRW32(offset: 0x00), 0x0065) // IC_CON
+    lr.write32(mmio.RegRW32(offset: 0x04), (addr7 & 0x7f).to[UInt32]()) // IC_TAR
+    lr.write32(mmio.RegRW32(offset: 0x6c), 1) // IC_ENABLE = 1
+
+    var i: Int = 0
+    while i < tx.count {
+        var cmd = (tx.get(i) ?? 0).to[UInt32]()
+        if i &+ 1 == tx.count && rx.count == 0 { cmd = cmd | (1 << 9) } // STOP
+        lr.write32(mmio.RegRW32(offset: 0x10), cmd)
+        i = i &+ 1
+    }
+    i = 0
+    while i < rx.count {
+        var cmd: UInt32 = 1 << 8 // READ
+        if i &+ 1 == rx.count { cmd = cmd | (1 << 9) } // STOP
+        lr.write32(mmio.RegRW32(offset: 0x10), cmd)
+        var got = false
+        var spins: Int = 0
+        while spins < 50_000 {
+            if (lr.read32(mmio.RegRO32(offset: 0x70)) & (1 << 3)) != 0 {
+                rx[i] = (lr.read32(mmio.RegRO32(offset: 0x10)) & 0xff).toWrapping[UInt8]()
+                got = true
+                break
+            }
+            spins = spins &+ 1
+        }
+        if !got { throw errno.ETIMEDOUT }
+        i = i &+ 1
+    }
+}
+
+public func gpioWrite(bank: Int, pin: UInt8, high: Bool) throws(errno.Errno) {
+    if pin >= 32 { throw errno.EINVAL }
+    let (regs, isPl061): (mmio.RegHandle, Bool) = gPlatBus.withLock({ st =>
+        if bank >= 0 && bank < PLAT_MAX_GPIO && st.gpio[bank].active {
+            (st.gpio[bank].regs, st.gpio[bank].isPl061)
+        } else {
+            (mmio.RegHandle.empty(), false)
+        }
+    })
+    if !regs.isValid() { throw errno.ENOENT }
+    let off: UInt = if isPl061 { 0x3fc } else { 0x00 }
+    let lr = regs.live()
+    var v = lr.read32(mmio.RegRO32(offset: off))
+    if high { v = v | (1 << pin.to[UInt32]()) } else { v = v & ~(1 << pin.to[UInt32]()) }
+    lr.write32(mmio.RegRW32(offset: off), v)
+}
+
+public func platformBusInit(_ g: graph.Graph) using exec_sched.Sleepable {
+    let lid: UInt32 = do {
+        try lease.leaseCreate(name: "platform-bus", parentId: lease.LEASE_NONE, ops: lease.LeaseOps.empty(), drvCtx: 0, busCtx: 0)
+    } catch _ { return }
+    lease.leaseMarkLive(lid)
+    gPlatBus.withLock({ st => st.leaseId = lid })
+
+    let bcnt = g.blockCount.to[Int]()
+    var i: Int = 0
+    while i < bcnt {
+        let bKind = g.blocks[i].kind
+        let bSub = g.blocks[i].subModel
+        let bState = g.blocks[i].state
+        let bRCnt = g.blocks[i].rangeCount
+        let bFirstR = g.blocks[i].firstRange.to[Int]()
+        if bState == graph.START_OK {
+            if bKind == graph.BLK_UART {
+                gPlatBus.withLock({ st => st.uartCount = st.uartCount &+ 1 })
+            } else if bKind == graph.BLK_I2C && bRCnt > 0 {
+                let pa = g.ranges[bFirstR].base
+                let sz: UInt64 = if g.ranges[bFirstR].size < 4096 { 4096 } else { g.ranges[bFirstR].size }
+                let rOpt: mmio.RegHandle? = do { try lease.leaseGrantRegs(lid, pa: types.PhysAddr(raw: pa), size: sz) } catch _ { nil }
+                if let r = rOpt {
+                    gPlatBus.withLock({ st =>
+                        let idx = st.i2cCount.to[Int]()
+                        if idx < PLAT_MAX_I2C {
+                            st.i2c[idx] = PlatI2c(active: true, regs: r)
+                            st.i2cCount = st.i2cCount &+ 1
+                        }
+                    })
+                }
+            } else if bKind == graph.BLK_GPIO && bRCnt > 0 {
+                let pa = g.ranges[bFirstR].base
+                let sz: UInt64 = if g.ranges[bFirstR].size < 4096 { 4096 } else { g.ranges[bFirstR].size }
+                let isPl = g.blocks[i].name.bytes[0] == b'p' && g.blocks[i].name.bytes[1] == b'l'
+                let rOpt: mmio.RegHandle? = do { try lease.leaseGrantRegs(lid, pa: types.PhysAddr(raw: pa), size: sz) } catch _ { nil }
+                if let r = rOpt {
+                    gPlatBus.withLock({ st =>
+                        let idx = st.gpioCount.to[Int]()
+                        if idx < PLAT_MAX_GPIO {
+                            st.gpio[idx] = PlatGpio(active: true, isPl061: isPl, regs: r)
+                            st.gpioCount = st.gpioCount &+ 1
+                        }
+                    })
+                }
+            } else if bKind == graph.BLK_SDHCI && bRCnt > 0 {
+                let pa = g.ranges[bFirstR].base
+                let sz: UInt64 = if g.ranges[bFirstR].size < 4096 { 4096 } else { g.ranges[bFirstR].size }
+                let _ = do {
+                    try sdhci.sdhciAttachMmio(basePa: pa, size: sz, parentLease: lid)
+                    true
+                } catch _ { false }
+            } else if bKind == graph.BLK_PEER && bSub == graph.PEER_SCMI && bRCnt > 0 {
+                let pa = g.ranges[bFirstR].base
+                let sz: UInt64 = if g.ranges[bFirstR].size < 4096 { 4096 } else { g.ranges[bFirstR].size }
+                let shOpt: mmio.RegHandle? = do { try lease.leaseGrantRegs(lid, pa: types.PhysAddr(raw: pa), size: sz) } catch _ { nil }
+                if let sh = shOpt {
+                    var hasDb = false
+                    var dbH = mmio.RegHandle.empty()
+                    if bRCnt >= 2 {
+                        let dpa = g.ranges[bFirstR &+ 1].base
+                        let dsz: UInt64 = if g.ranges[bFirstR &+ 1].size < 4096 { 4096 } else { g.ranges[bFirstR &+ 1].size }
+                        let dOpt: mmio.RegHandle? = do { try lease.leaseGrantRegs(lid, pa: types.PhysAddr(raw: dpa), size: dsz) } catch _ { nil }
+                        if let d = dOpt {
+                            hasDb = true
+                            dbH = d
+                        }
+                    }
+                    gPlatBus.withLock({ st =>
+                        st.scmi = PlatScmi(active: true, hasDoorbell: hasDb, shmem: sh, doorbell: dbH, token: 0)
+                    })
+                    log.logLine("  platform: SCMI v2.0 mailbox peer online")
+                }
+            }
+        }
+        i = i &+ 1
+    }
+
+    let st = platformBusStats()
+    var lb = log.LogBuf.empty()
+    lb.appendStr("  platform-bus: uarts=")
+    lb.appendDec(st.uarts.to[UInt64]())
+    lb.appendStr(" i2c=")
+    lb.appendDec(st.i2cBuses.to[UInt64]())
+    lb.appendStr(" gpio=")
+    lb.appendDec(st.gpioBanks.to[UInt64]())
+    lb.appendStr(" scmi=")
+    lb.appendDec(if st.scmiActive { 1 } else { 0 })
+    lb.flush()
+}
+
+public func platformBusStats() -> PlatBusStats {
+    gPlatBus.withLock({ st =>
+        PlatBusStats(uarts: st.uartCount, i2cBuses: st.i2cCount, gpioBanks: st.gpioCount, scmiActive: st.scmi.active)
+    })
+}

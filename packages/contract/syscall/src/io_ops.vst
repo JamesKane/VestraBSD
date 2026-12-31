@@ -12,6 +12,9 @@ import contract_syscall.m5_net_ops
 import contract_syscall.sysctl
 import core.exec_sched
 import core.mem_vmobj
+import drivers.pci
+import drivers.pci_types
+import drivers.xhci
 import foundation.errno
 import proc.table
 import signals
@@ -211,6 +214,10 @@ public func sysOpenAt(dirfd: Int32, pathPtr: UInt64, flags: UInt32, mode: UInt32
             let bpfId = try bpf.bpfOpen()
             fkind = fd.FILE_BPF
             auxId = bpfId
+        } else if st2.devKind == vnode.DEV_PCI {
+            fkind = fd.FILE_PCI
+        } else if st2.devKind == vnode.DEV_UKBD {
+            fkind = fd.FILE_UKBD
         } else if st2.devKind == vnode.DEV_FD {
             let targetFd = vnode.vfsDevUnitOf(vid).to[Int]()
             let dupd = try table.procFdDupMin(oldFd: targetFd, minFd: 0, cloexec: (flags & fd.O_CLOEXEC) != 0)
@@ -297,6 +304,24 @@ func readFileDesc(
 
     if f.kind == fd.FILE_BPF {
         return try readBpfFileDesc(bpfId: f.auxId, userBuf: userBuf, count: count, nonblock: nonblock)
+    }
+
+    if f.kind == fd.FILE_UKBD {
+        let step = if count < 256 { count } else { 256 }
+        var kSpan = kbuf.mutSpan()
+        var got = xhci.usbKbdRead(&kSpan, maxLen: step)
+        if got == 0 {
+            if nonblock { throw errno.EAGAIN }
+            var waits: Int = 0
+            while got == 0 && waits < 100 && !table.procHasPendingSig() {
+                exec_sched.wchanSleep(key: 0x554b_4244_0000_0001, timeoutMs: 20)
+                got = xhci.usbKbdRead(&kSpan, maxLen: step)
+                waits = waits &+ 1
+            }
+            if got == 0 && table.procHasPendingSig() { throw errno.EINTR }
+        }
+        if got > 0 && !uaccess.archCopyOut(userBuf, src: kbuf.span(), len: got) { throw errno.EFAULT }
+        return got.to[UInt64]()
     }
 
     if f.kind == fd.FILE_SOCKET {
@@ -1120,6 +1145,14 @@ public func sysIoctl(fdNum: Int, com: UInt64, dataPtr: UInt64) throws(errno.Errn
         return try m5_net_ops.handleBpfIoctl(bpfId: f.auxId, com: com, dataPtr: dataPtr)
     }
 
+    if f.kind == fd.FILE_PCI {
+        // PCIOCGETCONF = _IOWR('p', 10, struct pci_conf_io) = 0xc030700a
+        if com == 0xc030_700a {
+            return try handlePciGetConf(dataPtr: dataPtr)
+        }
+        throw errno.ENOTTY
+    }
+
     if f.kind == fd.FILE_SOCKET {
         return try m5_net_ops.handleNetIoctl(com: com, dataPtr: dataPtr)
     }
@@ -1523,6 +1556,96 @@ public func sysAccessAt(dfd: Int32, pathPtr: UInt64, amode: UInt32) using exec_s
     if (amode & 1) != 0 && st.kind == vnode.VREG && (st.mode & 0o111) == 0 {
         throw errno.EACCES
     }
+}
+
+func pciDriverNameFor(_ pd: pci_types.PciDev) -> Str {
+    if pd.classCode == 0x01 && pd.subClass == 0x08 && pd.progIf == 0x02 { return "nvme" }
+    if pd.vendorId == 0x8086 && pd.classCode == 0x02 && pd.subClass == 0x00 {
+        if pd.deviceId == 0x15f2 || pd.deviceId == 0x15f3 || pd.deviceId == 0x125b || pd.deviceId == 0x125c { return "igc" }
+        if pd.deviceId == 0x10c9 || pd.deviceId == 0x1533 { return "igb" }
+        return "em"
+    }
+    if pd.vendorId == 0x10ec && (pd.deviceId == 0x8125 || pd.deviceId == 0x8126) { return "rge" }
+    if pd.classCode == 0x0c && pd.subClass == 0x03 && pd.progIf == 0x30 { return "xhci" }
+    if pd.classCode == 0x08 && pd.subClass == 0x05 { return "sdhci" }
+    if pd.vendorId == 0x1af4 { return "virtio_pci" }
+    if pd.classCode == 0x06 && pd.subClass == 0x00 { return "hostb" }
+    if pd.classCode == 0x06 && pd.subClass == 0x01 { return "isab" }
+    "none"
+}
+
+func handlePciGetConf(dataPtr: UInt64) throws(errno.Errno) -> UInt64 {
+    // struct pci_conf_io (48 bytes):
+    // +16: match_buf_len (u32), +20: num_matches (u32), +24: matches (u64),
+    // +32: offset (u32), +36: generation (u32), +40: status (u32)
+    var cio: [48]UInt8 = [0; 48]
+    var cSpan = cio.mutSpan()
+    if !uaccess.archCopyIn(dataPtr, dst: &cSpan, len: 48) { throw errno.EFAULT }
+    let matchBufLen: UInt32 = cio[16].to[UInt32]() | (cio[17].to[UInt32]() << 8) | (cio[18].to[UInt32]() << 16) | (cio[19].to[UInt32]() << 24)
+    let matchesPtr: UInt64 = cio[24].to[UInt64]() | (cio[25].to[UInt64]() << 8) | (cio[26].to[UInt64]() << 16) | (cio[27].to[UInt64]() << 24)
+        | (cio[28].to[UInt64]() << 32) | (cio[29].to[UInt64]() << 40) | (cio[30].to[UInt64]() << 48) | (cio[31].to[UInt64]() << 56)
+    let startOff: Int = (cio[32].to[UInt32]() | (cio[33].to[UInt32]() << 8) | (cio[34].to[UInt32]() << 16) | (cio[35].to[UInt32]() << 24)).to[Int]()
+
+    let total = pci.pciDeviceCount()
+    let maxOut: Int = if matchesPtr != 0 && matchBufLen >= 128 { (matchBufLen / 128).to[Int]() } else { 0 }
+    var idx = startOff
+    var written: Int = 0
+    while idx < total && written < maxOut {
+        if let pd = pci.pciGetDevice(idx) {
+            var pc: [128]UInt8 = [0; 128]
+            // pc_sel: domain=0 (+0..3), bus (+4), dev (+5), func (+6)
+            pc[4] = pd.bus
+            pc[5] = pd.dev
+            pc[6] = pd.funcNum
+            pc[8] = 0 // pc_hdr
+            // pc_vendor (+14), pc_device (+16)
+            pc[14] = (pd.vendorId & 0xff).toWrapping[UInt8]()
+            pc[15] = (pd.vendorId >> 8).toWrapping[UInt8]()
+            pc[16] = (pd.deviceId & 0xff).toWrapping[UInt8]()
+            pc[17] = (pd.deviceId >> 8).toWrapping[UInt8]()
+            pc[18] = pd.classCode
+            pc[19] = pd.subClass
+            pc[20] = pd.progIf
+            pc[21] = 0
+            let dname = pciDriverNameFor(pd)
+            var ni: Int = 0
+            for b in dname.bytes() {
+                if ni < 16 { pc[22 &+ ni] = b; ni = ni &+ 1 }
+            }
+            pc[22 &+ ni] = 0
+            // Compute per-driver unit number (0, 1, ...) across preceding PCI slots
+            var drvUnit: UInt64 = 0
+            var pi: Int = 0
+            while pi < idx {
+                if let prev = pci.pciGetDevice(pi) {
+                    if pciDriverNameFor(prev) == dname {
+                        drvUnit = drvUnit &+ 1
+                    }
+                }
+                pi = pi &+ 1
+            }
+            // pd_unit (+40..47)
+            pc[40] = (drvUnit & 0xff).toWrapping[UInt8]()
+            // pc_reported_len (+56..63) = 128
+            pc[56] = 128
+            if !uaccess.archCopyOut(matchesPtr &+ (written * 128).to[UInt64](), src: pc.span(), len: 128) {
+                throw errno.EFAULT
+            }
+            written = written &+ 1
+        }
+        idx = idx &+ 1
+    }
+    let w32 = written.toWrapping[UInt32]()
+    cio[20] = (w32 & 0xff).toWrapping[UInt8](); cio[21] = ((w32 >> 8) & 0xff).toWrapping[UInt8]()
+    cio[22] = ((w32 >> 16) & 0xff).toWrapping[UInt8](); cio[23] = ((w32 >> 24) & 0xff).toWrapping[UInt8]()
+    let o32 = idx.toWrapping[UInt32]()
+    cio[32] = (o32 & 0xff).toWrapping[UInt8](); cio[33] = ((o32 >> 8) & 0xff).toWrapping[UInt8]()
+    cio[34] = ((o32 >> 16) & 0xff).toWrapping[UInt8](); cio[35] = ((o32 >> 24) & 0xff).toWrapping[UInt8]()
+    cio[36] = 1; cio[37] = 0; cio[38] = 0; cio[39] = 0 // generation = 1
+    let status: UInt32 = if idx < total { 2 } else { 0 } // PCI_GETCONF_MORE_DEVS / PCI_GETCONF_LAST_DEVICE
+    cio[40] = (status & 0xff).toWrapping[UInt8](); cio[41] = 0; cio[42] = 0; cio[43] = 0
+    if !uaccess.archCopyOut(dataPtr, src: cio.span(), len: 48) { throw errno.EFAULT }
+    0
 }
 
 public func sysGetRandom(bufPtr: UInt64, want: Int) using exec_sched.Sleepable throws(errno.Errno) -> UInt64 {

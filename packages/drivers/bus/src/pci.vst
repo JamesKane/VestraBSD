@@ -11,10 +11,15 @@ forbid RawMemory, Mmio, Asm, Extern
 import core.exec_platform
 import core.exec_sched
 import core.lease
+import drivers.e1000
+import drivers.nvme
 import drivers.pci_types
+import drivers.rge
+import drivers.sdhci
 import drivers.virtio_blk
 import drivers.virtio_net
 import drivers.virtio_rng
+import drivers.xhci
 import foundation.errno
 import foundation.log
 import foundation.mmio
@@ -163,6 +168,13 @@ public func pciDeviceCount() -> Int {
     gPciBus.withLock({ st => st.devCount })
 }
 
+public func pciGetDevice(_ idx: Int) -> pci_types.PciDev? {
+    if idx < 0 || idx >= PCI_MAX_DEVS { return nil }
+    gPciBus.withLock({ st =>
+        if idx < st.devCount && st.devs[idx].inUse { st.devs[idx].clone() } else { nil }
+    })
+}
+
 public func pciProbeAll() using exec_sched.Sleepable throws(errno.Errno) {
     let (ecamPa, ecamSize) = exec_platform.busPciEcamRange()
     if ecamPa == 0 || ecamSize == 0 {
@@ -196,11 +208,58 @@ public func pciProbeAll() using exec_sched.Sleepable throws(errno.Errno) {
     lb.appendStr(" device(s)")
     lb.flush()
 
-    // Attach matched drivers (virtio-blk & virtio-rng).
+    // Attach matched drivers (NVMe, Intel e1000e/igb/igc, Realtek rge, USB xHCI, SDHCI, virtio-*).
     var i: Int = 0
     while i < count {
         let pd: pci_types.PciDev = gPciBus.withLock({ st => st.devs[i].clone() })
-        if pd.vendorId == 0x1af4 {
+        if pd.classCode == 0x01 && pd.subClass == 0x08 && pd.progIf == 0x02 {
+            // NVMe PCIe storage controller
+            let _ = do {
+                try nvme.nvmeAttach(pd)
+                true
+            } catch _ {
+                log.logLine("  pci: nvme attach failed")
+                false
+            }
+        } else if pd.vendorId == 0x8086 && pd.classCode == 0x02 && pd.subClass == 0x00 {
+            if pd.deviceId == 0x10d3 || pd.deviceId == 0x100e || pd.deviceId == 0x100f
+                || pd.deviceId == 0x10c9 || pd.deviceId == 0x1533 || pd.deviceId == 0x15f2
+                || pd.deviceId == 0x15f3 || pd.deviceId == 0x125b || pd.deviceId == 0x125c
+            {
+                let _ = do {
+                    try e1000.e1000Attach(pd)
+                    true
+                } catch _ {
+                    log.logLine("  pci: e1000 attach failed")
+                    false
+                }
+            }
+        } else if pd.vendorId == 0x10ec && (pd.deviceId == 0x8125 || pd.deviceId == 0x8126) {
+            let _ = do {
+                try rge.rgeAttach(pd)
+                true
+            } catch _ {
+                log.logLine("  pci: rge attach failed")
+                false
+            }
+        } else if pd.classCode == 0x0c && pd.subClass == 0x03 && pd.progIf == 0x30 {
+            // USB 3.x xHCI Host Controller
+            let _ = do {
+                try xhci.xhciAttach(pd)
+                true
+            } catch _ {
+                log.logLine("  pci: xhci attach failed")
+                false
+            }
+        } else if pd.classCode == 0x08 && pd.subClass == 0x05 {
+            // PCI SDHCI Host Controller
+            let _ = do {
+                try sdhci.sdhciAttachPci(pd)
+                true
+            } catch _ {
+                false
+            }
+        } else if pd.vendorId == 0x1af4 {
             if pd.deviceId == 0x1001 || pd.deviceId == 0x1042 {
                 let _ = do {
                     try virtio_blk.virtioBlkAttach(pd)

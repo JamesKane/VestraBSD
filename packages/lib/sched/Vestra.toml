@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: BSD-2-Clause
+# Copyright (c) 2026, James R Kane
+#
+# Layer 2 zero-unsafe CPU-class & energy/fairness scheduler policy library (docs/lld/scheduler.md).
+
+[package]
+name = "schedlib"
+targets = ["vestrabsd-amd64", "vestrabsd-arm64", "vestrabsd-riscv64"]
+forbid = ["RawMemory", "Mmio", "Asm", "Extern"]
+
+[dependencies]
+platform   = { path = "../../platform" }
+foundation = { path = "../../foundation" }
+
+[modules]
+"schedlib" = ["src/sched.vst"]
+
+[build]
+nofp = true

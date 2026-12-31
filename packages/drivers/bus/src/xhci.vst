@@ -1,0 +1,1331 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Layer 4 Zero-Unsafe USB xHCI 1.1 Host Controller Driver + Class Drivers:
+//   - USB Hub recognition
+//   - USB HID Boot Keyboard (ukbd0 -> console TTY + /dev/ukbd0)
+//   - USB Mass Storage BOT/SCSI (da0 -> GEOM block device)
+// Operates strictly inside L3 leases and IOMMU-backed DMA views (docs/lld/usb.md).
+// Zero unsafe!
+
+module drivers.xhci
+forbid RawMemory, Mmio, Asm, Extern
+
+import core.dma
+import core.exec_sched
+import core.lease
+import drivers.block
+import drivers.pci_types
+import foundation.errno
+import foundation.log
+import foundation.mmio
+import foundation.sync
+import foundation.types
+import lease_core
+
+const XHCI_MAX_CTRLS: Int = 2
+const XHCI_MAX_SLOTS: Int = 8
+const XHCI_RING_TRBS: UInt32 = 64
+const XHCI_WCHAN_BASE: UInt64 = 0x5642_5848_4349_0000
+
+const TRB_NORMAL: UInt32 = 1
+const TRB_SETUP: UInt32 = 2
+const TRB_DATA: UInt32 = 3
+const TRB_STATUS: UInt32 = 4
+const TRB_LINK: UInt32 = 6
+const TRB_ENABLE_SLOT: UInt32 = 9
+const TRB_ADDRESS_DEV: UInt32 = 11
+const TRB_CONFIG_EP: UInt32 = 12
+const TRB_TRANSFER_EVT: UInt32 = 32
+const TRB_CMD_COMP_EVT: UInt32 = 33
+
+public struct UsbStats {
+    public var controllers: UInt32
+    public var devicesAttached: UInt32
+    public var keyboards: UInt32
+    public var disks: UInt32
+    public var hubs: UInt32
+    public var kbdKeysRx: UInt64
+
+    public comptime static func empty() -> UsbStats {
+        UsbStats(controllers: 0, devicesAttached: 0, keyboards: 0, disks: 0, hubs: 0, kbdKeysRx: 0)
+    }
+}
+
+struct XhciRing {
+    var dma: dma.DmaCoherentHandle
+    var enq: UInt32
+    var cycle: UInt32
+
+    comptime static func empty() -> XhciRing {
+        XhciRing(dma: dma.DmaCoherentHandle.empty(), enq: 0, cycle: 1)
+    }
+}
+
+struct XhciKbd {
+    var active: Bool
+    var slotId: UInt8
+    var epDci: UInt8
+    var maxPkt: UInt16
+    var ring: XhciRing
+    var bufDma: dma.DmaCoherentHandle
+    var prevRep: [8]UInt8
+
+    comptime static func empty() -> XhciKbd {
+        XhciKbd(
+            active: false, slotId: 0, epDci: 0, maxPkt: 8,
+            ring: XhciRing.empty(), bufDma: dma.DmaCoherentHandle.empty(), prevRep: [0; 8]
+        )
+    }
+}
+
+struct XhciMsd {
+    var active: Bool
+    var slotId: UInt8
+    var epInDci: UInt8
+    var epOutDci: UInt8
+    var sectorSize: UInt32
+    var mediaSize: UInt64
+    var tag: UInt32
+    var blkDevId: UInt32
+    var inRing: XhciRing
+    var outRing: XhciRing
+    var cbwDma: dma.DmaCoherentHandle
+    var cswDma: dma.DmaCoherentHandle
+
+    comptime static func empty() -> XhciMsd {
+        XhciMsd(
+            active: false, slotId: 0, epInDci: 0, epOutDci: 0,
+            sectorSize: 512, mediaSize: 0, tag: 0, blkDevId: 0,
+            inRing: XhciRing.empty(), outRing: XhciRing.empty(),
+            cbwDma: dma.DmaCoherentHandle.empty(), cswDma: dma.DmaCoherentHandle.empty()
+        )
+    }
+}
+
+struct XhciCtrl {
+    var inUse: Bool
+    var unit: UInt32
+    var pci: pci_types.PciDev
+    var leaseId: UInt32
+    var view: dma.MemView
+    var regs: mmio.RegHandle
+    var opOff: UInt
+    var rtOff: UInt
+    var dbOff: UInt
+    var ctxStride: Int
+    var maxSlots: UInt8
+    var maxPorts: UInt8
+    var isMsix: Bool
+    var stopped: Bool
+
+    var dcbaaDma: dma.DmaCoherentHandle
+    var scratchArrDma: dma.DmaCoherentHandle
+    var scratchBufsDma: dma.DmaCoherentHandle
+    var erstDma: dma.DmaCoherentHandle
+    var evtDma: dma.DmaCoherentHandle
+    var ctrlBufDma: dma.DmaCoherentHandle
+    var evtDeq: UInt32
+    var evtCycle: UInt32
+    var cmdRing: XhciRing
+
+    var slotOutCtx: [8]dma.DmaCoherentHandle
+    var slotInCtx: [8]dma.DmaCoherentHandle
+    var ep0Ring: [8]XhciRing
+
+    var cmdDone: Bool
+    var cmdCc: UInt8
+    var cmdSlot: UInt8
+    // Flattened [slot * 32 + ep] for slot in 0..8, ep in 0..32 (256 entries)
+    var xferDone: [256]Bool
+    var xferCc: [256]UInt8
+    var xferRem: [256]UInt32
+
+    var kbd: XhciKbd
+    var msd: XhciMsd
+
+    comptime static func empty() -> XhciCtrl {
+        XhciCtrl(
+            inUse: false, unit: 0, pci: pci_types.PciDev.empty(),
+            leaseId: lease.LEASE_NONE, view: dma.MemView.default64(),
+            regs: mmio.RegHandle.empty(), opOff: 0, rtOff: 0, dbOff: 0,
+            ctxStride: 32, maxSlots: 0, maxPorts: 0, isMsix: false, stopped: false,
+            dcbaaDma: dma.DmaCoherentHandle.empty(),
+            scratchArrDma: dma.DmaCoherentHandle.empty(),
+            scratchBufsDma: dma.DmaCoherentHandle.empty(),
+            erstDma: dma.DmaCoherentHandle.empty(),
+            evtDma: dma.DmaCoherentHandle.empty(),
+            ctrlBufDma: dma.DmaCoherentHandle.empty(),
+            evtDeq: 0, evtCycle: 1, cmdRing: XhciRing.empty(),
+            slotOutCtx: [dma.DmaCoherentHandle.empty(); 8],
+            slotInCtx: [dma.DmaCoherentHandle.empty(); 8],
+            ep0Ring: [XhciRing.empty(); 8],
+            cmdDone: false, cmdCc: 0, cmdSlot: 0,
+            xferDone: [false; 256], xferCc: [0; 256], xferRem: [0; 256],
+            kbd: XhciKbd.empty(), msd: XhciMsd.empty()
+        )
+    }
+}
+
+struct XhciTable {
+    var ctrls: [2]XhciCtrl
+    var nextUnit: UInt32
+    var nextDa: UInt32
+    var devicesAttached: UInt32
+    var keyboards: UInt32
+    var disks: UInt32
+    var hubs: UInt32
+
+    comptime static func empty() -> XhciTable {
+        XhciTable(
+            ctrls: [XhciCtrl.empty(); 2],
+            nextUnit: 0, nextDa: 0,
+            devicesAttached: 0, keyboards: 0, disks: 0, hubs: 0
+        )
+    }
+}
+
+struct KbdRingState {
+    var buf: [256]UInt8
+    var head: Int
+    var tail: Int
+    var count: Int
+    var keysRx: UInt64
+    var cb: (fn(UInt8) -> Unit)?
+
+    comptime static func empty() -> KbdRingState {
+        KbdRingState(buf: [0; 256], head: 0, tail: 0, count: 0, keysRx: 0, cb: nil)
+    }
+}
+
+static gXhci: sync.SpinLock[XhciTable] = sync.SpinLock[XhciTable].make(XhciTable.empty())
+static gKbdRing: sync.SpinLock[KbdRingState] = sync.SpinLock[KbdRingState].make(KbdRingState.empty())
+
+// MARK: - Ring & Event Helpers
+
+func xhciRingAlloc(lid: UInt32, view: dma.MemView) throws(errno.Errno) -> XhciRing {
+    let h = try dma.dmaAllocCoherent(leaseId: lid, view: view, byteLen: 4096)
+    XhciRing(dma: h, enq: 0, cycle: 1)
+}
+
+func xhciRingPush(_ r: inout XhciRing, param: UInt64, status: UInt32, control: UInt32) {
+    if r.enq >= XHCI_RING_TRBS &- 1 {
+        let loff = r.enq.to[Int]() * 16
+        dma.dmaWriteU64(r.dma, at: loff, r.dma.busAddr)
+        dma.dmaWriteU32(r.dma, at: loff &+ 8, 0)
+        dma.dmaFence()
+        dma.dmaWriteU32(r.dma, at: loff &+ 12, (TRB_LINK << 10) | (1 << 1) | r.cycle)
+        r.enq = 0
+        r.cycle = r.cycle ^ 1
+    }
+    let off = r.enq.to[Int]() * 16
+    dma.dmaWriteU64(r.dma, at: off, param)
+    dma.dmaWriteU32(r.dma, at: off &+ 8, status)
+    dma.dmaFence()
+    dma.dmaWriteU32(r.dma, at: off &+ 12, (control & ~1) | r.cycle)
+    r.enq = r.enq &+ 1
+}
+
+func xhciRingDoorbell(_ regs: mmio.RegHandle, dbOff: UInt, slot: UInt8, target: UInt8) {
+    dma.dmaFence()
+    regs.live().write32(mmio.RegRW32(offset: dbOff &+ (slot.to[UInt]() * 4)), target.to[UInt32]())
+}
+
+func xhciDrainEvents(_ u: Int, _ ctx: UInt64) -> Bool {
+    let any: Bool = gXhci.withLock({ tbl =>
+        if !tbl.ctrls[u].inUse || !tbl.ctrls[u].evtDma.isValid() {
+            return false
+        }
+        let evt = tbl.ctrls[u].evtDma
+        dma.dmaFence()
+        var moved = false
+        var i: UInt32 = 0
+        while i < XHCI_RING_TRBS {
+            let deq = tbl.ctrls[u].evtDeq
+            let off = deq.to[Int]() * 16
+            let ctrl = dma.dmaReadU32(evt, at: off &+ 12)
+            if (ctrl & 1) != tbl.ctrls[u].evtCycle { break }
+            let status = dma.dmaReadU32(evt, at: off &+ 8)
+            let trbType = (ctrl >> 10) & 0x3f
+            let cc = ((status >> 24) & 0xff).toWrapping[UInt8]()
+            let slot = ((ctrl >> 24) & 0xff).toWrapping[UInt8]()
+            let epId = ((ctrl >> 16) & 0x1f).toWrapping[UInt8]()
+
+            if trbType == TRB_CMD_COMP_EVT {
+                tbl.ctrls[u].cmdCc = cc
+                tbl.ctrls[u].cmdSlot = slot
+                tbl.ctrls[u].cmdDone = true
+            } else if trbType == TRB_TRANSFER_EVT {
+                if slot.to[Int]() < XHCI_MAX_SLOTS && epId < 32 {
+                    let k = slot.to[Int]() * 32 &+ epId.to[Int]()
+                    tbl.ctrls[u].xferCc[k] = cc
+                    tbl.ctrls[u].xferRem[k] = status & 0x00ff_ffff
+                    tbl.ctrls[u].xferDone[k] = true
+                }
+            }
+            var nd = deq &+ 1
+            if nd >= XHCI_RING_TRBS {
+                nd = 0
+                tbl.ctrls[u].evtCycle = tbl.ctrls[u].evtCycle ^ 1
+            }
+            tbl.ctrls[u].evtDeq = nd
+            moved = true
+            i = i &+ 1
+        }
+        // Update ERDP & clear IMAN.IP BEFORE releasing lock so level-triggered INTx
+        // deasserts prior to IRQ re-enable!
+        if moved && tbl.ctrls[u].regs.isValid() {
+            let rtOff = tbl.ctrls[u].rtOff
+            let lr = tbl.ctrls[u].regs.live()
+            let erdp = (evt.busAddr &+ (tbl.ctrls[u].evtDeq.to[UInt64]() * 16)) | (1 << 3)
+            lr.write32(mmio.RegRW32(offset: rtOff &+ 0x38), (erdp & 0xffff_ffff).toWrapping[UInt32]())
+            lr.write32(mmio.RegRW32(offset: rtOff &+ 0x3c), (erdp >> 32).toWrapping[UInt32]())
+            let iman = lr.read32(mmio.RegRO32(offset: rtOff &+ 0x20))
+            lr.write32(mmio.RegRW32(offset: rtOff &+ 0x20), iman | 1)
+        }
+        moved
+    })
+    if any {
+        exec_sched.wchanWakeAll(key: XHCI_WCHAN_BASE &+ ctx)
+    }
+    any
+}
+
+func xhciIrqHandler(_ ctx: UInt64) -> Bool {
+    let u = ctx.to[Int]()
+    if u < 0 || u >= XHCI_MAX_CTRLS { return false }
+    let (valid, regs, opOff, isMsix): (Bool, mmio.RegHandle, UInt, Bool) = gXhci.withLock({ tbl =>
+        if tbl.ctrls[u].inUse { (true, tbl.ctrls[u].regs, tbl.ctrls[u].opOff, tbl.ctrls[u].isMsix) }
+        else { (false, mmio.RegHandle.empty(), 0, false) }
+    })
+    if !valid || !regs.isValid() { return false }
+    let lr = regs.live()
+    let sts = lr.read32(mmio.RegRO32(offset: opOff &+ 0x04))
+    if (sts & (1 << 3)) != 0 {
+        lr.write32(mmio.RegRW32(offset: opOff &+ 0x04), 1 << 3) // EINT
+    }
+    let handled = xhciDrainEvents(u, ctx)
+    handled || isMsix
+}
+
+func xhciCmdSync(u: Int, ctx: UInt64, param: UInt64, status: UInt32, control: UInt32) -> (Bool, UInt8) {
+    let (regs, dbOff): (mmio.RegHandle, UInt) = gXhci.withLock({ tbl =>
+        tbl.ctrls[u].cmdDone = false
+        tbl.ctrls[u].cmdCc = 0
+        tbl.ctrls[u].cmdSlot = 0
+        xhciRingPush(&tbl.ctrls[u].cmdRing, param: param, status: status, control: control)
+        (tbl.ctrls[u].regs, tbl.ctrls[u].dbOff)
+    })
+    if regs.isValid() {
+        xhciRingDoorbell(regs, dbOff: dbOff, slot: 0, target: 0)
+    }
+    var spins: Int = 0
+    while spins < 1_000_000 {
+        let _ = xhciDrainEvents(u, ctx)
+        let (done, cc, sl): (Bool, UInt8, UInt8) = gXhci.withLock({ tbl =>
+            (tbl.ctrls[u].cmdDone, tbl.ctrls[u].cmdCc, tbl.ctrls[u].cmdSlot)
+        })
+        if done {
+            return (cc == 1, sl)
+        }
+        spins = spins &+ 1
+    }
+    (false, 0)
+}
+
+func xhciWaitXferPoll(u: Int, ctx: UInt64, slot: UInt8, epDci: UInt8) -> (Bool, UInt32) {
+    let k = slot.to[Int]() * 32 &+ epDci.to[Int]()
+    var spins: Int = 0
+    while spins < 1_500_000 {
+        let _ = xhciDrainEvents(u, ctx)
+        let (stopped, done, cc, rem): (Bool, Bool, UInt8, UInt32) = gXhci.withLock({ tbl =>
+            if !tbl.ctrls[u].inUse || tbl.ctrls[u].stopped { return (true, false, 0, 0) }
+            (false, tbl.ctrls[u].xferDone[k], tbl.ctrls[u].xferCc[k], tbl.ctrls[u].xferRem[k])
+        })
+        if stopped { return (false, 0) }
+        if done {
+            return (cc == 1 || cc == 13, rem)
+        }
+        spins = spins &+ 1
+    }
+    (false, 0)
+}
+
+func xhciWaitXferSleep(u: Int, ctx: UInt64, slot: UInt8, epDci: UInt8) using exec_sched.Sleepable -> (Bool, UInt32) {
+    let k = slot.to[Int]() * 32 &+ epDci.to[Int]()
+    var waits: Int = 0
+    while waits < 500 {
+        let _ = xhciDrainEvents(u, ctx)
+        let (stopped, done, cc, rem): (Bool, Bool, UInt8, UInt32) = gXhci.withLock({ tbl =>
+            if !tbl.ctrls[u].inUse || tbl.ctrls[u].stopped { return (true, false, 0, 0) }
+            (false, tbl.ctrls[u].xferDone[k], tbl.ctrls[u].xferCc[k], tbl.ctrls[u].xferRem[k])
+        })
+        if stopped { return (false, 0) }
+        if done {
+            return (cc == 1 || cc == 13, rem)
+        }
+        exec_sched.wchanSleep(key: XHCI_WCHAN_BASE &+ ctx, timeoutMs: 5)
+        waits = waits &+ 1
+    }
+    (false, 0)
+}
+
+func xhciCtrlXfer(
+    u: Int,
+    ctx: UInt64,
+    slot: UInt8,
+    bmReq: UInt8,
+    bReq: UInt8,
+    wVal: UInt16,
+    wIdx: UInt16,
+    wLen: UInt16,
+    dataOut: inout MutSpan[UInt8]
+) -> Bool {
+    if slot == 0 || slot.to[Int]() >= XHCI_MAX_SLOTS || wLen > 1024 { return false }
+    let dirIn = (bmReq & 0x80) != 0
+    let setupPkt: UInt64 = bmReq.to[UInt64]()
+        | (bReq.to[UInt64]() << 8)
+        | (wVal.to[UInt64]() << 16)
+        | (wIdx.to[UInt64]() << 32)
+        | (wLen.to[UInt64]() << 48)
+    let trt: UInt32 = if wLen == 0 { 0 } else if dirIn { 3 } else { 2 }
+
+    let (regs, dbOff, ctrlBuf): (mmio.RegHandle, UInt, dma.DmaCoherentHandle) = gXhci.withLock({ tbl =>
+        let si = slot.to[Int]()
+        tbl.ctrls[u].xferDone[si * 32 &+ 1] = false
+        xhciRingPush(&tbl.ctrls[u].ep0Ring[si], param: setupPkt, status: 8, control: (TRB_SETUP << 10) | (1 << 6) | (trt << 16))
+        if wLen > 0 {
+            let dFlag: UInt32 = if dirIn { 1 << 16 } else { 0 }
+            xhciRingPush(&tbl.ctrls[u].ep0Ring[si], param: tbl.ctrls[u].ctrlBufDma.busAddr, status: wLen.to[UInt32](), control: (TRB_DATA << 10) | dFlag)
+        }
+        let sFlag: UInt32 = if wLen > 0 && dirIn { 0 } else { 1 << 16 }
+        xhciRingPush(&tbl.ctrls[u].ep0Ring[si], param: 0, status: 0, control: (TRB_STATUS << 10) | (1 << 5) | sFlag)
+        (tbl.ctrls[u].regs, tbl.ctrls[u].dbOff, tbl.ctrls[u].ctrlBufDma)
+    })
+    if regs.isValid() {
+        xhciRingDoorbell(regs, dbOff: dbOff, slot: slot, target: 1)
+    }
+    let (ok, _) = xhciWaitXferPoll(u: u, ctx: ctx, slot: slot, epDci: 1)
+    if ok && wLen > 0 && dirIn {
+        var i: Int = 0
+        let n = if wLen.to[Int]() < dataOut.count { wLen.to[Int]() } else { dataOut.count }
+        while i < n {
+            dataOut[i] = dma.dmaReadU8(ctrlBuf, at: i)
+            i = i &+ 1
+        }
+    }
+    ok
+}
+
+// MARK: - USB HID Boot Keyboard (ukbd0)
+
+func hidKeycodeToAscii(_ code: UInt8, mods: UInt8) -> UInt8 {
+    let shift = (mods & 0x22) != 0
+    let ctrl = (mods & 0x11) != 0
+    if code >= 0x04 && code <= 0x1d {
+        let base = b'a' &+ (code &- 0x04)
+        if ctrl { return (base &- b'a') &+ 1 }
+        return if shift { (base &- b'a') &+ b'A' } else { base }
+    }
+    if code >= 0x1e && code <= 0x27 {
+        let idx = (code &- 0x1e).to[Int]()
+        if shift {
+            if idx == 0 { return b'!' } else if idx == 1 { return b'@' }
+            else if idx == 2 { return b'#' } else if idx == 3 { return b'$' }
+            else if idx == 4 { return b'%' } else if idx == 5 { return b'^' }
+            else if idx == 6 { return b'&' } else if idx == 7 { return b'*' }
+            else if idx == 8 { return b'(' } else { return b')' }
+        } else {
+            return if idx == 9 { b'0' } else { b'1' &+ idx.toWrapping[UInt8]() }
+        }
+    }
+    if code == 0x28 { return 0x0a } // Enter -> '\n'
+    if code == 0x29 { return 0x1b } // Esc
+    if code == 0x2a { return 0x08 } // Backspace
+    if code == 0x2b { return 0x09 } // Tab
+    if code == 0x2c { return b' ' }
+    if code == 0x2d { return if shift { b'_' } else { b'-' } }
+    if code == 0x2e { return if shift { b'+' } else { b'=' } }
+    if code == 0x2f { return if shift { b'{' } else { b'[' } }
+    if code == 0x30 { return if shift { b'}' } else { b']' } }
+    if code == 0x31 { return if shift { b'|' } else { b'\\' } }
+    if code == 0x33 { return if shift { b':' } else { b';' } }
+    if code == 0x34 { return if shift { b'"' } else { b'\'' } }
+    if code == 0x35 { return if shift { b'~' } else { b'`' } }
+    if code == 0x36 { return if shift { b'<' } else { b',' } }
+    if code == 0x37 { return if shift { b'>' } else { b'.' } }
+    if code == 0x38 { return if shift { b'?' } else { b'/' } }
+    0
+}
+
+func kbdEmitChar(_ ch: UInt8) {
+    let cb: (fn(UInt8) -> Unit)? = gKbdRing.withLock({ kr =>
+        if kr.count < 256 {
+            kr.buf[kr.tail] = ch
+            kr.tail = (kr.tail &+ 1) & 255
+            kr.count = kr.count &+ 1
+        }
+        kr.keysRx = kr.keysRx &+ 1
+        kr.cb
+    })
+    if let f = cb { f(ch) }
+}
+
+func xhciKbdWorker(_ arg: UInt64) using exec_sched.Sleepable {
+    let u = arg.to[Int]()
+    if u < 0 || u >= XHCI_MAX_CTRLS { return }
+
+    while true {
+        let (alive, lid, slotId, epDci, reqLen): (Bool, UInt32, UInt8, UInt8, UInt32) = gXhci.withLock({ tbl =>
+            if !tbl.ctrls[u].inUse || tbl.ctrls[u].stopped || !tbl.ctrls[u].kbd.active {
+                (false, lease.LEASE_NONE, 0, 0, 8)
+            } else {
+                let mp = tbl.ctrls[u].kbd.maxPkt
+                let rl: UInt32 = if mp > 0 && mp <= 64 { mp.to[UInt32]() } else { 8 }
+                (true, tbl.ctrls[u].leaseId, tbl.ctrls[u].kbd.slotId, tbl.ctrls[u].kbd.epDci, rl)
+            }
+        })
+        if !alive || lid == lease.LEASE_NONE { return }
+
+        let gateTokOpt: lease_core.GateToken? = do {
+            try lease.leaseEnter(lid)
+        } catch _ { nil }
+        if let gateTok = sink gateTokOpt {
+            defer { lease.leaseLeave(gateTok) }
+            let (regs, dbOff, bufDma): (mmio.RegHandle, UInt, dma.DmaCoherentHandle) = gXhci.withLock({ tbl =>
+                let k = slotId.to[Int]() * 32 &+ epDci.to[Int]()
+                tbl.ctrls[u].xferDone[k] = false
+                xhciRingPush(&tbl.ctrls[u].kbd.ring, param: tbl.ctrls[u].kbd.bufDma.busAddr, status: reqLen, control: (TRB_NORMAL << 10) | (1 << 5) | (1 << 2))
+                (tbl.ctrls[u].regs, tbl.ctrls[u].dbOff, tbl.ctrls[u].kbd.bufDma)
+            })
+            if regs.isValid() {
+                xhciRingDoorbell(regs, dbOff: dbOff, slot: slotId, target: epDci)
+            }
+            let k = slotId.to[Int]() * 32 &+ epDci.to[Int]()
+            var done = false
+            var ok = false
+            while !done {
+                let _ = xhciDrainEvents(u, arg)
+                let (st, d, cc): (Bool, Bool, UInt8) = gXhci.withLock({ tbl =>
+                    if !tbl.ctrls[u].inUse || tbl.ctrls[u].stopped { return (true, true, 0) }
+                    (false, tbl.ctrls[u].xferDone[k], tbl.ctrls[u].xferCc[k])
+                })
+                if st { return }
+                if d { done = true; ok = (cc == 1 || cc == 13); break }
+                exec_sched.wchanSleep(key: XHCI_WCHAN_BASE &+ arg, timeoutMs: 20)
+            }
+            if ok {
+                var rep: [8]UInt8 = [0; 8]
+                var i: Int = 0
+                while i < 8 { rep[i] = dma.dmaReadU8(bufDma, at: i); i = i &+ 1 }
+                let prev: [8]UInt8 = gXhci.withLock({ tbl =>
+                    let p = tbl.ctrls[u].kbd.prevRep
+                    tbl.ctrls[u].kbd.prevRep = rep
+                    p
+                })
+                let mods = rep[0]
+                i = 0
+                while i < 6 {
+                    let code = rep[2 &+ i]
+                    if code >= 0x04 {
+                        var seen = false
+                        var j: Int = 0
+                        while j < 6 {
+                            if prev[2 &+ j] == code { seen = true; break }
+                            j = j &+ 1
+                        }
+                        if !seen {
+                            let ch = hidKeycodeToAscii(code, mods: mods)
+                            if ch != 0 { kbdEmitChar(ch) }
+                        }
+                    }
+                    i = i &+ 1
+                }
+            }
+        } else {
+            return
+        }
+    }
+}
+
+// MARK: - USB Mass Storage BOT/SCSI (da0)
+
+func xhciMsdFillCbw(
+    cbwDma: dma.DmaCoherentHandle,
+    tag: UInt32,
+    cdb: [16]UInt8,
+    cdbLen: UInt8,
+    dirIn: Bool,
+    dataLen: UInt32
+) {
+    var i: Int = 0
+    while i < 31 { dma.dmaWriteU8(cbwDma, at: i, 0); i = i &+ 1 }
+    dma.dmaWriteU8(cbwDma, at: 0, b'U')
+    dma.dmaWriteU8(cbwDma, at: 1, b'S')
+    dma.dmaWriteU8(cbwDma, at: 2, b'B')
+    dma.dmaWriteU8(cbwDma, at: 3, b'C')
+    dma.dmaWriteU32(cbwDma, at: 4, tag)
+    dma.dmaWriteU32(cbwDma, at: 8, dataLen)
+    dma.dmaWriteU8(cbwDma, at: 12, if dirIn { 0x80 } else { 0x00 })
+    dma.dmaWriteU8(cbwDma, at: 13, 0)
+    dma.dmaWriteU8(cbwDma, at: 14, cdbLen)
+    i = 0
+    while i < cdbLen.to[Int]() && i < 16 {
+        dma.dmaWriteU8(cbwDma, at: 15 &+ i, cdb[i])
+        i = i &+ 1
+    }
+    dma.dmaFence()
+}
+
+func xhciBulkXferPoll(u: Int, ctx: UInt64, isIn: Bool, busAddr: UInt64, len: UInt32) -> Bool {
+    let (regs, dbOff, slotId, epDci): (mmio.RegHandle, UInt, UInt8, UInt8) = gXhci.withLock({ tbl =>
+        let sl = tbl.ctrls[u].msd.slotId
+        let dci = if isIn { tbl.ctrls[u].msd.epInDci } else { tbl.ctrls[u].msd.epOutDci }
+        tbl.ctrls[u].xferDone[sl.to[Int]() * 32 &+ dci.to[Int]()] = false
+        if isIn {
+            xhciRingPush(&tbl.ctrls[u].msd.inRing, param: busAddr, status: len, control: (TRB_NORMAL << 10) | (1 << 5))
+        } else {
+            xhciRingPush(&tbl.ctrls[u].msd.outRing, param: busAddr, status: len, control: (TRB_NORMAL << 10) | (1 << 5))
+        }
+        (tbl.ctrls[u].regs, tbl.ctrls[u].dbOff, sl, dci)
+    })
+    if regs.isValid() { xhciRingDoorbell(regs, dbOff: dbOff, slot: slotId, target: epDci) }
+    let (ok, _) = xhciWaitXferPoll(u: u, ctx: ctx, slot: slotId, epDci: epDci)
+    ok
+}
+
+func xhciBulkXferSleep(u: Int, ctx: UInt64, isIn: Bool, busAddr: UInt64, len: UInt32) using exec_sched.Sleepable -> Bool {
+    let (regs, dbOff, slotId, epDci): (mmio.RegHandle, UInt, UInt8, UInt8) = gXhci.withLock({ tbl =>
+        let sl = tbl.ctrls[u].msd.slotId
+        let dci = if isIn { tbl.ctrls[u].msd.epInDci } else { tbl.ctrls[u].msd.epOutDci }
+        tbl.ctrls[u].xferDone[sl.to[Int]() * 32 &+ dci.to[Int]()] = false
+        if isIn {
+            xhciRingPush(&tbl.ctrls[u].msd.inRing, param: busAddr, status: len, control: (TRB_NORMAL << 10) | (1 << 5))
+        } else {
+            xhciRingPush(&tbl.ctrls[u].msd.outRing, param: busAddr, status: len, control: (TRB_NORMAL << 10) | (1 << 5))
+        }
+        (tbl.ctrls[u].regs, tbl.ctrls[u].dbOff, sl, dci)
+    })
+    if regs.isValid() { xhciRingDoorbell(regs, dbOff: dbOff, slot: slotId, target: epDci) }
+    let (ok, _) = xhciWaitXferSleep(u: u, ctx: ctx, slot: slotId, epDci: epDci)
+    ok
+}
+
+func xhciMsdScsiPoll(
+    u: Int, ctx: UInt64, cdb: [16]UInt8, cdbLen: UInt8, dirIn: Bool, dataBus: UInt64, dataLen: UInt32
+) -> Bool {
+    let (cbwDma, cswDma, tag): (dma.DmaCoherentHandle, dma.DmaCoherentHandle, UInt32) = gXhci.withLock({ tbl =>
+        tbl.ctrls[u].msd.tag = tbl.ctrls[u].msd.tag &+ 1
+        (tbl.ctrls[u].msd.cbwDma, tbl.ctrls[u].msd.cswDma, tbl.ctrls[u].msd.tag)
+    })
+    xhciMsdFillCbw(cbwDma: cbwDma, tag: tag, cdb: cdb, cdbLen: cdbLen, dirIn: dirIn, dataLen: dataLen)
+    if !xhciBulkXferPoll(u: u, ctx: ctx, isIn: false, busAddr: cbwDma.busAddr, len: 31) { return false }
+    if dataLen > 0 {
+        if !xhciBulkXferPoll(u: u, ctx: ctx, isIn: dirIn, busAddr: dataBus, len: dataLen) { return false }
+    }
+    var i: Int = 0
+    while i < 13 { dma.dmaWriteU8(cswDma, at: i, 0); i = i &+ 1 }
+    if !xhciBulkXferPoll(u: u, ctx: ctx, isIn: true, busAddr: cswDma.busAddr, len: 13) { return false }
+    dma.dmaReadU8(cswDma, at: 0) == b'U' && dma.dmaReadU8(cswDma, at: 1) == b'S'
+        && dma.dmaReadU8(cswDma, at: 2) == b'B' && dma.dmaReadU8(cswDma, at: 3) == b'S'
+        && dma.dmaReadU8(cswDma, at: 12) == 0
+}
+
+func xhciMsdScsiSleep(
+    u: Int, ctx: UInt64, cdb: [16]UInt8, cdbLen: UInt8, dirIn: Bool, dataBus: UInt64, dataLen: UInt32
+) using exec_sched.Sleepable -> Bool {
+    let (cbwDma, cswDma, tag): (dma.DmaCoherentHandle, dma.DmaCoherentHandle, UInt32) = gXhci.withLock({ tbl =>
+        tbl.ctrls[u].msd.tag = tbl.ctrls[u].msd.tag &+ 1
+        (tbl.ctrls[u].msd.cbwDma, tbl.ctrls[u].msd.cswDma, tbl.ctrls[u].msd.tag)
+    })
+    xhciMsdFillCbw(cbwDma: cbwDma, tag: tag, cdb: cdb, cdbLen: cdbLen, dirIn: dirIn, dataLen: dataLen)
+    if !xhciBulkXferSleep(u: u, ctx: ctx, isIn: false, busAddr: cbwDma.busAddr, len: 31) { return false }
+    if dataLen > 0 {
+        if !xhciBulkXferSleep(u: u, ctx: ctx, isIn: dirIn, busAddr: dataBus, len: dataLen) { return false }
+    }
+    var i: Int = 0
+    while i < 13 { dma.dmaWriteU8(cswDma, at: i, 0); i = i &+ 1 }
+    if !xhciBulkXferSleep(u: u, ctx: ctx, isIn: true, busAddr: cswDma.busAddr, len: 13) { return false }
+    dma.dmaReadU8(cswDma, at: 0) == b'U' && dma.dmaReadU8(cswDma, at: 1) == b'S'
+        && dma.dmaReadU8(cswDma, at: 2) == b'B' && dma.dmaReadU8(cswDma, at: 3) == b'S'
+        && dma.dmaReadU8(cswDma, at: 12) == 0
+}
+
+func xhciMsdDoIo(
+    _ ctx: UInt64,
+    op: UInt8,
+    byteOff: UInt64,
+    dst: inout MutSpan[UInt8],
+    src: Span[UInt8],
+    len: Int
+) using exec_sched.Sleepable -> errno.Errno? {
+    let u = ctx.to[Int]()
+    if u < 0 || u >= XHCI_MAX_CTRLS { return errno.ENXIO }
+    let (valid, lid, sectorSz, mediaSz, view): (Bool, UInt32, UInt32, UInt64, dma.MemView) = gXhci.withLock({ tbl =>
+        if tbl.ctrls[u].inUse && !tbl.ctrls[u].stopped && tbl.ctrls[u].msd.active {
+            (true, tbl.ctrls[u].leaseId, tbl.ctrls[u].msd.sectorSize, tbl.ctrls[u].msd.mediaSize, tbl.ctrls[u].view)
+        } else {
+            (false, lease.LEASE_NONE, 512, 0, dma.MemView.default64())
+        }
+    })
+    if !valid || lid == lease.LEASE_NONE { return errno.ENXIO }
+
+    let gateTokOpt: lease_core.GateToken? = do {
+        try lease.leaseEnter(lid)
+    } catch _ { nil }
+    let gateTok = if let g = sink gateTokOpt { g } else { return errno.ENXIO }
+    defer { lease.leaseLeave(gateTok) }
+
+    if op == block.BLK_OP_FLUSH {
+        var cdb: [16]UInt8 = [0; 16]
+        cdb[0] = 0x35 // SYNCHRONIZE CACHE(10)
+        let _ = xhciMsdScsiSleep(u: u, ctx: ctx, cdb: cdb, cdbLen: 10, dirIn: false, dataBus: 0, dataLen: 0)
+        return nil
+    }
+
+    let smask = (sectorSz &- 1).to[UInt64]()
+    if len <= 0 || (byteOff & smask) != 0 || (len.to[UInt64]() & smask) != 0
+        || byteOff &+ len.to[UInt64]() > mediaSz
+    {
+        return errno.EINVAL
+    }
+
+    var done: Int = 0
+    while done < len {
+        var chunk = len &- done
+        if chunk > 32768 { chunk = 32768 }
+        let dir: dma.DmaDir = if op == block.BLK_OP_WRITE { .toDevice } else { .fromDevice }
+        let loanOpt: dma.DmaLoan? = do {
+            try dma.dmaAllocLoan(leaseId: lid, view: view, byteLen: chunk, dir: dir)
+        } catch _ { nil }
+        let loan = if let l = sink loanOpt { l } else { return errno.ENOMEM }
+        if op == block.BLK_OP_WRITE {
+            loan.writeFrom(src, offset: done, len: chunk)
+        }
+
+        let lba = ((byteOff &+ done.to[UInt64]()) / sectorSz.to[UInt64]()).toWrapping[UInt32]()
+        let nblk = (chunk / sectorSz.to[Int]()).toWrapping[UInt16]()
+        var cdb: [16]UInt8 = [0; 16]
+        cdb[0] = if op == block.BLK_OP_WRITE { 0x2a } else { 0x28 }
+        cdb[2] = ((lba >> 24) & 0xff).toWrapping[UInt8]()
+        cdb[3] = ((lba >> 16) & 0xff).toWrapping[UInt8]()
+        cdb[4] = ((lba >> 8) & 0xff).toWrapping[UInt8]()
+        cdb[5] = (lba & 0xff).toWrapping[UInt8]()
+        cdb[7] = ((nblk >> 8) & 0xff).toWrapping[UInt8]()
+        cdb[8] = (nblk & 0xff).toWrapping[UInt8]()
+
+        let ok = xhciMsdScsiSleep(u: u, ctx: ctx, cdb: cdb, cdbLen: 10, dirIn: op == block.BLK_OP_READ, dataBus: loan.deviceAddress().raw, dataLen: chunk.toWrapping[UInt32]())
+        if ok && op == block.BLK_OP_READ {
+            loan.retireInto(&dst, offset: done, len: chunk, isolated: true)
+        } else {
+            loan.retire(isolated: true)
+        }
+        if !ok { return errno.EIO }
+        done = done &+ chunk
+    }
+    nil
+}
+
+// MARK: - Lease Callbacks
+
+func xhciPubRevoke(_ ctx: UInt64) {
+    let u = ctx.to[Int]()
+    if u < 0 || u >= XHCI_MAX_CTRLS { return }
+    let bdevId: UInt32 = gXhci.withLock({ tbl =>
+        tbl.ctrls[u].kbd.active = false
+        tbl.ctrls[u].msd.active = false
+        let id = tbl.ctrls[u].msd.blkDevId
+        tbl.ctrls[u].msd.blkDevId = 0
+        id
+    })
+    if bdevId != 0 { block.blockNotifyDetach(bdevId) }
+}
+
+func xhciStop(_ leaseId: UInt32, _ ctx: UInt64, _ cause: lease_core.EndCause) {
+    let _ = leaseId; let _ = cause
+    let u = ctx.to[Int]()
+    if u < 0 || u >= XHCI_MAX_CTRLS { return }
+    let (regs, opOff): (mmio.RegHandle, UInt) = gXhci.withLock({ tbl =>
+        if tbl.ctrls[u].inUse {
+            tbl.ctrls[u].stopped = true
+            (tbl.ctrls[u].regs, tbl.ctrls[u].opOff)
+        } else {
+            (mmio.RegHandle.empty(), 0)
+        }
+    })
+    if regs.isValid() {
+        let lr = regs.live()
+        let cmd = lr.read32(mmio.RegRO32(offset: opOff))
+        lr.write32(mmio.RegRW32(offset: opOff), cmd & ~0x05)
+    }
+}
+
+func xhciBusIsolate(_ ctx: UInt64) -> Bool {
+    let u = ctx.to[Int]()
+    if u < 0 || u >= XHCI_MAX_CTRLS { return true }
+    let pd = gXhci.withLock({ tbl => tbl.ctrls[u].pci.clone() })
+    pci_types.pciIsolateConfig(pd)
+}
+
+func xhciFailInflight(_ leaseId: UInt32, _ ctx: UInt64, _ err: errno.Errno) {
+    let _ = leaseId; let _ = err
+    let u = ctx.to[Int]()
+    if u < 0 || u >= XHCI_MAX_CTRLS { return }
+    gXhci.withLock({ tbl => if tbl.ctrls[u].inUse { tbl.ctrls[u].stopped = true } })
+    exec_sched.wchanWakeAll(key: XHCI_WCHAN_BASE &+ ctx)
+}
+
+func xhciDestroy(_ ctx: UInt64) {
+    let u = ctx.to[Int]()
+    if u < 0 || u >= XHCI_MAX_CTRLS { return }
+    gXhci.withLock({ tbl => tbl.ctrls[u] = XhciCtrl.empty() })
+}
+
+// MARK: - Port & Device Enumeration
+
+func xhciZeroDma(_ h: dma.DmaCoherentHandle, bytes: Int) {
+    var i: Int = 0
+    while i &+ 8 <= bytes {
+        dma.dmaWriteU64(h, at: i, 0)
+        i = i &+ 8
+    }
+}
+
+func xhciSetupSlotDevice(u: Int, ctx: UInt64, lid: UInt32, view: dma.MemView, portNum: UInt8, speed: UInt8) using exec_sched.Sleepable {
+    let (okEn, slot) = xhciCmdSync(u: u, ctx: ctx, param: 0, status: 0, control: TRB_ENABLE_SLOT << 10)
+    if !okEn || slot == 0 || slot.to[Int]() >= XHCI_MAX_SLOTS { return }
+    let si = slot.to[Int]()
+
+    let allocOk: Bool = do {
+        let outCtx = try dma.dmaAllocCoherent(leaseId: lid, view: view, byteLen: 4096)
+        let inCtx = try dma.dmaAllocCoherent(leaseId: lid, view: view, byteLen: 4096)
+        let ep0 = try xhciRingAlloc(lid: lid, view: view)
+        let stride: Int = gXhci.withLock({ tbl =>
+            tbl.ctrls[u].slotOutCtx[si] = outCtx
+            tbl.ctrls[u].slotInCtx[si] = inCtx
+            tbl.ctrls[u].ep0Ring[si] = ep0
+            dma.dmaWriteU64(tbl.ctrls[u].dcbaaDma, at: si * 8, outCtx.busAddr)
+            tbl.ctrls[u].ctxStride
+        })
+
+        let ep0Mps: UInt32 = if speed == 4 { 512 } else if speed == 3 { 64 } else { 8 }
+        dma.dmaWriteU32(inCtx, at: 4, 0x03) // Add Slot + EP0
+        dma.dmaWriteU32(inCtx, at: stride &+ 0, (speed.to[UInt32]() << 20) | (1 << 27))
+        dma.dmaWriteU32(inCtx, at: stride &+ 4, portNum.to[UInt32]() << 16)
+        dma.dmaWriteU32(inCtx, at: 2 * stride &+ 4, (3 << 1) | (4 << 3) | (ep0Mps << 16))
+        let dq = ep0.dma.busAddr | 1
+        dma.dmaWriteU32(inCtx, at: 2 * stride &+ 8, (dq & 0xffff_ffff).toWrapping[UInt32]())
+        dma.dmaWriteU32(inCtx, at: 2 * stride &+ 12, (dq >> 32).toWrapping[UInt32]())
+        dma.dmaWriteU32(inCtx, at: 2 * stride &+ 16, 8)
+        dma.dmaFence()
+        true
+    } catch _ { false }
+    if !allocOk { return }
+
+    let inCtxBus: UInt64 = gXhci.withLock({ tbl => tbl.ctrls[u].slotInCtx[si].busAddr })
+    let (addrOk, _) = xhciCmdSync(u: u, ctx: ctx, param: inCtxBus, status: 0, control: (TRB_ADDRESS_DEV << 10) | (slot.to[UInt32]() << 24))
+    if !addrOk { return }
+
+    var devDesc: [18]UInt8 = [0; 18]
+    var ddSpan = devDesc.mutSpan()
+    if !xhciCtrlXfer(u: u, ctx: ctx, slot: slot, bmReq: 0x80, bReq: 0x06, wVal: 0x0100, wIdx: 0, wLen: 18, dataOut: &ddSpan) {
+        return
+    }
+    let devClass = devDesc[4]
+    gXhci.withLock({ tbl => tbl.devicesAttached = tbl.devicesAttached &+ 1 })
+
+    var cfgHdr: [9]UInt8 = [0; 9]
+    var chSpan = cfgHdr.mutSpan()
+    if !xhciCtrlXfer(u: u, ctx: ctx, slot: slot, bmReq: 0x80, bReq: 0x06, wVal: 0x0200, wIdx: 0, wLen: 9, dataOut: &chSpan) {
+        return
+    }
+    var totLen: UInt16 = cfgHdr[2].to[UInt16]() | (cfgHdr[3].to[UInt16]() << 8)
+    if totLen < 9 { return }
+    if totLen > 512 { totLen = 512 }
+
+    var cfg: [512]UInt8 = [0; 512]
+    var cfgSpan = cfg.mutSpan()
+    if !xhciCtrlXfer(u: u, ctx: ctx, slot: slot, bmReq: 0x80, bReq: 0x06, wVal: 0x0200, wIdx: 0, wLen: totLen, dataOut: &cfgSpan) {
+        return
+    }
+    let cfgVal = cfg[5].to[UInt16]()
+
+    var ifNum: UInt16 = 0
+    var ifClass: UInt8 = 0
+    var ifSub: UInt8 = 0
+    var ifProto: UInt8 = 0
+    var epIn: UInt8 = 0
+    var epOut: UInt8 = 0
+    var epIntr: UInt8 = 0
+    var epInMps: UInt16 = 64
+    var epOutMps: UInt16 = 64
+    var epIntrMps: UInt16 = 8
+    var epIntrIntv: UInt8 = 10
+
+    var pos: Int = 0
+    while pos &+ 2 <= totLen.to[Int]() {
+        let dlen = cfg[pos].to[Int]()
+        let dtype = cfg[pos &+ 1]
+        if dlen < 2 || pos &+ dlen > totLen.to[Int]() { break }
+        if dtype == 4 && dlen >= 9 && ifClass == 0 {
+            ifNum = cfg[pos &+ 2].to[UInt16]()
+            ifClass = cfg[pos &+ 5]
+            ifSub = cfg[pos &+ 6]
+            ifProto = cfg[pos &+ 7]
+        } else if dtype == 5 && dlen >= 7 {
+            let addr = cfg[pos &+ 2]
+            let attr = cfg[pos &+ 3] & 0x03
+            let mps = cfg[pos &+ 4].to[UInt16]() | ((cfg[pos &+ 5] & 0x07).to[UInt16]() << 8)
+            let intv = cfg[pos &+ 6]
+            if attr == 3 && (addr & 0x80) != 0 && epIntr == 0 {
+                epIntr = addr & 0x0f
+                epIntrMps = if mps > 0 { mps } else { 8 }
+                epIntrIntv = intv
+            } else if attr == 2 && (addr & 0x80) != 0 && epIn == 0 {
+                epIn = addr & 0x0f
+                epInMps = if mps > 0 { mps } else { 64 }
+            } else if attr == 2 && (addr & 0x80) == 0 && epOut == 0 {
+                epOut = addr & 0x0f
+                epOutMps = if mps > 0 { mps } else { 64 }
+            }
+        }
+        pos = pos &+ dlen
+    }
+
+    var emptyBuf: [4]UInt8 = [0; 4]
+    var ebSpan = emptyBuf.mutSpan()
+    let _ = xhciCtrlXfer(u: u, ctx: ctx, slot: slot, bmReq: 0x00, bReq: 0x09, wVal: cfgVal, wIdx: 0, wLen: 0, dataOut: &ebSpan)
+
+    if devClass == 0x09 || ifClass == 0x09 {
+        gXhci.withLock({ tbl => tbl.hubs = tbl.hubs &+ 1 })
+        log.logLine("  usb: hub attached")
+        return
+    }
+
+    // USB HID Boot Keyboard (class 3, subclass 1, proto 1)
+    if ifClass == 0x03 && ifSub == 0x01 && ifProto == 0x01 && epIntr != 0 {
+        let already = gXhci.withLock({ tbl => tbl.ctrls[u].kbd.active })
+        if already { return }
+        let _ = xhciCtrlXfer(u: u, ctx: ctx, slot: slot, bmReq: 0x21, bReq: 0x0b, wVal: 0, wIdx: ifNum, wLen: 0, dataOut: &ebSpan)
+        let _ = xhciCtrlXfer(u: u, ctx: ctx, slot: slot, bmReq: 0x21, bReq: 0x0a, wVal: 0, wIdx: ifNum, wLen: 0, dataOut: &ebSpan)
+
+        let dci: UInt8 = epIntr * 2 &+ 1
+        let kbdSetup: Bool = do {
+            let kRing = try xhciRingAlloc(lid: lid, view: view)
+            let kBuf = try dma.dmaAllocCoherent(leaseId: lid, view: view, byteLen: 4096)
+            let (inCtx, outCtx, stride): (dma.DmaCoherentHandle, dma.DmaCoherentHandle, Int) = gXhci.withLock({ tbl =>
+                tbl.ctrls[u].kbd.ring = kRing
+                tbl.ctrls[u].kbd.bufDma = kBuf
+                (tbl.ctrls[u].slotInCtx[si], tbl.ctrls[u].slotOutCtx[si], tbl.ctrls[u].ctxStride)
+            })
+            xhciZeroDma(inCtx, bytes: 4096)
+            var w: Int = 0
+            while w < stride {
+                dma.dmaWriteU32(inCtx, at: stride &+ w, dma.dmaReadU32(outCtx, at: w))
+                w = w &+ 4
+            }
+            dma.dmaWriteU32(inCtx, at: 4, 1 | (1 << dci.to[UInt32]()))
+            let s0 = dma.dmaReadU32(inCtx, at: stride)
+            dma.dmaWriteU32(inCtx, at: stride, (s0 & ~(0x1f << 27)) | (dci.to[UInt32]() << 27))
+
+            let epOff = (1 &+ dci.to[Int]()) * stride
+            let xIntv: UInt32 = if speed >= 3 { if epIntrIntv > 0 { (epIntrIntv &- 1).to[UInt32]() } else { 3 } } else { 6 }
+            dma.dmaWriteU32(inCtx, at: epOff &+ 0, xIntv << 16)
+            dma.dmaWriteU32(inCtx, at: epOff &+ 4, (3 << 1) | (7 << 3) | (epIntrMps.to[UInt32]() << 16))
+            let kd = kRing.dma.busAddr | 1
+            dma.dmaWriteU32(inCtx, at: epOff &+ 8, (kd & 0xffff_ffff).toWrapping[UInt32]())
+            dma.dmaWriteU32(inCtx, at: epOff &+ 12, (kd >> 32).toWrapping[UInt32]())
+            dma.dmaWriteU32(inCtx, at: epOff &+ 16, 8 | (epIntrMps.to[UInt32]() << 16))
+            dma.dmaFence()
+            true
+        } catch _ { false }
+        if !kbdSetup { return }
+
+        let (cfgOk, _) = xhciCmdSync(u: u, ctx: ctx, param: inCtxBus, status: 0, control: (TRB_CONFIG_EP << 10) | (slot.to[UInt32]() << 24))
+        if cfgOk {
+            gXhci.withLock({ tbl =>
+                tbl.ctrls[u].kbd.active = true
+                tbl.ctrls[u].kbd.slotId = slot
+                tbl.ctrls[u].kbd.epDci = dci
+                tbl.ctrls[u].kbd.maxPkt = epIntrMps
+                tbl.keyboards = tbl.keyboards &+ 1
+            })
+            let _ = do {
+                let _ = try exec_sched.threadSpawn(
+                    name: "ukbd0-rx",
+                    entry: xhciKbdWorker,
+                    arg: ctx,
+                    priority: 24,
+                    cpuBinding: types.CPU_NONE,
+                    joinable: false
+                )
+                true
+            } catch _ { false }
+            log.logLine("  usb: ukbd0 boot keyboard online")
+        }
+        return
+    }
+
+    // USB Mass Storage BOT/SCSI (class 8, subclass 6, proto 0x50)
+    if ifClass == 0x08 && ifSub == 0x06 && ifProto == 0x50 && epIn != 0 && epOut != 0 {
+        let already = gXhci.withLock({ tbl => tbl.ctrls[u].msd.active })
+        if already { return }
+        let inDci: UInt8 = epIn * 2 &+ 1
+        let outDci: UInt8 = epOut * 2
+        let maxDci: UInt8 = if inDci > outDci { inDci } else { outDci }
+
+        let msdSetup: Bool = do {
+            let inR = try xhciRingAlloc(lid: lid, view: view)
+            let outR = try xhciRingAlloc(lid: lid, view: view)
+            let cbw = try dma.dmaAllocCoherent(leaseId: lid, view: view, byteLen: 4096)
+            let csw = try dma.dmaAllocCoherent(leaseId: lid, view: view, byteLen: 4096)
+            let (inCtx, outCtx, stride): (dma.DmaCoherentHandle, dma.DmaCoherentHandle, Int) = gXhci.withLock({ tbl =>
+                tbl.ctrls[u].msd.inRing = inR
+                tbl.ctrls[u].msd.outRing = outR
+                tbl.ctrls[u].msd.cbwDma = cbw
+                tbl.ctrls[u].msd.cswDma = csw
+                (tbl.ctrls[u].slotInCtx[si], tbl.ctrls[u].slotOutCtx[si], tbl.ctrls[u].ctxStride)
+            })
+            xhciZeroDma(inCtx, bytes: 4096)
+            var w: Int = 0
+            while w < stride {
+                dma.dmaWriteU32(inCtx, at: stride &+ w, dma.dmaReadU32(outCtx, at: w))
+                w = w &+ 4
+            }
+            dma.dmaWriteU32(inCtx, at: 4, 1 | (1 << inDci.to[UInt32]()) | (1 << outDci.to[UInt32]()))
+            let s0 = dma.dmaReadU32(inCtx, at: stride)
+            dma.dmaWriteU32(inCtx, at: stride, (s0 & ~(0x1f << 27)) | (maxDci.to[UInt32]() << 27))
+
+            let inOff = (1 &+ inDci.to[Int]()) * stride
+            dma.dmaWriteU32(inCtx, at: inOff &+ 4, (3 << 1) | (6 << 3) | (epInMps.to[UInt32]() << 16))
+            let inDq = inR.dma.busAddr | 1
+            dma.dmaWriteU32(inCtx, at: inOff &+ 8, (inDq & 0xffff_ffff).toWrapping[UInt32]())
+            dma.dmaWriteU32(inCtx, at: inOff &+ 12, (inDq >> 32).toWrapping[UInt32]())
+            dma.dmaWriteU32(inCtx, at: inOff &+ 16, 512)
+
+            let outOff = (1 &+ outDci.to[Int]()) * stride
+            dma.dmaWriteU32(inCtx, at: outOff &+ 4, (3 << 1) | (2 << 3) | (epOutMps.to[UInt32]() << 16))
+            let outDq = outR.dma.busAddr | 1
+            dma.dmaWriteU32(inCtx, at: outOff &+ 8, (outDq & 0xffff_ffff).toWrapping[UInt32]())
+            dma.dmaWriteU32(inCtx, at: outOff &+ 12, (outDq >> 32).toWrapping[UInt32]())
+            dma.dmaWriteU32(inCtx, at: outOff &+ 16, 512)
+            dma.dmaFence()
+            true
+        } catch _ { false }
+        if !msdSetup { return }
+
+        let (cfgOk, _) = xhciCmdSync(u: u, ctx: ctx, param: inCtxBus, status: 0, control: (TRB_CONFIG_EP << 10) | (slot.to[UInt32]() << 24))
+        if !cfgOk { return }
+
+        let ctrlBuf: dma.DmaCoherentHandle = gXhci.withLock({ tbl =>
+            tbl.ctrls[u].msd.slotId = slot
+            tbl.ctrls[u].msd.epInDci = inDci
+            tbl.ctrls[u].msd.epOutDci = outDci
+            tbl.ctrls[u].ctrlBufDma
+        })
+
+        // SCSI INQUIRY + READ CAPACITY(10)
+        var inqCdb: [16]UInt8 = [0; 16]
+        inqCdb[0] = 0x12; inqCdb[4] = 36
+        let _ = xhciMsdScsiPoll(u: u, ctx: ctx, cdb: inqCdb, cdbLen: 6, dirIn: true, dataBus: ctrlBuf.busAddr, dataLen: 36)
+
+        var capCdb: [16]UInt8 = [0; 16]
+        capCdb[0] = 0x25
+        dma.dmaWriteU64(ctrlBuf, at: 0, 0)
+        if xhciMsdScsiPoll(u: u, ctx: ctx, cdb: capCdb, cdbLen: 10, dirIn: true, dataBus: ctrlBuf.busAddr, dataLen: 8) {
+            let lastLba: UInt32 = (dma.dmaReadU8(ctrlBuf, at: 0).to[UInt32]() << 24)
+                | (dma.dmaReadU8(ctrlBuf, at: 1).to[UInt32]() << 16)
+                | (dma.dmaReadU8(ctrlBuf, at: 2).to[UInt32]() << 8)
+                | dma.dmaReadU8(ctrlBuf, at: 3).to[UInt32]()
+            var blkSz: UInt32 = (dma.dmaReadU8(ctrlBuf, at: 4).to[UInt32]() << 24)
+                | (dma.dmaReadU8(ctrlBuf, at: 5).to[UInt32]() << 16)
+                | (dma.dmaReadU8(ctrlBuf, at: 6).to[UInt32]() << 8)
+                | dma.dmaReadU8(ctrlBuf, at: 7).to[UInt32]()
+            if blkSz < 512 || blkSz > 4096 { blkSz = 512 }
+            let mediaSz = (lastLba.to[UInt64]() &+ 1) * blkSz.to[UInt64]()
+
+            let daUnit: UInt32 = gXhci.withLock({ tbl =>
+                tbl.ctrls[u].msd.sectorSize = blkSz
+                tbl.ctrls[u].msd.mediaSize = mediaSz
+                tbl.ctrls[u].msd.active = true
+                tbl.disks = tbl.disks &+ 1
+                let du = tbl.nextDa
+                tbl.nextDa = du &+ 1
+                du
+            })
+
+            var lb = log.LogBuf.empty()
+            lb.appendStr("  usb: da")
+            lb.appendDec(daUnit.to[UInt64]())
+            lb.appendStr(" mass storage (")
+            lb.appendDec(mediaSz >> 20)
+            lb.appendStr(" MiB, ")
+            lb.appendDec(blkSz.to[UInt64]())
+            lb.appendStr("B)")
+            lb.flush()
+
+            let bdevId: UInt32 = do {
+                try block.blockRegister(
+                    prefix: "da",
+                    unit: daUnit,
+                    leaseId: lid,
+                    sectorSize: blkSz,
+                    mediaSize: mediaSz,
+                    readOnly: false,
+                    drvCtx: ctx,
+                    ioFn: xhciMsdDoIo
+                )
+            } catch _ { 0 }
+            gXhci.withLock({ tbl => tbl.ctrls[u].msd.blkDevId = bdevId })
+        }
+    }
+}
+
+public func xhciAttach(_ d: pci_types.PciDev) using exec_sched.Sleepable throws(errno.Errno) {
+    if d.barIsIo[0] || d.barPa[0] == 0 {
+        throw errno.ENOENT
+    }
+    let (slotIdx, unitNum): (Int, UInt32) = gXhci.withLock({ tbl =>
+        var idx: Int = -1
+        var i: Int = 0
+        while i < XHCI_MAX_CTRLS {
+            if !tbl.ctrls[i].inUse { idx = i; break }
+            i = i &+ 1
+        }
+        if idx < 0 { return (-1, 0) }
+        let u = tbl.nextUnit
+        tbl.nextUnit = u &+ 1
+        tbl.ctrls[idx] = XhciCtrl.empty()
+        tbl.ctrls[idx].inUse = true
+        tbl.ctrls[idx].unit = u
+        tbl.ctrls[idx].pci = d.clone()
+        (idx, u)
+    })
+    if slotIdx < 0 { throw errno.ENOMEM }
+    let ctx = slotIdx.to[UInt64]()
+
+    let ops = lease.LeaseOps(
+        stop: xhciStop,
+        failInflight: xhciFailInflight,
+        destroy: xhciDestroy,
+        busIsolate: xhciBusIsolate
+    )
+    let lid = try lease.leaseCreate(
+        name: "xhci",
+        parentId: d.busLeaseId,
+        ops: ops,
+        drvCtx: ctx,
+        busCtx: ctx
+    )
+
+    let initOk: Bool = do {
+        var barSz: UInt64 = if d.barSize[0] >= 16384 { d.barSize[0] } else { 16384 }
+        if barSz > 65536 { barSz = 65536 }
+        let regs = try lease.leaseGrantRegs(lid, pa: types.PhysAddr(raw: d.barPa[0]), size: barSz)
+        let view = dma.MemView.forPci(bus: d.bus, dev: d.dev, funcNum: d.funcNum)
+
+        let lr = regs.live()
+        let cap0 = lr.read32(mmio.RegRO32(offset: 0x00))
+        let hcs1 = lr.read32(mmio.RegRO32(offset: 0x04))
+        let hcs2 = lr.read32(mmio.RegRO32(offset: 0x08))
+        let hcc1 = lr.read32(mmio.RegRO32(offset: 0x10))
+        let opOff: UInt = (cap0 & 0xff).to[UInt]()
+        let dbOff: UInt = (lr.read32(mmio.RegRO32(offset: 0x14)) & ~3).to[UInt]()
+        let rtOff: UInt = (lr.read32(mmio.RegRO32(offset: 0x18)) & ~0x1f).to[UInt]()
+        let ctxStride: Int = if (hcc1 & (1 << 2)) != 0 { 64 } else { 32 }
+        var maxSlots: UInt8 = (hcs1 & 0xff).toWrapping[UInt8]()
+        if maxSlots.to[Int]() >= XHCI_MAX_SLOTS { maxSlots = (XHCI_MAX_SLOTS &- 1).toWrapping[UInt8]() }
+        let maxPorts: UInt8 = ((hcs1 >> 24) & 0xff).toWrapping[UInt8]()
+        var maxScratch: UInt32 = (((hcs2 >> 21) & 0x1f) << 5) | ((hcs2 >> 27) & 0x1f)
+
+        // Halt and reset controller
+        let usbcmd = lr.read32(mmio.RegRO32(offset: opOff))
+        lr.write32(mmio.RegRW32(offset: opOff), usbcmd & ~1)
+        var i: Int = 0
+        while i < 200_000 {
+            if (lr.read32(mmio.RegRO32(offset: opOff &+ 0x04)) & 1) != 0 { break }
+            i = i &+ 1
+        }
+        lr.write32(mmio.RegRW32(offset: opOff), 1 << 1) // HCRST
+        i = 0
+        while i < 400_000 {
+            let c = lr.read32(mmio.RegRO32(offset: opOff))
+            let s = lr.read32(mmio.RegRO32(offset: opOff &+ 0x04))
+            if (c & (1 << 1)) == 0 && (s & (1 << 11)) == 0 { break }
+            i = i &+ 1
+        }
+
+        // Allocate DCBAA, command ring, ERST, event ring, ctrl buffer, scratchpads
+        let dcbaaDma = try dma.dmaAllocCoherent(leaseId: lid, view: view, byteLen: 4096)
+        let cmdRing = try xhciRingAlloc(lid: lid, view: view)
+        let erstDma = try dma.dmaAllocCoherent(leaseId: lid, view: view, byteLen: 4096)
+        let evtDma = try dma.dmaAllocCoherent(leaseId: lid, view: view, byteLen: 4096)
+        let ctrlBufDma = try dma.dmaAllocCoherent(leaseId: lid, view: view, byteLen: 4096)
+        var scratchArr = dma.DmaCoherentHandle.empty()
+        var scratchBufs = dma.DmaCoherentHandle.empty()
+
+        if maxScratch > 0 {
+            if maxScratch > 16 { maxScratch = 16 }
+            scratchArr = try dma.dmaAllocCoherent(leaseId: lid, view: view, byteLen: 4096)
+            scratchBufs = try dma.dmaAllocCoherent(leaseId: lid, view: view, byteLen: maxScratch.to[Int]() * 4096)
+            var si: Int = 0
+            while si < maxScratch.to[Int]() {
+                dma.dmaWriteU64(scratchArr, at: si * 8, scratchBufs.busAddr &+ (si * 4096).to[UInt64]())
+                si = si &+ 1
+            }
+            dma.dmaWriteU64(dcbaaDma, at: 0, scratchArr.busAddr)
+        }
+
+        dma.dmaWriteU64(erstDma, at: 0, evtDma.busAddr)
+        dma.dmaWriteU32(erstDma, at: 8, XHCI_RING_TRBS)
+        dma.dmaWriteU32(erstDma, at: 12, 0)
+        dma.dmaFence()
+
+        // Program operational & interrupter 0 registers
+        lr.write32(mmio.RegRW32(offset: opOff &+ 0x38), maxSlots.to[UInt32]())
+        lr.write32(mmio.RegRW32(offset: opOff &+ 0x30), (dcbaaDma.busAddr & 0xffff_ffff).toWrapping[UInt32]())
+        lr.write32(mmio.RegRW32(offset: opOff &+ 0x34), (dcbaaDma.busAddr >> 32).toWrapping[UInt32]())
+        let crcr = cmdRing.dma.busAddr | 1
+        lr.write32(mmio.RegRW32(offset: opOff &+ 0x18), (crcr & 0xffff_ffff).toWrapping[UInt32]())
+        lr.write32(mmio.RegRW32(offset: opOff &+ 0x1c), (crcr >> 32).toWrapping[UInt32]())
+
+        lr.write32(mmio.RegRW32(offset: rtOff &+ 0x28), 1)
+        lr.write32(mmio.RegRW32(offset: rtOff &+ 0x38), (evtDma.busAddr & 0xffff_ffff).toWrapping[UInt32]())
+        lr.write32(mmio.RegRW32(offset: rtOff &+ 0x3c), (evtDma.busAddr >> 32).toWrapping[UInt32]())
+        lr.write32(mmio.RegRW32(offset: rtOff &+ 0x30), (erstDma.busAddr & 0xffff_ffff).toWrapping[UInt32]())
+        lr.write32(mmio.RegRW32(offset: rtOff &+ 0x34), (erstDma.busAddr >> 32).toWrapping[UInt32]())
+        lr.write32(mmio.RegRW32(offset: rtOff &+ 0x24), 0)
+        lr.write32(mmio.RegRW32(offset: rtOff &+ 0x20), 0x02) // IE
+
+        gXhci.withLock({ tbl =>
+            tbl.ctrls[slotIdx].leaseId = lid
+            tbl.ctrls[slotIdx].view = view
+            tbl.ctrls[slotIdx].regs = regs
+            tbl.ctrls[slotIdx].opOff = opOff
+            tbl.ctrls[slotIdx].rtOff = rtOff
+            tbl.ctrls[slotIdx].dbOff = dbOff
+            tbl.ctrls[slotIdx].ctxStride = ctxStride
+            tbl.ctrls[slotIdx].maxSlots = maxSlots
+            tbl.ctrls[slotIdx].maxPorts = maxPorts
+            tbl.ctrls[slotIdx].dcbaaDma = dcbaaDma
+            tbl.ctrls[slotIdx].scratchArrDma = scratchArr
+            tbl.ctrls[slotIdx].scratchBufsDma = scratchBufs
+            tbl.ctrls[slotIdx].erstDma = erstDma
+            tbl.ctrls[slotIdx].evtDma = evtDma
+            tbl.ctrls[slotIdx].ctrlBufDma = ctrlBufDma
+            tbl.ctrls[slotIdx].cmdRing = cmdRing
+        })
+
+        let isMsix = try pci_types.pciSetupIrq(d, leaseId: lid, handler: xhciIrqHandler, ctx: ctx)
+        gXhci.withLock({ tbl => tbl.ctrls[slotIdx].isMsix = isMsix })
+
+        // Start xHCI (RS | INTE)
+        lr.write32(mmio.RegRW32(offset: opOff), 0x05)
+        i = 0
+        while i < 200_000 {
+            if (lr.read32(mmio.RegRO32(offset: opOff &+ 0x04)) & 1) == 0 { break }
+            i = i &+ 1
+        }
+
+        let _ = try lease.leaseGrantPublish(lid, onRevoke: xhciPubRevoke, ctx: ctx)
+        lease.leaseMarkLive(lid)
+
+        var lb = log.LogBuf.empty()
+        lb.appendStr("  xhci: xhci")
+        lb.appendDec(unitNum.to[UInt64]())
+        lb.appendStr(" (")
+        lb.appendDec(maxPorts.to[UInt64]())
+        lb.appendStr(" ports, ")
+        lb.appendDec(maxSlots.to[UInt64]())
+        lb.appendStr(" slots, ")
+        lb.appendStr(if isMsix { "MSI-X" } else { "INTx" })
+        if view.hasIommu { lb.appendStr(", IOMMU") }
+        lb.appendStr(")")
+        lb.flush()
+
+        // Probe root hub ports
+        var p: UInt8 = 0
+        while p < maxPorts {
+            let regOff: UInt = opOff &+ 0x400 &+ (p.to[UInt]() * 0x10)
+            var sc = lr.read32(mmio.RegRO32(offset: regOff))
+            if (sc & 1) != 0 {
+                if (sc & 2) == 0 {
+                    lr.write32(mmio.RegRW32(offset: regOff), (sc & 0x0e00_c3e0) | (1 << 4)) // PR
+                    var wi: Int = 0
+                    while wi < 200_000 {
+                        sc = lr.read32(mmio.RegRO32(offset: regOff))
+                        if (sc & (1 << 4)) == 0 && (sc & 2) != 0 { break }
+                        wi = wi &+ 1
+                    }
+                }
+                if (sc & 2) != 0 {
+                    let speed = ((sc >> 10) & 0x0f).toWrapping[UInt8]()
+                    xhciSetupSlotDevice(u: slotIdx, ctx: ctx, lid: lid, view: view, portNum: p &+ 1, speed: speed)
+                }
+            }
+            p = p &+ 1
+        }
+        true
+    } catch _ {
+        false
+    }
+
+    if !initOk {
+        let _ = lease.leaseEnd(lid, cause: .failed)
+        gXhci.withLock({ tbl => tbl.ctrls[slotIdx] = XhciCtrl.empty() })
+        throw errno.EIO
+    }
+}
+
+public func xhciForceUnbind(unit: UInt32) -> Int? {
+    let lid: UInt32 = gXhci.withLock({ tbl =>
+        var found = lease.LEASE_NONE
+        var i: Int = 0
+        while i < XHCI_MAX_CTRLS {
+            if tbl.ctrls[i].inUse && tbl.ctrls[i].unit == unit {
+                found = tbl.ctrls[i].leaseId
+                break
+            }
+            i = i &+ 1
+        }
+        found
+    })
+    if lid == lease.LEASE_NONE { return nil }
+    let rep = lease.leaseEnd(lid, cause: .asked)
+    rep.leakedGrants
+}
+
+public func usbSetKbdCallback(_ cb: fn(UInt8) -> Unit) {
+    gKbdRing.withLock({ kr => kr.cb = cb })
+}
+
+public func usbKbdRead(_ dst: inout MutSpan[UInt8], maxLen: Int) -> Int {
+    gKbdRing.withLock({ kr =>
+        var n: Int = 0
+        while n < maxLen && n < dst.count && kr.count > 0 {
+            dst[n] = kr.buf[kr.head]
+            kr.head = (kr.head &+ 1) & 255
+            kr.count = kr.count &- 1
+            n = n &+ 1
+        }
+        n
+    })
+}
+
+public func usbKbdReady() -> Bool {
+    gXhci.withLock({ tbl => tbl.keyboards > 0 })
+}
+
+public func usbGetStats() -> UsbStats {
+    let (ctrls, devs, kbds, disks, hubs): (UInt32, UInt32, UInt32, UInt32, UInt32) = gXhci.withLock({ tbl =>
+        var c: UInt32 = 0
+        var i: Int = 0
+        while i < XHCI_MAX_CTRLS {
+            if tbl.ctrls[i].inUse { c = c &+ 1 }
+            i = i &+ 1
+        }
+        (c, tbl.devicesAttached, tbl.keyboards, tbl.disks, tbl.hubs)
+    })
+    let keys = gKbdRing.withLock({ kr => kr.keysRx })
+    UsbStats(controllers: ctrls, devicesAttached: devs, keyboards: kbds, disks: disks, hubs: hubs, kbdKeysRx: keys)
+}

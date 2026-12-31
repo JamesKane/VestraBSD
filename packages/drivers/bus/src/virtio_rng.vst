@@ -49,7 +49,7 @@ struct VirtioRngState {
             inUse: false,
             pci: pci_types.PciDev.empty(),
             leaseId: lease.LEASE_NONE,
-            view: dma.MemView(busOffset: 0, maxAddr: UInt64.max, cacheCoherent: true, hasIommu: false),
+            view: dma.MemView.default64(),
             commonCfg: mmio.RegHandle.empty(),
             notifyCfg: mmio.RegHandle.empty(),
             isrCfg: mmio.RegHandle.empty(),

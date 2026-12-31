@@ -15,6 +15,7 @@ if str(_THIS_DIR) not in sys.path:
 
 from commands import (
     cmd_abi,
+    cmd_bench,
     cmd_boot,
     cmd_build,
     cmd_check,
@@ -26,6 +27,8 @@ from commands import (
     cmd_fmt,
     cmd_interactive,
     cmd_measure,
+    cmd_metalimg,
+    cmd_metaltest,
     cmd_multiuser,
     cmd_nettest,
     cmd_oracle,
@@ -59,6 +62,9 @@ def print_help() -> None:
         "  ./vb disktest [isa...]           Run M3 storage, unbind, UFS2/ESP round-trip & power-cut suite\n"
         "  ./vb multiuser [isa...]          Run M4 multi-user stock image login:, tools, M4 suite & oracle parity\n"
         "  ./vb nettest [isa...]            Run M5 network mirror, pkg, tcpdump, vtnet0 unbind & dual-VM TCP\n"
+        "  ./vb metaltest [isa...]          Run M6 first-metal NVMe, e1000e, xHCI(ukbd0+da0), SDHCI & IOMMU suite\n"
+        "  ./vb bench [isa...]              Run interleaved VestraBSD vs Stock FreeBSD NVMe benchmarks (M6)\n"
+        "  ./vb metalimg [isa...]           Build flashable UEFI GPT metal images (amd64, arm64, riscv64)\n"
         "  ./vb measure [--local] [isa...]  Trace stock FreeBSD contract with DTrace in QEMU (M0.4)\n"
         "  ./vb dump <file>                 Decode a VestraBSD structured crash dump (M1)\n"
         "  ./vb test                        Run checks, compiler probes, and host tests\n"
@@ -84,6 +90,9 @@ COMMANDS: Dict[str, Callable[[WorkspaceEnv, Sequence[str]], int]] = {
     "disktest": cmd_disktest,
     "multiuser": cmd_multiuser,
     "nettest": cmd_nettest,
+    "metaltest": cmd_metaltest,
+    "bench": cmd_bench,
+    "metalimg": cmd_metalimg,
     "measure": cmd_measure,
     "dump": cmd_dump,
     "test": cmd_test,

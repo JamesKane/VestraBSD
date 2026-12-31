@@ -34,6 +34,15 @@ public const BLK_PCI_HOST: UInt8 = 6
 public const BLK_PEER: UInt8 = 7
 public const BLK_BUS: UInt8 = 8
 public const BLK_IOMMU: UInt8 = 9
+public const BLK_GPIO: UInt8 = 10
+public const BLK_I2C: UInt8 = 11
+public const BLK_SDHCI: UInt8 = 12
+
+// IOMMU sub-models
+public const IOMMU_NONE: UInt8 = 0
+public const IOMMU_INTEL_VTD: UInt8 = 1
+public const IOMMU_AMD_VI: UInt8 = 2
+public const IOMMU_ARM_SMMUV3: UInt8 = 3
 
 // INTC sub-models
 public const INTC_NONE: UInt8 = 0
@@ -291,6 +300,12 @@ public struct Graph {
     public var overlapCount: UInt16
     public var danglingCount: UInt16
     public var cycleCount: UInt16
+    public var dsdtPa: UInt64
+    public var amlTables: UInt32
+    public var amlNodes: UInt32
+    public var amlDevices: UInt32
+    public var amlMethods: UInt32
+    public var amlS5SlpTyp: UInt32
     public var blocks: [128]Block
     public var edges: [512]Edge
     public var ranges: [256]RegRange
@@ -314,6 +329,12 @@ public struct Graph {
             overlapCount: 0,
             danglingCount: 0,
             cycleCount: 0,
+            dsdtPa: 0,
+            amlTables: 0,
+            amlNodes: 0,
+            amlDevices: 0,
+            amlMethods: 0,
+            amlS5SlpTyp: 0,
             blocks: [Block.empty(); 128],
             edges: [Edge.empty(); 512],
             ranges: [RegRange.empty(); 256],
@@ -339,6 +360,12 @@ public func graphReset(_ g: inout Graph) {
     g.overlapCount = 0
     g.danglingCount = 0
     g.cycleCount = 0
+    g.dsdtPa = 0
+    g.amlTables = 0
+    g.amlNodes = 0
+    g.amlDevices = 0
+    g.amlMethods = 0
+    g.amlS5SlpTyp = 0
 }
 
 public func graphAddBlock(

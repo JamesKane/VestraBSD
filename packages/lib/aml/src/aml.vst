@@ -1,0 +1,1512 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Layer 2 Zero-Unsafe Native Vestra ACPI AML Bytecode Interpreter & Namespace Evaluator
+// (Charter D7, docs/lld/aml.md). Zero RawMemory, Mmio, Asm, or Extern; zero floating point.
+
+module aml
+forbid RawMemory, Mmio, Asm, Extern
+
+import foundation.errno
+
+public const AML_MAX_NODES: Int = 1024
+public const AML_NODE_NONE: UInt16 = 0xffff
+public const AML_MAX_STEPS: UInt32 = 65536
+public const AML_MAX_DEPTH: Int = 16
+public const AML_CODE_POOL: Int = 65536
+public const AML_DATA_POOL: Int = 16384
+public const AML_MAX_PKG_ELEMS: Int = 16
+public const AML_MAX_STR_LEN: Int = 64
+
+public enum AmlTag: UInt8 {
+    case uninit = 0
+    case int = 1
+    case str = 2
+    case buf = 3
+    case pkg = 4
+    case device = 5
+    case processor = 6
+    case thermal = 7
+    case powerRes = 8
+    case opRegion = 9
+    case field = 10
+    case method = 11
+    case mutex = 12
+}
+
+derive(Eq) for AmlTag
+
+public enum AmlSpace: UInt8 {
+    case systemMemory = 0
+    case systemIo = 1
+    case pciConfig = 2
+    case embeddedControl = 3
+    case smbus = 4
+}
+
+derive(Eq) for AmlSpace
+
+public enum AmlResKind: UInt8 {
+    case none = 0
+    case irq = 1
+    case mem = 2
+    case io = 3
+}
+
+derive(Eq) for AmlResKind
+
+public struct AmlResource {
+    public var kind: AmlResKind
+    public var base: UInt64
+    public var length: UInt64
+    public var irq: UInt32
+    public var flags: UInt32
+
+    public comptime static func empty() -> AmlResource {
+        AmlResource(kind: .none, base: 0, length: 0, irq: 0, flags: 0)
+    }
+}
+
+public struct AmlVal {
+    public var tag: AmlTag
+    public var intVal: UInt64
+    public var strLen: UInt16
+    public var bytes: [64]UInt8
+    public var pkgCount: UInt8
+    public var pkgInts: [16]UInt64
+
+    public comptime static func empty() -> AmlVal {
+        AmlVal(tag: .uninit, intVal: 0, strLen: 0, bytes: [0; 64], pkgCount: 0, pkgInts: [0; 16])
+    }
+
+    public static func makeInt(_ v: UInt64) -> AmlVal {
+        var r = AmlVal.empty()
+        r.tag = .int
+        r.intVal = v
+        r
+    }
+
+    public static func makeStr(_ s: Span[UInt8], len: Int) -> AmlVal {
+        var r = AmlVal.empty()
+        r.tag = .str
+        let n = if len > AML_MAX_STR_LEN { AML_MAX_STR_LEN } else if len < 0 { 0 } else { len }
+        var i: Int = 0
+        while i < n {
+            r.bytes[i] = s.get(i) ?? 0
+            i = i &+ 1
+        }
+        r.strLen = n.toWrapping[UInt16]()
+        r
+    }
+
+    public static func makeBuf(_ s: Span[UInt8], len: Int) -> AmlVal {
+        var r = AmlVal.empty()
+        r.tag = .buf
+        let n = if len > AML_MAX_STR_LEN { AML_MAX_STR_LEN } else if len < 0 { 0 } else { len }
+        var i: Int = 0
+        while i < n {
+            r.bytes[i] = s.get(i) ?? 0
+            i = i &+ 1
+        }
+        r.strLen = n.toWrapping[UInt16]()
+        r
+    }
+}
+
+public struct AmlHostOps {
+    public var ctx: UInt64
+    public var regionRead: (fn(UInt64, AmlSpace, UInt64, UInt8) -> (Bool, UInt64))?
+    public var regionWrite: (fn(UInt64, AmlSpace, UInt64, UInt8, UInt64) -> Bool)?
+
+    public comptime static func empty() -> AmlHostOps {
+        AmlHostOps(ctx: 0, regionRead: nil, regionWrite: nil)
+    }
+}
+
+public struct AmlNode {
+    public var parent: UInt16
+    public var tag: AmlTag
+    public var flags: UInt8
+    public var name: [4]UInt8
+    public var intVal: UInt64
+    public var dataOff: UInt32
+    public var dataLen: UInt32
+    // Method / OpRegion / Field metadata
+    public var codeOff: UInt32
+    public var codeLen: UInt32
+    public var argCount: UInt8
+    public var regionSpace: AmlSpace
+    public var regionBase: UInt64
+    public var regionLen: UInt64
+    public var fieldRegionNode: UInt16
+    public var fieldBitOff: UInt32
+    public var fieldBitWidth: UInt16
+    public var fieldAccessWidth: UInt8
+
+    public comptime static func empty() -> AmlNode {
+        AmlNode(
+            parent: AML_NODE_NONE,
+            tag: .uninit,
+            flags: 0,
+            name: [0; 4],
+            intVal: 0,
+            dataOff: 0,
+            dataLen: 0,
+            codeOff: 0,
+            codeLen: 0,
+            argCount: 0,
+            regionSpace: .systemMemory,
+            regionBase: 0,
+            regionLen: 0,
+            fieldRegionNode: AML_NODE_NONE,
+            fieldBitOff: 0,
+            fieldBitWidth: 0,
+            fieldAccessWidth: 1
+        )
+    }
+}
+
+public struct AmlStats {
+    public var tableCount: UInt32
+    public var nodeCount: UInt32
+    public var deviceCount: UInt32
+    public var methodCount: UInt32
+    public var skippedOpcodes: UInt32
+    public var s5SlpTyp: UInt32
+
+    public comptime static func empty() -> AmlStats {
+        AmlStats(tableCount: 0, nodeCount: 0, deviceCount: 0, methodCount: 0, skippedOpcodes: 0, s5SlpTyp: 0)
+    }
+}
+
+public struct AmlState {
+    public var ops: AmlHostOps
+    public var nodes: [1024]AmlNode
+    public var nodeCount: UInt16
+    public var codePool: [65536]UInt8
+    public var codeUsed: Int
+    public var dataPool: [16384]UInt8
+    public var dataUsed: Int
+    public var tableCount: UInt32
+    public var deviceCount: UInt32
+    public var methodCount: UInt32
+    public var skippedOpcodes: UInt32
+    public var steps: UInt32
+
+    public comptime static func empty() -> AmlState {
+        AmlState(
+            ops: AmlHostOps.empty(),
+            nodes: [AmlNode.empty(); 1024],
+            nodeCount: 0,
+            codePool: [0; 65536],
+            codeUsed: 0,
+            dataPool: [0; 16384],
+            dataUsed: 0,
+            tableCount: 0,
+            deviceCount: 0,
+            methodCount: 0,
+            skippedOpcodes: 0,
+            steps: 0
+        )
+    }
+}
+
+struct AmlFrame {
+    var args: [7]AmlVal
+    var locals: [8]AmlVal
+    var retVal: AmlVal
+    var hasReturned: Bool
+    var broke: Bool
+
+    static func make() -> AmlFrame {
+        AmlFrame(
+            args: [AmlVal.empty(); 7],
+            locals: [AmlVal.empty(); 8],
+            retVal: AmlVal.empty(),
+            hasReturned: false,
+            broke: false
+        )
+    }
+}
+
+// MARK: - Helpers
+
+func rd16(_ s: Span[UInt8], _ off: Int) -> UInt16 {
+    (s.get(off) ?? 0).to[UInt16]() | ((s.get(off &+ 1) ?? 0).to[UInt16]() << 8)
+}
+
+func rd32(_ s: Span[UInt8], _ off: Int) -> UInt32 {
+    (s.get(off) ?? 0).to[UInt32]()
+        | ((s.get(off &+ 1) ?? 0).to[UInt32]() << 8)
+        | ((s.get(off &+ 2) ?? 0).to[UInt32]() << 16)
+        | ((s.get(off &+ 3) ?? 0).to[UInt32]() << 24)
+}
+
+func rd64(_ s: Span[UInt8], _ off: Int) -> UInt64 {
+    rd32(s, off).to[UInt64]() | (rd32(s, off &+ 4).to[UInt64]() << 32)
+}
+
+func isLeadName(_ c: UInt8) -> Bool {
+    (c >= b'A' && c <= b'Z') || c == b'_'
+}
+
+func isNameChar(_ c: UInt8) -> Bool {
+    isLeadName(c) || (c >= b'0' && c <= b'9')
+}
+
+func segEq(_ a: [4]UInt8, _ b: [4]UInt8) -> Bool {
+    a[0] == b[0] && a[1] == b[1] && a[2] == b[2] && a[3] == b[3]
+}
+
+// Decode EISA compressed 32-bit _HID integer (e.g. 0x030AD041 -> "PNP0A03").
+public func amlDecodeEisaId(_ id: UInt32, out: inout MutSpan[UInt8]) -> Int {
+    if out.count < 7 { return 0 }
+    // Swap bytes to big-endian EISA layout
+    let b0 = (id & 0xff).toWrapping[UInt8]()
+    let b1 = ((id >> 8) & 0xff).toWrapping[UInt8]()
+    let b2 = ((id >> 16) & 0xff).toWrapping[UInt8]()
+    let b3 = ((id >> 24) & 0xff).toWrapping[UInt8]()
+    let c0 = (((b0 >> 2) & 0x1f) &+ 0x40).toWrapping[UInt8]()
+    let c1 = ((((b0 & 0x03) << 3) | ((b1 >> 5) & 0x07)) &+ 0x40).toWrapping[UInt8]()
+    let c2 = ((b1 & 0x1f) &+ 0x40).toWrapping[UInt8]()
+    let hex: [16]UInt8 = [b'0', b'1', b'2', b'3', b'4', b'5', b'6', b'7', b'8', b'9', b'A', b'B', b'C', b'D', b'E', b'F']
+    out[0] = c0
+    out[1] = c1
+    out[2] = c2
+    out[3] = hex[((b2 >> 4) & 0x0f).to[Int]()]
+    out[4] = hex[(b2 & 0x0f).to[Int]()]
+    out[5] = hex[((b3 >> 4) & 0x0f).to[Int]()]
+    out[6] = hex[(b3 & 0x0f).to[Int]()]
+    7
+}
+
+func readPkgLen(_ code: Span[UInt8], pos: inout Int, limit: Int) -> Int {
+    if pos >= limit || pos >= code.count { return -1 }
+    let start = pos
+    let lead = code.get(pos) ?? 0
+    pos = pos &+ 1
+    let extra = (lead >> 6).to[Int]()
+    if pos &+ extra > limit || pos &+ extra > code.count { return -1 }
+    var plen: Int = 0
+    if extra == 0 {
+        plen = (lead & 0x3f).to[Int]()
+    } else {
+        plen = (lead & 0x0f).to[Int]()
+        var i: Int = 0
+        while i < extra {
+            let b = (code.get(pos) ?? 0).to[Int]()
+            pos = pos &+ 1
+            plen = plen | (b << (4 &+ 8 * i))
+            i = i &+ 1
+        }
+    }
+    if plen < (pos &- start) || start &+ plen > limit { return -1 }
+    start &+ plen
+}
+
+func readNameString(_ code: Span[UInt8], pos: inout Int, limit: Int, out: inout [64]UInt8) -> Int {
+    var o: Int = 0
+    if pos >= limit { return -1 }
+    let first = code.get(pos) ?? 0
+    if first == b'\\' {
+        out[o] = b'\\'
+        o = o &+ 1
+        pos = pos &+ 1
+    } else {
+        while pos < limit && (code.get(pos) ?? 0) == b'^' {
+            if o &+ 1 >= 64 { return -1 }
+            out[o] = b'^'
+            o = o &+ 1
+            pos = pos &+ 1
+        }
+    }
+    if pos >= limit {
+        return if o > 0 { o } else { -1 }
+    }
+    let b = code.get(pos) ?? 0
+    var nsegs: Int = 0
+    if b == 0x00 {
+        pos = pos &+ 1
+        return o
+    } else if b == 0x2e {
+        pos = pos &+ 1
+        nsegs = 2
+    } else if b == 0x2f {
+        pos = pos &+ 1
+        if pos >= limit { return -1 }
+        nsegs = (code.get(pos) ?? 0).to[Int]()
+        pos = pos &+ 1
+        if nsegs <= 0 || nsegs > 12 { return -1 }
+    } else if isLeadName(b) {
+        nsegs = 1
+    } else {
+        return -1
+    }
+    var s: Int = 0
+    while s < nsegs {
+        if pos &+ 4 > limit { return -1 }
+        if s > 0 {
+            if o &+ 1 >= 64 { return -1 }
+            out[o] = b'.'
+            o = o &+ 1
+        }
+        var k: Int = 0
+        while k < 4 {
+            let ch = code.get(pos) ?? 0
+            pos = pos &+ 1
+            if !isNameChar(ch) || o &+ 1 >= 64 { return -1 }
+            out[o] = ch
+            o = o &+ 1
+            k = k &+ 1
+        }
+        s = s &+ 1
+    }
+    o
+}
+
+// MARK: - Namespace Operations
+
+public func amlInit(_ st: inout AmlState, ops: AmlHostOps) {
+    st.ops = ops
+    st.nodeCount = 1
+    st.codeUsed = 0
+    st.dataUsed = 0
+    st.tableCount = 0
+    st.deviceCount = 0
+    st.methodCount = 0
+    st.skippedOpcodes = 0
+    st.steps = 0
+    st.nodes[0] = AmlNode.empty()
+    st.nodes[0].name = [b'\\', b'_', b'_', b'_']
+    st.nodes[0].parent = AML_NODE_NONE
+    st.nodes[0].tag = .device
+    // Pre-create standard ACPI root scopes \_SB_, \_GPE, \_PR_, \_TZ_
+    let pre: [4][4]UInt8 = [
+        [b'_', b'S', b'B', b'_'],
+        [b'_', b'G', b'P', b'E'],
+        [b'_', b'P', b'R', b'_'],
+        [b'_', b'T', b'Z', b'_'],
+    ]
+    var i: Int = 0
+    while i < 4 {
+        let _ = getOrAddChild(&st, parent: 0, seg: pre[i])
+        i = i &+ 1
+    }
+}
+
+func findChild(_ st: AmlState, parent: UInt16, seg: [4]UInt8) -> UInt16 {
+    var i: Int = 1
+    let cnt = st.nodeCount.to[Int]()
+    while i < cnt && i < AML_MAX_NODES {
+        if st.nodes[i].parent == parent && segEq(st.nodes[i].name, seg) {
+            return i.toWrapping[UInt16]()
+        }
+        i = i &+ 1
+    }
+    AML_NODE_NONE
+}
+
+func getOrAddChild(_ st: inout AmlState, parent: UInt16, seg: [4]UInt8) -> UInt16 {
+    let existing = findChild(st, parent: parent, seg: seg)
+    if existing != AML_NODE_NONE { return existing }
+    if st.nodeCount.to[Int]() >= AML_MAX_NODES { return AML_NODE_NONE }
+    let idx = st.nodeCount
+    st.nodeCount = st.nodeCount &+ 1
+    let ii = idx.to[Int]()
+    st.nodes[ii] = AmlNode.empty()
+    st.nodes[ii].parent = parent
+    st.nodes[ii].name = seg
+    idx
+}
+
+func parseSeg(_ path: Span[UInt8], off: Int, len: Int) -> (Bool, [4]UInt8) {
+    if len <= 0 || len > 4 { return (false, [0; 4]) }
+    var out: [4]UInt8 = [b'_', b'_', b'_', b'_']
+    var i: Int = 0
+    while i < len {
+        out[i] = path.get(off &+ i) ?? b'_'
+        i = i &+ 1
+    }
+    (true, out)
+}
+
+func resolvePath(_ st: inout AmlState, scope: UInt16, path: Span[UInt8], pathLen: Int, create: Bool) -> UInt16 {
+    if st.nodeCount == 0 || pathLen <= 0 { return 0 }
+    var cur: UInt16 = if scope < st.nodeCount { scope } else { 0 }
+    var p: Int = 0
+    var rooted = false
+    if (path.get(0) ?? 0) == b'\\' {
+        cur = 0
+        rooted = true
+        p = 1
+    } else {
+        while p < pathLen && (path.get(p) ?? 0) == b'^' {
+            if cur != 0 && st.nodes[cur.to[Int]()].parent != AML_NODE_NONE {
+                cur = st.nodes[cur.to[Int]()].parent
+            }
+            rooted = true
+            p = p &+ 1
+        }
+    }
+    if p >= pathLen { return cur }
+
+    // Check if single segment (no '.')
+    var hasDot = false
+    var scan = p
+    while scan < pathLen {
+        if (path.get(scan) ?? 0) == b'.' { hasDot = true; break }
+        scan = scan &+ 1
+    }
+    if !create && !rooted && !hasDot {
+        let (ok, seg) = parseSeg(path, off: p, len: pathLen &- p)
+        if !ok { return AML_NODE_NONE }
+        var walk = cur
+        while true {
+            let f = findChild(st, parent: walk, seg: seg)
+            if f != AML_NODE_NONE { return f }
+            if walk == 0 || st.nodes[walk.to[Int]()].parent == AML_NODE_NONE {
+                return AML_NODE_NONE
+            }
+            walk = st.nodes[walk.to[Int]()].parent
+        }
+    }
+
+    while p < pathLen {
+        var dot = p
+        while dot < pathLen && (path.get(dot) ?? 0) != b'.' { dot = dot &+ 1 }
+        let slen = dot &- p
+        let (ok, seg) = parseSeg(path, off: p, len: slen)
+        if !ok { return AML_NODE_NONE }
+        let next = if create { getOrAddChild(&st, parent: cur, seg: seg) } else { findChild(st, parent: cur, seg: seg) }
+        if next == AML_NODE_NONE { return AML_NODE_NONE }
+        cur = next
+        p = if dot < pathLen { dot &+ 1 } else { pathLen }
+    }
+    cur
+}
+
+func appendDataPool(_ st: inout AmlState, src: Span[UInt8], off: Int, len: Int) -> (UInt32, UInt32) {
+    if len <= 0 || st.dataUsed &+ len > AML_DATA_POOL { return (0, 0) }
+    let base = st.dataUsed
+    var i: Int = 0
+    while i < len {
+        st.dataPool[base &+ i] = src.get(off &+ i) ?? 0
+        i = i &+ 1
+    }
+    st.dataUsed = base &+ len
+    (base.toWrapping[UInt32](), len.toWrapping[UInt32]())
+}
+
+// MARK: - Field Read / Write via Typed AmlHostOps
+
+func readFieldNode(_ st: AmlState, nodeIdx: UInt16) -> UInt64 {
+    let n = st.nodes[nodeIdx.to[Int]()]
+    if n.fieldRegionNode == AML_NODE_NONE || n.fieldRegionNode >= st.nodeCount { return 0 }
+    let reg = st.nodes[n.fieldRegionNode.to[Int]()]
+    let byteOff = (n.fieldBitOff / 8).to[UInt64]()
+    let bitShift = (n.fieldBitOff % 8).to[UInt64]()
+    let accessBytes = if n.fieldAccessWidth > 0 { n.fieldAccessWidth } else { 1 }
+    var raw: UInt64 = 0
+    if let rfn = st.ops.regionRead {
+        let (ok, v) = rfn(st.ops.ctx, reg.regionSpace, reg.regionBase &+ byteOff, accessBytes)
+        if ok { raw = v }
+    }
+    let shifted = raw >> bitShift
+    let bw = n.fieldBitWidth.to[UInt64]()
+    if bw >= 64 { shifted } else if bw == 0 { 0 } else { shifted & ((1 << bw) &- 1) }
+}
+
+func writeFieldNode(_ st: AmlState, nodeIdx: UInt16, val: UInt64) {
+    let n = st.nodes[nodeIdx.to[Int]()]
+    if n.fieldRegionNode == AML_NODE_NONE || n.fieldRegionNode >= st.nodeCount { return }
+    let reg = st.nodes[n.fieldRegionNode.to[Int]()]
+    let byteOff = (n.fieldBitOff / 8).to[UInt64]()
+    let bitShift = (n.fieldBitOff % 8).to[UInt64]()
+    let accessBytes = if n.fieldAccessWidth > 0 { n.fieldAccessWidth } else { 1 }
+    let bw = n.fieldBitWidth.to[UInt64]()
+    let mask: UInt64 = if bw >= 64 { 0xffff_ffff_ffff_ffff } else if bw == 0 { 0 } else { (1 << bw) &- 1 }
+    var merged: UInt64 = (val & mask) << bitShift
+    if bitShift != 0 || bw < (accessBytes.to[UInt64]() * 8) {
+        if let rfn = st.ops.regionRead {
+            let (ok, cur) = rfn(st.ops.ctx, reg.regionSpace, reg.regionBase &+ byteOff, accessBytes)
+            if ok {
+                merged = (cur & ~(mask << bitShift)) | ((val & mask) << bitShift)
+            }
+        }
+    }
+    if let wfn = st.ops.regionWrite {
+        let _ = wfn(st.ops.ctx, reg.regionSpace, reg.regionBase &+ byteOff, accessBytes, merged)
+    }
+}
+
+func readNodeVal(_ st: inout AmlState, nodeIdx: UInt16, depth: Int) throws(errno.Errno) -> AmlVal {
+    if nodeIdx == AML_NODE_NONE || nodeIdx >= st.nodeCount { throw errno.ENOENT }
+    let ni = nodeIdx.to[Int]()
+    let tag = st.nodes[ni].tag
+    if tag == .int {
+        return AmlVal.makeInt(st.nodes[ni].intVal)
+    }
+    if tag == .str {
+        var r = AmlVal.empty()
+        r.tag = .str
+        let dOff = st.nodes[ni].dataOff.to[Int]()
+        let dLen = st.nodes[ni].dataLen.to[Int]()
+        let n = if dLen > AML_MAX_STR_LEN { AML_MAX_STR_LEN } else { dLen }
+        var i: Int = 0
+        while i < n && dOff &+ i < AML_DATA_POOL {
+            r.bytes[i] = st.dataPool[dOff &+ i]
+            i = i &+ 1
+        }
+        r.strLen = n.toWrapping[UInt16]()
+        return r
+    }
+    if tag == .buf {
+        var r = AmlVal.empty()
+        r.tag = .buf
+        let dOff = st.nodes[ni].dataOff.to[Int]()
+        let dLen = st.nodes[ni].dataLen.to[Int]()
+        let n = if dLen > AML_MAX_STR_LEN { AML_MAX_STR_LEN } else { dLen }
+        var i: Int = 0
+        while i < n && dOff &+ i < AML_DATA_POOL {
+            r.bytes[i] = st.dataPool[dOff &+ i]
+            i = i &+ 1
+        }
+        r.strLen = n.toWrapping[UInt16]()
+        return r
+    }
+    if tag == .pkg {
+        var r = AmlVal.empty()
+        r.tag = .pkg
+        let dOff = st.nodes[ni].dataOff.to[Int]()
+        let dLen = st.nodes[ni].dataLen.to[Int]()
+        let cnt = dLen / 8
+        let n = if cnt > AML_MAX_PKG_ELEMS { AML_MAX_PKG_ELEMS } else { cnt }
+        var i: Int = 0
+        while i < n && dOff &+ i * 8 &+ 8 <= AML_DATA_POOL {
+            r.pkgInts[i] = rd64(st.dataPool.span(), dOff &+ i * 8)
+            i = i &+ 1
+        }
+        r.pkgCount = n.toWrapping[UInt8]()
+        return r
+    }
+    if tag == .field {
+        return AmlVal.makeInt(readFieldNode(st, nodeIdx: nodeIdx))
+    }
+    if tag == .method {
+        let noArgs: [1]AmlVal = [AmlVal.empty()]
+        return try execMethod(&st, nodeIdx: nodeIdx, args: noArgs.span(), nargs: 0, depth: depth &+ 1)
+    }
+    AmlVal.makeInt(st.nodes[ni].intVal)
+}
+
+// MARK: - Expression & Term Evaluator
+
+func valToInt(_ v: AmlVal) -> UInt64 {
+    if v.tag == .int { return v.intVal }
+    if v.tag == .buf && v.strLen > 0 {
+        var acc: UInt64 = 0
+        let n = if v.strLen > 8 { 8 } else { v.strLen.to[Int]() }
+        var i: Int = 0
+        while i < n {
+            acc = acc | (v.bytes[i].to[UInt64]() << (i * 8).to[UInt64]())
+            i = i &+ 1
+        }
+        return acc
+    }
+    0
+}
+
+func storeTarget(
+    _ st: inout AmlState,
+    code: Span[UInt8],
+    pos: inout Int,
+    limit: Int,
+    scope: UInt16,
+    frame: inout AmlFrame,
+    val: AmlVal
+) throws(errno.Errno) {
+    if pos >= limit { throw errno.EINVAL }
+    let op = code.get(pos) ?? 0
+    if op == 0x00 { // NullName discard
+        pos = pos &+ 1
+        return
+    }
+    if op >= 0x60 && op <= 0x67 {
+        pos = pos &+ 1
+        frame.locals[(op &- 0x60).to[Int]()] = copy val
+        return
+    }
+    if op >= 0x68 && op <= 0x6e {
+        pos = pos &+ 1
+        frame.args[(op &- 0x68).to[Int]()] = copy val
+        return
+    }
+    var nbuf: [64]UInt8 = [0; 64]
+    let nlen = readNameString(code, pos: &pos, limit: limit, out: &nbuf)
+    if nlen <= 0 { throw errno.EINVAL }
+    let nid = resolvePath(&st, scope: scope, path: nbuf.span(), pathLen: nlen, create: false)
+    if nid == AML_NODE_NONE { return }
+    let ni = nid.to[Int]()
+    if st.nodes[ni].tag == .field {
+        writeFieldNode(st, nodeIdx: nid, val: valToInt(val))
+    } else if val.tag == .int {
+        st.nodes[ni].tag = .int
+        st.nodes[ni].intVal = val.intVal
+    }
+}
+
+func evalExpr(
+    _ st: inout AmlState,
+    code: Span[UInt8],
+    pos: inout Int,
+    limit: Int,
+    scope: UInt16,
+    frame: inout AmlFrame,
+    depth: Int
+) throws(errno.Errno) -> AmlVal {
+    if depth > AML_MAX_DEPTH { throw errno.EOVERFLOW }
+    st.steps = st.steps &+ 1
+    if st.steps > AML_MAX_STEPS { throw errno.ETIMEDOUT }
+    if pos >= limit { throw errno.EINVAL }
+
+    let op = code.get(pos) ?? 0
+    pos = pos &+ 1
+
+    if op == 0x00 { return AmlVal.makeInt(0) } // ZeroOp
+    if op == 0x01 { return AmlVal.makeInt(1) } // OneOp
+    if op == 0xff { return AmlVal.makeInt(0xffff_ffff_ffff_ffff) } // OnesOp
+    if op == 0x0a { // BytePrefix
+        if pos >= limit { throw errno.EINVAL }
+        let v = (code.get(pos) ?? 0).to[UInt64]()
+        pos = pos &+ 1
+        return AmlVal.makeInt(v)
+    }
+    if op == 0x0b { // WordPrefix
+        if pos &+ 2 > limit { throw errno.EINVAL }
+        let v = rd16(code, pos).to[UInt64]()
+        pos = pos &+ 2
+        return AmlVal.makeInt(v)
+    }
+    if op == 0x0c { // DWordPrefix
+        if pos &+ 4 > limit { throw errno.EINVAL }
+        let v = rd32(code, pos).to[UInt64]()
+        pos = pos &+ 4
+        return AmlVal.makeInt(v)
+    }
+    if op == 0x0e { // QWordPrefix
+        if pos &+ 8 > limit { throw errno.EINVAL }
+        let v = rd64(code, pos)
+        pos = pos &+ 8
+        return AmlVal.makeInt(v)
+    }
+    if op == 0x0d { // StringPrefix (NUL-terminated ASCII)
+        let start = pos
+        while pos < limit && (code.get(pos) ?? 0) != 0 { pos = pos &+ 1 }
+        let slen = pos &- start
+        if pos < limit { pos = pos &+ 1 }
+        var tmp: [64]UInt8 = [0; 64]
+        let cn = if slen > 64 { 64 } else { slen }
+        var i: Int = 0
+        while i < cn { tmp[i] = code.get(start &+ i) ?? 0; i = i &+ 1 }
+        return AmlVal.makeStr(tmp.span(), len: cn)
+    }
+    if op == 0x11 { // BufferOp
+        let endPos = readPkgLen(code, pos: &pos, limit: limit)
+        if endPos < 0 { throw errno.EINVAL }
+        let szVal = try evalExpr(&st, code: code, pos: &pos, limit: endPos, scope: scope, frame: &frame, depth: depth &+ 1)
+        let reqSz = valToInt(szVal).to[Int]()
+        let avail = endPos &- pos
+        let take = if reqSz < avail { reqSz } else { avail }
+        let cn = if take > 64 { 64 } else if take < 0 { 0 } else { take }
+        var tmp: [64]UInt8 = [0; 64]
+        var i: Int = 0
+        while i < cn { tmp[i] = code.get(pos &+ i) ?? 0; i = i &+ 1 }
+        pos = endPos
+        return AmlVal.makeBuf(tmp.span(), len: cn)
+    }
+    if op == 0x12 { // PackageOp
+        let endPos = readPkgLen(code, pos: &pos, limit: limit)
+        if endPos < 0 || pos >= endPos { throw errno.EINVAL }
+        let numElems = (code.get(pos) ?? 0).to[Int]()
+        pos = pos &+ 1
+        var out = AmlVal.empty()
+        out.tag = .pkg
+        var cnt: Int = 0
+        while pos < endPos && cnt < numElems && cnt < AML_MAX_PKG_ELEMS {
+            let ev = try evalExpr(&st, code: code, pos: &pos, limit: endPos, scope: scope, frame: &frame, depth: depth &+ 1)
+            out.pkgInts[cnt] = valToInt(ev)
+            cnt = cnt &+ 1
+        }
+        out.pkgCount = cnt.toWrapping[UInt8]()
+        pos = endPos
+        return out
+    }
+    if op >= 0x60 && op <= 0x67 {
+        return copy frame.locals[(op &- 0x60).to[Int]()]
+    }
+    if op >= 0x68 && op <= 0x6e {
+        return copy frame.args[(op &- 0x68).to[Int]()]
+    }
+    if op == 0x70 { // StoreOp
+        let v = try evalExpr(&st, code: code, pos: &pos, limit: limit, scope: scope, frame: &frame, depth: depth &+ 1)
+        try storeTarget(&st, code: code, pos: &pos, limit: limit, scope: scope, frame: &frame, val: v)
+        return v
+    }
+    // Binary arithmetic / bitwise ops with Target: Add(0x72), Sub(0x74), Mul(0x77), ShiftL(0x79), ShiftR(0x7a), And(0x7b), Or(0x7d), Xor(0x7f)
+    if op == 0x72 || op == 0x74 || op == 0x77 || op == 0x79 || op == 0x7a || op == 0x7b || op == 0x7d || op == 0x7f {
+        let a = valToInt(try evalExpr(&st, code: code, pos: &pos, limit: limit, scope: scope, frame: &frame, depth: depth &+ 1))
+        let b = valToInt(try evalExpr(&st, code: code, pos: &pos, limit: limit, scope: scope, frame: &frame, depth: depth &+ 1))
+        let res: UInt64 = if op == 0x72 { a &+ b }
+            else if op == 0x74 { a &- b }
+            else if op == 0x77 { a &* b }
+            else if op == 0x79 { a << (b & 63) }
+            else if op == 0x7a { a >> (b & 63) }
+            else if op == 0x7b { a & b }
+            else if op == 0x7d { a | b }
+            else { a ^ b }
+        let rv = AmlVal.makeInt(res)
+        try storeTarget(&st, code: code, pos: &pos, limit: limit, scope: scope, frame: &frame, val: rv)
+        return rv
+    }
+    if op == 0x78 { // DivideOp: Dividend, Divisor, RemainderTarget, QuotientTarget
+        let a = valToInt(try evalExpr(&st, code: code, pos: &pos, limit: limit, scope: scope, frame: &frame, depth: depth &+ 1))
+        let b = valToInt(try evalExpr(&st, code: code, pos: &pos, limit: limit, scope: scope, frame: &frame, depth: depth &+ 1))
+        if b == 0 { throw errno.EINVAL }
+        let rem = AmlVal.makeInt(a % b)
+        let quo = AmlVal.makeInt(a / b)
+        try storeTarget(&st, code: code, pos: &pos, limit: limit, scope: scope, frame: &frame, val: rem)
+        try storeTarget(&st, code: code, pos: &pos, limit: limit, scope: scope, frame: &frame, val: quo)
+        return quo
+    }
+    if op == 0x80 { // NotOp
+        let a = valToInt(try evalExpr(&st, code: code, pos: &pos, limit: limit, scope: scope, frame: &frame, depth: depth &+ 1))
+        let rv = AmlVal.makeInt(~a)
+        try storeTarget(&st, code: code, pos: &pos, limit: limit, scope: scope, frame: &frame, val: rv)
+        return rv
+    }
+    if op == 0x75 || op == 0x76 { // Increment / Decrement
+        let savedPos = pos
+        let cur = valToInt(try evalExpr(&st, code: code, pos: &pos, limit: limit, scope: scope, frame: &frame, depth: depth &+ 1))
+        let nv = AmlVal.makeInt(if op == 0x75 { cur &+ 1 } else { cur &- 1 })
+        var wp = savedPos
+        try storeTarget(&st, code: code, pos: &wp, limit: limit, scope: scope, frame: &frame, val: nv)
+        return nv
+    }
+    if op == 0x87 { // SizeOfOp
+        let v = try evalExpr(&st, code: code, pos: &pos, limit: limit, scope: scope, frame: &frame, depth: depth &+ 1)
+        let sz: UInt64 = if v.tag == .str || v.tag == .buf { v.strLen.to[UInt64]() }
+            else if v.tag == .pkg { v.pkgCount.to[UInt64]() }
+            else { 8 }
+        return AmlVal.makeInt(sz)
+    }
+    if op == 0x88 { // IndexOp
+        let container = try evalExpr(&st, code: code, pos: &pos, limit: limit, scope: scope, frame: &frame, depth: depth &+ 1)
+        let idx = valToInt(try evalExpr(&st, code: code, pos: &pos, limit: limit, scope: scope, frame: &frame, depth: depth &+ 1)).to[Int]()
+        var res = AmlVal.makeInt(0)
+        if container.tag == .buf || container.tag == .str {
+            if idx >= 0 && idx < container.strLen.to[Int]() { res = AmlVal.makeInt(container.bytes[idx].to[UInt64]()) }
+        } else if container.tag == .pkg {
+            if idx >= 0 && idx < container.pkgCount.to[Int]() { res = AmlVal.makeInt(container.pkgInts[idx]) }
+        }
+        try storeTarget(&st, code: code, pos: &pos, limit: limit, scope: scope, frame: &frame, val: res)
+        return res
+    }
+    if op == 0x83 { // DerefOfOp
+        return try evalExpr(&st, code: code, pos: &pos, limit: limit, scope: scope, frame: &frame, depth: depth &+ 1)
+    }
+    if op == 0x90 || op == 0x91 || op == 0x93 || op == 0x94 || op == 0x95 {
+        // LAnd(0x90), LOr(0x91), LEqual(0x93), LGreater(0x94), LLess(0x95)
+        let a = valToInt(try evalExpr(&st, code: code, pos: &pos, limit: limit, scope: scope, frame: &frame, depth: depth &+ 1))
+        let b = valToInt(try evalExpr(&st, code: code, pos: &pos, limit: limit, scope: scope, frame: &frame, depth: depth &+ 1))
+        let ok: Bool = if op == 0x90 { a != 0 && b != 0 }
+            else if op == 0x91 { a != 0 || b != 0 }
+            else if op == 0x93 { a == b }
+            else if op == 0x94 { a > b }
+            else { a < b }
+        return AmlVal.makeInt(if ok { 0xffff_ffff_ffff_ffff } else { 0 })
+    }
+    if op == 0x92 { // LNotOp (handles LNotEqual/LLessEqual/LGreaterEqual combos!)
+        if pos < limit {
+            let nxt = code.get(pos) ?? 0
+            if nxt == 0x93 || nxt == 0x94 || nxt == 0x95 {
+                let sub = valToInt(try evalExpr(&st, code: code, pos: &pos, limit: limit, scope: scope, frame: &frame, depth: depth &+ 1))
+                return AmlVal.makeInt(if sub == 0 { 0xffff_ffff_ffff_ffff } else { 0 })
+            }
+        }
+        let a = valToInt(try evalExpr(&st, code: code, pos: &pos, limit: limit, scope: scope, frame: &frame, depth: depth &+ 1))
+        return AmlVal.makeInt(if a == 0 { 0xffff_ffff_ffff_ffff } else { 0 })
+    }
+    if op == 0x99 { // ToIntegerOp
+        let a = valToInt(try evalExpr(&st, code: code, pos: &pos, limit: limit, scope: scope, frame: &frame, depth: depth &+ 1))
+        let rv = AmlVal.makeInt(a)
+        try storeTarget(&st, code: code, pos: &pos, limit: limit, scope: scope, frame: &frame, val: rv)
+        return rv
+    }
+    if op == 0x5b { // ExtOpPrefix
+        if pos >= limit { throw errno.EINVAL }
+        let ext = code.get(pos) ?? 0
+        pos = pos &+ 1
+        if ext == 0x30 { return AmlVal.makeInt(2) } // RevisionOp
+        if ext == 0x31 { return AmlVal.makeInt(0) } // DebugOp
+        if ext == 0x12 { // CondRefOfOp
+            var nb: [64]UInt8 = [0; 64]
+            let nl = readNameString(code, pos: &pos, limit: limit, out: &nb)
+            let found = nl > 0 && resolvePath(&st, scope: scope, path: nb.span(), pathLen: nl, create: false) != AML_NODE_NONE
+            try storeTarget(&st, code: code, pos: &pos, limit: limit, scope: scope, frame: &frame, val: AmlVal.makeInt(if found { 1 } else { 0 }))
+            return AmlVal.makeInt(if found { 0xffff_ffff_ffff_ffff } else { 0 })
+        }
+        throw errno.EINVAL
+    }
+
+    // Otherwise back up 1 byte and parse NameString reference or Method invocation!
+    pos = pos &- 1
+    var nbuf: [64]UInt8 = [0; 64]
+    let nlen = readNameString(code, pos: &pos, limit: limit, out: &nbuf)
+    if nlen <= 0 { throw errno.EINVAL }
+    let nid = resolvePath(&st, scope: scope, path: nbuf.span(), pathLen: nlen, create: false)
+    if nid == AML_NODE_NONE { return AmlVal.makeInt(0) }
+    if st.nodes[nid.to[Int]()].tag == .method {
+        let argc = st.nodes[nid.to[Int]()].argCount.to[Int]()
+        var margs: [7]AmlVal = [AmlVal.empty(); 7]
+        var ai: Int = 0
+        while ai < argc && ai < 7 {
+            margs[ai] = try evalExpr(&st, code: code, pos: &pos, limit: limit, scope: scope, frame: &frame, depth: depth &+ 1)
+            ai = ai &+ 1
+        }
+        return try execMethod(&st, nodeIdx: nid, args: margs.span(), nargs: argc, depth: depth &+ 1)
+    }
+    try readNodeVal(&st, nodeIdx: nid, depth: depth)
+}
+
+func execBlock(
+    _ st: inout AmlState,
+    code: Span[UInt8],
+    start: Int,
+    limit: Int,
+    scope: UInt16,
+    frame: inout AmlFrame,
+    depth: Int
+) throws(errno.Errno) {
+    if depth > AML_MAX_DEPTH { throw errno.EOVERFLOW }
+    var pos = start
+    while pos < limit && !frame.hasReturned && !frame.broke {
+        st.steps = st.steps &+ 1
+        if st.steps > AML_MAX_STEPS { throw errno.ETIMEDOUT }
+        let op = code.get(pos) ?? 0
+        if op == 0xa3 { // NoopOp
+            pos = pos &+ 1
+            continue
+        }
+        if op == 0xa5 { // BreakOp
+            pos = pos &+ 1
+            frame.broke = true
+            return
+        }
+        if op == 0xa4 { // ReturnOp
+            pos = pos &+ 1
+            frame.retVal = try evalExpr(&st, code: code, pos: &pos, limit: limit, scope: scope, frame: &frame, depth: depth &+ 1)
+            frame.hasReturned = true
+            return
+        }
+        if op == 0xa0 { // IfOp
+            pos = pos &+ 1
+            let ifEnd = readPkgLen(code, pos: &pos, limit: limit)
+            if ifEnd < 0 { throw errno.EINVAL }
+            let pred = valToInt(try evalExpr(&st, code: code, pos: &pos, limit: ifEnd, scope: scope, frame: &frame, depth: depth &+ 1))
+            if pred != 0 {
+                try execBlock(&st, code: code, start: pos, limit: ifEnd, scope: scope, frame: &frame, depth: depth &+ 1)
+            }
+            pos = ifEnd
+            if pos < limit && (code.get(pos) ?? 0) == 0xa1 { // ElseOp
+                pos = pos &+ 1
+                let elseEnd = readPkgLen(code, pos: &pos, limit: limit)
+                if elseEnd < 0 { throw errno.EINVAL }
+                if pred == 0 && !frame.hasReturned && !frame.broke {
+                    try execBlock(&st, code: code, start: pos, limit: elseEnd, scope: scope, frame: &frame, depth: depth &+ 1)
+                }
+                pos = elseEnd
+            }
+            continue
+        }
+        if op == 0xa2 { // WhileOp
+            pos = pos &+ 1
+            let wEnd = readPkgLen(code, pos: &pos, limit: limit)
+            if wEnd < 0 { throw errno.EINVAL }
+            let condStart = pos
+            while !frame.hasReturned {
+                st.steps = st.steps &+ 1
+                if st.steps > AML_MAX_STEPS { throw errno.ETIMEDOUT }
+                var cp = condStart
+                let pred = valToInt(try evalExpr(&st, code: code, pos: &cp, limit: wEnd, scope: scope, frame: &frame, depth: depth &+ 1))
+                if pred == 0 { break }
+                try execBlock(&st, code: code, start: cp, limit: wEnd, scope: scope, frame: &frame, depth: depth &+ 1)
+                if frame.broke {
+                    frame.broke = false
+                    break
+                }
+            }
+            pos = wEnd
+            continue
+        }
+        if op == 0x5b && pos &+ 1 < limit {
+            let ext = code.get(pos &+ 1) ?? 0
+            if ext == 0x21 || ext == 0x22 { // Stall / Sleep (no-op in bounded evaluator)
+                pos = pos &+ 2
+                let _ = try evalExpr(&st, code: code, pos: &pos, limit: limit, scope: scope, frame: &frame, depth: depth &+ 1)
+                continue
+            }
+            if ext == 0x23 { // AcquireOp
+                pos = pos &+ 2
+                var nb: [64]UInt8 = [0; 64]
+                let _ = readNameString(code, pos: &pos, limit: limit, out: &nb)
+                if pos &+ 2 <= limit { pos = pos &+ 2 }
+                continue
+            }
+            if ext == 0x27 { // ReleaseOp
+                pos = pos &+ 2
+                var nb: [64]UInt8 = [0; 64]
+                let _ = readNameString(code, pos: &pos, limit: limit, out: &nb)
+                continue
+            }
+        }
+        let _ = try evalExpr(&st, code: code, pos: &pos, limit: limit, scope: scope, frame: &frame, depth: depth &+ 1)
+    }
+}
+
+func execMethod(
+    _ st: inout AmlState,
+    nodeIdx: UInt16,
+    args: Span[AmlVal],
+    nargs: Int,
+    depth: Int
+) throws(errno.Errno) -> AmlVal {
+    if depth > AML_MAX_DEPTH { throw errno.EOVERFLOW }
+    let ni = nodeIdx.to[Int]()
+    let cOff = st.nodes[ni].codeOff.to[Int]()
+    let cLen = st.nodes[ni].codeLen.to[Int]()
+    if cOff < 0 || cLen < 0 || cOff &+ cLen > st.codeUsed { throw errno.EINVAL }
+
+    var frame = AmlFrame.make()
+    var i: Int = 0
+    while i < nargs && i < 7 {
+        frame.args[i] = args.get(i) ?? AmlVal.empty()
+        i = i &+ 1
+    }
+    // Copy method body slice to a bounded local buffer? No, copy into a 2048B buffer or pass codePool via index?
+    // Since execBlock mutates `st`, copy method body (capped at 4096B) so `code` borrow does not conflict with `inout st`!
+    var mcode: [4096]UInt8 = [0; 4096]
+    let runLen = if cLen > 4096 { 4096 } else { cLen }
+    var k: Int = 0
+    while k < runLen {
+        mcode[k] = st.codePool[cOff &+ k]
+        k = k &+ 1
+    }
+    try execBlock(&st, code: mcode.span(), start: 0, limit: runLen, scope: nodeIdx, frame: &frame, depth: depth)
+    frame.retVal
+}
+
+// MARK: - Definition Block Loader (DSDT / SSDT)
+
+func storeValInNode(_ st: inout AmlState, nodeIdx: UInt16, val: AmlVal) {
+    let ni = nodeIdx.to[Int]()
+    st.nodes[ni].tag = val.tag
+    if val.tag == .int {
+        st.nodes[ni].intVal = val.intVal
+    } else if val.tag == .str || val.tag == .buf {
+        let (off, len) = appendDataPool(&st, src: val.bytes.span(), off: 0, len: val.strLen.to[Int]())
+        st.nodes[ni].dataOff = off
+        st.nodes[ni].dataLen = len
+    } else if val.tag == .pkg {
+        var raw: [128]UInt8 = [0; 128]
+        let cnt = if val.pkgCount.to[Int]() > AML_MAX_PKG_ELEMS { AML_MAX_PKG_ELEMS } else { val.pkgCount.to[Int]() }
+        var i: Int = 0
+        while i < cnt {
+            let v = val.pkgInts[i]
+            var b: Int = 0
+            while b < 8 {
+                raw[i * 8 &+ b] = ((v >> (b * 8).to[UInt64]()) & 0xff).toWrapping[UInt8]()
+                b = b &+ 1
+            }
+            i = i &+ 1
+        }
+        let (off, len) = appendDataPool(&st, src: raw.span(), off: 0, len: cnt * 8)
+        st.nodes[ni].dataOff = off
+        st.nodes[ni].dataLen = len
+    }
+}
+
+func parseTermList(_ st: inout AmlState, bytes: Span[UInt8], start: Int, limit: Int, scope: UInt16, depth: Int) {
+    if depth > AML_MAX_DEPTH { return }
+    var pos = start
+    var dummyFrame = AmlFrame.make()
+
+    while pos < limit {
+        st.steps = st.steps &+ 1
+        if st.steps > AML_MAX_STEPS { return }
+        let op = bytes.get(pos) ?? 0
+
+        if op == 0x10 { // ScopeOp
+            pos = pos &+ 1
+            let endPos = readPkgLen(bytes, pos: &pos, limit: limit)
+            if endPos < 0 { return }
+            var nb: [64]UInt8 = [0; 64]
+            let nl = readNameString(bytes, pos: &pos, limit: endPos, out: &nb)
+            if nl > 0 {
+                let target = resolvePath(&st, scope: scope, path: nb.span(), pathLen: nl, create: true)
+                if target != AML_NODE_NONE {
+                    parseTermList(&st, bytes: bytes, start: pos, limit: endPos, scope: target, depth: depth &+ 1)
+                }
+            }
+            pos = endPos
+            continue
+        }
+
+        if op == 0x08 { // NameOp
+            pos = pos &+ 1
+            var nb: [64]UInt8 = [0; 64]
+            let nl = readNameString(bytes, pos: &pos, limit: limit, out: &nb)
+            if nl <= 0 { return }
+            let nid = resolvePath(&st, scope: scope, path: nb.span(), pathLen: nl, create: true)
+            let vOpt: AmlVal? = do {
+                try evalExpr(&st, code: bytes, pos: &pos, limit: limit, scope: scope, frame: &dummyFrame, depth: depth &+ 1)
+            } catch _ { nil }
+            if let v = vOpt {
+                if nid != AML_NODE_NONE {
+                    storeValInNode(&st, nodeIdx: nid, val: v)
+                }
+            } else {
+                return
+            }
+            continue
+        }
+
+        if op == 0x14 { // MethodOp
+            pos = pos &+ 1
+            let endPos = readPkgLen(bytes, pos: &pos, limit: limit)
+            if endPos < 0 { return }
+            var nb: [64]UInt8 = [0; 64]
+            let nl = readNameString(bytes, pos: &pos, limit: endPos, out: &nb)
+            if nl > 0 && pos < endPos {
+                let mflags = bytes.get(pos) ?? 0
+                pos = pos &+ 1
+                let nid = resolvePath(&st, scope: scope, path: nb.span(), pathLen: nl, create: true)
+                let bodyLen = endPos &- pos
+                if nid != AML_NODE_NONE && bodyLen >= 0 && st.codeUsed &+ bodyLen <= AML_CODE_POOL {
+                    let cBase = st.codeUsed
+                    var k: Int = 0
+                    while k < bodyLen {
+                        st.codePool[cBase &+ k] = bytes.get(pos &+ k) ?? 0
+                        k = k &+ 1
+                    }
+                    st.codeUsed = cBase &+ bodyLen
+                    let ni = nid.to[Int]()
+                    st.nodes[ni].tag = .method
+                    st.nodes[ni].codeOff = cBase.toWrapping[UInt32]()
+                    st.nodes[ni].codeLen = bodyLen.toWrapping[UInt32]()
+                    st.nodes[ni].argCount = mflags & 0x07
+                    st.methodCount = st.methodCount &+ 1
+                }
+            }
+            pos = endPos
+            continue
+        }
+
+        if op == 0x06 { // AliasOp
+            pos = pos &+ 1
+            var n1: [64]UInt8 = [0; 64]
+            var n2: [64]UInt8 = [0; 64]
+            let l1 = readNameString(bytes, pos: &pos, limit: limit, out: &n1)
+            let l2 = readNameString(bytes, pos: &pos, limit: limit, out: &n2)
+            if l1 <= 0 || l2 <= 0 { return }
+            continue
+        }
+
+        if op == 0xa0 { // Top-level IfOp -> skip pkg cleanly
+            pos = pos &+ 1
+            let endPos = readPkgLen(bytes, pos: &pos, limit: limit)
+            if endPos < 0 { return }
+            pos = endPos
+            if pos < limit && (bytes.get(pos) ?? 0) == 0xa1 {
+                pos = pos &+ 1
+                let e2 = readPkgLen(bytes, pos: &pos, limit: limit)
+                if e2 < 0 { return }
+                pos = e2
+            }
+            continue
+        }
+
+        if op == 0xa2 { // Top-level WhileOp -> skip pkg cleanly
+            pos = pos &+ 1
+            let endPos = readPkgLen(bytes, pos: &pos, limit: limit)
+            if endPos < 0 { return }
+            pos = endPos
+            continue
+        }
+
+        if op == 0xa3 { // Noop
+            pos = pos &+ 1
+            continue
+        }
+
+        if op == 0x5b && pos &+ 1 < limit {
+            let ext = bytes.get(pos &+ 1) ?? 0
+            pos = pos &+ 2
+            if ext == 0x82 { // DeviceOp
+                let endPos = readPkgLen(bytes, pos: &pos, limit: limit)
+                if endPos < 0 { return }
+                var nb: [64]UInt8 = [0; 64]
+                let nl = readNameString(bytes, pos: &pos, limit: endPos, out: &nb)
+                if nl > 0 {
+                    let nid = resolvePath(&st, scope: scope, path: nb.span(), pathLen: nl, create: true)
+                    if nid != AML_NODE_NONE {
+                        st.nodes[nid.to[Int]()].tag = .device
+                        st.deviceCount = st.deviceCount &+ 1
+                        parseTermList(&st, bytes: bytes, start: pos, limit: endPos, scope: nid, depth: depth &+ 1)
+                    }
+                }
+                pos = endPos
+                continue
+            }
+            if ext == 0x83 { // ProcessorOp
+                let endPos = readPkgLen(bytes, pos: &pos, limit: limit)
+                if endPos < 0 { return }
+                var nb: [64]UInt8 = [0; 64]
+                let nl = readNameString(bytes, pos: &pos, limit: endPos, out: &nb)
+                if nl > 0 && pos &+ 6 <= endPos {
+                    let procId = (bytes.get(pos) ?? 0).to[UInt64]()
+                    pos = pos &+ 6 // ProcID(1) + PblkAddr(4) + PblkLen(1)
+                    let nid = resolvePath(&st, scope: scope, path: nb.span(), pathLen: nl, create: true)
+                    if nid != AML_NODE_NONE {
+                        st.nodes[nid.to[Int]()].tag = .processor
+                        st.nodes[nid.to[Int]()].intVal = procId
+                        parseTermList(&st, bytes: bytes, start: pos, limit: endPos, scope: nid, depth: depth &+ 1)
+                    }
+                }
+                pos = endPos
+                continue
+            }
+            if ext == 0x85 { // ThermalZoneOp
+                let endPos = readPkgLen(bytes, pos: &pos, limit: limit)
+                if endPos < 0 { return }
+                var nb: [64]UInt8 = [0; 64]
+                let nl = readNameString(bytes, pos: &pos, limit: endPos, out: &nb)
+                if nl > 0 {
+                    let nid = resolvePath(&st, scope: scope, path: nb.span(), pathLen: nl, create: true)
+                    if nid != AML_NODE_NONE {
+                        st.nodes[nid.to[Int]()].tag = .thermal
+                        parseTermList(&st, bytes: bytes, start: pos, limit: endPos, scope: nid, depth: depth &+ 1)
+                    }
+                }
+                pos = endPos
+                continue
+            }
+            if ext == 0x84 { // PowerResOp
+                let endPos = readPkgLen(bytes, pos: &pos, limit: limit)
+                if endPos < 0 { return }
+                var nb: [64]UInt8 = [0; 64]
+                let nl = readNameString(bytes, pos: &pos, limit: endPos, out: &nb)
+                if nl > 0 && pos &+ 3 <= endPos {
+                    pos = pos &+ 3 // SystemLevel(1) + ResourceOrder(2)
+                    let nid = resolvePath(&st, scope: scope, path: nb.span(), pathLen: nl, create: true)
+                    if nid != AML_NODE_NONE {
+                        st.nodes[nid.to[Int]()].tag = .powerRes
+                        parseTermList(&st, bytes: bytes, start: pos, limit: endPos, scope: nid, depth: depth &+ 1)
+                    }
+                }
+                pos = endPos
+                continue
+            }
+            if ext == 0x01 { // MutexOp
+                var nb: [64]UInt8 = [0; 64]
+                let nl = readNameString(bytes, pos: &pos, limit: limit, out: &nb)
+                if nl <= 0 || pos >= limit { return }
+                pos = pos &+ 1
+                let nid = resolvePath(&st, scope: scope, path: nb.span(), pathLen: nl, create: true)
+                if nid != AML_NODE_NONE { st.nodes[nid.to[Int]()].tag = .mutex }
+                continue
+            }
+            if ext == 0x80 { // OpRegionOp
+                var nb: [64]UInt8 = [0; 64]
+                let nl = readNameString(bytes, pos: &pos, limit: limit, out: &nb)
+                if nl <= 0 || pos >= limit { return }
+                let spRaw = bytes.get(pos) ?? 0
+                pos = pos &+ 1
+                let offValOpt: AmlVal? = do {
+                    try evalExpr(&st, code: bytes, pos: &pos, limit: limit, scope: scope, frame: &dummyFrame, depth: depth &+ 1)
+                } catch _ { nil }
+                let lenValOpt: AmlVal? = do {
+                    try evalExpr(&st, code: bytes, pos: &pos, limit: limit, scope: scope, frame: &dummyFrame, depth: depth &+ 1)
+                } catch _ { nil }
+                if let ov = offValOpt {
+                    if let lv = lenValOpt {
+                        let nid = resolvePath(&st, scope: scope, path: nb.span(), pathLen: nl, create: true)
+                        if nid != AML_NODE_NONE {
+                            let ni = nid.to[Int]()
+                            st.nodes[ni].tag = .opRegion
+                            st.nodes[ni].regionSpace = if spRaw == 1 { .systemIo }
+                                else if spRaw == 2 { .pciConfig }
+                                else if spRaw == 3 { .embeddedControl }
+                                else if spRaw == 4 { .smbus }
+                                else { .systemMemory }
+                            st.nodes[ni].regionBase = valToInt(ov)
+                            st.nodes[ni].regionLen = valToInt(lv)
+                        }
+                        continue
+                    }
+                }
+                return
+            }
+            if ext == 0x81 { // FieldOp
+                let endPos = readPkgLen(bytes, pos: &pos, limit: limit)
+                if endPos < 0 { return }
+                var nb: [64]UInt8 = [0; 64]
+                let nl = readNameString(bytes, pos: &pos, limit: endPos, out: &nb)
+                if nl > 0 && pos < endPos {
+                    let fflags = bytes.get(pos) ?? 0
+                    pos = pos &+ 1
+                    let regNode = resolvePath(&st, scope: scope, path: nb.span(), pathLen: nl, create: false)
+                    let accCode = fflags & 0x0f
+                    let accWidth: UInt8 = if accCode == 2 { 2 } else if accCode == 3 { 4 } else if accCode == 4 { 8 } else { 1 }
+                    var bitOff: UInt32 = 0
+                    while pos < endPos {
+                        let fb = bytes.get(pos) ?? 0
+                        if fb == 0x00 { // ReservedField
+                            pos = pos &+ 1
+                            let bitsEnd = readPkgLen(bytes, pos: &pos, limit: endPos)
+                            // Note: ReservedField PkgLength encodes bit count directly (re-read raw!)
+                            let _ = bitsEnd
+                            bitOff = bitOff &+ 8
+                            break
+                        } else if fb == 0x01 { // AccessField
+                            pos = pos &+ 3
+                        } else if isLeadName(fb) && pos &+ 4 <= endPos {
+                            var seg: [4]UInt8 = [0; 4]
+                            var k: Int = 0
+                            while k < 4 { seg[k] = bytes.get(pos &+ k) ?? b'_'; k = k &+ 1 }
+                            pos = pos &+ 4
+                            // Field width is encoded as PkgLength integer
+                            if pos >= endPos { break }
+                            let lead = bytes.get(pos) ?? 0
+                            pos = pos &+ 1
+                            let extra = (lead >> 6).to[Int]()
+                            var width: UInt32 = (lead & 0x3f).to[UInt32]()
+                            if extra > 0 && pos &+ extra <= endPos {
+                                width = (lead & 0x0f).to[UInt32]()
+                                var e: Int = 0
+                                while e < extra {
+                                    width = width | ((bytes.get(pos) ?? 0).to[UInt32]() << (4 &+ 8 * e).to[UInt32]())
+                                    pos = pos &+ 1
+                                    e = e &+ 1
+                                }
+                            }
+                            let fnid = getOrAddChild(&st, parent: scope, seg: seg)
+                            if fnid != AML_NODE_NONE && regNode != AML_NODE_NONE {
+                                let fi = fnid.to[Int]()
+                                st.nodes[fi].tag = .field
+                                st.nodes[fi].fieldRegionNode = regNode
+                                st.nodes[fi].fieldBitOff = bitOff
+                                st.nodes[fi].fieldBitWidth = width.toWrapping[UInt16]()
+                                st.nodes[fi].fieldAccessWidth = accWidth
+                            }
+                            bitOff = bitOff &+ width
+                        } else {
+                            break
+                        }
+                    }
+                }
+                pos = endPos
+                continue
+            }
+            if ext == 0x86 || ext == 0x87 || ext == 0x88 { // IndexField / BankField / DataRegion
+                let endPos = readPkgLen(bytes, pos: &pos, limit: limit)
+                if endPos < 0 { return }
+                pos = endPos
+                st.skippedOpcodes = st.skippedOpcodes &+ 1
+                continue
+            }
+            st.skippedOpcodes = st.skippedOpcodes &+ 1
+            return
+        }
+
+        // Unknown top-level opcode: stop scanning this block safely
+        st.skippedOpcodes = st.skippedOpcodes &+ 1
+        return
+    }
+}
+
+// MARK: - Public API
+
+public func amlLoadTable(_ st: inout AmlState, bytes: Span[UInt8], len: Int) throws(errno.Errno) {
+    if len < 36 || len > bytes.count { throw errno.EINVAL }
+    let tblLen = rd32(bytes, 4).to[Int]()
+    if tblLen < 36 || tblLen > len { throw errno.EINVAL }
+    if st.nodeCount == 0 {
+        amlInit(&st, ops: st.ops)
+    }
+    st.steps = 0
+    parseTermList(&st, bytes: bytes, start: 36, limit: tblLen, scope: 0, depth: 0)
+    st.tableCount = st.tableCount &+ 1
+}
+
+public func amlEval(
+    _ st: inout AmlState,
+    path: Span[UInt8],
+    pathLen: Int,
+    args: Span[AmlVal],
+    nargs: Int
+) throws(errno.Errno) -> AmlVal {
+    st.steps = 0
+    let nid = resolvePath(&st, scope: 0, path: path, pathLen: pathLen, create: false)
+    if nid == AML_NODE_NONE { throw errno.ENOENT }
+    let ni = nid.to[Int]()
+    if st.nodes[ni].tag == .method {
+        return try execMethod(&st, nodeIdx: nid, args: args, nargs: nargs, depth: 1)
+    }
+    try readNodeVal(&st, nodeIdx: nid, depth: 1)
+}
+
+public func amlFindDevices(
+    _ st: AmlState,
+    hid: Span[UInt8],
+    hidLen: Int,
+    outNodes: inout MutSpan[UInt16]
+) -> Int {
+    var found: Int = 0
+    let cnt = st.nodeCount.to[Int]()
+    let segHid: [4]UInt8 = [b'_', b'H', b'I', b'D']
+    var i: Int = 1
+    while i < cnt && i < AML_MAX_NODES && found < outNodes.count {
+        if st.nodes[i].tag == .device {
+            let hidNode = findChild(st, parent: i.toWrapping[UInt16](), seg: segHid)
+            if hidNode != AML_NODE_NONE {
+                let hi = hidNode.to[Int]()
+                var matched = false
+                if st.nodes[hi].tag == .str && st.nodes[hi].dataLen.to[Int]() == hidLen {
+                    let dOff = st.nodes[hi].dataOff.to[Int]()
+                    matched = true
+                    var k: Int = 0
+                    while k < hidLen {
+                        if dOff &+ k >= AML_DATA_POOL || st.dataPool[dOff &+ k] != (hid.get(k) ?? 0) {
+                            matched = false
+                            break
+                        }
+                        k = k &+ 1
+                    }
+                } else if st.nodes[hi].tag == .int && hidLen == 7 {
+                    var dec: [8]UInt8 = [0; 8]
+                    var dsp = dec.mutSpan()
+                    let dl = amlDecodeEisaId(st.nodes[hi].intVal.toWrapping[UInt32](), out: &dsp)
+                    if dl == 7 {
+                        matched = true
+                        var k: Int = 0
+                        while k < 7 {
+                            if dec[k] != (hid.get(k) ?? 0) { matched = false; break }
+                            k = k &+ 1
+                        }
+                    }
+                }
+                if matched {
+                    outNodes[found] = i.toWrapping[UInt16]()
+                    found = found &+ 1
+                }
+            }
+        }
+        i = i &+ 1
+    }
+    found
+}
+
+// Decode ACPI _CRS Small & Large Resource Descriptors (IRQ, ExtIRQ, Mem32Fixed, QWordSpace, IO).
+public func amlDecodeCrs(buf: Span[UInt8], len: Int, out: inout MutSpan[AmlResource]) -> Int {
+    let lim = if len > buf.count { buf.count } else { len }
+    var pos: Int = 0
+    var count: Int = 0
+
+    while pos < lim && count < out.count {
+        let tag = buf.get(pos) ?? 0
+        if (tag & 0x80) == 0 {
+            // Small resource descriptor
+            let rtype = (tag >> 3) & 0x0f
+            let rlen = (tag & 0x07).to[Int]()
+            pos = pos &+ 1
+            if rtype == 0x0f { break } // EndTag
+            if pos &+ rlen > lim { break }
+            if rtype == 0x04 && rlen >= 2 { // IRQ Descriptor
+                let mask = rd16(buf, pos)
+                var irq: UInt32 = 0
+                while irq < 16 && count < out.count {
+                    if (mask & (1 << irq.toWrapping[UInt16]())) != 0 {
+                        out[count] = AmlResource(kind: .irq, base: 0, length: 0, irq: irq, flags: 0)
+                        count = count &+ 1
+                    }
+                    irq = irq &+ 1
+                }
+            } else if rtype == 0x08 && rlen >= 7 { // I/O Port Descriptor
+                let minBase = rd16(buf, pos &+ 1).to[UInt64]()
+                let ioLen = (buf.get(pos &+ 6) ?? 0).to[UInt64]()
+                out[count] = AmlResource(kind: .io, base: minBase, length: ioLen, irq: 0, flags: 0)
+                count = count &+ 1
+            }
+            pos = pos &+ rlen
+        } else {
+            // Large resource descriptor
+            if pos &+ 3 > lim { break }
+            let rtype = tag & 0x7f
+            let rlen = rd16(buf, pos &+ 1).to[Int]()
+            pos = pos &+ 3
+            if pos &+ rlen > lim { break }
+            if rtype == 0x06 && rlen >= 9 { // Memory32Fixed (0x86)
+                let base = rd32(buf, pos &+ 1).to[UInt64]()
+                let mlen = rd32(buf, pos &+ 5).to[UInt64]()
+                out[count] = AmlResource(kind: .mem, base: base, length: mlen, irq: 0, flags: 0)
+                count = count &+ 1
+            } else if rtype == 0x0a && rlen >= 43 { // QWordAddressSpace (0x8a)
+                let spaceType = buf.get(pos) ?? 0
+                let minBase = rd64(buf, pos &+ 11)
+                let alen = rd64(buf, pos &+ 35)
+                let rk: AmlResKind = if spaceType == 1 { .io } else { .mem }
+                out[count] = AmlResource(kind: rk, base: minBase, length: alen, irq: 0, flags: 0)
+                count = count &+ 1
+            } else if rtype == 0x07 && rlen >= 23 { // DWordAddressSpace (0x87)
+                let spaceType = buf.get(pos) ?? 0
+                let minBase = rd32(buf, pos &+ 7).to[UInt64]()
+                let alen = rd32(buf, pos &+ 19).to[UInt64]()
+                let rk: AmlResKind = if spaceType == 1 { .io } else { .mem }
+                out[count] = AmlResource(kind: rk, base: minBase, length: alen, irq: 0, flags: 0)
+                count = count &+ 1
+            } else if rtype == 0x09 && rlen >= 6 { // Extended Interrupt (0x89)
+                let flags = (buf.get(pos) ?? 0).to[UInt32]()
+                let icnt = (buf.get(pos &+ 1) ?? 0).to[Int]()
+                var k: Int = 0
+                while k < icnt && pos &+ 2 &+ k * 4 &+ 4 <= pos &+ rlen && count < out.count {
+                    let gsi = rd32(buf, pos &+ 2 &+ k * 4)
+                    out[count] = AmlResource(kind: .irq, base: 0, length: 0, irq: gsi, flags: flags)
+                    count = count &+ 1
+                    k = k &+ 1
+                }
+            }
+            pos = pos &+ rlen
+        }
+    }
+    count
+}
+
+public func amlStats(_ st: AmlState) -> AmlStats {
+    var s5: UInt32 = 0
+    let segS5: [4]UInt8 = [b'_', b'S', b'5', b'_']
+    let s5n = findChild(st, parent: 0, seg: segS5)
+    if s5n != AML_NODE_NONE && st.nodes[s5n.to[Int]()].tag == .pkg {
+        let dOff = st.nodes[s5n.to[Int]()].dataOff.to[Int]()
+        if st.nodes[s5n.to[Int]()].dataLen >= 8 && dOff &+ 8 <= AML_DATA_POOL {
+            s5 = rd64(st.dataPool.span(), dOff).toWrapping[UInt32]()
+        }
+    }
+    AmlStats(
+        tableCount: st.tableCount,
+        nodeCount: st.nodeCount.to[UInt32](),
+        deviceCount: st.deviceCount,
+        methodCount: st.methodCount,
+        skippedOpcodes: st.skippedOpcodes,
+        s5SlpTyp: s5
+    )
+}

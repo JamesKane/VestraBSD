@@ -164,6 +164,10 @@ public nonescaping struct LiveRegs {
         }
     }
 
+    @nopanic public func readRW64(_ reg: RegRW64) -> UInt64 {
+        self.read64(RegRO64(offset: reg.offset))
+    }
+
     @nopanic public func write64(_ reg: RegRW64, _ value: UInt64) {
         if self.base == 0 || reg.offset &+ 8 > self.size { return }
         // Safety: `LiveRegs` was minted for a powered, mapped `[base, base + size)` MMIO window.
