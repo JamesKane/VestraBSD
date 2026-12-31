@@ -351,6 +351,7 @@ public func archDeliverUserSignal(
         tf.rdi = sig.to[UInt64]()
         tf.rsi = siAddr
         tf.rdx = ctxAddr
+        tf.trapno = 0
     } else if cfg.arch == .aarch64 {
         tf.elr = handler
         tf.sp = ctxAddr
@@ -397,6 +398,7 @@ public func archRestoreUserSignal(
         restored.cs = 0x23
         restored.ss = 0x1b
         restored.rflags = (restored.rflags & 0x0000_0dd5) | 0x202
+        restored.trapno = 0
     } else if cfg.arch == .aarch64 {
         restored.spsr = (restored.spsr & 0xf000_0000)
     } else {

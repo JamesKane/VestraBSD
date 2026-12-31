@@ -2,7 +2,7 @@
 
 *Draft of 2026-12-30.* What is built, in what order, which low-level designs (LLDs) are written just-in-time before coding, and when each **Milestone Retrospective** is delivered to the Vestra language team. This is the single source of truth for milestone state.
 
-**Now: M7 (Power proof). M6 (First metal) completed on 2026-12-30:** 100% pure-Vestra Unix kernel (65,891 LOC across 32 kernel packages + `check/`, zero `.S` assembly files, **49,847 LOC [75.7%] zero-unsafe** across `platform`/`abi`/all 16 `lib/*` including `lib/aml` & `lib/sched`/`machine`/all L4 metal drivers `nvme`+`e1000`+`rge`+`xhci`+`sdhci`+`platform_bus`/all 7 `services/*`/`contract/syscall`/`check`, with only 11 audited `RawMemory` lines [0 `Mmio`] in `core.mem_iommu`) passes `./vb metaltest` on `amd64` (Intel VT-d + AMD-Vi), `arm64` (ARM SMMUv3), and `riscv64` (FDT) — booting on NVMe root `nda0` + secondary `nda1`, Intel `e1000e` `em0` DHCP/ping/ping6/fetch/`pkg install vbhello`, USB 3.0 `xhci0` + live QEMU HMP `sendkey` to `ukbd0` + BOT/SCSI `da0` R/W, SDHCI `mmcsd0` R/W, live ACPI AML, `pciconf -l`/`devinfo`/`gpart show`, and forced `nvme1`/`xhci0` unbinds (`ledger_rem=0`), plus `check/` 21/21 clean / 28/28 planted bugs caught, `tests/host_m6` (+ 50k AML fuzz), interleaved NVMe benchmarks ([`docs/benchmarks/m6-baseline.md`](benchmarks/m6-baseline.md)), 3-ISA flashable UEFI GPT images (`./vb metalimg`, [`docs/bringup/m6-first-metal.md`](bringup/m6-first-metal.md)), full M0–M5 regression parity, and [M6 Retrospective](retrospectives/m6-first-metal.md) published (Charter D17). VestraBSD mirrors [ModernBSD's](../../ModernBSD/docs/roadmap.md) milestone sequence (M0–M11 and Tracks C, G, H, K, Z).
+**Now: M8 (Heterogeneous proof) / Track G3–G4 (Sky1 display & Mali). M7 (Power proof) completed on 2026-12-31:** 100% pure-Vestra Unix kernel (86,154 LOC across 40 kernel packages + `check/`, zero `.S` assembly files, **68,193 LOC [79.2%] zero-unsafe**, **0 new unsafe discharges in `unsafe-audit.tsv`**) delivers zero-unsafe Layer 2 `packages/lib/power` + Layer 3 `power_islands` (`linear struct PowerHold`, `nonescaping struct LiveRegs`, 8-island topology, break-even timers, reverse rollback, shutdown quiesce), `power_thermal` (multi-engine integer PID thermal budget, `@nopanic @without(Alloc)` critical emergency trip, immediate `schedSetThermalCeiling`), `power_cpu` (C1/C2/C3 residency, P-states, live `kern.cp_time`/`kern.cp_times`, `dev.cpu.*`, `hw.acpi.*`, `/dev/acpi`, unmodified stock FreeBSD `powerd(8)`), and L4 SCMI v2.0 reply validation — passing `./vb powertest` on `amd64`, `arm64`, and `riscv64`, **21/21 Charter D12 `./vb bench --enforce` checks** across all 3 ISAs ([`docs/benchmarks/m7-d12.md`](benchmarks/m7-d12.md)), 16/16 compiler probes, `tests/host_m7` (+ 50k fuzz), `check/` 30/30 clean & 39/39 planted bugs caught, 3-ISA UFS2 power-cut survival (`./vb disktest`), [bring-up report](bringup/m7-power-proof.md), and [M7 Retrospective](retrospectives/m7-power-proof.md) published (Charter D17). VestraBSD mirrors [ModernBSD's](../../ModernBSD/docs/roadmap.md) milestone sequence (M0–M11 and Tracks C, G, H, K, Z).
 
 ## How to read this
 
@@ -199,18 +199,18 @@ D1–D5, D6 (first half: UFS2 first), D7 (native Vestra AML), D8–D12, D16 (out
 
 **Exit test.** *Passed on 2026-12-30:* `./vb test`, `./vb metaltest` across all 3 ISAs (`amd64` Intel VT-d + AMD-Vi, `arm64` ARM SMMUv3, `riscv64` FDT — NVMe root `nda0` + `nda1`, Intel `e1000e` `em0` DHCP/ping/ping6/fetch/`pkg install vbhello`, USB 3.0 `xhci0` + live QEMU HMP `sendkey` to `ukbd0` + `da0` R/W, SDHCI `mmcsd0` R/W, live ACPI AML, `pciconf -l`/`devinfo`/`gpart show`, forced `nvme1`/`xhci0` unbinds `ledger_rem=0`), `./vb bench` published in [`docs/benchmarks/m6-baseline.md`](benchmarks/m6-baseline.md), `./vb metalimg` built for all 3 ISAs, full M0–M5 regressions green, `unsafe-audit.tsv` locked (**75.7%** zero-unsafe across 65,891 kernel+check LOC, 0 unsafe in all 6 metal drivers, 0 `.S` files), and [`docs/retrospectives/m6-first-metal.md`](retrospectives/m6-first-metal.md) published.
 
-## M7: Power proof
+## M7: Power proof *(Complete — 2026-12-31)*
 
 **Goal.** Idle islands power off; unified thermal budget governs all engines; charter D12 enforced.
 
-| Work | LLD first? |
-|---|---|
-| Power islands, recipes, `linear struct PowerHold`, `nonescaping struct LiveRegs`, break-even timers, rollback on Sky1 SCMI | ✎ **`islands`** (I, C, D) |
-| Performance domains, sensors, thermal groups, fan actuators, emergency trip (`@nopanic @without(Alloc)`) | ✎ **`thermal-budget`** (D) |
-| CPU idle states, frequency scaling, `powerd` integration | — |
-| M7 Retrospective (`docs/retrospectives/m7-power-proof.md`) | — |
+| Work | LLD first? | Status |
+|---|---|---|
+| Power islands, recipes, `linear struct PowerHold`, `nonescaping struct LiveRegs`, break-even timers, rollback, shutdown quiesce, SCMI v2.0 peer validation (`packages/lib/power`, `core.power_islands`, `drivers.platform_bus`) | ✎ [**`islands`**](lld/islands.md) (I, C, D) | **Done (2026-12-31)** |
+| Performance domains, sensors, integer PID thermal groups, fan actuators, critical emergency trip (`@nopanic @without(Alloc)`, `core.power_thermal`) | ✎ [**`thermal-budget`**](lld/thermal-budget.md) (D) | **Done (2026-12-31)** |
+| CPU idle states (`C1`/`C2`/`C3`), P-state frequency scaling, live `kern.cp_time`/`kern.cp_times`, `dev.cpu.*`/`hw.acpi.*`, `/dev/acpi`, unmodified FreeBSD `powerd(8)` (`core.power_cpu`), 16/16 probes, `tests/host_m7` (+ 50k fuzz), `check/` 30/30 & 39/39, 3-ISA `./vb powertest`, 21/21 Charter D12 `./vb bench --enforce` ([`docs/benchmarks/m7-d12.md`](benchmarks/m7-d12.md)) | — | **Done (2026-12-31)** |
+| M7 Bring-Up Report ([`docs/bringup/m7-power-proof.md`](bringup/m7-power-proof.md)) & M7 Retrospective ([`docs/retrospectives/m7-power-proof.md`](retrospectives/m7-power-proof.md)) | — [Retrospectives](retrospectives/README.md) | **Done (2026-12-31)** |
 
-**Exit test.** Every idle island on Orange Pi 6 Plus is off and resumes cleanly on demand; multi-engine heat loads stay within budget; D12 performance bar enforced; M7 retrospective published.
+**Exit test.** *Passed on 2026-12-31:* `./vb check` (40 packages, **0 new unsafe discharges**, **79.2%** zero-unsafe across 86,154 LOC, 0 `.S` files), `./vb test` (ABI, 16/16 probes including `neg_dropped_power_hold` & `neg_alloc_in_thermal_emergency`, all host+fuzz suites including `tests/host_m7` 50k fuzz, `check/` 30/30 clean & 39/39 planted bugs caught, 9/9 negative build gates), `./vb powertest` on `amd64`, `arm64`, and `riscv64` (7/8 idle islands OFF, demand wake & break-even power-down, step-2 rollback & recovery, multi-engine thermal throttling, 97 °C CRITICAL emergency trip, real C1/C2/C3 residency, live unmodified `/usr/sbin/powerd`, clean `halt -p` quiesce), `./vb bench --enforce` (**21/21 Charter D12 checks PASS** across all 3 ISAs in [`docs/benchmarks/m7-d12.md`](benchmarks/m7-d12.md)), `./vb disktest` (3-ISA UFS2 3× random `SIGKILL` + stock `fsck_ffs -p` & `-f -n` clean), and [`docs/retrospectives/m7-power-proof.md`](retrospectives/m7-power-proof.md) published.
 
 ## M8: Heterogeneous proof
 

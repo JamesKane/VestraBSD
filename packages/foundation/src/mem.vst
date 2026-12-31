@@ -12,10 +12,17 @@ module foundation.mem
 @nopanic
 public func vbMemcpy(_ dst: MutPtr[UInt8], _ src: Ptr[UInt8], _ n: UInt) -> MutPtr[UInt8] {
     // Safety: C ABI `memcpy` contract guarantees `dst` and `src` are valid non-overlapping
-    // regions of `n` bytes.
+    // regions of `n` bytes; 64-bit word copy accelerates bulk transfers on all 3 ISAs.
     with RawMemory {
         var i: Int = 0
         let count = n.toWrapping[Int]()
+        if ((dst.address | src.address) & 7) == 0 {
+            while i &+ 8 <= count {
+                let w = src.byteOffset(by: i).cast[UInt64]().load()
+                dst.byteOffset(by: i).cast[UInt64]().store(w)
+                i = i &+ 8
+            }
+        }
         while i < count {
             dst.byteOffset(by: i).store(src.byteOffset(by: i).load())
             i = i &+ 1
@@ -34,6 +41,13 @@ public func vbMemmove(_ dst: MutPtr[UInt8], _ src: Ptr[UInt8], _ n: UInt) -> Mut
         let count = n.toWrapping[Int]()
         if dst.address < src.address {
             var i: Int = 0
+            if ((dst.address | src.address) & 7) == 0 {
+                while i &+ 8 <= count {
+                    let w = src.byteOffset(by: i).cast[UInt64]().load()
+                    dst.byteOffset(by: i).cast[UInt64]().store(w)
+                    i = i &+ 8
+                }
+            }
             while i < count {
                 dst.byteOffset(by: i).store(src.byteOffset(by: i).load())
                 i = i &+ 1
@@ -58,6 +72,14 @@ public func vbMemset(_ dst: MutPtr[UInt8], _ c: Int32, _ n: UInt) -> MutPtr[UInt
         let byte = (c & 0xff).toWrapping[UInt8]()
         var i: Int = 0
         let count = n.toWrapping[Int]()
+        if count >= 16 && (dst.address & 7) == 0 {
+            let b64 = byte.to[UInt64]()
+            let w64 = b64 &* 0x0101_0101_0101_0101
+            while i &+ 8 <= count {
+                dst.byteOffset(by: i).cast[UInt64]().store(w64)
+                i = i &+ 8
+            }
+        }
         while i < count {
             dst.byteOffset(by: i).store(byte)
             i = i &+ 1

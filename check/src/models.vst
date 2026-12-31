@@ -2311,3 +2311,230 @@ extension WwMutexDeadlockFreeModel: engine.Model {
         true
     }
 }
+
+// =========================================================================
+// Model 28 (M7): Power Island Break-Even Idle Timer vs Concurrent Hold Race
+// =========================================================================
+// Actor 0 (driver) acquires a hold on an IDLE_WAIT island (cancelling break-even),
+// uses MMIO registers, and releases.
+// Actor 1 (break-even timer) attempts to power down the island.
+// Under the lock protocol, timer re-checks `state == IDLE_WAIT && holds == 0`
+// before powering down, so registers are NEVER accessed while OFF.
+// Planted bug skips the `holds == 0` re-check -> powers OFF while held!
+
+public struct PowerBreakevenRaceModel {
+    public let bugSkipHoldRecheck: Bool
+}
+
+extension PowerBreakevenRaceModel: engine.Model {
+    public func initWorld(_ w: inout engine.WorldState) {
+        w.actorCount = 2
+        w.actors[0].cpu = 0 // Driver hold/MMIO/release
+        w.actors[1].cpu = 1 // Break-even timer expiry
+        let _ = engine.wordAlloc(&w, initial: 3) // 0: state (0=OFF, 2=ON, 3=IDLE_WAIT)
+        let _ = engine.wordAlloc(&w, initial: 0) // 1: holdCount
+        let _ = engine.wordAlloc(&w, initial: 0) // 2: lock (0=free, 1=A0, 2=A1)
+        let _ = engine.wordAlloc(&w, initial: 0) // 3: mmioWhileOff violation
+    }
+
+    public func stepActor(_ w: inout engine.WorldState, actorId: Int) -> UInt8 {
+        let pc = w.actors[actorId].pc
+        let cpu = w.actors[actorId].cpu
+        if actorId == 0 {
+            if pc == 0 {
+                // Acquire lock
+                if engine.wordLoad(&w, cpu: cpu, 2, mo: engine.MO_SEQ_CST) == 0 {
+                    engine.wordStore(&w, cpu: cpu, 2, value: 1, mo: engine.MO_SEQ_CST)
+                    w.actors[0].pc = 1
+                }
+                return engine.STEP_CONT
+            } else if pc == 1 {
+                // Hold island: IDLE_WAIT/OFF -> ON, holds++
+                let h = engine.wordLoad(&w, cpu: cpu, 1, mo: engine.MO_SEQ_CST)
+                engine.wordStore(&w, cpu: cpu, 0, value: 2, mo: engine.MO_SEQ_CST)
+                engine.wordStore(&w, cpu: cpu, 1, value: h &+ 1, mo: engine.MO_SEQ_CST)
+                engine.wordStore(&w, cpu: cpu, 2, value: 0, mo: engine.MO_SEQ_CST)
+                w.actors[0].pc = 2
+                return engine.STEP_CONT
+            } else if pc == 2 {
+                // Access live registers while holding PowerHold!
+                if engine.wordLoad(&w, cpu: cpu, 0, mo: engine.MO_SEQ_CST) == 0 {
+                    engine.wordStore(&w, cpu: cpu, 3, value: 1, mo: engine.MO_SEQ_CST)
+                }
+                w.actors[0].pc = 3
+                return engine.STEP_CONT
+            } else {
+                // Release hold under lock
+                if engine.wordLoad(&w, cpu: cpu, 2, mo: engine.MO_SEQ_CST) == 0 {
+                    engine.wordStore(&w, cpu: cpu, 2, value: 1, mo: engine.MO_SEQ_CST)
+                    let h = engine.wordLoad(&w, cpu: cpu, 1, mo: engine.MO_SEQ_CST)
+                    if h > 0 { engine.wordStore(&w, cpu: cpu, 1, value: h &- 1, mo: engine.MO_SEQ_CST) }
+                    engine.wordStore(&w, cpu: cpu, 2, value: 0, mo: engine.MO_SEQ_CST)
+                    return engine.STEP_DONE
+                }
+                return engine.STEP_CONT
+            }
+        } else {
+            if pc == 0 {
+                // Timer sees IDLE_WAIT initially
+                if self.bugSkipHoldRecheck {
+                    if engine.wordLoad(&w, cpu: cpu, 0, mo: engine.MO_SEQ_CST) == 3 {
+                        w.actors[1].pc = 1
+                        return engine.STEP_CONT
+                    }
+                    return engine.STEP_DONE
+                }
+                if engine.wordLoad(&w, cpu: cpu, 2, mo: engine.MO_SEQ_CST) == 0 {
+                    engine.wordStore(&w, cpu: cpu, 2, value: 2, mo: engine.MO_SEQ_CST)
+                    let st = engine.wordLoad(&w, cpu: cpu, 0, mo: engine.MO_SEQ_CST)
+                    let h = engine.wordLoad(&w, cpu: cpu, 1, mo: engine.MO_SEQ_CST)
+                    if st == 3 && h == 0 {
+                        engine.wordStore(&w, cpu: cpu, 0, value: 0, mo: engine.MO_SEQ_CST)
+                    }
+                    engine.wordStore(&w, cpu: cpu, 2, value: 0, mo: engine.MO_SEQ_CST)
+                    return engine.STEP_DONE
+                }
+                return engine.STEP_CONT
+            } else {
+                // Buggy path: powers off without re-checking holds!
+                engine.wordStore(&w, cpu: cpu, 0, value: 0, mo: engine.MO_SEQ_CST)
+                return engine.STEP_DONE
+            }
+        }
+    }
+
+    public func checkInvariant(_ w: engine.WorldState, atEnd: Bool) -> Bool {
+        let _ = atEnd
+        engine.wordPeek(w, 3) == 0
+    }
+}
+
+// =========================================================================
+// Model 29 (M7): Power Island Failure Rollback Order & Shared-Step Refcount
+// =========================================================================
+// Actor 0 runs power-up steps 0, 1 (shared ref++), and fails at step 2 -> rolls back
+// step 1 (shared ref--) and step 0, transitions to FAILED, then releases lock.
+// Actor 1 waits for transition to finish and observes FAILED + sharedRef == 0.
+// Planted bug forgets to roll back the shared step refcount before waking Actor 1!
+
+public struct PowerRollbackOrderModel {
+    public let bugLeakSharedRef: Bool
+}
+
+extension PowerRollbackOrderModel: engine.Model {
+    public func initWorld(_ w: inout engine.WorldState) {
+        w.actorCount = 2
+        w.actors[0].cpu = 0 // Failing power-up + rollback
+        w.actors[1].cpu = 1 // Concurrent waiter observing terminal state
+        let _ = engine.wordAlloc(&w, initial: 1) // 0: state (1=POWERING_UP, 5=FAILED)
+        let _ = engine.wordAlloc(&w, initial: 0) // 1: sharedRef
+        let _ = engine.wordAlloc(&w, initial: 0) // 2: waiterDone
+        let _ = engine.wordAlloc(&w, initial: 0) // 3: violation
+    }
+
+    public func stepActor(_ w: inout engine.WorldState, actorId: Int) -> UInt8 {
+        let pc = w.actors[actorId].pc
+        let cpu = w.actors[actorId].cpu
+        if actorId == 0 {
+            if pc == 0 {
+                // Step 1 succeeds: acquire shared clock ref
+                engine.wordStore(&w, cpu: cpu, 1, value: 1, mo: engine.MO_SEQ_CST)
+                w.actors[0].pc = 1
+                return engine.STEP_CONT
+            } else if pc == 1 {
+                // Step 2 fails: roll back step 1 BEFORE publishing FAILED state!
+                if !self.bugLeakSharedRef {
+                    engine.wordStore(&w, cpu: cpu, 1, value: 0, mo: engine.MO_SEQ_CST)
+                }
+                w.actors[0].pc = 2
+                return engine.STEP_CONT
+            } else {
+                // Publish terminal FAILED state
+                engine.wordStore(&w, cpu: cpu, 0, value: 5, mo: engine.MO_SEQ_CST)
+                return engine.STEP_DONE
+            }
+        } else {
+            let st = engine.wordLoad(&w, cpu: cpu, 0, mo: engine.MO_SEQ_CST)
+            if st == 5 {
+                if engine.wordLoad(&w, cpu: cpu, 1, mo: engine.MO_SEQ_CST) != 0 {
+                    engine.wordStore(&w, cpu: cpu, 3, value: 1, mo: engine.MO_SEQ_CST)
+                }
+                engine.wordStore(&w, cpu: cpu, 2, value: 1, mo: engine.MO_SEQ_CST)
+                return engine.STEP_DONE
+            }
+            engine.STEP_CONT
+        }
+    }
+
+    public func checkInvariant(_ w: engine.WorldState, atEnd: Bool) -> Bool {
+        if engine.wordPeek(w, 3) != 0 { return false }
+        if atEnd {
+            if engine.wordPeek(w, 0) != 5 || engine.wordPeek(w, 1) != 0 || engine.wordPeek(w, 2) != 1 {
+                return false
+            }
+        }
+        true
+    }
+}
+
+// =========================================================================
+// Model 30 (M7): Critical Thermal Emergency Latch vs Concurrent User/Demand Write
+// =========================================================================
+// Actor 0 (thermal sensor poll) observes T >= criticalMc and latches CRITICAL + OPP 0 + fan 100%.
+// Actor 1 (powerd user freq write) concurrently writes a high user OPP request.
+// Under the thermal latch rule, once emergencyShutdown == 1, OPP MUST remain clamped to 0.
+// Planted bug lets Actor 1 raise OPP above 0 without checking emergencyShutdown!
+
+public struct ThermalEmergencyLatchModel {
+    public let bugOverwriteCriticalOpp: Bool
+}
+
+extension ThermalEmergencyLatchModel: engine.Model {
+    public func initWorld(_ w: inout engine.WorldState) {
+        w.actorCount = 2
+        w.actors[0].cpu = 0 // Critical thermal sensor trip
+        w.actors[1].cpu = 1 // Concurrent powerd freq write
+        let _ = engine.wordAlloc(&w, initial: 0) // 0: emergencyLatched
+        let _ = engine.wordAlloc(&w, initial: 4) // 1: curOpp (0..4)
+        let _ = engine.wordAlloc(&w, initial: 0) // 2: lock
+    }
+
+    public func stepActor(_ w: inout engine.WorldState, actorId: Int) -> UInt8 {
+        let pc = w.actors[actorId].pc
+        let cpu = w.actors[actorId].cpu
+        if actorId == 0 {
+            if pc == 0 {
+                if engine.wordLoad(&w, cpu: cpu, 2, mo: engine.MO_SEQ_CST) == 0 {
+                    engine.wordStore(&w, cpu: cpu, 2, value: 1, mo: engine.MO_SEQ_CST)
+                    engine.wordStore(&w, cpu: cpu, 0, value: 1, mo: engine.MO_SEQ_CST)
+                    engine.wordStore(&w, cpu: cpu, 1, value: 0, mo: engine.MO_SEQ_CST)
+                    engine.wordStore(&w, cpu: cpu, 2, value: 0, mo: engine.MO_SEQ_CST)
+                    return engine.STEP_DONE
+                }
+                return engine.STEP_CONT
+            }
+            return engine.STEP_DONE
+        } else {
+            if engine.wordLoad(&w, cpu: cpu, 2, mo: engine.MO_SEQ_CST) == 0 {
+                engine.wordStore(&w, cpu: cpu, 2, value: 2, mo: engine.MO_SEQ_CST)
+                let em = engine.wordLoad(&w, cpu: cpu, 0, mo: engine.MO_SEQ_CST)
+                if em == 0 || self.bugOverwriteCriticalOpp {
+                    engine.wordStore(&w, cpu: cpu, 1, value: 4, mo: engine.MO_SEQ_CST)
+                }
+                engine.wordStore(&w, cpu: cpu, 2, value: 0, mo: engine.MO_SEQ_CST)
+                return engine.STEP_DONE
+            }
+            return engine.STEP_CONT
+        }
+    }
+
+    public func checkInvariant(_ w: engine.WorldState, atEnd: Bool) -> Bool {
+        if atEnd {
+            if engine.wordPeek(w, 0) == 1 && engine.wordPeek(w, 1) != 0 {
+                return false
+            }
+        }
+        true
+    }
+}
+

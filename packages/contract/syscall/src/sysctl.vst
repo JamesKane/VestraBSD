@@ -22,6 +22,9 @@ import core.kld
 import core.mem_frames
 import core.mem_iommu
 import core.mem_vmspace
+import core.power_cpu
+import core.power_islands
+import core.power_thermal
 import drivers.accel_core
 import drivers.input_core
 import drivers.nvme
@@ -38,6 +41,7 @@ import foundation.sync
 import foundation.types
 import machine.acpi
 import maps
+import powerlib
 import proc.table
 import svc_geom.graph
 import svc_net.netstack
@@ -56,6 +60,16 @@ const CTL_DEBUG: Int32 = 5
 const CTL_HW: Int32 = 6
 const CTL_USER: Int32 = 8
 const CTL_SECURITY: Int32 = 9
+const CTL_DEV: Int32 = 10
+
+// CTL_DEV sub-OIDs (`dev.cpu.N.*`)
+const DEV_CPU: Int32 = 1
+const DEV_CPU_FREQ: Int32 = 1
+const DEV_CPU_FREQ_LEVELS: Int32 = 2
+const DEV_CPU_CX_SUPPORTED: Int32 = 3
+const DEV_CPU_CX_LOWEST: Int32 = 4
+const DEV_CPU_CX_USAGE: Int32 = 5
+const DEV_CPU_TEMPERATURE: Int32 = 6
 
 // CTL_SYSCTL meta-OIDs
 const CTL_SYSCTL_NAME: Int32 = 1
@@ -122,6 +136,7 @@ const KERN_VB_MOD_TOTAL_UNLOADS: Int32 = 227
 const KERN_VB_MOD_ABI_REJECTIONS: Int32 = 228
 const KERN_VB_MOD_LAST_LEDGER_REM: Int32 = 229
 const KERN_VB_MOD_ABI_HASH: Int32 = 230
+const KERN_SCHED_THERMAL_THROTTLED: Int32 = 231
 
 // KERN_PROC sub-OIDs
 const KERN_PROC_ALL: Int32 = 0
@@ -156,6 +171,9 @@ const HW_ACPI_AML_NODES: Int32 = 211
 const HW_ACPI_AML_DEVICES: Int32 = 212
 const HW_ACPI_AML_METHODS: Int32 = 213
 const HW_ACPI_S5_SLP_TYP: Int32 = 214
+const HW_ACPI_ACLINE: Int32 = 215
+const HW_ACPI_CPU_CX_LOWEST: Int32 = 216
+const HW_ACPI_THERMAL_TZ0_TEMP: Int32 = 217
 const HW_IOMMU_BACKEND: Int32 = 220
 const HW_IOMMU_ENABLED: Int32 = 221
 const HW_IOMMU_DOMAINS: Int32 = 222
@@ -200,12 +218,33 @@ const HW_DRI_0_MODESET: Int32 = 283
 const HW_DRI_1_NAME: Int32 = 284
 const HW_DRI_1_BUSID: Int32 = 285
 const HW_DRI_1_MODESET: Int32 = 286
+const HW_VB_PWR_PEER: Int32 = 290
+const HW_VB_PWR_ISLANDS_TOTAL: Int32 = 291
+const HW_VB_PWR_ISLANDS_ON: Int32 = 292
+const HW_VB_PWR_ISLANDS_OFF: Int32 = 293
+const HW_VB_PWR_ISLANDS_FAILED: Int32 = 294
+const HW_VB_PWR_IDLE_MW: Int32 = 295
+const HW_VB_PWR_TRANSITIONS: Int32 = 296
+const HW_VB_PWR_ISLANDS: Int32 = 297
+const HW_VB_PWR_BUDGET_MW: Int32 = 298
+const HW_VB_PWR_ALLOCATED_MW: Int32 = 299
+const HW_VB_PWR_FAN_PCT: Int32 = 300
+const HW_VB_PWR_POLL_MS: Int32 = 301
+const HW_VB_PWR_THERMAL_STATE: Int32 = 302
+const HW_VB_PWR_EMERGENCY_TRIP: Int32 = 303
+const HW_VB_PWR_DOMAINS: Int32 = 304
 
 // CTL_DEBUG sub-OIDs
 const DEBUG_VB_INPUT_UNBIND: Int32 = 200
 const DEBUG_VB_SOUND_UNBIND: Int32 = 201
 const DEBUG_VB_DRM_UNBIND: Int32 = 202
 const DEBUG_VB_DRM_HANDOVER: Int32 = 203
+const DEBUG_VB_PWR_PULSE_ISLAND: Int32 = 210
+const DEBUG_VB_PWR_INJECT_FAIL: Int32 = 211
+const DEBUG_VB_PWR_SYNTH_LOAD: Int32 = 212
+const DEBUG_VB_PWR_BUDGET_CAP_MW: Int32 = 213
+const DEBUG_VB_PWR_SYNTH_TEMP_MC: Int32 = 214
+const DEBUG_VB_PWR_RESET_EMERGENCY: Int32 = 215
 
 // CTL_VM sub-OIDs
 const VM_TOTAL: Int32 = 1
@@ -846,6 +885,7 @@ func nameToOid(_ name: Span[UInt8], _ len: Int, out: inout [4]Int32) -> Int {
     if nameEquals(name, len, "kern.sched.cpu_classes") { out[0] = CTL_KERN; out[1] = KERN_SCHED_CPU_CLASSES; return 2 }
     if nameEquals(name, len, "kern.sched.steals") { out[0] = CTL_KERN; out[1] = KERN_SCHED_STEALS; return 2 }
     if nameEquals(name, len, "kern.sched.migrations") { out[0] = CTL_KERN; out[1] = KERN_SCHED_MIGRATIONS; return 2 }
+    if nameEquals(name, len, "kern.sched.thermal_throttled") { out[0] = CTL_KERN; out[1] = KERN_SCHED_THERMAL_THROTTLED; return 2 }
     if nameEquals(name, len, "kern.vestrabsd.nvme_unbind") { out[0] = CTL_KERN; out[1] = KERN_VB_NVME_UNBIND; return 2 }
     if nameEquals(name, len, "kern.vestrabsd.xhci_unbind") { out[0] = CTL_KERN; out[1] = KERN_VB_XHCI_UNBIND; return 2 }
     if nameEquals(name, len, "kern.vb.foreign_modules") { out[0] = CTL_KERN; out[1] = KERN_VB_FOREIGN_MODS; return 2 }
@@ -882,6 +922,9 @@ func nameToOid(_ name: Span[UInt8], _ len: Int, out: inout [4]Int32) -> Int {
     if nameEquals(name, len, "hw.acpi.aml_devices") { out[0] = CTL_HW; out[1] = HW_ACPI_AML_DEVICES; return 2 }
     if nameEquals(name, len, "hw.acpi.aml_methods") { out[0] = CTL_HW; out[1] = HW_ACPI_AML_METHODS; return 2 }
     if nameEquals(name, len, "hw.acpi.s5_slp_typ") { out[0] = CTL_HW; out[1] = HW_ACPI_S5_SLP_TYP; return 2 }
+    if nameEquals(name, len, "hw.acpi.acline") { out[0] = CTL_HW; out[1] = HW_ACPI_ACLINE; return 2 }
+    if nameEquals(name, len, "hw.acpi.cpu.cx_lowest") { out[0] = CTL_HW; out[1] = HW_ACPI_CPU_CX_LOWEST; return 2 }
+    if nameEquals(name, len, "hw.acpi.thermal.tz0.temperature") { out[0] = CTL_HW; out[1] = HW_ACPI_THERMAL_TZ0_TEMP; return 2 }
     if nameEquals(name, len, "hw.iommu.backend") { out[0] = CTL_HW; out[1] = HW_IOMMU_BACKEND; return 2 }
     if nameEquals(name, len, "hw.iommu.enabled") { out[0] = CTL_HW; out[1] = HW_IOMMU_ENABLED; return 2 }
     if nameEquals(name, len, "hw.iommu.domains") { out[0] = CTL_HW; out[1] = HW_IOMMU_DOMAINS; return 2 }
@@ -926,10 +969,63 @@ func nameToOid(_ name: Span[UInt8], _ len: Int, out: inout [4]Int32) -> Int {
     if nameEquals(name, len, "hw.dri.1.name") { out[0] = CTL_HW; out[1] = HW_DRI_1_NAME; return 2 }
     if nameEquals(name, len, "hw.dri.1.busid") { out[0] = CTL_HW; out[1] = HW_DRI_1_BUSID; return 2 }
     if nameEquals(name, len, "hw.dri.1.modesetting") { out[0] = CTL_HW; out[1] = HW_DRI_1_MODESET; return 2 }
+    if nameEquals(name, len, "hw.vb.power.peer") { out[0] = CTL_HW; out[1] = HW_VB_PWR_PEER; return 2 }
+    if nameEquals(name, len, "hw.vb.power.islands_total") { out[0] = CTL_HW; out[1] = HW_VB_PWR_ISLANDS_TOTAL; return 2 }
+    if nameEquals(name, len, "hw.vb.power.islands_on") { out[0] = CTL_HW; out[1] = HW_VB_PWR_ISLANDS_ON; return 2 }
+    if nameEquals(name, len, "hw.vb.power.islands_off") { out[0] = CTL_HW; out[1] = HW_VB_PWR_ISLANDS_OFF; return 2 }
+    if nameEquals(name, len, "hw.vb.power.islands_failed") { out[0] = CTL_HW; out[1] = HW_VB_PWR_ISLANDS_FAILED; return 2 }
+    if nameEquals(name, len, "hw.vb.power.idle_mw") { out[0] = CTL_HW; out[1] = HW_VB_PWR_IDLE_MW; return 2 }
+    if nameEquals(name, len, "hw.vb.power.transitions") { out[0] = CTL_HW; out[1] = HW_VB_PWR_TRANSITIONS; return 2 }
+    if nameEquals(name, len, "hw.vb.power.islands") { out[0] = CTL_HW; out[1] = HW_VB_PWR_ISLANDS; return 2 }
+    if nameEquals(name, len, "hw.vb.power.budget_mw") { out[0] = CTL_HW; out[1] = HW_VB_PWR_BUDGET_MW; return 2 }
+    if nameEquals(name, len, "hw.vb.power.allocated_mw") { out[0] = CTL_HW; out[1] = HW_VB_PWR_ALLOCATED_MW; return 2 }
+    if nameEquals(name, len, "hw.vb.power.fan_pct") { out[0] = CTL_HW; out[1] = HW_VB_PWR_FAN_PCT; return 2 }
+    if nameEquals(name, len, "hw.vb.power.poll_ms") { out[0] = CTL_HW; out[1] = HW_VB_PWR_POLL_MS; return 2 }
+    if nameEquals(name, len, "hw.vb.power.thermal_state") { out[0] = CTL_HW; out[1] = HW_VB_PWR_THERMAL_STATE; return 2 }
+    if nameEquals(name, len, "hw.vb.power.emergency_trip") { out[0] = CTL_HW; out[1] = HW_VB_PWR_EMERGENCY_TRIP; return 2 }
+    if nameEquals(name, len, "hw.vb.power.domains") { out[0] = CTL_HW; out[1] = HW_VB_PWR_DOMAINS; return 2 }
     if nameEquals(name, len, "debug.vb.input.unbind") { out[0] = CTL_DEBUG; out[1] = DEBUG_VB_INPUT_UNBIND; return 2 }
     if nameEquals(name, len, "debug.vb.sound.unbind") { out[0] = CTL_DEBUG; out[1] = DEBUG_VB_SOUND_UNBIND; return 2 }
     if nameEquals(name, len, "debug.vb.drm.unbind") { out[0] = CTL_DEBUG; out[1] = DEBUG_VB_DRM_UNBIND; return 2 }
     if nameEquals(name, len, "debug.vb.drm.handover") { out[0] = CTL_DEBUG; out[1] = DEBUG_VB_DRM_HANDOVER; return 2 }
+    if nameEquals(name, len, "debug.vb.power.pulse_island") { out[0] = CTL_DEBUG; out[1] = DEBUG_VB_PWR_PULSE_ISLAND; return 2 }
+    if nameEquals(name, len, "debug.vb.power.inject_fail") { out[0] = CTL_DEBUG; out[1] = DEBUG_VB_PWR_INJECT_FAIL; return 2 }
+    if nameEquals(name, len, "debug.vb.power.synth_load") { out[0] = CTL_DEBUG; out[1] = DEBUG_VB_PWR_SYNTH_LOAD; return 2 }
+    if nameEquals(name, len, "debug.vb.power.budget_cap_mw") { out[0] = CTL_DEBUG; out[1] = DEBUG_VB_PWR_BUDGET_CAP_MW; return 2 }
+    if nameEquals(name, len, "debug.vb.power.synth_temp_mc") { out[0] = CTL_DEBUG; out[1] = DEBUG_VB_PWR_SYNTH_TEMP_MC; return 2 }
+    if nameEquals(name, len, "debug.vb.power.reset_emergency") { out[0] = CTL_DEBUG; out[1] = DEBUG_VB_PWR_RESET_EMERGENCY; return 2 }
+    if nameStartsWith(name, len, "dev.cpu.") && len >= 10 {
+        var idxPos: Int = 8
+        var cpuNum: Int32 = 0
+        var hasDig = false
+        while idxPos < len {
+            let ch = name.get(idxPos) ?? 0
+            if ch >= b'0' && ch <= b'9' {
+                cpuNum = cpuNum &* 10 &+ (ch &- b'0').to[Int32]()
+                hasDig = true
+                idxPos = idxPos &+ 1
+            } else {
+                break
+            }
+        }
+        if hasDig && idxPos < len && (name.get(idxPos) ?? 0) == b'.' {
+            let remStart = idxPos &+ 1
+            let remLen = len &- remStart
+            if let tail = name.slice(from: remStart, to: len) {
+                var field: Int32 = 0
+                if nameEquals(tail, remLen, "freq") { field = DEV_CPU_FREQ }
+                else if nameEquals(tail, remLen, "freq_levels") { field = DEV_CPU_FREQ_LEVELS }
+                else if nameEquals(tail, remLen, "cx_supported") { field = DEV_CPU_CX_SUPPORTED }
+                else if nameEquals(tail, remLen, "cx_lowest") { field = DEV_CPU_CX_LOWEST }
+                else if nameEquals(tail, remLen, "cx_usage") { field = DEV_CPU_CX_USAGE }
+                else if nameEquals(tail, remLen, "temperature") { field = DEV_CPU_TEMPERATURE }
+                if field != 0 {
+                    out[0] = CTL_DEV; out[1] = DEV_CPU; out[2] = cpuNum; out[3] = field
+                    return 4
+                }
+            }
+        }
+    }
 
     if nameEquals(name, len, "vm.vmtotal") { out[0] = CTL_VM; out[1] = VM_TOTAL; return 2 }
     if nameEquals(name, len, "vm.loadavg") { out[0] = CTL_VM; out[1] = VM_LOADAVG; return 2 }
@@ -1000,6 +1096,7 @@ func dispatchMib(
                 if t1 == KERN_SCHED_CPU_CLASSES { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "kern.sched.cpu_classes"); return }
                 if t1 == KERN_SCHED_STEALS { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "kern.sched.steals"); return }
                 if t1 == KERN_SCHED_MIGRATIONS { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "kern.sched.migrations"); return }
+                if t1 == KERN_SCHED_THERMAL_THROTTLED { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "kern.sched.thermal_throttled"); return }
                 if t1 == KERN_VB_NVME_UNBIND { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "kern.vestrabsd.nvme_unbind"); return }
                 if t1 == KERN_VB_XHCI_UNBIND { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "kern.vestrabsd.xhci_unbind"); return }
                 if t1 == KERN_MODULE_PATH { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "kern.module_path"); return }
@@ -1025,6 +1122,9 @@ func dispatchMib(
                 if t1 == HW_ACPI_AML_DEVICES { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "hw.acpi.aml_devices"); return }
                 if t1 == HW_ACPI_AML_METHODS { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "hw.acpi.aml_methods"); return }
                 if t1 == HW_ACPI_S5_SLP_TYP { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "hw.acpi.s5_slp_typ"); return }
+                if t1 == HW_ACPI_ACLINE { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "hw.acpi.acline"); return }
+                if t1 == HW_ACPI_CPU_CX_LOWEST { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "hw.acpi.cpu.cx_lowest"); return }
+                if t1 == HW_ACPI_THERMAL_TZ0_TEMP { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "hw.acpi.thermal.tz0.temperature"); return }
                 if t1 == HW_IOMMU_BACKEND { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "hw.iommu.backend"); return }
                 if t1 == HW_IOMMU_ENABLED { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "hw.iommu.enabled"); return }
                 if t1 == HW_IOMMU_DOMAINS { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "hw.iommu.domains"); return }
@@ -1069,11 +1169,40 @@ func dispatchMib(
                 if t1 == HW_DRI_1_NAME { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "hw.dri.1.name"); return }
                 if t1 == HW_DRI_1_BUSID { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "hw.dri.1.busid"); return }
                 if t1 == HW_DRI_1_MODESET { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "hw.dri.1.modesetting"); return }
+                if t1 == HW_VB_PWR_PEER { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "hw.vb.power.peer"); return }
+                if t1 == HW_VB_PWR_ISLANDS_TOTAL { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "hw.vb.power.islands_total"); return }
+                if t1 == HW_VB_PWR_ISLANDS_ON { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "hw.vb.power.islands_on"); return }
+                if t1 == HW_VB_PWR_ISLANDS_OFF { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "hw.vb.power.islands_off"); return }
+                if t1 == HW_VB_PWR_ISLANDS_FAILED { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "hw.vb.power.islands_failed"); return }
+                if t1 == HW_VB_PWR_IDLE_MW { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "hw.vb.power.idle_mw"); return }
+                if t1 == HW_VB_PWR_TRANSITIONS { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "hw.vb.power.transitions"); return }
+                if t1 == HW_VB_PWR_ISLANDS { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "hw.vb.power.islands"); return }
+                if t1 == HW_VB_PWR_BUDGET_MW { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "hw.vb.power.budget_mw"); return }
+                if t1 == HW_VB_PWR_ALLOCATED_MW { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "hw.vb.power.allocated_mw"); return }
+                if t1 == HW_VB_PWR_FAN_PCT { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "hw.vb.power.fan_pct"); return }
+                if t1 == HW_VB_PWR_POLL_MS { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "hw.vb.power.poll_ms"); return }
+                if t1 == HW_VB_PWR_THERMAL_STATE { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "hw.vb.power.thermal_state"); return }
+                if t1 == HW_VB_PWR_EMERGENCY_TRIP { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "hw.vb.power.emergency_trip"); return }
+                if t1 == HW_VB_PWR_DOMAINS { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "hw.vb.power.domains"); return }
             } else if t0 == CTL_DEBUG {
                 if t1 == DEBUG_VB_INPUT_UNBIND { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "debug.vb.input.unbind"); return }
                 if t1 == DEBUG_VB_SOUND_UNBIND { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "debug.vb.sound.unbind"); return }
                 if t1 == DEBUG_VB_DRM_UNBIND { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "debug.vb.drm.unbind"); return }
                 if t1 == DEBUG_VB_DRM_HANDOVER { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "debug.vb.drm.handover"); return }
+                if t1 == DEBUG_VB_PWR_PULSE_ISLAND { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "debug.vb.power.pulse_island"); return }
+                if t1 == DEBUG_VB_PWR_INJECT_FAIL { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "debug.vb.power.inject_fail"); return }
+                if t1 == DEBUG_VB_PWR_SYNTH_LOAD { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "debug.vb.power.synth_load"); return }
+                if t1 == DEBUG_VB_PWR_BUDGET_CAP_MW { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "debug.vb.power.budget_cap_mw"); return }
+                if t1 == DEBUG_VB_PWR_SYNTH_TEMP_MC { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "debug.vb.power.synth_temp_mc"); return }
+                if t1 == DEBUG_VB_PWR_RESET_EMERGENCY { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "debug.vb.power.reset_emergency"); return }
+            } else if t0 == CTL_DEV && t1 == DEV_CPU && namelen >= 6 {
+                let fld = mib[5]
+                if fld == DEV_CPU_FREQ { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "dev.cpu.0.freq"); return }
+                if fld == DEV_CPU_FREQ_LEVELS { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "dev.cpu.0.freq_levels"); return }
+                if fld == DEV_CPU_CX_SUPPORTED { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "dev.cpu.0.cx_supported"); return }
+                if fld == DEV_CPU_CX_LOWEST { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "dev.cpu.0.cx_lowest"); return }
+                if fld == DEV_CPU_CX_USAGE { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "dev.cpu.0.cx_usage"); return }
+                if fld == DEV_CPU_TEMPERATURE { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "dev.cpu.0.temperature"); return }
             } else if t0 == CTL_NET {
                 if t1 == NET_TCP_CC_ALGO { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "net.inet.tcp.cc.algorithm"); return }
                 if t1 == NET_TCP_CC_AVAIL { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "net.inet.tcp.cc.available"); return }
@@ -1138,10 +1267,20 @@ func dispatchMib(
             let t1 = mib[3]
             var isStr = false
             var isU64 = false
+            var isIk = false
             if t0 == CTL_KERN && (t1 == KERN_OSTYPE || t1 == KERN_OSRELEASE || t1 == KERN_VERSION || t1 == KERN_HOSTNAME || t1 == KERN_GEOM || t1 == KERN_BOOTFILE || t1 == KERN_CONSOLE || t1 == KERN_HOSTUUID || t1 == KERN_VM_GUEST || t1 == KERN_MODULE_PATH || t1 == KERN_MSGBUF || t1 == KERN_SCHED_NAME || t1 == KERN_VB_FOREIGN_MODS) {
                 isStr = true
-            } else if t0 == CTL_HW && (t1 == HW_MACHINE || t1 == HW_MACHINE_ARCH || t1 == HW_MODEL || t1 == HW_IOMMU_BACKEND || t1 == HW_DRI_ENGINES || t1 == HW_DRI_0_NAME || t1 == HW_DRI_0_BUSID || t1 == HW_DRI_1_NAME || t1 == HW_DRI_1_BUSID) {
+            } else if t0 == CTL_HW && (t1 == HW_MACHINE || t1 == HW_MACHINE_ARCH || t1 == HW_MODEL || t1 == HW_IOMMU_BACKEND || t1 == HW_DRI_ENGINES || t1 == HW_DRI_0_NAME || t1 == HW_DRI_0_BUSID || t1 == HW_DRI_1_NAME || t1 == HW_DRI_1_BUSID || t1 == HW_ACPI_CPU_CX_LOWEST || t1 == HW_VB_PWR_PEER || t1 == HW_VB_PWR_ISLANDS || t1 == HW_VB_PWR_THERMAL_STATE || t1 == HW_VB_PWR_DOMAINS) {
                 isStr = true
+            } else if t0 == CTL_HW && t1 == HW_ACPI_THERMAL_TZ0_TEMP {
+                isIk = true
+            } else if t0 == CTL_DEV && t1 == DEV_CPU && namelen >= 6 {
+                let fld = mib[5]
+                if fld == DEV_CPU_FREQ_LEVELS || fld == DEV_CPU_CX_SUPPORTED || fld == DEV_CPU_CX_LOWEST || fld == DEV_CPU_CX_USAGE {
+                    isStr = true
+                } else if fld == DEV_CPU_TEMPERATURE {
+                    isIk = true
+                }
             } else if t0 == CTL_DEBUG && (t1 == DEBUG_VB_DRM_UNBIND || t1 == DEBUG_VB_DRM_HANDOVER) {
                 isStr = true
             } else if t0 == CTL_USER {
@@ -1155,17 +1294,23 @@ func dispatchMib(
             var fbuf: [8]UInt8 = [0; 8]
             let isWr = (t0 == CTL_KERN && (t1 == KERN_HOSTNAME || t1 == KERN_HOSTID || t1 == KERN_MODULE_PATH || t1 == KERN_VB_NVME_UNBIND || t1 == KERN_VB_XHCI_UNBIND))
                 || (t0 == CTL_NET && (t1 == NET_TCP_CC_ALGO || t1 == NET_VTNET_UNBIND))
-                || (t0 == CTL_HW && (t1 == HW_SND_DEFAULT_UNIT || t1 == HW_SND_VERBOSE))
-                || (t0 == CTL_DEBUG && (t1 == DEBUG_VB_INPUT_UNBIND || t1 == DEBUG_VB_SOUND_UNBIND || t1 == DEBUG_VB_DRM_UNBIND || t1 == DEBUG_VB_DRM_HANDOVER))
+                || (t0 == CTL_HW && (t1 == HW_SND_DEFAULT_UNIT || t1 == HW_SND_VERBOSE || t1 == HW_ACPI_CPU_CX_LOWEST))
+                || (t0 == CTL_DEV && t1 == DEV_CPU && namelen >= 6 && (mib[5] == DEV_CPU_FREQ || mib[5] == DEV_CPU_CX_LOWEST))
+                || (t0 == CTL_DEBUG && (t1 == DEBUG_VB_INPUT_UNBIND || t1 == DEBUG_VB_SOUND_UNBIND || t1 == DEBUG_VB_DRM_UNBIND || t1 == DEBUG_VB_DRM_HANDOVER || (t1 >= DEBUG_VB_PWR_PULSE_ISLAND && t1 <= DEBUG_VB_PWR_RESET_EMERGENCY)))
             let flags: UInt32 = 0x8000_0000 | (if isWr { 0x4000_0000 } else { 0 })
             let kind: UInt32 = (if isStr { 3 } else if isU64 { 4 } else { 2 }) | flags
             fbuf[0] = (kind & 0xff).toWrapping[UInt8]()
             fbuf[1] = ((kind >> 8) & 0xff).toWrapping[UInt8]()
             fbuf[2] = ((kind >> 16) & 0xff).toWrapping[UInt8]()
             fbuf[3] = ((kind >> 24) & 0xff).toWrapping[UInt8]()
-            fbuf[4] = if isStr { b'A' } else if isU64 { b'Q' } else { b'I' }
-            fbuf[5] = 0
-            try writeOutBytes(oldp: oldp, oldlenp: oldlenp, data: fbuf.span(), dataLen: 6)
+            if isIk {
+                fbuf[4] = b'I'; fbuf[5] = b'K'; fbuf[6] = 0
+                try writeOutBytes(oldp: oldp, oldlenp: oldlenp, data: fbuf.span(), dataLen: 7)
+            } else {
+                fbuf[4] = if isStr { b'A' } else if isU64 { b'Q' } else { b'I' }
+                fbuf[5] = 0
+                try writeOutBytes(oldp: oldp, oldlenp: oldlenp, data: fbuf.span(), dataLen: 6)
+            }
             return
         }
         if sub == CTL_SYSCTL_OIDDESCR {
@@ -1259,6 +1404,14 @@ func dispatchMib(
             try writeOutU64(oldp: oldp, oldlenp: oldlenp, val: st.migrations)
             return
         }
+        if sub == KERN_SCHED_THERMAL_THROTTLED {
+            try writeOutU32(
+                oldp: oldp,
+                oldlenp: oldlenp,
+                val: exec_sched.schedThermalThrottledCount(onlineCpus: exec_platform.onlineCpuCount())
+            )
+            return
+        }
         if sub == KERN_VB_NVME_UNBIND {
             var res: UInt32 = 0
             if newp != 0 && newlen >= 4 {
@@ -1322,12 +1475,26 @@ func dispatchMib(
         }
         if sub == KERN_CP_TIME {
             var cp: [256]UInt8 = [0; 256]
-            let t = exec_sched.ticksNow() / 1000
-            putU64(&cp, 0, t / 10)  // user
-            putU64(&cp, 8, 0)       // nice
-            putU64(&cp, 16, t / 10) // sys
-            putU64(&cp, 24, 1)      // intr
-            putU64(&cp, 32, t)      // idle
+            let ncpu = exec_platform.onlineCpuCount().to[Int]()
+            let clamped = if ncpu > 16 { 16 } else if ncpu < 1 { 1 } else { ncpu }
+            var totals: [5]UInt64 = [0; 5]
+            var c: Int = 0
+            while c < clamped {
+                var s: Int = 0
+                while s < 5 {
+                    totals[s] = totals[s] &+ exec_sched.schedGetCpTime(cpuId: c.toWrapping[UInt32](), stateIdx: s)
+                    s = s &+ 1
+                }
+                c = c &+ 1
+            }
+            if totals[0] &+ totals[2] &+ totals[4] == 0 {
+                totals[4] = 1
+            }
+            var s: Int = 0
+            while s < 5 {
+                putU64(&cp, s * 8, totals[s])
+                s = s &+ 1
+            }
             try writeOutBytes(oldp: oldp, oldlenp: oldlenp, data: cp.span(), dataLen: 40)
             return
         }
@@ -1335,12 +1502,13 @@ func dispatchMib(
             let ncpu = exec_platform.onlineCpuCount().to[Int]()
             let clamped = if ncpu > 6 { 6 } else if ncpu < 1 { 1 } else { ncpu }
             var cp: [256]UInt8 = [0; 256]
-            let t = exec_sched.ticksNow() / 1000
             var c: Int = 0
             while c < clamped {
-                putU64(&cp, c * 40 &+ 0, t / 10)
-                putU64(&cp, c * 40 &+ 16, t / 10)
-                putU64(&cp, c * 40 &+ 32, t)
+                var s: Int = 0
+                while s < 5 {
+                    putU64(&cp, c * 40 &+ s * 8, exec_sched.schedGetCpTime(cpuId: c.toWrapping[UInt32](), stateIdx: s))
+                    s = s &+ 1
+                }
                 c = c &+ 1
             }
             try writeOutBytes(oldp: oldp, oldlenp: oldlenp, data: cp.span(), dataLen: clamped * 40)
@@ -1438,6 +1606,36 @@ func dispatchMib(
             if sub == HW_ACPI_AML_DEVICES { try writeOutU32(oldp: oldp, oldlenp: oldlenp, val: ast.deviceCount); return }
             if sub == HW_ACPI_AML_METHODS { try writeOutU32(oldp: oldp, oldlenp: oldlenp, val: ast.methodCount); return }
             try writeOutU32(oldp: oldp, oldlenp: oldlenp, val: ast.s5SlpTyp)
+            return
+        }
+        if sub == HW_ACPI_ACLINE {
+            try writeOutU32(oldp: oldp, oldlenp: oldlenp, val: 1)
+            return
+        }
+        if sub == HW_ACPI_CPU_CX_LOWEST {
+            if newp != 0 && newlen > 0 {
+                var cbuf: [16]UInt8 = [0; 16]
+                var cSp = cbuf.mutSpan()
+                let clen = if newlen > 15 { 15 } else { newlen.to[Int]() }
+                if !uaccess.archCopyIn(newp, dst: &cSp, len: clen) { throw errno.EFAULT }
+                var trim = clen
+                while trim > 0 && (cbuf[trim &- 1] == 0 || cbuf[trim &- 1] == b'\n') { trim = trim &- 1 }
+                var lvl: UInt8 = 3
+                if nameEquals(cbuf.span(), trim, "C1") || nameEquals(cbuf.span(), trim, "c1") { lvl = 1 }
+                else if nameEquals(cbuf.span(), trim, "C2") || nameEquals(cbuf.span(), trim, "c2") { lvl = 2 }
+                else if nameEquals(cbuf.span(), trim, "C3") || nameEquals(cbuf.span(), trim, "c3")
+                    || nameEquals(cbuf.span(), trim, "Cmax") || nameEquals(cbuf.span(), trim, "NONE")
+                { lvl = 3 }
+                else { throw errno.EINVAL }
+                try power_cpu.cpuPowerSetCxLowest(cpuId: types.CPU_NONE, maxC: lvl)
+            }
+            let cx = power_cpu.cpuPowerGetCxLowest(0)
+            let s: Str = if cx >= 3 { "Cmax" } else if cx == 2 { "C2" } else { "C1" }
+            try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: s)
+            return
+        }
+        if sub == HW_ACPI_THERMAL_TZ0_TEMP {
+            try writeOutU32(oldp: oldp, oldlenp: oldlenp, val: power_cpu.cpuPowerGetTempDk(0).toWrapping[UInt32]())
             return
         }
         if sub >= HW_IOMMU_BACKEND && sub <= HW_IOMMU_IOTLB_FLUSHES {
@@ -1539,6 +1737,110 @@ func dispatchMib(
             try writeOutU32(oldp: oldp, oldlenp: oldlenp, val: if d.hasCard { 1 } else { 0 })
             return
         }
+        if sub >= HW_VB_PWR_PEER && sub <= HW_VB_PWR_DOMAINS {
+            if sub == HW_VB_PWR_PEER {
+                var pbuf: [32]UInt8 = [0; 32]
+                var pSp = pbuf.mutSpan()
+                let plen = power_islands.powerCopyPeerName(out: &pSp)
+                pbuf[if plen < 31 { plen } else { 31 }] = 0
+                try writeOutBytes(oldp: oldp, oldlenp: oldlenp, data: pbuf.span(), dataLen: plen &+ 1)
+                return
+            }
+            if sub >= HW_VB_PWR_ISLANDS_TOTAL && sub <= HW_VB_PWR_ISLANDS {
+                if sub == HW_VB_PWR_ISLANDS {
+                    var ibuf: [256]UInt8 = [0; 256]
+                    var iSp = ibuf.mutSpan()
+                    let ilen = power_islands.powerFormatDetail(out: &iSp)
+                    ibuf[if ilen < 255 { ilen } else { 255 }] = 0
+                    try writeOutBytes(oldp: oldp, oldlenp: oldlenp, data: ibuf.span(), dataLen: ilen &+ 1)
+                    return
+                }
+                let ps = power_islands.powerSummary()
+                if sub == HW_VB_PWR_ISLANDS_TOTAL { try writeOutU32(oldp: oldp, oldlenp: oldlenp, val: ps.total.to[UInt32]()); return }
+                if sub == HW_VB_PWR_ISLANDS_ON { try writeOutU32(oldp: oldp, oldlenp: oldlenp, val: ps.onCount.to[UInt32]()); return }
+                if sub == HW_VB_PWR_ISLANDS_OFF { try writeOutU32(oldp: oldp, oldlenp: oldlenp, val: ps.offCount.to[UInt32]()); return }
+                if sub == HW_VB_PWR_ISLANDS_FAILED { try writeOutU32(oldp: oldp, oldlenp: oldlenp, val: ps.failedCount.to[UInt32]()); return }
+                if sub == HW_VB_PWR_IDLE_MW { try writeOutU32(oldp: oldp, oldlenp: oldlenp, val: ps.idlePowerMw &+ power_cpu.cpuPowerIdleMw()); return }
+                try writeOutU32(oldp: oldp, oldlenp: oldlenp, val: ps.totalTransitions)
+                return
+            }
+            let ts = power_thermal.thermalStats()
+            if sub == HW_VB_PWR_BUDGET_MW { try writeOutU32(oldp: oldp, oldlenp: oldlenp, val: ts.groupBudgetMw); return }
+            if sub == HW_VB_PWR_ALLOCATED_MW { try writeOutU32(oldp: oldp, oldlenp: oldlenp, val: ts.allocatedMw); return }
+            if sub == HW_VB_PWR_FAN_PCT { try writeOutU32(oldp: oldp, oldlenp: oldlenp, val: ts.fanPct.to[UInt32]()); return }
+            if sub == HW_VB_PWR_POLL_MS { try writeOutU32(oldp: oldp, oldlenp: oldlenp, val: ts.pollIntervalMs); return }
+            if sub == HW_VB_PWR_THERMAL_STATE { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: powerlib.thermalStateName(ts.state)); return }
+            if sub == HW_VB_PWR_EMERGENCY_TRIP { try writeOutU32(oldp: oldp, oldlenp: oldlenp, val: if ts.emergencyTrip { 1 } else { 0 }); return }
+            var dbuf: [256]UInt8 = [0; 256]
+            var dSp = dbuf.mutSpan()
+            let dlen = power_thermal.thermalFormatDomains(out: &dSp)
+            dbuf[if dlen < 255 { dlen } else { 255 }] = 0
+            try writeOutBytes(oldp: oldp, oldlenp: oldlenp, data: dbuf.span(), dataLen: dlen &+ 1)
+            return
+        }
+    }
+
+    if top == CTL_DEV && sub == DEV_CPU && namelen >= 4 {
+        let cpuId = mib[2].toWrapping[UInt32]()
+        let fld = mib[3]
+        if fld == DEV_CPU_FREQ {
+            if newp != 0 && newlen >= 4 {
+                let mhz = if let v = uaccess.archCopyInU32(newp) { v } else { throw errno.EFAULT }
+                try power_cpu.cpuPowerSetFreqMhz(cpuId, mhz)
+            }
+            try writeOutU32(oldp: oldp, oldlenp: oldlenp, val: power_cpu.cpuPowerGetFreqMhz(cpuId))
+            return
+        }
+        if fld == DEV_CPU_FREQ_LEVELS {
+            var lbuf: [128]UInt8 = [0; 128]
+            var lSp = lbuf.mutSpan()
+            let llen = power_cpu.cpuPowerFormatFreqLevels(cpuId, out: &lSp)
+            lbuf[if llen < 127 { llen } else { 127 }] = 0
+            try writeOutBytes(oldp: oldp, oldlenp: oldlenp, data: lbuf.span(), dataLen: llen &+ 1)
+            return
+        }
+        if fld == DEV_CPU_CX_SUPPORTED {
+            var sbuf: [64]UInt8 = [0; 64]
+            var sSp = sbuf.mutSpan()
+            let slen = power_cpu.cpuPowerFormatCxSupported(cpuId, out: &sSp)
+            sbuf[if slen < 63 { slen } else { 63 }] = 0
+            try writeOutBytes(oldp: oldp, oldlenp: oldlenp, data: sbuf.span(), dataLen: slen &+ 1)
+            return
+        }
+        if fld == DEV_CPU_CX_LOWEST {
+            if newp != 0 && newlen > 0 {
+                var cbuf: [16]UInt8 = [0; 16]
+                var cSp = cbuf.mutSpan()
+                let clen = if newlen > 15 { 15 } else { newlen.to[Int]() }
+                if !uaccess.archCopyIn(newp, dst: &cSp, len: clen) { throw errno.EFAULT }
+                var trim = clen
+                while trim > 0 && (cbuf[trim &- 1] == 0 || cbuf[trim &- 1] == b'\n') { trim = trim &- 1 }
+                var lvl: UInt8 = 3
+                if nameEquals(cbuf.span(), trim, "C1") || nameEquals(cbuf.span(), trim, "c1") { lvl = 1 }
+                else if nameEquals(cbuf.span(), trim, "C2") || nameEquals(cbuf.span(), trim, "c2") { lvl = 2 }
+                else if nameEquals(cbuf.span(), trim, "C3") || nameEquals(cbuf.span(), trim, "c3")
+                    || nameEquals(cbuf.span(), trim, "Cmax") || nameEquals(cbuf.span(), trim, "NONE")
+                { lvl = 3 }
+                else { throw errno.EINVAL }
+                try power_cpu.cpuPowerSetCxLowest(cpuId: cpuId, maxC: lvl)
+            }
+            let cx = power_cpu.cpuPowerGetCxLowest(cpuId)
+            let s: Str = if cx >= 3 { "Cmax" } else if cx == 2 { "C2" } else { "C1" }
+            try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: s)
+            return
+        }
+        if fld == DEV_CPU_CX_USAGE {
+            var ubuf: [96]UInt8 = [0; 96]
+            var uSp = ubuf.mutSpan()
+            let ulen = power_cpu.cpuPowerFormatCxUsage(cpuId, out: &uSp)
+            ubuf[if ulen < 95 { ulen } else { 95 }] = 0
+            try writeOutBytes(oldp: oldp, oldlenp: oldlenp, data: ubuf.span(), dataLen: ulen &+ 1)
+            return
+        }
+        if fld == DEV_CPU_TEMPERATURE {
+            try writeOutU32(oldp: oldp, oldlenp: oldlenp, val: power_cpu.cpuPowerGetTempDk(cpuId).toWrapping[UInt32]())
+            return
+        }
     }
 
     if top == CTL_DEBUG {
@@ -1593,6 +1895,75 @@ func dispatchMib(
             }
             let ho: UInt32 = if accel_core.accelGetTelemetry().fwfbHandedOver { 1 } else { 0 }
             if oldp != 0 { try writeOutU32(oldp: oldp, oldlenp: oldlenp, val: ho) }
+            return
+        }
+        if sub == DEBUG_VB_PWR_PULSE_ISLAND {
+            if newp != 0 && newlen >= 4 {
+                let id = if let v = uaccess.archCopyInU32(newp) { v.toWrapping[UInt16]() } else { throw errno.EFAULT }
+                try power_islands.powerPulseIsland(id)
+                if oldp != 0 { try writeOutU32(oldp: oldp, oldlenp: oldlenp, val: id.to[UInt32]()) }
+                return
+            }
+            try writeOutU32(oldp: oldp, oldlenp: oldlenp, val: power_islands.powerSummary().totalTransitions)
+            return
+        }
+        if sub == DEBUG_VB_PWR_INJECT_FAIL {
+            if newp != 0 && newlen >= 4 {
+                let raw = if let v = uaccess.archCopyInU32(newp) { v.toWrapping[Int32]() } else { throw errno.EFAULT }
+                if raw < 0 {
+                    // Negative -(id + 1) resets failed island `id`!
+                    let id = (0 &- raw &- 1).toWrapping[UInt16]()
+                    try power_islands.powerResetFailed(id)
+                } else {
+                    // Positive (id * 256 + step) injects failure at step `step` of island `id`.
+                    let id = (raw / 256).toWrapping[UInt16]()
+                    let step = raw % 256
+                    try power_islands.powerInjectFail(islandId: id, stepIdx: step)
+                }
+                if oldp != 0 { try writeOutU32(oldp: oldp, oldlenp: oldlenp, val: raw.toWrapping[UInt32]()) }
+                return
+            }
+            try writeOutU32(oldp: oldp, oldlenp: oldlenp, val: 0)
+            return
+        }
+        if sub == DEBUG_VB_PWR_SYNTH_LOAD {
+            if newp != 0 && newlen >= 4 {
+                let pct = if let v = uaccess.archCopyInU32(newp) { v.toWrapping[UInt8]() } else { throw errno.EFAULT }
+                power_thermal.thermalSetSynthLoad(pct)
+                if oldp != 0 { try writeOutU32(oldp: oldp, oldlenp: oldlenp, val: pct.to[UInt32]()) }
+                return
+            }
+            try writeOutU32(oldp: oldp, oldlenp: oldlenp, val: 0)
+            return
+        }
+        if sub == DEBUG_VB_PWR_BUDGET_CAP_MW {
+            if newp != 0 && newlen >= 4 {
+                let cap = if let v = uaccess.archCopyInU32(newp) { v } else { throw errno.EFAULT }
+                power_thermal.thermalSetBudgetCap(cap)
+                if oldp != 0 { try writeOutU32(oldp: oldp, oldlenp: oldlenp, val: cap) }
+                return
+            }
+            try writeOutU32(oldp: oldp, oldlenp: oldlenp, val: power_thermal.thermalStats().groupBudgetMw)
+            return
+        }
+        if sub == DEBUG_VB_PWR_SYNTH_TEMP_MC {
+            if newp != 0 && newlen >= 4 {
+                let mc = if let v = uaccess.archCopyInU32(newp) { v.toWrapping[Int32]() } else { throw errno.EFAULT }
+                power_thermal.thermalSetSynthTemp(mc)
+                if oldp != 0 { try writeOutU32(oldp: oldp, oldlenp: oldlenp, val: mc.toWrapping[UInt32]()) }
+                return
+            }
+            try writeOutU32(oldp: oldp, oldlenp: oldlenp, val: power_thermal.thermalStats().peakTempMc.toWrapping[UInt32]())
+            return
+        }
+        if sub == DEBUG_VB_PWR_RESET_EMERGENCY {
+            if newp != 0 && newlen >= 4 {
+                let v = if let x = uaccess.archCopyInU32(newp) { x } else { throw errno.EFAULT }
+                if v != 0 { power_thermal.thermalResetEmergency() }
+                if oldp != 0 { try writeOutU32(oldp: oldp, oldlenp: oldlenp, val: v) }
+                return
+            }
+            try writeOutU32(oldp: oldp, oldlenp: oldlenp, val: if power_thermal.thermalStats().emergencyTrip { 1 } else { 0 })
             return
         }
     }

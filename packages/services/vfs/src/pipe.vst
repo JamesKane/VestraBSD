@@ -14,7 +14,7 @@ import foundation.sync
 
 public const PIPE_NONE: UInt32 = 0
 public const MAX_PIPES: Int = 128
-const PIPE_CAP: UInt64 = 16384
+const PIPE_CAP: UInt64 = 131072
 const WCHAN_PIPE_BASE: UInt64 = 0x5049_5045_0000_0000 // "PIPE...."
 
 struct PipeSlot {
@@ -26,6 +26,7 @@ struct PipeSlot {
     var count: UInt64
     var readers: UInt32
     var writers: UInt32
+    var waiters: UInt32
 
     comptime static func empty() -> PipeSlot {
         PipeSlot(
@@ -36,7 +37,8 @@ struct PipeSlot {
             writePos: 0,
             count: 0,
             readers: 0,
-            writers: 0
+            writers: 0,
+            waiters: 0
         )
     }
 }
@@ -85,7 +87,8 @@ public func pipeCreate() throws(errno.Errno) -> UInt32 {
                     writePos: 0,
                     count: 0,
                     readers: 1,
-                    writers: 1
+                    writers: 1,
+                    waiters: 0
                 )
                 return (i &+ 1).toWrapping[UInt32]()
             }
@@ -155,21 +158,25 @@ public func pipeRead(
         return 0
     }
     let idx = (id &- 1).to[Int]()
+    let wkey = WCHAN_PIPE_BASE | id.to[UInt64]()
 
     while true {
-        let (status, nread): (Int, Int) = gPipes.withLock({ tbl =>
+        let gen = exec_sched.wchanGen(wkey)
+        let (status, nread, needWake, needEv): (Int, Int, Bool, Bool) = gPipes.withLock({ tbl =>
             if !tbl.slots[idx].inUse {
-                return (-1, 0) // EBADF
+                return (-1, 0, false, false) // EBADF
             }
             if tbl.slots[idx].count == 0 {
                 if tbl.slots[idx].writers == 0 {
-                    return (0, 0) // EOF
+                    return (0, 0, false, false) // EOF
                 }
                 if nonblock {
-                    return (-2, 0) // EAGAIN
+                    return (-2, 0, false, false) // EAGAIN
                 }
-                return (1, 0) // SLEEP
+                tbl.slots[idx].waiters = tbl.slots[idx].waiters &+ 1
+                return (1, 0, false, false) // SLEEP
             }
+            let wasFull = tbl.slots[idx].count >= PIPE_CAP
             let avail = tbl.slots[idx].count
             let want: Int = if avail < len.to[UInt64]() { avail.to[Int]() } else { len }
             let oid = tbl.slots[idx].vmObjId
@@ -179,35 +186,41 @@ public func pipeRead(
                 let contig = (PIPE_CAP &- rpos).to[Int]()
                 let rem = want &- done
                 let chunk = if contig < rem { contig } else { rem }
-                var tmp: [512]UInt8 = [0; 512]
-                let step = if chunk < 512 { chunk } else { 512 }
-                var tSpan = tmp.mutSpan()
-                let got = mem_vmobj.vmObjRead(oid, offset: rpos, dst: &tSpan, len: step)
-                var k: Int = 0
-                while k < got {
-                    dst[done &+ k] = tmp[k]
-                    k = k &+ 1
+                var got: Int = 0
+                if let s = dst.slice(from: done, to: done &+ chunk) {
+                    var sub = s
+                    got = mem_vmobj.vmObjRead(oid, offset: rpos, dst: &sub, len: chunk)
                 }
                 tbl.slots[idx].readPos = (rpos &+ got.to[UInt64]()) % PIPE_CAP
                 tbl.slots[idx].count = tbl.slots[idx].count &- got.to[UInt64]()
                 done = done &+ got
                 if got == 0 { break }
             }
-            (2, done)
+            (2, done, tbl.slots[idx].waiters > 0, wasFull || tbl.slots[idx].waiters > 0)
         })
 
         if status == -1 { throw errno.EBADF }
         if status == -2 { throw errno.EAGAIN }
         if status == 0 { return 0 }
         if status == 2 {
-            exec_sched.wchanWakeAll(key: WCHAN_PIPE_BASE | id.to[UInt64]())
-            wakeEvent()
+            if needWake {
+                exec_sched.wchanWakeAll(key: wkey)
+            }
+            if needEv {
+                wakeEvent()
+            }
             return nread
         }
         if hasPendingSig() {
+            gPipes.withLock({ tbl =>
+                if tbl.slots[idx].waiters > 0 { tbl.slots[idx].waiters = tbl.slots[idx].waiters &- 1 }
+            })
             throw errno.EINTR
         }
-        exec_sched.wchanSleep(key: WCHAN_PIPE_BASE | id.to[UInt64](), timeoutMs: 20)
+        exec_sched.wchanSleepGen(key: wkey, expectedGen: gen, timeoutMs: 20)
+        gPipes.withLock({ tbl =>
+            if tbl.slots[idx].waiters > 0 { tbl.slots[idx].waiters = tbl.slots[idx].waiters &- 1 }
+        })
     }
 }
 
@@ -226,23 +239,27 @@ public func pipeWrite(
         return 0
     }
     let idx = (id &- 1).to[Int]()
+    let wkey = WCHAN_PIPE_BASE | id.to[UInt64]()
     var totalWritten: Int = 0
 
     while totalWritten < len {
-        let (status, nw): (Int, Int) = gPipes.withLock({ tbl =>
+        let gen = exec_sched.wchanGen(wkey)
+        let (status, nw, needWake, needEv): (Int, Int, Bool, Bool) = gPipes.withLock({ tbl =>
             if !tbl.slots[idx].inUse {
-                return (-1, 0) // EBADF
+                return (-1, 0, false, false) // EBADF
             }
             if tbl.slots[idx].readers == 0 {
-                return (-3, 0) // EPIPE
+                return (-3, 0, false, false) // EPIPE
             }
             let freeSpace = PIPE_CAP &- tbl.slots[idx].count
             if freeSpace == 0 {
                 if nonblock {
-                    return (-2, 0) // EAGAIN
+                    return (-2, 0, false, false) // EAGAIN
                 }
-                return (1, 0) // SLEEP
+                tbl.slots[idx].waiters = tbl.slots[idx].waiters &+ 1
+                return (1, 0, false, false) // SLEEP
             }
+            let wasEmpty = tbl.slots[idx].count == 0
             let remTotal = len &- totalWritten
             let want: Int = if freeSpace < remTotal.to[UInt64]() { freeSpace.to[Int]() } else { remTotal }
             let oid = tbl.slots[idx].vmObjId
@@ -259,7 +276,7 @@ public func pipeWrite(
                 done = done &+ put
                 if put == 0 { break }
             }
-            (2, done)
+            (2, done, tbl.slots[idx].waiters > 0, wasEmpty || tbl.slots[idx].waiters > 0)
         })
 
         if status == -1 { throw errno.EBADF }
@@ -270,18 +287,28 @@ public func pipeWrite(
         }
         if status == 2 {
             totalWritten = totalWritten &+ nw
-            exec_sched.wchanWakeAll(key: WCHAN_PIPE_BASE | id.to[UInt64]())
-            wakeEvent()
+            if needWake {
+                exec_sched.wchanWakeAll(key: wkey)
+            }
+            if needEv {
+                wakeEvent()
+            }
             if totalWritten >= len || nonblock {
                 return totalWritten
             }
             continue
         }
         if hasPendingSig() {
+            gPipes.withLock({ tbl =>
+                if tbl.slots[idx].waiters > 0 { tbl.slots[idx].waiters = tbl.slots[idx].waiters &- 1 }
+            })
             if totalWritten > 0 { return totalWritten }
             throw errno.EINTR
         }
-        exec_sched.wchanSleep(key: WCHAN_PIPE_BASE | id.to[UInt64](), timeoutMs: 20)
+        exec_sched.wchanSleepGen(key: wkey, expectedGen: gen, timeoutMs: 20)
+        gPipes.withLock({ tbl =>
+            if tbl.slots[idx].waiters > 0 { tbl.slots[idx].waiters = tbl.slots[idx].waiters &- 1 }
+        })
     }
     totalWritten
 }

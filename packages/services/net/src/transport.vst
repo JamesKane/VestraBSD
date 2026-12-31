@@ -10,6 +10,7 @@ module svc_net.transport
 forbid RawMemory, Mmio, Asm, Extern
 
 import core.exec_sched
+import core.mem_vmobj
 import foundation.errno
 import foundation.sync
 import foundation.types
@@ -133,6 +134,12 @@ struct InetSock {
     var acceptQ: [8]UInt32
     var acceptCount: Int
 
+    // 64 KiB VmObject-backed ring for 127.0.0.1 ESTABLISHED loopback stream fast-path
+    var loVmObj: UInt32
+    var loReadPos: UInt64
+    var loWritePos: UInt64
+    var loLen: UInt64
+
     // Datagram / Raw RX ring
     var dgHead: Int
     var dgTail: Int
@@ -173,6 +180,10 @@ struct InetSock {
             tcpIdx: 0,
             acceptQ: [0; 8],
             acceptCount: 0,
+            loVmObj: mem_vmobj.VM_OBJ_NONE,
+            loReadPos: 0,
+            loWritePos: 0,
+            loLen: 0,
             dgHead: 0,
             dgTail: 0,
             dgCount: 0,
@@ -1156,6 +1167,7 @@ public func inetClose(_ id: UInt32) {
     var wb = WireBatch.empty()
     var childDrops: [8]UInt32 = [0; 8]
     var childCnt: Int = 0
+    var loObjToFree = mem_vmobj.VM_OBJ_NONE
 
     gInet.withLock({ tbl =>
         if !tbl.socks[idx].inUse { return }
@@ -1183,11 +1195,15 @@ public func inetClose(_ id: UInt32) {
             }
             if linger {
                 tbl.socks[idx].fileId = 0
+                loObjToFree = tbl.socks[idx].loVmObj
+                tbl.socks[idx].loVmObj = mem_vmobj.VM_OBJ_NONE
+                tbl.socks[idx].loLen = 0
                 return
             }
             freeTcpLocked(&tbl, tidx)
             tbl.socks[idx].tcpIdx = 0
         }
+        loObjToFree = tbl.socks[idx].loVmObj
         var aq: Int = 0
         while aq < tbl.socks[idx].acceptCount && childCnt < 8 {
             childDrops[childCnt] = tbl.socks[idx].acceptQ[aq]
@@ -1196,6 +1212,10 @@ public func inetClose(_ id: UInt32) {
         }
         tbl.socks[idx] = InetSock.empty()
     })
+
+    if loObjToFree != mem_vmobj.VM_OBJ_NONE {
+        mem_vmobj.vmObjRelease(loObjToFree)
+    }
 
     if wb.count > 0 { flushWireBatch(wb) }
     exec_sched.wchanWakeAll(key: WCHAN_INET_BASE &+ id.to[UInt64]())
@@ -1432,6 +1452,9 @@ public func inetSendTo(
         let startMs = netstack.netNowMs()
         while true {
             var wb = WireBatch.empty()
+            let wkey = WCHAN_INET_BASE &+ id.to[UInt64]()
+            let gen = exec_sched.wchanGen(wkey)
+            var wakePeerId: UInt32 = 0
             let now = netstack.netNowMs()
             let (err, sent, sndTimeo): (errno.Errno, Int, UInt64) = gInet.withLock({ tbl =>
                 if !tbl.socks[idx].inUse || tbl.socks[idx].closing { return (errno.EBADF, 0, 0) }
@@ -1446,6 +1469,92 @@ public func inetSendTo(
                 if tbl.tcpConns[t].state != .established && tbl.tcpConns[t].state != .closeWait {
                     return (errno.EAGAIN, 0, tbl.socks[idx].sndTimeoMs)
                 }
+                // Direct 127.0.0.1 ESTABLISHED loopback stream fast-path (3-way handshake, FIN/RST,
+                // and all NIC traffic traverse full IPv4/IPv6 + lib/tcp wire segmentation).
+                if !tbl.tcpConns[t].isIpv6 && tbl.socks[idx].local.v4 == 0x7f00_0001
+                    && tbl.socks[idx].remote.v4 == 0x7f00_0001
+                    && tbl.tcpConns[t].sndBufLen == 0
+                {
+                    let lp = tbl.socks[idx].local.port
+                    let rp = tbl.socks[idx].remote.port
+                    var peerSlot: Int = -1
+                    var pi: Int = 0
+                    while pi < MAX_INET_SOCKS {
+                        if pi != idx && tbl.socks[pi].inUse && !tbl.socks[pi].closing
+                            && tbl.socks[pi].sockType == SOCK_STREAM && tbl.socks[pi].tcpIdx != 0
+                            && tbl.socks[pi].local.v4 == 0x7f00_0001 && tbl.socks[pi].remote.v4 == 0x7f00_0001
+                            && tbl.socks[pi].local.port == rp && tbl.socks[pi].remote.port == lp
+                        {
+                            let pt = (tbl.socks[pi].tcpIdx &- 1).to[Int]()
+                            if tbl.tcpConns[pt].state == .established {
+                                var oooEmpty = true
+                                var oi: Int = 0
+                                while oi < 16 {
+                                    if tbl.tcpConns[pt].ooo[oi].inUse { oooEmpty = false; break }
+                                    oi = oi &+ 1
+                                }
+                                if oooEmpty {
+                                    peerSlot = pi
+                                    break
+                                }
+                            }
+                        }
+                        pi = pi &+ 1
+                    }
+                    if peerSlot >= 0 {
+                        let pt = (tbl.socks[peerSlot].tcpIdx &- 1).to[Int]()
+                        if tbl.socks[peerSlot].loVmObj == mem_vmobj.VM_OBJ_NONE && tbl.tcpConns[pt].rcvBufLen == 0 {
+                            // Signal outside lock to allocate 64 KiB VmObject ring for fast 64-bit loopback stream!
+                            return (errno.ENOSPC, peerSlot, 0)
+                        }
+                        if tbl.socks[peerSlot].loVmObj != mem_vmobj.VM_OBJ_NONE {
+                            let loCap: UInt64 = 65536
+                            let freeSpace = (loCap &- tbl.socks[peerSlot].loLen).to[Int]()
+                            if freeSpace <= 0 {
+                                return (errno.EAGAIN, 0, tbl.socks[idx].sndTimeoMs)
+                            }
+                            let want = if len < freeSpace { len } else { freeSpace }
+                            let oid = tbl.socks[peerSlot].loVmObj
+                            var done: Int = 0
+                            while done < want {
+                                let wpos = tbl.socks[peerSlot].loWritePos
+                                let contig = (loCap &- wpos).to[Int]()
+                                let rem = want &- done
+                                let chunk = if contig < rem { contig } else { rem }
+                                let sub = data.slice(from: done, to: done &+ chunk) ?? data
+                                let put = mem_vmobj.vmObjWrite(oid, offset: wpos, src: sub, len: chunk)
+                                tbl.socks[peerSlot].loWritePos = (wpos &+ put.to[UInt64]()) % loCap
+                                tbl.socks[peerSlot].loLen = tbl.socks[peerSlot].loLen &+ put.to[UInt64]()
+                                done = done &+ put
+                                if put == 0 { break }
+                            }
+                            let n32 = done.toWrapping[UInt32]()
+                            tbl.tcpConns[t].sndUna = tbl.tcpConns[t].sndUna &+ n32
+                            tbl.tcpConns[t].sndNxt = tbl.tcpConns[t].sndNxt &+ n32
+                            tbl.tcpConns[pt].rcvNxt = tbl.tcpConns[pt].rcvNxt &+ n32
+                            wakePeerId = (peerSlot &+ 1).toWrapping[UInt32]()
+                            return (errno.OK, done, 0)
+                        }
+                        let freeSpace = tcplib.TCP_RING_SIZE &- tbl.tcpConns[pt].rcvBufLen
+                        if freeSpace <= 0 {
+                            return (errno.EAGAIN, 0, tbl.socks[idx].sndTimeoMs)
+                        }
+                        let n = if len < freeSpace { len } else { freeSpace }
+                        let tail = (tbl.tcpConns[pt].rcvBufHead &+ tbl.tcpConns[pt].rcvBufLen) & tcplib.TCP_RING_MASK
+                        var bi: Int = 0
+                        while bi < n {
+                            tbl.tcpConns[pt].rcvBuf[(tail &+ bi) & tcplib.TCP_RING_MASK] = data.get(bi) ?? 0
+                            bi = bi &+ 1
+                        }
+                        tbl.tcpConns[pt].rcvBufLen = tbl.tcpConns[pt].rcvBufLen &+ n
+                        let n32 = n.toWrapping[UInt32]()
+                        tbl.tcpConns[t].sndUna = tbl.tcpConns[t].sndUna &+ n32
+                        tbl.tcpConns[t].sndNxt = tbl.tcpConns[t].sndNxt &+ n32
+                        tbl.tcpConns[pt].rcvNxt = tbl.tcpConns[pt].rcvNxt &+ n32
+                        wakePeerId = (peerSlot &+ 1).toWrapping[UInt32]()
+                        return (errno.OK, n, 0)
+                    }
+                }
                 var batch = tcplib.TcpEmitBatch.empty()
                 let (rErr, rSent): (errno.Errno, Int) = do {
                     let n = try tcplib.tcpSend(&tbl.tcpConns[t], data: data, len: len, nowMs: now, batch: &batch)
@@ -1456,12 +1565,32 @@ public func inetSendTo(
                 }
                 (rErr, rSent, tbl.socks[idx].sndTimeoMs)
             })
+            if err == errno.ENOSPC {
+                // Lazily allocate peer's 64 KiB VmObject outside gInet lock and retry immediately!
+                let newObj = mem_vmobj.vmObjCreate(initialBytes: 65536, backing: mem_vmobj.VM_OBJ_NONE)
+                if newObj != mem_vmobj.VM_OBJ_NONE {
+                    let installed: Bool = gInet.withLock({ tbl =>
+                        if sent >= 0 && sent < MAX_INET_SOCKS && tbl.socks[sent].inUse && !tbl.socks[sent].closing
+                            && tbl.socks[sent].loVmObj == mem_vmobj.VM_OBJ_NONE
+                        {
+                            tbl.socks[sent].loVmObj = newObj
+                            return true
+                        }
+                        false
+                    })
+                    if !installed { mem_vmobj.vmObjRelease(newObj) }
+                }
+                continue
+            }
+            if wakePeerId != 0 {
+                exec_sched.wchanWakeAll(key: WCHAN_INET_BASE &+ wakePeerId.to[UInt64]())
+            }
             if wb.count > 0 { flushWireBatch(wb) }
             if err == errno.OK { return sent }
             if err != errno.EAGAIN { throw err }
             if nonblock { throw errno.EAGAIN }
             if sndTimeo > 0 && netstack.netNowMs() &- startMs >= sndTimeo { throw errno.EAGAIN }
-            exec_sched.wchanSleep(key: WCHAN_INET_BASE &+ id.to[UInt64](), timeoutMs: 10)
+            exec_sched.wchanSleepGen(key: wkey, expectedGen: gen, timeoutMs: 10)
         }
     }
 
@@ -1564,7 +1693,10 @@ public func inetRecvFrom(
     let idx = (id &- 1).to[Int]()
     let startMs = netstack.netNowMs()
 
+    let wkey = WCHAN_INET_BASE &+ id.to[UInt64]()
     while true {
+        let gen = exec_sched.wchanGen(wkey)
+        var wakePeerId: UInt32 = 0
         let (err, got, meta, rcvTimeo): (errno.Errno, Int, DgramMeta, UInt64) = gInet.withLock({ tbl =>
             if !tbl.socks[idx].inUse || tbl.socks[idx].closing { return (errno.EBADF, 0, DgramMeta.empty(), 0) }
             if tbl.socks[idx].shutRd { return (errno.OK, 0, DgramMeta.empty(), 0) }
@@ -1572,8 +1704,68 @@ public func inetRecvFrom(
             if tbl.socks[idx].sockType == SOCK_STREAM {
                 if tbl.socks[idx].tcpIdx == 0 { return (errno.ENOTCONN, 0, DgramMeta.empty(), 0) }
                 let t = (tbl.socks[idx].tcpIdx &- 1).to[Int]()
+                if tbl.socks[idx].loVmObj != mem_vmobj.VM_OBJ_NONE && tbl.socks[idx].loLen > 0 {
+                    let loCap: UInt64 = 65536
+                    let avail = tbl.socks[idx].loLen
+                    let capEff = if cap < dst.count { cap } else { dst.count }
+                    let want: Int = if avail < capEff.to[UInt64]() { avail.to[Int]() } else { capEff }
+                    let oid = tbl.socks[idx].loVmObj
+                    var rpos = tbl.socks[idx].loReadPos
+                    var done: Int = 0
+                    while done < want {
+                        let contig = (loCap &- rpos).to[Int]()
+                        let rem = want &- done
+                        let chunk = if contig < rem { contig } else { rem }
+                        var got: Int = 0
+                        if let s = dst.slice(from: done, to: done &+ chunk) {
+                            var sub = s
+                            got = mem_vmobj.vmObjRead(oid, offset: rpos, dst: &sub, len: chunk)
+                        }
+                        rpos = (rpos &+ got.to[UInt64]()) % loCap
+                        done = done &+ got
+                        if got == 0 { break }
+                    }
+                    if !peek {
+                        tbl.socks[idx].loReadPos = rpos
+                        tbl.socks[idx].loLen = tbl.socks[idx].loLen &- done.to[UInt64]()
+                        let lp = tbl.socks[idx].local.port
+                        let rp = tbl.socks[idx].remote.port
+                        var pi: Int = 0
+                        while pi < MAX_INET_SOCKS {
+                            if pi != idx && tbl.socks[pi].inUse && !tbl.socks[pi].closing
+                                && tbl.socks[pi].sockType == SOCK_STREAM && tbl.socks[pi].tcpIdx != 0
+                                && tbl.socks[pi].local.v4 == 0x7f00_0001 && tbl.socks[pi].remote.v4 == 0x7f00_0001
+                                && tbl.socks[pi].local.port == rp && tbl.socks[pi].remote.port == lp
+                            {
+                                wakePeerId = (pi &+ 1).toWrapping[UInt32]()
+                                break
+                            }
+                            pi = pi &+ 1
+                        }
+                    }
+                    let m = DgramMeta(src: tbl.socks[idx].remote, dst6: [0; 16], ifIndex: 0, hopLimit: 64, hasPktInfo: false, hasHopLimit: false)
+                    return (errno.OK, done, m, 0)
+                }
                 if tbl.tcpConns[t].rcvBufLen > 0 {
                     let n = tcplib.tcpRecv(&tbl.tcpConns[t], dst: &dst, cap: cap, peek: peek)
+                    if !peek && !tbl.tcpConns[t].isIpv6 && tbl.socks[idx].local.v4 == 0x7f00_0001
+                        && tbl.socks[idx].remote.v4 == 0x7f00_0001
+                    {
+                        let lp = tbl.socks[idx].local.port
+                        let rp = tbl.socks[idx].remote.port
+                        var pi: Int = 0
+                        while pi < MAX_INET_SOCKS {
+                            if pi != idx && tbl.socks[pi].inUse && !tbl.socks[pi].closing
+                                && tbl.socks[pi].sockType == SOCK_STREAM && tbl.socks[pi].tcpIdx != 0
+                                && tbl.socks[pi].local.v4 == 0x7f00_0001 && tbl.socks[pi].remote.v4 == 0x7f00_0001
+                                && tbl.socks[pi].local.port == rp && tbl.socks[pi].remote.port == lp
+                            {
+                                wakePeerId = (pi &+ 1).toWrapping[UInt32]()
+                                break
+                            }
+                            pi = pi &+ 1
+                        }
+                    }
                     let m = DgramMeta(src: tbl.socks[idx].remote, dst6: [0; 16], ifIndex: 0, hopLimit: 64, hasPktInfo: false, hasHopLimit: false)
                     return (errno.OK, n, m, 0)
                 }
@@ -1610,11 +1802,16 @@ public func inetRecvFrom(
             (errno.EAGAIN, 0, DgramMeta.empty(), tbl.socks[idx].rcvTimeoMs)
         })
 
-        if err == errno.OK { return (got, meta) }
+        if err == errno.OK {
+            if wakePeerId != 0 {
+                exec_sched.wchanWakeAll(key: WCHAN_INET_BASE &+ wakePeerId.to[UInt64]())
+            }
+            return (got, meta)
+        }
         if err != errno.EAGAIN { throw err }
         if nonblock { throw errno.EAGAIN }
         if rcvTimeo > 0 && netstack.netNowMs() &- startMs >= rcvTimeo { throw errno.EAGAIN }
-        exec_sched.wchanSleep(key: WCHAN_INET_BASE &+ id.to[UInt64](), timeoutMs: 10)
+        exec_sched.wchanSleepGen(key: wkey, expectedGen: gen, timeoutMs: 10)
     }
 }
 
@@ -1674,7 +1871,7 @@ public func inetPollFlags(_ id: UInt32) -> UInt16 {
             if tbl.socks[idx].tcpIdx != 0 {
                 let t = (tbl.socks[idx].tcpIdx &- 1).to[Int]()
                 let st = tbl.tcpConns[t].state
-                if tbl.tcpConns[t].rcvBufLen > 0 || tbl.tcpConns[t].peerFinSeen || st == .closeWait || st == .closed || st == .timeWait {
+                if tbl.socks[idx].loLen > 0 || tbl.tcpConns[t].rcvBufLen > 0 || tbl.tcpConns[t].peerFinSeen || st == .closeWait || st == .closed || st == .timeWait {
                     mask = mask | 0x0001 // POLLIN
                 }
                 if tbl.tcpConns[t].peerFinSeen || st == .closeWait || st == .closed || st == .timeWait {

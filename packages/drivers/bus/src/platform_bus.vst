@@ -10,6 +10,7 @@ forbid RawMemory, Mmio, Asm, Extern
 
 import core.exec_sched
 import core.lease
+import core.power_islands
 import drivers.sdhci
 import foundation.errno
 import foundation.log
@@ -17,6 +18,7 @@ import foundation.mmio
 import foundation.sync
 import foundation.types
 import machine.graph
+import powerlib
 
 const PLAT_MAX_I2C: Int = 8
 const PLAT_MAX_GPIO: Int = 8
@@ -130,15 +132,77 @@ public func scmiCall(
     if !done { throw errno.ETIMEDOUT }
 
     let rlen = sl.read32(mmio.RegRO32(offset: 0x14))
-    let status = sl.read32(mmio.RegRO32(offset: 0x1c))
-    if status != 0 { throw errno.EIO }
-    let payloadWords: Int = if rlen >= 8 { ((rlen &- 8) / 4).to[Int]() } else { 0 }
+    var rawWords: [10]UInt32 = [0; 10]
+    let totalWords: Int = if rlen >= 8 && rlen <= 40 { (rlen / 4).to[Int]() } else { 2 }
+    var wi: Int = 0
+    while wi < totalWords && wi < 10 {
+        rawWords[wi] = sl.read32(mmio.RegRO32(offset: (0x18 &+ wi * 4).to[UInt]()))
+        wi = wi &+ 1
+    }
+    let validated = try powerlib.scmiValidateReply(words: rawWords.span(), expectedHdr: hdr, rlenBytes: rlen)
     var copied: Int = 0
-    while copied < payloadWords && copied < resp.count && copied < 8 {
-        resp[copied] = sl.read32(mmio.RegRO32(offset: (0x20 &+ copied * 4).to[UInt]()))
+    while copied < validated.payloadWords && copied < resp.count && copied < 8 {
+        resp[copied] = validated.payload[copied]
         copied = copied &+ 1
     }
     copied
+}
+
+// SCMI v2.0 protocol IDs (ARM DEN0056E): Power=0x11, Perf=0x13, Clock=0x14, Sensor=0x15, Reset=0x16.
+func scmiPeerPowerSet(_ domainId: UInt32, _ on: Bool) -> Int32 {
+    let req: [2]UInt32 = [domainId, if on { 0 } else { 1 << 30 }]
+    var resp: [4]UInt32 = [0; 4]
+    var rSp = resp.mutSpan()
+    do {
+        let _ = try scmiCall(protoId: 0x11, msgId: 0x04, req: req.span(), resp: &rSp)
+        0
+    } catch let e { e.code }
+}
+
+func scmiPeerClockSet(_ clockId: UInt32, _ enable: Bool, _ rateHz: UInt64) -> Int32 {
+    let _ = rateHz
+    let req: [2]UInt32 = [clockId, if enable { 1 } else { 0 }]
+    var resp: [4]UInt32 = [0; 4]
+    var rSp = resp.mutSpan()
+    do {
+        let _ = try scmiCall(protoId: 0x14, msgId: 0x07, req: req.span(), resp: &rSp)
+        0
+    } catch let e { e.code }
+}
+
+func scmiPeerResetSet(_ resetId: UInt32, _ assertRst: Bool) -> Int32 {
+    let req: [3]UInt32 = [resetId, if assertRst { 2 } else { 0 }, 0]
+    var resp: [4]UInt32 = [0; 4]
+    var rSp = resp.mutSpan()
+    do {
+        let _ = try scmiCall(protoId: 0x16, msgId: 0x04, req: req.span(), resp: &rSp)
+        0
+    } catch let e { e.code }
+}
+
+func scmiPeerPerfSet(_ perfId: UInt32, _ freqKhz: UInt32) -> Int32 {
+    let req: [2]UInt32 = [perfId, freqKhz]
+    var resp: [4]UInt32 = [0; 4]
+    var rSp = resp.mutSpan()
+    do {
+        let _ = try scmiCall(protoId: 0x13, msgId: 0x07, req: req.span(), resp: &rSp)
+        0
+    } catch let e { e.code }
+}
+
+func scmiPeerSensorRead(_ sensorId: UInt32, _ outMc: inout Int32) -> Int32 {
+    let req: [2]UInt32 = [sensorId, 0]
+    var resp: [4]UInt32 = [0; 4]
+    var rSp = resp.mutSpan()
+    do {
+        let n = try scmiCall(protoId: 0x15, msgId: 0x06, req: req.span(), resp: &rSp)
+        var rep = powerlib.ScmiReply.empty()
+        rep.payloadWords = n
+        var k: Int = 0
+        while k < n && k < 4 { rep.payload[k] = resp[k]; k = k &+ 1 }
+        outMc = try powerlib.scmiDecodeSensorMc(rep)
+        0
+    } catch let e { e.code }
 }
 
 public func i2cXfer(bus: Int, addr7: UInt16, tx: Span[UInt8], rx: inout MutSpan[UInt8]) throws(errno.Errno) {
@@ -263,6 +327,17 @@ public func platformBusInit(_ g: graph.Graph) using exec_sched.Sleepable {
                     gPlatBus.withLock({ st =>
                         st.scmi = PlatScmi(active: true, hasDoorbell: hasDb, shmem: sh, doorbell: dbH, token: 0)
                     })
+                    power_islands.powerRegisterPeer(
+                        name: "scmi",
+                        ops: power_islands.PowerPeerOps(
+                            powerSet: scmiPeerPowerSet,
+                            clockSet: scmiPeerClockSet,
+                            resetSet: scmiPeerResetSet,
+                            perfSet: scmiPeerPerfSet,
+                            sensorRead: scmiPeerSensorRead,
+                            fanSet: nil
+                        )
+                    )
                     log.logLine("  platform: SCMI v2.0 mailbox peer online")
                 }
             }

@@ -16,6 +16,7 @@ asm {
 
     .set VB_PERCPU_SCRATCH0,   24
     .set VB_PERCPU_KSTACK_TOP, 48
+    .set VB_PERCPU_FAST_GETPID, 72
 
     .section .text.trap, "ax", @progbits
 
@@ -123,6 +124,20 @@ asm {
     .globl amd64_syscall_entry
     amd64_syscall_entry:
         swapgs
+        /* Fast-path SYS_getpid (20) when no resched, signal, or single-step trap is pending. */
+        cmpq $20, %rax
+        jne 1f
+        testq $0x100, %r11
+        jnz 1f
+        movq %gs:VB_PERCPU_FAST_GETPID, %rax
+        testq %rax, %rax
+        jz 2f
+        andq $-2, %r11
+        swapgs
+        sysretq
+    2:
+        movq $20, %rax
+    1:
         movq %rsp, %gs:VB_PERCPU_SCRATCH0
         movq %gs:VB_PERCPU_KSTACK_TOP, %rsp
         pushq $0x1b
@@ -150,7 +165,40 @@ asm {
         cld
         movq %rsp, %rdi
         call vb_arch_trap_enter
-        jmp amd64_trap_return
+        /* Fast SYSRETQ path when returning from a normal syscall to canonical user RIP. */
+        cli
+        cmpq $0x100, 120(%rsp)
+        jne amd64_trap_return
+        cmpq $0x23, 144(%rsp)
+        jne amd64_trap_return
+        movq 136(%rsp), %rcx
+        movq %rcx, %rax
+        sarq $47, %rax
+        testq %rax, %rax
+        jnz amd64_trap_return
+        movq 152(%rsp), %r11
+        testq $0x100, %r11
+        jnz amd64_trap_return
+        popq %r15
+        popq %r14
+        popq %r13
+        popq %r12
+        addq $8, %rsp
+        popq %r10
+        popq %r9
+        popq %r8
+        popq %rdi
+        popq %rsi
+        popq %rbp
+        popq %rbx
+        popq %rdx
+        addq $8, %rsp
+        popq %rax
+        movq 16(%rsp), %rcx
+        movq 32(%rsp), %r11
+        movq 40(%rsp), %rsp
+        swapgs
+        sysretq
 
     .balign 16
     .globl vb_arch_enter_user
@@ -332,15 +380,9 @@ asm {
     vb_arch_copy_user:
         testq %rdx, %rdx
         jz .Lcopy_ok
-    .Lcopy_loop:
-    .Lcopy_ld:
-        movb (%rsi), %al
-    .Lcopy_st:
-        movb %al, (%rdi)
-        incq %rsi
-        incq %rdi
-        decq %rdx
-        jnz .Lcopy_loop
+        movq %rdx, %rcx
+    .Lcopy_rep:
+        rep movsb
     .Lcopy_ok:
         xorl %eax, %eax
         ret
@@ -351,9 +393,7 @@ asm {
 
     .section .fixups, "a", @progbits
     .balign 8
-        .quad .Lcopy_ld
-        .quad .Lcopy_fail
-        .quad .Lcopy_st
+        .quad .Lcopy_rep
         .quad .Lcopy_fail
 
     /* ---------------- Fault-recovering atomic user 32-bit CAS & FPU save/restore ---------------- */

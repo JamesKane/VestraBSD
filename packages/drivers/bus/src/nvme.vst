@@ -530,8 +530,10 @@ func nvmeWaitSlot(u: Int, ctx: UInt64, slot: Int) using exec_sched.Sleepable -> 
         sp = sp &+ 1
     }
 
+    let wkey = NVME_WCHAN_BASE &+ ctx
     var waits: Int = 0
     while waits < 1000 {
+        let gen = exec_sched.wchanGen(wkey)
         let _ = nvmePollIocq(u, ctx)
         let (done, ec): (Bool, Int32) = gNvme.withLock({ tbl =>
             if !tbl.units[u].inUse || tbl.units[u].stopped { return (true, errno.ENXIO.code) }
@@ -540,7 +542,7 @@ func nvmeWaitSlot(u: Int, ctx: UInt64, slot: Int) using exec_sched.Sleepable -> 
         if done {
             return if ec == 0 { nil } else { errno.Errno(code: ec) }
         }
-        exec_sched.wchanSleep(key: NVME_WCHAN_BASE &+ ctx, timeoutMs: 5)
+        exec_sched.wchanSleepGen(key: wkey, expectedGen: gen, timeoutMs: 5)
         waits = waits &+ 1
     }
     errno.ETIMEDOUT

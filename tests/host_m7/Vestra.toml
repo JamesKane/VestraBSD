@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: BSD-2-Clause
+# Copyright (c) 2026, James R Kane
+#
+# Native host unit tests & 50,000-iteration fuzzer for M7 zero-unsafe
+# `packages/lib/power` (docs/lld/islands.md, docs/lld/thermal-budget.md).
+
+[package]
+name = "host_m7"
+targets = ["x86_64-linux", "aarch64-macos"]
+
+[dependencies]
+foundation = { path = "../../packages/foundation" }
+powerlib   = { path = "../../packages/lib/power" }
+std        = { toolchain = true }
+
+[modules]
+"host_m7" = ["src/main.vst"]
+
+[[image]]
+name = "test_m7"
+kind = "program"
+main = "host_m7.main"
+panic = "abort"

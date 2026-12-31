@@ -107,7 +107,7 @@ public struct TrapInfo {
 // Core trap callbacks implemented in `core.exec.platform`.
 @extern("C") func vb_core_on_irq(_ vector: UInt32, _ tf: inout TrapFrame)
 @extern("C") func vb_core_on_trap(_ info: inout TrapInfo, _ tf: inout TrapFrame) -> UInt8
-@extern("C") func vb_core_on_syscall(_ tf: inout TrapFrame)
+@extern("C") func vb_core_on_syscall(_ tf: inout TrapFrame) -> UInt8
 @extern("C") func vb_core_on_user_fault(_ info: inout TrapInfo, _ tf: inout TrapFrame) -> UInt8
 @extern("C") func vb_core_before_return(_ tf: inout TrapFrame)
 
@@ -368,14 +368,21 @@ func lookupFixup(_ pc: UInt64) -> UInt64 {
     }
 }
 
-func decodeTrap(_ tf: TrapFrame) -> TrapInfo {
+func decodeTrap(_ tf: inout TrapFrame) -> TrapInfo {
+    let pcVal: UInt64 = comptime if cfg.arch == .x86_64 {
+        tf.rip
+    } else if cfg.arch == .aarch64 {
+        tf.elr
+    } else {
+        tf.sepc
+    }
     var info = TrapInfo(
         kind: TRAP_UNKNOWN,
         isWrite: 0,
         isExec: 0,
         fromUser: 0,
         vector: 0,
-        pc: tfPc(tf),
+        pc: pcVal,
         faultAddr: 0,
         rawCause: 0
     )
@@ -463,7 +470,43 @@ func decodeTrap(_ tf: TrapFrame) -> TrapInfo {
 @extern("C")
 @symbol("vb_arch_trap_enter")
 public func archTrapEnter(_ tf: inout TrapFrame) {
-    let info = decodeTrap(tf)
+    // Fast-path user system call (amd64 `syscall`, arm64 `svc #0`, riscv64 `ecall`)
+    // without copying the full TrapFrame into `decodeTrap`.
+    let isUserSyscall: Bool = comptime if cfg.arch == .x86_64 {
+        tf.trapno == 0x100
+    } else if cfg.arch == .aarch64 {
+        (tf.spsr & 0xf) == 0 && ((tf.esr >> 26) & 0x3f) == 0x15
+    } else {
+        (tf.sstatus & (1 << 8)) == 0 && tf.scause == 8
+    }
+    if isUserSyscall {
+        comptime if cfg.arch == .riscv64 {
+            tf.sepc = tf.sepc &+ 4
+        }
+        let isGetpid: Bool = comptime if cfg.arch == .x86_64 {
+            tf.rax == 20
+        } else if cfg.arch == .aarch64 {
+            tf.x[8] == 20
+        } else {
+            tf.t[0] == 20
+        }
+        if !isGetpid {
+            // Enable interrupts while running sleepable syscall handler.
+            console.platformIrqRestore(0x200)
+        }
+        // Safety: invokes L3/L6 syscall dispatcher with full user TrapFrame.
+        with Extern {
+            if vb_core_on_syscall(&tf) == 0 {
+                if isGetpid {
+                    console.platformIrqRestore(0x200)
+                }
+                vb_core_before_return(&tf)
+            }
+        }
+        return
+    }
+
+    let info = decodeTrap(&tf)
 
     if info.kind == TRAP_NMI {
         return
@@ -476,22 +519,6 @@ public func archTrapEnter(_ tf: inout TrapFrame) {
             if tfIrqWasEnabled(tf) && !percpu.archOnEmergencyStack() {
                 vb_core_before_return(&tf)
             }
-        }
-        return
-    }
-
-    // User system call (amd64 `syscall`, arm64 `svc #0`, riscv64 `ecall`).
-    if info.kind == TRAP_SYSCALL && info.fromUser != 0 {
-        comptime if cfg.arch == .riscv64 {
-            // RISC-V `sepc` points to `ecall`; advance past the 4-byte instruction.
-            tf.sepc = tf.sepc &+ 4
-        }
-        // Enable interrupts while running sleepable syscall handler.
-        console.platformIrqRestore(0x200)
-        // Safety: invokes L3/L6 syscall dispatcher with full user TrapFrame.
-        with Extern {
-            vb_core_on_syscall(&tf)
-            vb_core_before_return(&tf)
         }
         return
     }

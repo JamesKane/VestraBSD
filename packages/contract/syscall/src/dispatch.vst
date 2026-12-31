@@ -25,6 +25,9 @@ import core.exec_sched
 import core.kld
 import core.mem_vmobj
 import core.mem_vmspace
+import core.power_cpu
+import core.power_islands
+import core.power_thermal
 import drivers.accel_core
 import drivers.fwfb
 import drivers.input_core
@@ -143,13 +146,13 @@ public func extractSyscallReq(_ tf: trap.TrapFrame) throws(errno.Errno) -> Sysca
 
 func copyInUserStringVec(_ arrPtr: UInt64, out: inout exec.StringVec) throws(errno.Errno) {
     if arrPtr == 0 { return }
-    var sbuf: [256]UInt8 = [0; 256]
+    var sbuf: [1024]UInt8 = [0; 1024]
     var i: Int = 0
     while i < exec.MAX_EXEC_ARGS {
         let p = if let v = uaccess.archCopyInU64(arrPtr &+ (i * 8).to[UInt64]()) { v } else { throw errno.EFAULT }
         if p == 0 { break }
         var sSpan = sbuf.mutSpan()
-        let slen = try uaccess.archCopyInStr(p, dst: &sSpan, maxLen: 256)
+        let slen = try uaccess.archCopyInStr(p, dst: &sSpan, maxLen: 1024)
         if !out.pushBytes(sbuf.span(), len: slen) {
             throw errno.ENOMEM
         }
@@ -199,7 +202,11 @@ func handleMmap(addr: UInt64, len: UInt64, protRaw: UInt64, flags: UInt64, fdRaw
             objId = accel_svc.drmClientMmapVmObj(f.auxId, mapOffset: pos, mapLen: len)
             off = 0
         } else if f.kind == fd.FILE_VNODE {
-            objId = vnode.vfsVnodeVmObjRange(f.vnodeId, offset: pos, len: len)
+            if (prot & maps.PROT_WRITE) == 0 {
+                objId = vnode.vfsVnodeVmObjLazy(f.vnodeId)
+            } else {
+                objId = vnode.vfsVnodeVmObjRange(f.vnodeId, offset: pos, len: len)
+            }
         } else {
             throw errno.ENODEV
         }
@@ -341,6 +348,8 @@ func dispatchSyscall(_ req: SyscallReq, _ tf: inout trap.TrapFrame) using exec_s
     let a5 = req.args[5]
 
     exec_sched.schedIncSyscallCount()
+    // Fast-path Capsicum-safe trivial read-only syscalls (e.g. getpid = #20).
+    if n == 20 { return .val(table.procGetPid().to[UInt64]()) }
     // 1. Validate against generated FreeBSD 16.0 syscall table & Capsicum mode.
     let descOpt = if n < 65536 { syscalls.syscallLookup(n.toWrapping[UInt16]()) } else { nil }
     let symName: StrConst = if let desc = descOpt {
@@ -928,7 +937,8 @@ func dispatchSyscall(_ req: SyscallReq, _ tf: inout trap.TrapFrame) using exec_s
             return .val(0)
         }
         if n == 55 {
-            // reboot(2): cleanly flush & unmount persistent filesystems (marks UFS2 fs_clean=1)
+            // reboot(2): quiesce all non-critical power islands and flush & unmount persistent filesystems
+            let _ = power_islands.powerSystemShutdown()
             vnode.vfsUnmountAll()
             console.earlyPuts("VestraBSD halting via reboot(2)\nVB_BOOT_OK\n")
             console.haltForever()
@@ -983,8 +993,11 @@ func bufMatches(_ b: [32]UInt8, _ len: Int, _ s: Str) -> Bool {
 }
 
 public func bootstrapSystem(_ info: boot_info.BootInfo, _ mg: machine.graph.Graph) using exec_sched.Sleepable throws(errno.Errno) -> UInt8 {
-    // Always bring up Epoch/SMR, GEOM, VFS, AV services, USB keyboard TTY hook, PCIe + platform bus drivers.
+    // Always bring up Epoch/SMR, GEOM, VFS, power/thermal/cpupower, AV services, PCIe + platform bus drivers.
     epoch.epochInit()
+    power_islands.powerInit(mg)
+    power_thermal.thermalInit(mg)
+    power_cpu.cpuPowerInit(mg)
     svc_geom.graph.geomInit()
     vnode.vfsInit()
     input_svc.inputSvcInit(onWake: event.eventWakeAll)
@@ -1002,6 +1015,7 @@ public func bootstrapSystem(_ info: boot_info.BootInfo, _ mg: machine.graph.Grap
     xhci.usbSetKbdCallback(tty.ttyPushInputByte)
     let _ = do { try pci.pciProbeAll(); true } catch _ { false }
     platform_bus.platformBusInit(mg)
+    power_islands.powerStartWorker()
     var avUnit: UInt32 = 0
     while avUnit.to[Int]() < input_core.INPUT_MAX_DEVS {
         if input_core.inputIsActive(avUnit) {

@@ -16,6 +16,7 @@ lease_core = { path = "../../lib/lease" }
 input_lib  = { path = "../../lib/input" }
 sound_lib  = { path = "../../lib/sound" }
 accel_lib  = { path = "../../lib/accel" }
+powerlib   = { path = "../../lib/power" }
 machine    = { path = "../../machine" }
 core       = { path = "../../core" }
 

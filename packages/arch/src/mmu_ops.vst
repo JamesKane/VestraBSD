@@ -11,13 +11,19 @@ import mmu
 
 @extern("C") func vb_arch_table_switch(_ rootPa: UInt64)
 
+static gAmd64Allow1g: Atomic[UInt32] = Atomic(0) // 0=uncached, 1=false, 2=true
+
 public func archMmuActiveLayout() -> mmu.MmuLayout {
     comptime if cfg.arch == .x86_64 {
+        let cached = gAmd64Allow1g.load(order: .relaxed)
+        if cached != 0 {
+            return mmu.layoutAmd64(allow1g: cached == 2)
+        }
         var eax: UInt32 = 0x8000_0001
         var ebx: UInt32 = 0
         var ecx: UInt32 = 0
         var edx: UInt32 = 0
-        // Safety: CPUID extended leaf 0x80000001 bit 26 reports 1 GiB page support.
+        // Safety: CPUID extended leaf 0x8000_0001 bit 26 reports 1 GiB page support.
         with Asm {
             asm(
                 inout: ["eax": &eax, "ecx": &ecx],
@@ -29,7 +35,9 @@ public func archMmuActiveLayout() -> mmu.MmuLayout {
         let _ = eax
         let _ = ebx
         let _ = ecx
-        mmu.layoutAmd64(allow1g: (edx & (1 << 26)) != 0)
+        let allow = (edx & (1 << 26)) != 0
+        gAmd64Allow1g.store(if allow { 2 } else { 1 }, order: .relaxed)
+        mmu.layoutAmd64(allow1g: allow)
     } else if cfg.arch == .aarch64 {
         mmu.layoutArm64()
     } else {

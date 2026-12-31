@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: BSD-2-Clause
+# Copyright (c) 2026, James R Kane
+#
+# Layer 2 zero-unsafe power-island state machine, SCMI v2.0 edge validator,
+# performance domain OPP selector, and unified integer PID thermal budget
+# controller (docs/lld/islands.md, docs/lld/thermal-budget.md).
+
+[package]
+name = "powerlib"
+targets = ["vestrabsd-amd64", "vestrabsd-arm64", "vestrabsd-riscv64"]
+forbid = ["RawMemory", "Mmio", "Asm", "Extern"]
+
+[dependencies]
+platform   = { path = "../../platform" }
+foundation = { path = "../../foundation" }
+
+[modules]
+"powerlib" = ["src/power.vst"]
+
+[build]
+nofp = true

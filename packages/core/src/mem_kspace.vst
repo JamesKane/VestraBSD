@@ -32,7 +32,7 @@ import mmu
 
 const BOOT_PT_POOL_PAGES: Int = 256
 const DYN_SLOT_COUNT: Int = 8192 // 8192 * 32 KiB = 256 MiB dynamic VA
-const PCPU_STACK_CACHE_CAP: Int = 8
+const GLOBAL_STACK_CACHE_CAP: Int = 32
 
 @repr(align(4096))
 static gBootPtPool: sync.StaticCell[[1048576]UInt8] = sync.StaticCell[[1048576]UInt8].make([0; 1048576])
@@ -49,16 +49,16 @@ static gKspaceLock: sync.RawSpinLock = sync.RawSpinLock.make(rank: sync.RANK_KSP
 static gDynBuddy: sync.StaticCell[buddy.BuddyState] = sync.StaticCell[buddy.BuddyState].make(buddy.BuddyState.empty())
 static gDynNodes: sync.StaticCell[[8192]buddy.BuddyNode] = sync.StaticCell[[8192]buddy.BuddyNode].make([buddy.BuddyNode.empty(); 8192])
 
-struct PcpuStackCache {
+struct GlobalStackCache {
     var count: UInt32
-    var tops: [8]UInt64
+    var tops: [32]UInt64
 
-    comptime static func empty() -> PcpuStackCache {
-        PcpuStackCache(count: 0, tops: [0; 8])
+    comptime static func empty() -> GlobalStackCache {
+        GlobalStackCache(count: 0, tops: [0; 32])
     }
 }
 
-static gStackCache: sync.StaticCell[[64]PcpuStackCache] = sync.StaticCell[[64]PcpuStackCache].make([PcpuStackCache.empty(); 64])
+static gStackCache: sync.StaticCell[GlobalStackCache] = sync.StaticCell[GlobalStackCache].make(GlobalStackCache.empty())
 
 func alignUp4k(_ v: UInt64) -> UInt64 {
     v.alignedUp(to: 4096) ?? 0
@@ -374,12 +374,7 @@ public func memInit(_ info: boot_info.BootInfo) throws(errno.Errno) {
             buddy.buddyInit(&bView[0], &nView, capacity: DYN_SLOT_COUNT.toWrapping[UInt32]())
             buddy.buddyAddRange(&bView[0], &nView, startIdx: 1, count: (DYN_SLOT_COUNT &- 1).toWrapping[UInt32]())
 
-            let sc = gStackCache.ptr().cast[PcpuStackCache]()
-            var c: Int = 0
-            while c < types.MAX_CPUS {
-                sc.offset(by: c).store(PcpuStackCache.empty())
-                c = c &+ 1
-            }
+            gStackCache.ptr().store(GlobalStackCache.empty())
         }
     })
 
@@ -647,22 +642,19 @@ public func kstackAlloc() throws(errno.Errno) -> UInt64 {
         throw errno.ENOMEM
     }
 
-    // Fast path: IRQ-masked per-CPU 8-stack cache.
-    let saved = console.platformIrqSave()
-    let cid = percpu.archCpuId().to[Int]()
-    var cachedTop: UInt64 = 0
-    if cid < types.MAX_CPUS {
-        // Safety: interrupts masked gives CPU `cid` exclusive access to its stack cache.
+    // Fast path: global 32-stack cache under gKspaceLock (avoids cross-CPU producer/consumer
+    // mismatch when fork() runs on CPU 0 and reaperThread frees stacks on another CPU).
+    let cachedTop: UInt64 = gKspaceLock.withLock({
+        // Safety: gKspaceLock serializes access to gStackCache.
         with RawMemory {
-            let sp = gStackCache.ptr().cast[PcpuStackCache]().offset(by: cid)
-            var view = MutSpan.raw(sp, count: 1)
+            var view = MutSpan.raw(gStackCache.ptr(), count: 1)
             if view[0].count > 0 {
                 view[0].count = view[0].count &- 1
-                cachedTop = view[0].tops[view[0].count.to[Int]()]
+                return view[0].tops[view[0].count.to[Int]()]
             }
+            0
         }
-    }
-    console.platformIrqRestore(saved)
+    })
     if cachedTop != 0 {
         return cachedTop
     }
@@ -732,23 +724,19 @@ public func kstackFree(_ stackTop: UInt64) {
         debug.corePanic("kstackFree: misaligned stackTop")
     }
 
-    let saved = console.platformIrqSave()
-    let cid = percpu.archCpuId().to[Int]()
-    var cached = false
-    if cid < types.MAX_CPUS {
-        // Safety: interrupts masked gives CPU `cid` exclusive access to its stack cache.
+    let cached: Bool = gKspaceLock.withLock({
+        // Safety: gKspaceLock serializes access to gStackCache.
         with RawMemory {
-            let sp = gStackCache.ptr().cast[PcpuStackCache]().offset(by: cid)
-            var view = MutSpan.raw(sp, count: 1)
-            if view[0].count.to[Int]() < PCPU_STACK_CACHE_CAP {
+            var view = MutSpan.raw(gStackCache.ptr(), count: 1)
+            if view[0].count.to[Int]() < GLOBAL_STACK_CACHE_CAP {
                 let pos = view[0].count.to[Int]()
                 view[0].tops[pos] = stackTop
                 view[0].count = view[0].count &+ 1
-                cached = true
+                return true
             }
+            false
         }
-    }
-    console.platformIrqRestore(saved)
+    })
     if cached {
         return
     }

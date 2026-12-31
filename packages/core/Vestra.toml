@@ -22,6 +22,7 @@ epoch_smr  = { path = "../lib/epoch" }
 schedlib   = { path = "../lib/sched" }
 kldlib     = { path = "../lib/kld" }
 accel_lib  = { path = "../lib/accel" }
+powerlib   = { path = "../lib/power" }
 machine    = { path = "../machine" }
 arch       = { path = "../arch" }
 
@@ -44,6 +45,9 @@ arch       = { path = "../arch" }
 "core.kld"           = ["src/kld.vst"]
 "core.accel_fence"   = ["src/accel_fence.vst"]
 "core.accel_buf"     = ["src/accel_buf.vst"]
+"core.power_islands" = ["src/power_islands.vst"]
+"core.power_thermal" = ["src/power_thermal.vst"]
+"core.power_cpu"     = ["src/power_cpu.vst"]
 "core.m1_selftest"   = ["src/selftest.vst"]
 
 [build]

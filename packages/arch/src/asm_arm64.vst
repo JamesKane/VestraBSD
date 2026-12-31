@@ -19,6 +19,7 @@ asm {
     .set VB_PERCPU_KSTACK_TOP, 48
     .set VB_PERCPU_ESTACK_TOP, 56
     .set VB_PERCPU_ON_ESTACK,  64
+    .set VB_PERCPU_FAST_GETPID, 72
 
     .section .text.trap, "ax", %progbits
     .balign 2048
@@ -57,10 +58,28 @@ asm {
         .balign 128
         b arm64_sync_el0
 
-    .macro ARM64_SAVE_FRAME is_irq, from_el0
+    .macro ARM64_SAVE_FRAME is_irq, from_el0, fast_getpid=0
         .if \\from_el0
             sub sp, sp, #288
             stp x0, x1, [sp, #0]
+            .if \\fast_getpid
+                cmp x8, #20
+                b.ne 3f
+                mrs x0, esr_el1
+                lsr x0, x0, #26
+                cmp x0, #0x15
+                b.ne 3f
+                mrs x1, tpidr_el1
+                ldr x0, [x1, #VB_PERCPU_FAST_GETPID]
+                cbz x0, 3f
+                mrs x1, spsr_el1
+                bic x1, x1, #(1 << 29)
+                msr spsr_el1, x1
+                ldr x1, [sp, #8]
+                add sp, sp, #288
+                eret
+            3:
+            .endif
         .else
             msr tpidrro_el0, x0
             sub sp, sp, #288
@@ -136,7 +155,7 @@ asm {
     arm64_irq_el1:
         ARM64_SAVE_FRAME 1, 0
     arm64_sync_el0:
-        ARM64_SAVE_FRAME 0, 1
+        ARM64_SAVE_FRAME 0, 1, 1
     arm64_irq_el0:
         ARM64_SAVE_FRAME 1, 1
 
@@ -326,6 +345,17 @@ asm {
     .type vb_arch_copy_user, %function
     vb_arch_copy_user:
         cbz x2, .Lcopy_ok
+        cmp x2, #8
+        b.lo .Lcopy_loop
+    .Lcopy8_loop:
+    .Lcopy8_ld:
+        ldr x3, [x1], #8
+    .Lcopy8_st:
+        str x3, [x0], #8
+        sub x2, x2, #8
+        cmp x2, #8
+        b.hs .Lcopy8_loop
+        cbz x2, .Lcopy_ok
     .Lcopy_loop:
     .Lcopy_ld:
         ldrb w3, [x1], #1
@@ -343,6 +373,10 @@ asm {
 
     .section .fixups, "a", %progbits
     .balign 8
+        .quad .Lcopy8_ld
+        .quad .Lcopy_fail
+        .quad .Lcopy8_st
+        .quad .Lcopy_fail
         .quad .Lcopy_ld
         .quad .Lcopy_fail
         .quad .Lcopy_st

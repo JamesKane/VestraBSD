@@ -1,0 +1,625 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Layer 3 Zero-Unsafe Power Islands Manager (docs/lld/islands.md):
+//   - Linear `PowerHold` token + `@bounded(by: self)` `nonescaping LiveRegs`
+//   - Graph-derived 8-island Sky1/generic topology with shared-step refcounting,
+//     break-even idle timers, reverse failure rollback, and shutdown quiescing
+//   - Firmware peer registration (SCMI v2.0 from L4 platform_bus, or scmi-sim)
+//   - Background `power-mgr` worker driving break-even timers & thermal ticks
+// Zero RawMemory/Mmio/Asm/Extern!
+
+module core.power_islands
+forbid RawMemory, Mmio, Asm, Extern
+
+import arch.platform_hw
+import core.exec_sched
+import foundation.errno
+import foundation.log
+import foundation.mmio
+import foundation.sync
+import machine.graph
+import powerlib
+
+// MARK: - Linear PowerHold Token (Compile-Time Power-Gating Safety)
+
+// Must be explicitly released via `powerRelease(hold)`. Dropping a `PowerHold`
+// silently is a compile-time error (`[linear-dropped]`).
+public linear struct PowerHold {
+    public let islandId: UInt16
+    private let regs: mmio.RegHandle
+
+    @bounded(by: self)
+    @nopanic public func liveRegs() -> mmio.LiveRegs {
+        self.regs.live()
+    }
+}
+
+// MARK: - Firmware Peer Interface (L4 SCMI v2.0 / ACPI / scmi-sim)
+
+public struct PowerPeerOps {
+    public var powerSet: (fn(UInt32, Bool) -> Int32)?
+    public var clockSet: (fn(UInt32, Bool, UInt64) -> Int32)?
+    public var resetSet: (fn(UInt32, Bool) -> Int32)?
+    public var perfSet: (fn(UInt32, UInt32) -> Int32)?
+    public var sensorRead: (fn(UInt32, inout Int32) -> Int32)?
+    public var fanSet: (fn(UInt8) -> Int32)?
+
+    public comptime static func empty() -> PowerPeerOps {
+        PowerPeerOps(
+            powerSet: nil,
+            clockSet: nil,
+            resetSet: nil,
+            perfSet: nil,
+            sensorRead: nil,
+            fanSet: nil
+        )
+    }
+}
+
+// Built-in `scmi-sim` peer state for QEMU platforms without a physical SCP mailbox.
+static gSwDomainMask: Atomic[UInt32] = Atomic(0)
+static gSwClockMask: Atomic[UInt32] = Atomic(0)
+static gSwResetMask: Atomic[UInt32] = Atomic(0)
+static gSwFanPct: Atomic[UInt32] = Atomic(0)
+static gSwStepCalls: Atomic[UInt32] = Atomic(0)
+
+// Fault-injection & step-counter state serialized by `gPower`.
+static gCurFailStep: Atomic[Int32] = Atomic(-1)
+static gCurStepIdx: Atomic[UInt32] = Atomic(0)
+static gWorkerStarted: Atomic[UInt32] = Atomic(0)
+
+struct PeerHolder {
+    var hasPeer: Bool
+    var name: [24]UInt8
+    var nameLen: Int
+    var ops: PowerPeerOps
+    var thermalTick: (fn() -> Unit)?
+    var thermalPollMs: (fn() -> UInt32)?
+
+    comptime static func empty() -> PeerHolder {
+        PeerHolder(
+            hasPeer: false,
+            name: [0; 24],
+            nameLen: 0,
+            ops: PowerPeerOps.empty(),
+            thermalTick: nil,
+            thermalPollMs: nil
+        )
+    }
+}
+
+struct PowerState {
+    var inited: Bool
+    var mgr: powerlib.IslandMgr
+    var injectFailStep: [32]Int32
+
+    comptime static func empty() -> PowerState {
+        PowerState(
+            inited: false,
+            mgr: powerlib.IslandMgr.empty(),
+            injectFailStep: [-1; 32]
+        )
+    }
+}
+
+static gPeer: sync.SpinLock[PeerHolder] = sync.SpinLock[PeerHolder].make(PeerHolder.empty())
+static gPower: sync.SpinLock[PowerState] = sync.SpinLock[PowerState].make(PowerState.empty())
+
+public func powerNowUs() -> UInt64 {
+    let f = platform_hw.archTicksFreq()
+    let t = platform_hw.archTicksNow()
+    if f == 0 { return t }
+    (t / f) &* 1_000_000 &+ ((t % f) &* 1_000_000) / f
+}
+
+func swPowerSet(_ domainId: UInt32, _ on: Bool) -> Int32 {
+    if domainId < 32 {
+        let bit: UInt32 = 1 << domainId
+        var cur = gSwDomainMask.load(order: .relaxed)
+        while true {
+            let next = if on { cur | bit } else { cur & ~bit }
+            let (ok, act) = gSwDomainMask.compareExchangeWeak(expected: cur, desired: next, success: .acqRel, failure: .relaxed)
+            if ok { break }
+            cur = act
+        }
+    }
+    let _ = gSwStepCalls.fetchAdd(1, order: .relaxed)
+    0
+}
+
+func swClockSet(_ clockId: UInt32, _ enable: Bool, _ rateHz: UInt64) -> Int32 {
+    let _ = rateHz
+    if clockId < 32 {
+        let bit: UInt32 = 1 << clockId
+        var cur = gSwClockMask.load(order: .relaxed)
+        while true {
+            let next = if enable { cur | bit } else { cur & ~bit }
+            let (ok, act) = gSwClockMask.compareExchangeWeak(expected: cur, desired: next, success: .acqRel, failure: .relaxed)
+            if ok { break }
+            cur = act
+        }
+    }
+    let _ = gSwStepCalls.fetchAdd(1, order: .relaxed)
+    0
+}
+
+func swResetSet(_ resetId: UInt32, _ assertReset: Bool) -> Int32 {
+    if resetId < 32 {
+        let bit: UInt32 = 1 << resetId
+        var cur = gSwResetMask.load(order: .relaxed)
+        while true {
+            let next = if assertReset { cur | bit } else { cur & ~bit }
+            let (ok, act) = gSwResetMask.compareExchangeWeak(expected: cur, desired: next, success: .acqRel, failure: .relaxed)
+            if ok { break }
+            cur = act
+        }
+    }
+    let _ = gSwStepCalls.fetchAdd(1, order: .relaxed)
+    0
+}
+
+func swFanSet(_ pct: UInt8) -> Int32 {
+    gSwFanPct.store(pct.to[UInt32](), order: .release)
+    0
+}
+
+public func powerRegisterPeer(name: Str, ops: PowerPeerOps) {
+    gPeer.withLock({ p =>
+        p.hasPeer = true
+        let b = name.bytes()
+        var n = b.count
+        if n > 23 { n = 23 }
+        var i: Int = 0
+        while i < 24 {
+            p.name[i] = if i < n { b.get(i) ?? 0 } else { 0 }
+            i = i &+ 1
+        }
+        p.nameLen = n
+        p.ops = ops
+    })
+    var lb = log.LogBuf.empty()
+    lb.appendStr("  power: registered firmware peer '")
+    lb.appendStr(name)
+    lb.appendStr("'")
+    lb.flush()
+}
+
+public func powerRegisterThermalHooks(onTick: fn() -> Unit, pollMs: fn() -> UInt32) {
+    gPeer.withLock({ p =>
+        p.thermalTick = onTick
+        p.thermalPollMs = pollMs
+    })
+}
+
+public func powerCopyPeerName(out: inout MutSpan[UInt8]) -> Int {
+    gPeer.withLock({ p =>
+        if p.hasPeer && p.nameLen > 0 {
+            let n = if p.nameLen < out.count { p.nameLen } else { out.count }
+            var i: Int = 0
+            while i < n { out[i] = p.name[i]; i = i &+ 1 }
+            return n
+        }
+        let fb = "scmi-sim".bytes()
+        let n = if fb.count < out.count { fb.count } else { out.count }
+        var i: Int = 0
+        while i < n { out[i] = fb.get(i) ?? 0; i = i &+ 1 }
+        n
+    })
+}
+
+public func powerPeerPerfSet(perfId: UInt32, freqKhz: UInt32) -> Int32 {
+    let fOpt = gPeer.withLock({ p => if p.hasPeer { p.ops.perfSet } else { nil } })
+    if let f = fOpt { return f(perfId, freqKhz) }
+    0
+}
+
+public func powerPeerSensorRead(sensorId: UInt32, outMc: inout Int32) -> Int32 {
+    let fOpt = gPeer.withLock({ p => if p.hasPeer { p.ops.sensorRead } else { nil } })
+    if let f = fOpt { return f(sensorId, &outMc) }
+    errno.ENOENT.code
+}
+
+public func powerPeerFanSet(_ pct: UInt8) -> Int32 {
+    let fOpt = gPeer.withLock({ p => if p.hasPeer { p.ops.fanSet } else { nil } })
+    if let f = fOpt { return f(pct) }
+    swFanSet(pct)
+}
+
+func activePeerPowerSet(_ id: UInt32, _ on: Bool) -> Int32 {
+    let fOpt = gPeer.withLock({ p => if p.hasPeer { p.ops.powerSet } else { nil } })
+    if let f = fOpt { return f(id, on) }
+    swPowerSet(id, on)
+}
+
+func activePeerClockSet(_ id: UInt32, _ en: Bool, _ rateHz: UInt64) -> Int32 {
+    let fOpt = gPeer.withLock({ p => if p.hasPeer { p.ops.clockSet } else { nil } })
+    if let f = fOpt { return f(id, en, rateHz) }
+    swClockSet(id, en, rateHz)
+}
+
+func activePeerResetSet(_ id: UInt32, _ assertRst: Bool) -> Int32 {
+    let fOpt = gPeer.withLock({ p => if p.hasPeer { p.ops.resetSet } else { nil } })
+    if let f = fOpt { return f(id, assertRst) }
+    swResetSet(id, assertRst)
+}
+
+func kernelStepUp(_ ctx: UInt64, _ st: powerlib.PowerStep) -> Int32 {
+    let _ = ctx
+    let idx = gCurStepIdx.fetchAdd(1, order: .relaxed).toWrapping[Int32]()
+    let inj = gCurFailStep.load(order: .relaxed)
+    if inj >= 0 && idx == inj {
+        return errno.EIO.code
+    }
+    match st.tag {
+        case .domain: activePeerPowerSet(st.id, true)
+        case .clock: activePeerClockSet(st.id, true, st.arg0)
+        case .reset: activePeerResetSet(st.id, false)
+        case .settleUs: {
+            let us: UInt64 = if st.arg0 > 1000 { 1000 } else { st.arg0 }
+            let start = powerNowUs()
+            while powerNowUs() &- start < us {
+                // Bounded settle spin (<= 1 ms).
+                atomicFence(.seqCst)
+            }
+            0
+        }
+        case .rail | .regUpdate | .acpiMethod: 0
+    }
+}
+
+func kernelStepDown(_ ctx: UInt64, _ st: powerlib.PowerStep) {
+    let _ = ctx
+    match st.tag {
+        case .domain: { let _ = activePeerPowerSet(st.id, false) }
+        case .clock: { let _ = activePeerClockSet(st.id, false, 0) }
+        case .reset: { let _ = activePeerResetSet(st.id, true) }
+        case .rail | .regUpdate | .settleUs | .acpiMethod: {}
+    }
+}
+
+func kernelPrePowerDown(_ ctx: UInt64, _ islandId: UInt16) {
+    let _ = ctx
+    let _ = islandId
+}
+
+// MARK: - Topology Registration (8-Island Sky1 / Generic Profile)
+
+func makeIsland(
+    name: Str,
+    parentId: UInt16,
+    alwaysOn: Bool,
+    bootOn: Bool,
+    breakevenUs: UInt64,
+    idleMw: UInt32,
+    activeMw: UInt32,
+    domId: UInt32,
+    clkId: UInt32,
+    clkRate: UInt64,
+    clkSharedKey: UInt16,
+    rstId: UInt32,
+    settleUs: UInt64
+) -> powerlib.IslandDesc {
+    var d = powerlib.IslandDesc.empty()
+    powerlib.islandDescSetName(&d, name)
+    d.parentId = parentId
+    d.alwaysOn = alwaysOn
+    d.bootOn = bootOn
+    d.breakevenUs = breakevenUs
+    d.idleMw = idleMw
+    d.activeMw = activeMw
+    if !alwaysOn {
+        var n: Int = 0
+        d.steps[n] = powerlib.PowerStep.domain(domId, sharedKey: 0); n = n &+ 1
+        d.steps[n] = powerlib.PowerStep.clock(clkId, rateHz: clkRate, sharedKey: clkSharedKey); n = n &+ 1
+        d.steps[n] = powerlib.PowerStep.reset(rstId, sharedKey: 0); n = n &+ 1
+        if settleUs > 0 {
+            d.steps[n] = powerlib.PowerStep.settle(settleUs); n = n &+ 1
+        }
+        d.stepCount = n.toWrapping[UInt8]()
+    }
+    d
+}
+
+public func powerInit(_ g: graph.Graph) {
+    let now = powerNowUs()
+    let stepOps = powerlib.PowerStepOps(
+        stepUp: kernelStepUp,
+        stepDown: kernelStepDown,
+        prePowerDown: kernelPrePowerDown
+    )
+
+    let summary: powerlib.IslandSummary = gPower.withLock({ st =>
+        powerlib.islandMgrInit(&st.mgr, ops: stepOps, ctx: 0)
+        var i: Int = 0
+        while i < 32 { st.injectFailStep[i] = -1; i = i &+ 1 }
+
+        // 0: SoC root / always-on CPU fabric
+        let soc = makeIsland(
+            name: "soc-core", parentId: powerlib.ISLAND_NONE, alwaysOn: true, bootOn: true,
+            breakevenUs: 0, idleMw: 800, activeMw: 3500,
+            domId: 0, clkId: 0, clkRate: 0, clkSharedKey: 0, rstId: 0, settleUs: 0
+        )
+        let idSoc = (try? powerlib.islandRegister(&st.mgr, soc)) ?? 0
+
+        // 1..7: Sky1 / generic device power islands (bootOn=true -> idleWait -> auto-OFF after break-even)
+        let pcie = makeIsland(
+            name: "pcie-rc", parentId: idSoc, alwaysOn: false, bootOn: true,
+            breakevenUs: 200_000, idleMw: 250, activeMw: 1200,
+            domId: 1, clkId: 1, clkRate: 100_000_000, clkSharedKey: 1, rstId: 1, settleUs: 0
+        )
+        let _ = try? powerlib.islandRegister(&st.mgr, pcie)
+
+        let usb = makeIsland(
+            name: "usb-xhci", parentId: idSoc, alwaysOn: false, bootOn: true,
+            breakevenUs: 250_000, idleMw: 180, activeMw: 900,
+            domId: 2, clkId: 2, clkRate: 125_000_000, clkSharedKey: 1, rstId: 2, settleUs: 0
+        )
+        let _ = try? powerlib.islandRegister(&st.mgr, usb)
+
+        let eth = makeIsland(
+            name: "eth-mac", parentId: idSoc, alwaysOn: false, bootOn: true,
+            breakevenUs: 300_000, idleMw: 220, activeMw: 1100,
+            domId: 3, clkId: 3, clkRate: 125_000_000, clkSharedKey: 0, rstId: 3, settleUs: 0
+        )
+        let _ = try? powerlib.islandRegister(&st.mgr, eth)
+
+        let gpu = makeIsland(
+            name: "gpu-mali", parentId: idSoc, alwaysOn: false, bootOn: true,
+            breakevenUs: 200_000, idleMw: 400, activeMw: 5500,
+            domId: 4, clkId: 4, clkRate: 600_000_000, clkSharedKey: 0, rstId: 4, settleUs: 50
+        )
+        let _ = try? powerlib.islandRegister(&st.mgr, gpu)
+
+        let npu = makeIsland(
+            name: "npu-zhouyi", parentId: idSoc, alwaysOn: false, bootOn: true,
+            breakevenUs: 200_000, idleMw: 300, activeMw: 4000,
+            domId: 5, clkId: 5, clkRate: 800_000_000, clkSharedKey: 0, rstId: 5, settleUs: 0
+        )
+        let _ = try? powerlib.islandRegister(&st.mgr, npu)
+
+        let vpu = makeIsland(
+            name: "vpu-linlon", parentId: idSoc, alwaysOn: false, bootOn: true,
+            breakevenUs: 200_000, idleMw: 250, activeMw: 2200,
+            domId: 6, clkId: 6, clkRate: 600_000_000, clkSharedKey: 0, rstId: 6, settleUs: 0
+        )
+        let _ = try? powerlib.islandRegister(&st.mgr, vpu)
+
+        let disp = makeIsland(
+            name: "disp-dpu", parentId: idSoc, alwaysOn: false, bootOn: true,
+            breakevenUs: 250_000, idleMw: 350, activeMw: 1800,
+            domId: 7, clkId: 7, clkRate: 300_000_000, clkSharedKey: 0, rstId: 7, settleUs: 0
+        )
+        let _ = try? powerlib.islandRegister(&st.mgr, disp)
+
+        // Anchor bootOn idleWait deadlines relative to current boot timestamp.
+        i = 0
+        while i < st.mgr.count.to[Int]() {
+            if st.mgr.islands[i].state == .idleWait {
+                st.mgr.islands[i].idleDeadlineUs = now &+ st.mgr.islands[i].desc.breakevenUs
+            }
+            i = i &+ 1
+        }
+        st.inited = true
+        powerlib.islandGetStats(st.mgr)
+    })
+
+    var pbuf: [24]UInt8 = [0; 24]
+    var pSp = pbuf.mutSpan()
+    let plen = powerCopyPeerName(out: &pSp)
+    var lb = log.LogBuf.empty()
+    lb.appendStr("  power: islands=")
+    lb.appendDec(summary.total.to[UInt64]())
+    lb.appendStr(" peer=")
+    var k: Int = 0
+    while k < plen { lb.appendByte(pbuf[k]); k = k &+ 1 }
+    lb.appendStr(" (idle break-even armed)")
+    lb.flush()
+}
+
+// MARK: - Linear PowerHold Acquisition & Release
+
+public func powerHold(
+    islandId: UInt16,
+    regs: mmio.RegHandle
+) using exec_sched.Sleepable throws(errno.Errno) -> PowerHold {
+    let now = powerNowUs()
+    let err: errno.Errno = gPower.withLock({ st =>
+        if !st.inited { return errno.ENODEV }
+        let idx = islandId.to[Int]()
+        if idx >= st.mgr.count.to[Int]() { return errno.ENOENT }
+        gCurFailStep.store(st.injectFailStep[idx], order: .relaxed)
+        gCurStepIdx.store(0, order: .relaxed)
+        let r: errno.Errno = do {
+            try powerlib.islandHoldSync(&st.mgr, islandId, nowUs: now)
+            errno.OK
+        } catch let e { e }
+        gCurFailStep.store(-1, order: .relaxed)
+        r
+    })
+    if err != errno.OK { throw err }
+    PowerHold(islandId: islandId, regs: regs)
+}
+
+public func powerRelease(_ hold: sink PowerHold) {
+    let PowerHold(islandId: id, regs: _) = hold
+    let now = powerNowUs()
+    gPower.withLock({ st =>
+        if !st.inited { return }
+        let _ = try? powerlib.islandReleaseAt(&st.mgr, id, nowUs: now)
+    })
+}
+
+public func withPower[R: Escapable, using C, throws E: Escapable](
+    islandId: UInt16,
+    regs: mmio.RegHandle,
+    _ body: nonescaping (mmio.LiveRegs) using C throws(E) -> R
+) using exec_sched.Sleepable, C throws(errno.Errno | E) -> R {
+    let hold = try powerHold(islandId: islandId, regs: regs)
+    let res: R = do {
+        try body(hold.liveRegs())
+    } catch let e {
+        powerRelease(hold)
+        throw e
+    }
+    powerRelease(hold)
+    res
+}
+
+// MARK: - Runtime Controls, Worker Thread, & Shutdown Quiescing
+
+public func powerIslandFind(_ name: Str) -> UInt16 {
+    gPower.withLock({ st =>
+        if !st.inited { return powerlib.ISLAND_NONE }
+        powerlib.islandFindByName(st.mgr, name)
+    })
+}
+
+public func powerIslandIsOff(_ id: UInt16) -> Bool {
+    gPower.withLock({ st =>
+        if !st.inited || id == powerlib.ISLAND_NONE || id >= st.mgr.count { return false }
+        let s = st.mgr.islands[id.to[Int]()].state
+        s == .off || s == .failed
+    })
+}
+
+public func powerTickNow() -> UInt32 {
+    let now = powerNowUs()
+    gPower.withLock({ st =>
+        if !st.inited { return 0 }
+        powerlib.islandTick(&st.mgr, nowUs: now)
+    })
+}
+
+public func powerPulseIsland(_ id: UInt16) using exec_sched.Sleepable throws(errno.Errno) {
+    let hold = try powerHold(islandId: id, regs: mmio.RegHandle.empty())
+    powerRelease(hold)
+}
+
+public func powerInjectFail(islandId: UInt16, stepIdx: Int32) throws(errno.Errno) {
+    let err: errno.Errno = gPower.withLock({ st =>
+        if !st.inited || islandId.to[Int]() >= st.mgr.count.to[Int]() { return errno.ENOENT }
+        st.injectFailStep[islandId.to[Int]()] = stepIdx
+        errno.OK
+    })
+    if err != errno.OK { throw err }
+}
+
+public func powerResetFailed(_ id: UInt16) throws(errno.Errno) {
+    let err: errno.Errno = gPower.withLock({ st =>
+        if !st.inited { return errno.ENODEV }
+        if id.to[Int]() < 32 { st.injectFailStep[id.to[Int]()] = -1 }
+        do {
+            try powerlib.islandResetFailed(&st.mgr, id)
+            errno.OK
+        } catch let e { e }
+    })
+    if err != errno.OK { throw err }
+}
+
+public func powerSummary() -> powerlib.IslandSummary {
+    let _ = powerTickNow()
+    gPower.withLock({ st =>
+        if !st.inited { return powerlib.IslandSummary.empty() }
+        powerlib.islandGetStats(st.mgr)
+    })
+}
+
+func appendBytes(_ out: inout MutSpan[UInt8], _ pos: inout Int, _ s: Str) {
+    let b = s.bytes()
+    var i: Int = 0
+    while i < b.count && pos < out.count {
+        out[pos] = b.get(i) ?? 0
+        pos = pos &+ 1
+        i = i &+ 1
+    }
+}
+
+func appendDec(_ out: inout MutSpan[UInt8], _ pos: inout Int, _ val: UInt64) {
+    if val == 0 {
+        if pos < out.count { out[pos] = b'0'; pos = pos &+ 1 }
+        return
+    }
+    var digs: [20]UInt8 = [0; 20]
+    var n: Int = 0
+    var v = val
+    while v > 0 && n < 20 {
+        digs[n] = b'0' &+ (v % 10).toWrapping[UInt8]()
+        v = v / 10
+        n = n &+ 1
+    }
+    while n > 0 && pos < out.count {
+        n = n &- 1
+        out[pos] = digs[n]
+        pos = pos &+ 1
+    }
+}
+
+public func powerFormatDetail(out: inout MutSpan[UInt8]) -> Int {
+    let _ = powerTickNow()
+    gPower.withLock({ st =>
+        if !st.inited { return 0 }
+        var pos: Int = 0
+        var i: Int = 0
+        while i < st.mgr.count.to[Int]() && pos &+ 32 < out.count {
+            if st.mgr.islands[i].used {
+                if i > 0 { appendBytes(&out, &pos, " ") }
+                var k: Int = 0
+                while k < st.mgr.islands[i].desc.nameLen && pos < out.count {
+                    out[pos] = st.mgr.islands[i].desc.name[k]
+                    pos = pos &+ 1
+                    k = k &+ 1
+                }
+                appendBytes(&out, &pos, ":")
+                appendBytes(&out, &pos, powerlib.islandStateName(st.mgr.islands[i].state))
+                appendBytes(&out, &pos, "(h=")
+                appendDec(&out, &pos, st.mgr.islands[i].holdCount.to[UInt64]())
+                appendBytes(&out, &pos, ")")
+            }
+            i = i &+ 1
+        }
+        pos
+    })
+}
+
+func powerWorkerMain(_ arg: UInt64) using exec_sched.Sleepable {
+    let _ = arg
+    while true {
+        let _ = powerTickNow()
+        let (tickFn, pollFn) = gPeer.withLock({ p => (p.thermalTick, p.thermalPollMs) })
+        if let tf = tickFn { tf() }
+        var sleepMs: UInt64 = 50
+        if let pf = pollFn {
+            let p = pf().to[UInt64]()
+            if p >= 25 && p <= 200 { sleepMs = p }
+        }
+        exec_sched.sleepMs(sleepMs)
+    }
+}
+
+public func powerStartWorker() {
+    let (ok, _) = gWorkerStarted.compareExchange(expected: 0, desired: 1, success: .acqRel, failure: .relaxed)
+    if !ok { return }
+    let _ = try? exec_sched.threadSpawn(
+        name: "power-mgr",
+        entry: powerWorkerMain,
+        arg: 0,
+        priority: exec_sched.PRIO_LOW,
+        cpuBinding: 0xffff_ffff,
+        joinable: false
+    )
+}
+
+public func powerSystemShutdown() -> UInt32 {
+    let now = powerNowUs()
+    let n: UInt32 = gPower.withLock({ st =>
+        if !st.inited { return 0 }
+        powerlib.islandPowerDownAll(&st.mgr, nowUs: now)
+    })
+    var lb = log.LogBuf.empty()
+    lb.appendStr("  power: shutdown quiesced ")
+    lb.appendDec(n.to[UInt64]())
+    lb.appendStr(" island(s)")
+    lb.flush()
+    n
+}

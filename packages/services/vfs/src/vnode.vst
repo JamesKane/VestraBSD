@@ -71,6 +71,7 @@ public const DEV_MIXER: UInt8 = 17
 public const DEV_SNDSTAT: UInt8 = 18
 public const DEV_DRM_CARD: UInt8 = 19
 public const DEV_DRM_RENDER: UInt8 = 20
+public const DEV_ACPI: UInt8 = 21
 
 // POSIX S_IF* file type bits
 public const S_IFMT: UInt32 = 0o170000
@@ -124,6 +125,7 @@ struct VnodeSlot {
     var uid: UInt32
     var gid: UInt32
     var sizeBytes: UInt64
+    var cachedEndOff: UInt64
     var vmObjId: UInt32
     var parentId: UInt32
     var cachedName: [64]UInt8
@@ -154,6 +156,7 @@ struct VnodeSlot {
             uid: 0,
             gid: 0,
             sizeBytes: 0,
+            cachedEndOff: 0,
             vmObjId: mem_vmobj.VM_OBJ_NONE,
             parentId: VNODE_NONE,
             cachedName: [0; 64],
@@ -609,6 +612,9 @@ public func vfsInit() {
 
         let pciDev = allocVnodeLocked(&st, fsKind: FS_DEVFS, kind: VCHR, mode: 0o644, devKind: DEV_PCI, parentId: dev)
         addDentStrLocked(&st, parentId: dev, childId: pciDev, name: "pci")
+
+        let acpiDev = allocVnodeLocked(&st, fsKind: FS_DEVFS, kind: VCHR, mode: 0o644, devKind: DEV_ACPI, parentId: dev)
+        addDentStrLocked(&st, parentId: dev, childId: acpiDev, name: "acpi")
 
         let ukbdDev = allocVnodeLocked(&st, fsKind: FS_DEVFS, kind: VCHR, mode: 0o600, devKind: DEV_UKBD, parentId: dev)
         addDentStrLocked(&st, parentId: dev, childId: ukbdDev, name: "ukbd0")
@@ -2595,7 +2601,12 @@ public func vfsTruncate(_ id: UInt32, newSize: UInt64) using exec_sched.Sleepabl
             mem_vmobj.vmObjSetSize(oid, newSize)
         }
         try ufs_fs.ufsTruncate(ino: ufsIno, newSize: newSize)
-        gVfs.withLock({ st => st.vnodes[idx].sizeBytes = newSize })
+        gVfs.withLock({ st =>
+            st.vnodes[idx].sizeBytes = newSize
+            if newSize < st.vnodes[idx].cachedEndOff {
+                st.vnodes[idx].cachedEndOff = newSize
+            }
+        })
         return
     }
     if kind == VREG && oid != mem_vmobj.VM_OBJ_NONE {
@@ -2603,15 +2614,35 @@ public func vfsTruncate(_ id: UInt32, newSize: UInt64) using exec_sched.Sleepabl
     }
 }
 
+// Demand-paged UFS2 VmObject accessor for read-only/exec mmap (avoids eagerly reading
+// multi-MiB shared libraries like libcrypto/libzstd/libarchive from disk on mmap).
+public func vfsVnodeVmObjLazy(_ id: UInt32) using exec_sched.Sleepable -> UInt32 {
+    if !validVn(id) { return mem_vmobj.VM_OBJ_NONE }
+    let idx = (id &- 1).to[Int]()
+    let fsKind: UInt8 = gVfs.withLock({ st => st.vnodes[idx].fsKind })
+    if fsKind == FS_UFS {
+        return ensureUfsVmObj(id)
+    }
+    vfsVnodeVmObjRaw(id)
+}
+
 public func vfsVnodeVmObjRange(_ id: UInt32, offset: UInt64, len: UInt64) using exec_sched.Sleepable -> UInt32 {
     if !validVn(id) { return mem_vmobj.VM_OBJ_NONE }
-    let fsKind: UInt8 = gVfs.withLock({ st => st.vnodes[(id &- 1).to[Int]()].fsKind })
+    let idx = (id &- 1).to[Int]()
+    let (fsKind, curOid, curSz, curCached): (UInt8, UInt32, UInt64, UInt64) = gVfs.withLock({ st =>
+        (st.vnodes[idx].fsKind, st.vnodes[idx].vmObjId, st.vnodes[idx].sizeBytes, st.vnodes[idx].cachedEndOff)
+    })
     if fsKind == FS_UFS {
+        var reqEnd = offset &+ len
+        if reqEnd > curSz { reqEnd = curSz }
+        if curOid != mem_vmobj.VM_OBJ_NONE && reqEnd <= curCached {
+            return curOid
+        }
         let oid = ensureUfsVmObj(id)
         if oid != mem_vmobj.VM_OBJ_NONE {
             // Ensure mapped UFS2 range [offset, offset + len) is resident in the unified page cache for mmap!
             let sz = mem_vmobj.vmObjGetSize(oid)
-            var startOff = offset & ~4095
+            let startOff = offset & ~4095
             var endOff = offset &+ len
             if endOff > sz { endOff = sz }
             var tmp: [1]UInt8 = [0]
@@ -2623,6 +2654,11 @@ public func vfsVnodeVmObjRange(_ id: UInt32, offset: UInt64, len: UInt64) using 
                 }
                 off = off &+ 4096
             }
+            gVfs.withLock({ st =>
+                if startOff <= st.vnodes[idx].cachedEndOff && endOff > st.vnodes[idx].cachedEndOff {
+                    st.vnodes[idx].cachedEndOff = endOff
+                }
+            })
         }
         return oid
     }

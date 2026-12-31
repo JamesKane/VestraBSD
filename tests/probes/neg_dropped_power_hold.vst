@@ -1,0 +1,28 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+// expect-error: [linear-not-consumed]
+// Negative probe (M7): linear PowerHold cannot be dropped without explicit powerRelease().
+
+module probe_neg_dropped_power_hold
+
+public linear struct PowerHold {
+    private let islandId: UInt16
+
+    public sink func release() -> UInt16 {
+        let PowerHold(islandId: id) = self
+        id
+    }
+}
+
+func badAccess(_ errPath: Bool) -> UInt16 {
+    let hold = PowerHold(islandId: 4)
+    if errPath {
+        return 0 // ERROR: linear `hold` abandoned on early error return
+    }
+    hold.release()
+}
+
+func main() -> Int32 {
+    let _ = badAccess(true)
+    0
+}

@@ -124,6 +124,18 @@ func putLE64(_ buf: inout [32]UInt8, _ off: Int, _ v: UInt64) {
     putLE32(&buf, off &+ 4, (v >> 32).toWrapping[UInt32]())
 }
 
+func putWord1024(_ buf: inout [1024]UInt8, _ off: inout Int, _ v: UInt64) {
+    buf[off] = (v & 0xff).toWrapping[UInt8]()
+    buf[off &+ 1] = ((v >> 8) & 0xff).toWrapping[UInt8]()
+    buf[off &+ 2] = ((v >> 16) & 0xff).toWrapping[UInt8]()
+    buf[off &+ 3] = ((v >> 24) & 0xff).toWrapping[UInt8]()
+    buf[off &+ 4] = ((v >> 32) & 0xff).toWrapping[UInt8]()
+    buf[off &+ 5] = ((v >> 40) & 0xff).toWrapping[UInt8]()
+    buf[off &+ 6] = ((v >> 48) & 0xff).toWrapping[UInt8]()
+    buf[off &+ 7] = ((v >> 56) & 0xff).toWrapping[UInt8]()
+    off = off &+ 8
+}
+
 func writeU64ToSpace(_ vmId: UInt32, _ va: UInt64, _ v: UInt64) -> Bool {
     var buf: [32]UInt8 = [0; 32]
     putLE64(&buf, 0, v)
@@ -138,6 +150,7 @@ func mapElfImage(
 ) using exec_sched.Sleepable throws(errno.Errno) -> (UInt64, UInt64) {
     // Track highest mapped VA (for brk) and computed AT_PHDR VA.
     var maxEnd: UInt64 = 0
+    var prevMapEnd: UInt64 = 0
     var phdrVa: UInt64 = if info.hasPhdrVaddr { info.phdrVaddr &+ loadBias } else { 0 }
     var chunkBuf: [512]UInt8 = [0; 512]
 
@@ -156,34 +169,71 @@ func mapElfImage(
         }
 
         let prot = elfFlagsToProt(seg.flags)
-        let _ = try mem_vmspace.vmSpaceMmap(
-            vmId,
-            vaHint: mapStart,
-            len: mapEnd &- mapStart,
-            prot: prot,
-            maxProt: maps.PROT_READ | maps.PROT_WRITE | maps.PROT_EXEC,
-            isShared: false,
-            fixed: true,
-            objId: mem_vmobj.VM_OBJ_NONE,
-            offset: 0,
-            isStack: false
-        )
-
-        // Copy p_filesz bytes from vnode into the mapped segment pages (BSS tail is demand-zero!).
-        var copied: UInt64 = 0
-        while copied < seg.filesz {
-            let rem = seg.filesz &- copied
-            let step: Int = if rem < 512 { rem.to[Int]() } else { 512 }
-            var cSpan = chunkBuf.mutSpan()
-            let got = vnode.vfsReadReg(vid, offset: seg.offset &+ copied, dst: &cSpan, len: step)
-            if got <= 0 {
-                break
-            }
-            if !mem_vmspace.vmSpaceWriteBytes(vmId, va: vstart &+ copied, src: chunkBuf.span(), len: got) {
-                throw errno.ENOMEM
-            }
-            copied = copied &+ got.to[UInt64]()
+        var nextOverlaps = false
+        if i &+ 1 < info.loadCount {
+            let nextStart = (info.loads[i &+ 1].vaddr &+ loadBias) & ~4095
+            if nextStart < mapEnd { nextOverlaps = true }
         }
+        let canDirectMap = !nextOverlaps
+            && mapStart >= prevMapEnd
+            && (prot & maps.PROT_WRITE) == 0
+            && (seg.vaddr & 4095) == (seg.offset & 4095)
+            && seg.filesz == seg.memsz
+            && seg.filesz > 0
+
+        var mappedDirect = false
+        if canDirectMap {
+            let fileOff = seg.offset & ~4095
+            let mapLen = mapEnd &- mapStart
+            let fileObj = vnode.vfsVnodeVmObjLazy(vid)
+            if fileObj != mem_vmobj.VM_OBJ_NONE {
+                let _ = try mem_vmspace.vmSpaceMmap(
+                    vmId,
+                    vaHint: mapStart,
+                    len: mapLen,
+                    prot: prot,
+                    maxProt: maps.PROT_READ | maps.PROT_WRITE | maps.PROT_EXEC,
+                    isShared: false,
+                    fixed: true,
+                    objId: fileObj,
+                    offset: fileOff,
+                    isStack: false
+                )
+                mappedDirect = true
+            }
+        }
+
+        if !mappedDirect {
+            let _ = try mem_vmspace.vmSpaceMmap(
+                vmId,
+                vaHint: mapStart,
+                len: mapEnd &- mapStart,
+                prot: prot,
+                maxProt: maps.PROT_READ | maps.PROT_WRITE | maps.PROT_EXEC,
+                isShared: false,
+                fixed: true,
+                objId: mem_vmobj.VM_OBJ_NONE,
+                offset: 0,
+                isStack: false
+            )
+
+            // Copy p_filesz bytes from vnode into the mapped segment pages (BSS tail is demand-zero!).
+            var copied: UInt64 = 0
+            while copied < seg.filesz {
+                let rem = seg.filesz &- copied
+                let step: Int = if rem < 512 { rem.to[Int]() } else { 512 }
+                var cSpan = chunkBuf.mutSpan()
+                let got = vnode.vfsReadReg(vid, offset: seg.offset &+ copied, dst: &cSpan, len: step)
+                if got <= 0 {
+                    break
+                }
+                if !mem_vmspace.vmSpaceWriteBytes(vmId, va: vstart &+ copied, src: chunkBuf.span(), len: got) {
+                    throw errno.ENOMEM
+                }
+                copied = copied &+ got.to[UInt64]()
+            }
+        }
+        prevMapEnd = mapEnd
         i = i &+ 1
     }
     (maxEnd, phdrVa)
@@ -310,41 +360,33 @@ func buildInitialStack(
     let tableBytes = (totalWords * 8).to[UInt64]()
     sp = (sp &- tableBytes) & ~15
     let initialSp = sp
+    let argvTableVa = initialSp &+ 8
+    let envpTableVa = argvTableVa &+ ((argv.count &+ 1) * 8).to[UInt64]()
 
-    var cur = initialSp
-    // argc
-    if !writeU64ToSpace(vmId, cur, argv.count.to[UInt64]()) { throw errno.ENOMEM }
-    cur = cur &+ 8
-
-    // argv[0..argc-1], NULL
-    let argvTableVa = cur
+    // Pack argc + argv[] + envp[] + auxv[] into one contiguous buffer (1 vmSpaceWriteBytes call instead of ~60!).
+    var tblBuf: [1024]UInt8 = [0; 1024]
+    var wOff: Int = 0
+    putWord1024(&tblBuf, &wOff, argv.count.to[UInt64]())
     i = 0
     while i < argv.count {
-        if !writeU64ToSpace(vmId, cur, argVas[i]) { throw errno.ENOMEM }
-        cur = cur &+ 8
+        putWord1024(&tblBuf, &wOff, argVas[i])
         i = i &+ 1
     }
-    if !writeU64ToSpace(vmId, cur, 0) { throw errno.ENOMEM }
-    cur = cur &+ 8
-
-    // envp[0..envc-1], NULL
-    let envpTableVa = cur
+    putWord1024(&tblBuf, &wOff, 0)
     i = 0
     while i < envp.count {
-        if !writeU64ToSpace(vmId, cur, envVas[i]) { throw errno.ENOMEM }
-        cur = cur &+ 8
+        putWord1024(&tblBuf, &wOff, envVas[i])
         i = i &+ 1
     }
-    if !writeU64ToSpace(vmId, cur, 0) { throw errno.ENOMEM }
-    cur = cur &+ 8
-
-    // auxv pairs
+    putWord1024(&tblBuf, &wOff, 0)
     i = 0
     while i < 19 {
-        if !writeU64ToSpace(vmId, cur, auxKeys[i]) { throw errno.ENOMEM }
-        if !writeU64ToSpace(vmId, cur &+ 8, auxVals[i]) { throw errno.ENOMEM }
-        cur = cur &+ 16
+        putWord1024(&tblBuf, &wOff, auxKeys[i])
+        putWord1024(&tblBuf, &wOff, auxVals[i])
         i = i &+ 1
+    }
+    if !mem_vmspace.vmSpaceWriteBytes(vmId, va: initialSp, src: tblBuf.span(), len: wOff) {
+        throw errno.ENOMEM
     }
 
     // Populate `struct ps_strings` at psStringsVa (32 bytes):

@@ -20,7 +20,8 @@ public const PERCPU_PORT: Int = 40
 public const PERCPU_KSTACK_TOP: Int = 48
 public const PERCPU_ESTACK_TOP: Int = 56
 public const PERCPU_ON_ESTACK: Int = 64
-public const PERCPU_SIZE: Int = 72
+public const PERCPU_FAST_GETPID: Int = 72
+public const PERCPU_SIZE: Int = 80
 
 @repr(C)
 public struct PerCpu {
@@ -34,6 +35,7 @@ public struct PerCpu {
     public var kernelStackTop: UInt64
     public var emergencyStackTop: UInt64
     public var onEmergencyStack: UInt64
+    public var fastGetpid: UInt64
 
     public comptime static func empty() -> PerCpu {
         PerCpu(
@@ -46,7 +48,8 @@ public struct PerCpu {
             portPtr: 0,
             kernelStackTop: 0,
             emergencyStackTop: 0,
-            onEmergencyStack: 0
+            onEmergencyStack: 0,
+            fastGetpid: 0
         )
     }
 }
@@ -231,14 +234,32 @@ static gIdtr: sync.StaticCell[Amd64DescPtr] = sync.StaticCell.make(Amd64DescPtr(
 }
 
 @nopanic public func archSetCurrentThreadPtr(_ threadAddr: UInt64, stackTop: UInt64) {
-    let pcAddr = archPerCpuAddr()
-    if pcAddr == 0 {
-        return
-    }
-    // Safety: updates current CPU's PerCpu fields (threadPtr, kernelStackTop) and TSS.rsp0.
+    // Safety: updates PerCpu fields (threadPtr/kernelStackTop/fastGetpid) and TSS.rsp0.
     with RawMemory {
+        if threadAddr == 0 {
+            let cid = (stackTop >> 32).toWrapping[UInt32]()
+            let pid = stackTop & 0xffff_ffff
+            let base = gPerCpus.ptr().cast[PerCpu]()
+            if cid == 0xffff_ffff {
+                var i: Int = 0
+                while i < 64 {
+                    let pAddr = base.offset(by: i).address.to[UInt64]()
+                    MutPtr[UInt64].fromAddress((pAddr &+ 72).toWrapping[UInt]()).store(0)
+                    i = i &+ 1
+                }
+            } else if cid < 64 {
+                let pAddr = base.offset(by: cid.to[Int]()).address.to[UInt64]()
+                MutPtr[UInt64].fromAddress((pAddr &+ 72).toWrapping[UInt]()).store(pid)
+            }
+            return
+        }
+        let pcAddr = archPerCpuAddr()
+        if pcAddr == 0 {
+            return
+        }
         MutPtr[UInt64].fromAddress((pcAddr &+ 8).toWrapping[UInt]()).store(threadAddr)
         MutPtr[UInt64].fromAddress((pcAddr &+ 48).toWrapping[UInt]()).store(stackTop)
+        MutPtr[UInt64].fromAddress((pcAddr &+ 72).toWrapping[UInt]()).store(0)
         comptime if cfg.arch == .x86_64 {
             let tssAddr = Ptr[UInt64].fromAddress((pcAddr &+ 40).toWrapping[UInt]()).load()
             if tssAddr != 0 {
@@ -247,6 +268,14 @@ static gIdtr: sync.StaticCell[Amd64DescPtr] = sync.StaticCell.make(Amd64DescPtr(
             }
         }
     }
+}
+
+@nopanic public func archSetFastGetpid(cpuId: UInt32, pid: UInt64) {
+    archSetCurrentThreadPtr(0, stackTop: (cpuId.to[UInt64]() << 32) | (pid & 0xffff_ffff))
+}
+
+@nopanic public func archClearAllFastGetpid() {
+    archSetCurrentThreadPtr(0, stackTop: 0xffff_ffff_0000_0000)
 }
 
 // MARK: - CPU Initialization

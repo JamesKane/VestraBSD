@@ -87,7 +87,7 @@ static gConsoleModel: Atomic[UInt32] = Atomic(0)
     }
 }
 
-@nopanic public func earlyPutc(_ byte: UInt8) {
+@nopanic @without(Alloc) public func earlyPutc(_ byte: UInt8) {
     comptime if cfg.arch == .x86_64 {
         let lsrPort: UInt16 = 0x3fd
         let thrPort: UInt16 = 0x3f8
@@ -144,7 +144,7 @@ static gConsoleModel: Atomic[UInt32] = Atomic(0)
     }
 }
 
-@nopanic public func earlyPuts(_ s: Str) {
+@nopanic @without(Alloc) public func earlyPuts(_ s: Str) {
     for b in s.bytes() {
         if b == b'\n' {
             earlyPutc(b'\r')
@@ -189,7 +189,7 @@ static gConsoleModel: Atomic[UInt32] = Atomic(0)
     }
 }
 
-@nopanic public func haltForever() -> Never {
+@nopanic @without(Alloc) public func haltForever() -> Never {
     while true {
         comptime if cfg.arch == .x86_64 {
             // Safety: terminal halt loop in L1.

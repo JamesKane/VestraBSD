@@ -33,6 +33,7 @@ from env import (
 from metal_harness import metalimg_one_isa, metaltest_one_isa, run_bench
 from mod_harness import modtest_one_isa
 from net_harness import nettest_one_isa
+from power_harness import powertest_one_isa
 from qemu_harness import (
     boot_one_isa,
     compare_one_isa,
@@ -936,13 +937,36 @@ def cmd_drmtest(ws: WorkspaceEnv, args: Sequence[str]) -> int:
     return 0
 
 
-def cmd_bench(ws: WorkspaceEnv, args: Sequence[str]) -> int:
+def cmd_powertest(ws: WorkspaceEnv, args: Sequence[str]) -> int:
     isas = _parse_isas(args)
     if isas is None:
         return 1
     if cmd_check(ws, []) != 0:
         return 1
-    return run_bench(ws, isas)
+    env = child_env(ws)
+    host_m7 = ws.root / "tests" / "host_m7"
+    if host_m7.is_dir() and ws.vestrac.found:
+        print("==> running M7 native host unit + 50,000-iteration fuzz campaign (tests/host_m7)")
+        rc = _run_stream([str(ws.vestrac.path), "run", "--package", str(host_m7)], cwd=ws.root, env=env)
+        if rc != 0:
+            return rc
+    for isa in isas:
+        rc = powertest_one_isa(ws, isa)
+        if rc != 0:
+            return rc
+    print("==> powertest passed")
+    return 0
+
+
+def cmd_bench(ws: WorkspaceEnv, args: Sequence[str]) -> int:
+    enforce = "--enforce" in args
+    isa_args = [a for a in args if a != "--enforce"]
+    isas = _parse_isas(isa_args)
+    if isas is None:
+        return 1
+    if cmd_check(ws, []) != 0:
+        return 1
+    return run_bench(ws, isas, enforce=enforce)
 
 
 def cmd_metalimg(ws: WorkspaceEnv, args: Sequence[str]) -> int:
@@ -1012,6 +1036,7 @@ def cmd_test(ws: WorkspaceEnv, _args: Sequence[str]) -> int:
         ("native Vestra Track K ELF64/50k-fuzz (tests/host_k)", Path("tests/host_k")),
         ("native Vestra Track H input/sound + 50k fuzz (tests/host_h)", Path("tests/host_h")),
         ("native Vestra Track G1-G2 DRM/fences + 50k fuzz (tests/host_g)", Path("tests/host_g")),
+        ("native Vestra M7 power/thermal + 50k fuzz (tests/host_m7)", Path("tests/host_m7")),
         ("zero-unsafe stateless model checker (check/)", Path("check")),
     ):
         pkg_dir = ws.root / pkg_rel

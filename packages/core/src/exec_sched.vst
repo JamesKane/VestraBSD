@@ -525,6 +525,33 @@ struct SchedTopoState {
 
 static gSchedTopo: sync.StaticCell[SchedTopoState] = sync.StaticCell[SchedTopoState].make(SchedTopoState.empty())
 static gSchedThermal: [32]Atomic[UInt32] = [Atomic(1024); 32]
+// Per-CPU FreeBSD cp_time ticks: 16 CPUs x 5 states (0=user, 1=nice, 2=sys, 3=intr, 4=idle).
+static gCpTime: [80]Atomic[UInt64] = [Atomic(0); 80]
+static gIdleHook: sync.SpinLock[(fn(UInt32) -> Unit)?] = sync.SpinLock.make(nil)
+
+public func schedRegisterIdleHook(_ cb: fn(UInt32) -> Unit) {
+    gIdleHook.withLock({ h => h = cb })
+}
+
+public func schedGetCpTime(cpuId: UInt32, stateIdx: Int) -> UInt64 {
+    let cid = cpuId.to[Int]()
+    if cid < 0 || cid >= 16 || stateIdx < 0 || stateIdx >= 5 { return 0 }
+    gCpTime[cid * 5 &+ stateIdx].load(order: .relaxed)
+}
+
+public func schedThermalThrottledCount(onlineCpus: UInt32) -> UInt32 {
+    var n = onlineCpus.to[Int]()
+    if n > 32 { n = 32 }
+    var cnt: UInt32 = 0
+    var c: Int = 0
+    while c < n {
+        if gSchedThermal[c].load(order: .relaxed) < schedlib.SCHED_CAP_MAX.to[UInt32]() {
+            cnt = cnt &+ 1
+        }
+        c = c &+ 1
+    }
+    cnt
+}
 static gSchedSteals: Atomic[UInt64] = Atomic(0)
 static gSchedMigrations: Atomic[UInt64] = Atomic(0)
 
@@ -739,6 +766,7 @@ public func schedRequestResched(_ cpuId: UInt32) {
         with RawMemory {
             Span.raw(rqPtr(cpuId), count: 1)[0].needsResched.store(1, order: .release)
         }
+        percpu.archSetFastGetpid(cpuId: cpuId, pid: 0)
     }
 }
 
@@ -1008,16 +1036,19 @@ public func schedReschedule(_ reason: UInt8) {
     }
 
     // Safety: updates `next` state, switches user VM space, TLS base, and FPU state before switching stacks.
-    let (nextSp, nextStackTop, curVm, nextVm, nextTls, curFpuAddr, nextFpuAddr, nextFpuSaved): (UInt64, UInt64, UInt32, UInt32, UInt64, UInt64, UInt64, Bool) = with RawMemory {
+    let (nextSp, nextStackTop, curVm, nextVm, curTls, nextTls, curFpuAddr, nextFpuAddr, nextFpuSaved): (UInt64, UInt64, UInt32, UInt32, UInt64, UInt64, UInt64, UInt64, Bool) = with RawMemory {
         var cv = MutSpan.raw(threadPtr(cur), count: 1)
         let cvm = cv[0].vmSpaceId
         var cfAddr: UInt64 = 0
         if cvm != 0 {
-            cv[0].tlsBase = uaccess.archGetTlsBase()
+            comptime if cfg.arch == .aarch64 {
+                cv[0].tlsBase = uaccess.archGetTlsBase()
+            }
             let rawCf = cv[0].fpu.mutSpan().pointer.address.to[UInt64]()
             cfAddr = (rawCf &+ 15) & ~15
             cv[0].fpuSaved = true
         }
+        let ctls = cv[0].tlsBase
         var nv = MutSpan.raw(threadPtr(next), count: 1)
         nv[0].state = TH_RUNNING
         nv[0].onCpu.store(cid, order: .release)
@@ -1028,7 +1059,7 @@ public func schedReschedule(_ reason: UInt8) {
             let rawNf = nv[0].fpu.span().pointer.address.to[UInt64]()
             nfAddr = (rawNf &+ 15) & ~15
         }
-        (nv[0].savedSp, nv[0].stackTop, cvm, nvm, nv[0].tlsBase, cfAddr, nfAddr, nfSaved)
+        (nv[0].savedSp, nv[0].stackTop, cvm, nvm, ctls, nv[0].tlsBase, cfAddr, nfAddr, nfSaved)
     }
     if curFpuAddr != 0 {
         uaccess.archFpuSaveAddr(curFpuAddr)
@@ -1037,7 +1068,7 @@ public func schedReschedule(_ reason: UInt8) {
     if nextVm != curVm {
         mem_vmspace.vmSpaceActivate(nextVm)
     }
-    if curVm != 0 || nextVm != 0 {
+    if (curVm != 0 || nextVm != 0) && nextTls != curTls {
         uaccess.archSetTlsBase(nextTls)
     }
     if nextFpuAddr != 0 && nextFpuSaved {
@@ -1125,12 +1156,24 @@ public func platformPostIrqEnable() {
 
 public func schedTickIrq() {
     let cid = percpu.archCpuId()
-    // Safety: checks readyCount atomically inside timer IRQ.
+    var cpSlot: Int = 2 // CP_SYS
+    // Safety: checks readyCount and current thread role atomically inside timer IRQ.
     with RawMemory {
         let rq = Span.raw(rqPtr(cid), count: 1)
         if rq[0].readyCount.load(order: .relaxed) > 0 {
             rq[0].needsResched.store(1, order: .release)
         }
+        let cur = currentThreadSlot()
+        let tv = Span.raw(threadPtr(cur), count: 1)
+        if tv[0].isIdle {
+            cpSlot = 4 // CP_IDLE
+        } else if tv[0].procId != 0 {
+            cpSlot = 0 // CP_USER
+        }
+    }
+    let ci = cid.to[Int]()
+    if ci >= 0 && ci < 16 {
+        let _ = gCpTime[ci * 5 &+ cpSlot].fetchAdd(1, order: .relaxed)
     }
 }
 
@@ -1881,12 +1924,25 @@ public func threadSpawn(
 
 static gWchanLock: sync.RawSpinLock = sync.RawSpinLock.make(rank: sync.RANK_WCHAN)
 static gCtxSwitchCount: Atomic[UInt64] = Atomic(0)
-static gSyscallCount: Atomic[UInt64] = Atomic(0)
+static gCpuSyscalls: [64]Atomic[UInt64] = [Atomic(0); 64]
 static gIrqCount: Atomic[UInt64] = Atomic(0)
 
 public func schedCtxSwitchCount() -> UInt64 { gCtxSwitchCount.load(order: .relaxed) }
-public func schedSyscallCount() -> UInt64 { gSyscallCount.load(order: .relaxed) }
-public func schedIncSyscallCount() { let _ = gSyscallCount.fetchAdd(1, order: .relaxed) }
+public func schedSyscallCount() -> UInt64 {
+    var total: UInt64 = 0
+    var i: Int = 0
+    while i < 64 {
+        total = total &+ gCpuSyscalls[i].load(order: .relaxed)
+        i = i &+ 1
+    }
+    total
+}
+public func schedIncSyscallCountCpu(_ cid: UInt32) {
+    let idx = (cid & 63).to[Int]()
+    let cur = gCpuSyscalls[idx].load(order: .relaxed)
+    gCpuSyscalls[idx].store(cur &+ 1, order: .relaxed)
+}
+public func schedIncSyscallCount() { schedIncSyscallCountCpu(percpu.archCpuId()) }
 public func schedIrqCount() -> UInt64 { gIrqCount.load(order: .relaxed) }
 public func schedIncIrqCount() { let _ = gIrqCount.fetchAdd(1, order: .relaxed) }
 
@@ -1920,6 +1976,7 @@ public func threadSetCurrentProcId(_ procId: UInt32) {
     with RawMemory {
         MutSpan.raw(threadPtr(cur), count: 1)[0].procId = procId
     }
+    percpu.archSetFastGetpid(cpuId: percpu.archCpuId(), pid: 0)
 }
 
 public func threadCurrentVmSpace() -> UInt32 {
@@ -2008,8 +2065,17 @@ public func threadSpawnUser(
     )
 }
 
-// Sleep on wait channel `key` until woken or `deadlineTicks` (0 = infinite). Returns true if timed out.
-public func wchanSleepTicks(key: UInt64, deadlineTicks: UInt64) using Sleepable -> Bool {
+static gWchanGen: [256]Atomic[UInt64] = [Atomic(0); 256]
+
+func wchanBucket(_ key: UInt64) -> Int {
+    ((key ^ (key >> 8) ^ (key >> 16)) & 255).to[Int]()
+}
+
+public func wchanGen(_ key: UInt64) -> UInt64 {
+    gWchanGen[wchanBucket(key)].load(order: .acquire)
+}
+
+func wchanSleepTicksGen(key: UInt64, expectedGen: UInt64, checkGen: Bool, deadlineTicks: UInt64) using Sleepable -> Bool {
     exec_rank.rankAssertNoSpinlocks("wchanSleepTicks")
     if key == 0 {
         yield()
@@ -2017,6 +2083,10 @@ public func wchanSleepTicks(key: UInt64, deadlineTicks: UInt64) using Sleepable 
     }
     let cur = currentThreadSlot()
     gWchanLock.lock()
+    if checkGen && gWchanGen[wchanBucket(key)].load(order: .acquire) != expectedGen {
+        gWchanLock.unlock()
+        return false
+    }
     // Safety: registers current thread on `key` under gWchanLock (rank 65).
     with RawMemory {
         var tv = MutSpan.raw(threadPtr(cur), count: 1)
@@ -2048,6 +2118,11 @@ public func wchanSleepTicks(key: UInt64, deadlineTicks: UInt64) using Sleepable 
     timedOut
 }
 
+// Sleep on wait channel `key` until woken or `deadlineTicks` (0 = infinite). Returns true if timed out.
+public func wchanSleepTicks(key: UInt64, deadlineTicks: UInt64) using Sleepable -> Bool {
+    wchanSleepTicksGen(key: key, expectedGen: 0, checkGen: false, deadlineTicks: deadlineTicks)
+}
+
 public func wchanSleep(key: UInt64, timeoutMs: UInt64) using Sleepable {
     var deadline: UInt64 = 0
     if timeoutMs > 0 {
@@ -2056,7 +2131,18 @@ public func wchanSleep(key: UInt64, timeoutMs: UInt64) using Sleepable {
         if dt == 0 { dt = 1 }
         deadline = platform_hw.archTicksNow() &+ dt
     }
-    let _ = wchanSleepTicks(key: key, deadlineTicks: deadline)
+    let _ = wchanSleepTicksGen(key: key, expectedGen: 0, checkGen: false, deadlineTicks: deadline)
+}
+
+public func wchanSleepGen(key: UInt64, expectedGen: UInt64, timeoutMs: UInt64) using Sleepable {
+    var deadline: UInt64 = 0
+    if timeoutMs > 0 {
+        let freq = platform_hw.archTicksFreq()
+        var dt = (freq * timeoutMs) / 1000
+        if dt == 0 { dt = 1 }
+        deadline = platform_hw.archTicksNow() &+ dt
+    }
+    let _ = wchanSleepTicksGen(key: key, expectedGen: expectedGen, checkGen: true, deadlineTicks: deadline)
 }
 
 public func wchanWakeAll(key: UInt64) {
@@ -2065,6 +2151,7 @@ public func wchanWakeAll(key: UInt64) {
     var nWake: Int = 0
 
     gWchanLock.withLock({
+        let _ = gWchanGen[wchanBucket(key)].fetchAdd(1, order: .seqCst)
         // Safety: scans active thread slots for matching `wchanKey` under gWchanLock.
         with RawMemory {
             var i: Int = 0
@@ -2244,10 +2331,35 @@ public func schedIdleLoop() -> Never {
             platform_hw.archIrqEnable()
             continue
         }
-        platform_hw.archIdleWait()
-        // Safety: clears isIdle upon waking from HLT/WFI.
+        // Brief adaptive idle spin (~5 us) before entering hardware C1/C2/C3 halt
+        // so hot producer-consumer wakeups avoid KVM HLT/IPI VMEXIT latency while
+        // preserving full C-state residency during real idle periods.
+        var spunWork = false
+        let maxSpin: Int = comptime if cfg.arch == .x86_64 { 1500 } else { 120 }
+        var spin: Int = 0
+        while spin < maxSpin {
+            if cpuHasWork(cid) {
+                spunWork = true
+                break
+            }
+            console.platformCpuRelax()
+            spin = spin &+ 1
+        }
+        if !spunWork {
+            let idleCb = gIdleHook.withLock({ h => h })
+            if let f = idleCb {
+                f(cid)
+            } else {
+                platform_hw.archIdleWait()
+            }
+        }
+        // Safety: clears isIdle upon waking from HLT/WFI or adaptive idle spin.
         with RawMemory {
             Span.raw(rqPtr(cid), count: 1)[0].isIdle.store(0, order: .relaxed)
+        }
+        if spunWork {
+            schedReschedule(SCHED_YIELD)
+            platform_hw.archIrqEnable()
         }
     }
 }

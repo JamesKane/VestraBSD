@@ -5,7 +5,7 @@
 
 module foundation.log
 
-@extern("C") @nopanic func vb_platform_log_write(_ buf: Ptr[UInt8], _ len: UInt)
+@extern("C") @nopanic @without(Alloc) func vb_platform_log_write(_ buf: Ptr[UInt8], _ len: UInt)
 
 const LOG_CAP: Int = 160
 const LOG_MAX: Int = 156
@@ -15,7 +15,7 @@ public struct LogBuf {
     private var len: Int
     private var truncated: Bool
 
-    @nopanic public static func empty() -> LogBuf {
+    @nopanic @without(Alloc) public static func empty() -> LogBuf {
         LogBuf(data: [0; 160], len: 0, truncated: false)
     }
 
@@ -26,7 +26,7 @@ public struct LogBuf {
         self.data.span().slice(from: 0, to: self.len) ?? self.data.span()
     }
 
-    @nopanic public inout func appendByte(_ b: UInt8) {
+    @nopanic @without(Alloc) public inout func appendByte(_ b: UInt8) {
         if self.len >= LOG_MAX {
             self.truncated = true
             return
@@ -52,7 +52,7 @@ public struct LogBuf {
         }
     }
 
-    @nopanic public inout func appendStr(_ s: Str) {
+    @nopanic @without(Alloc) public inout func appendStr(_ s: Str) {
         for b in s.bytes() {
             self.appendByte(b)
         }
@@ -73,7 +73,7 @@ public struct LogBuf {
         }
     }
 
-    @nopanic public inout func appendDec(_ value: UInt64) {
+    @nopanic @without(Alloc) public inout func appendDec(_ value: UInt64) {
         if value == 0 {
             self.appendByte(b'0')
             return
@@ -97,7 +97,7 @@ public struct LogBuf {
         }
     }
 
-    @nopanic public inout func finalize() {
+    @nopanic @without(Alloc) public inout func finalize() {
         if self.truncated {
             let base = self.len
             let _ = self.data.mutSpan().withMutElement(at: base, { s => s = b'.' })
@@ -107,7 +107,7 @@ public struct LogBuf {
         }
     }
 
-    @nopanic public inout func flush() {
+    @nopanic @without(Alloc) public inout func flush() {
         self.finalize()
         let _ = self.data.mutSpan().withMutElement(at: self.len, { s => s = b'\n' })
         let outLen = self.len &+ 1
@@ -121,7 +121,7 @@ public struct LogBuf {
     }
 }
 
-@nopanic public func logLine(_ msg: Str) {
+@nopanic @without(Alloc) public func logLine(_ msg: Str) {
     var lb = LogBuf.empty()
     lb.appendStr(msg)
     lb.flush()

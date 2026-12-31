@@ -14,8 +14,8 @@ import core.epoch
 import core.page_cache
 import foundation.sync
 
-public const NC_BUCKETS: Int = 128
-public const NC_MAX_ENTRIES: Int = 256
+public const NC_BUCKETS: Int = 256
+public const NC_MAX_ENTRIES: Int = 1024
 const NC_EPOCH_TAG: UInt32 = 1
 
 public const NC_MISS: Int32 = 0
@@ -47,16 +47,16 @@ struct NcEntry {
 }
 
 struct NcTable {
-    var buckets: [128]Atomic[UInt32]
-    var entries: [256]NcEntry
+    var buckets: [256]Atomic[UInt32]
+    var entries: [1024]NcEntry
     var initialized: Bool
     var hits: Atomic[UInt64]
     var misses: Atomic[UInt64]
 
     comptime static func empty() -> NcTable {
         NcTable(
-            buckets: [Atomic(0); 128],
-            entries: [NcEntry.empty(); 256],
+            buckets: [Atomic(0); 256],
+            entries: [NcEntry.empty(); 1024],
             initialized: false,
             hits: Atomic(0),
             misses: Atomic(0)
@@ -127,7 +127,7 @@ public func ncLookup(
         return (NC_MISS, 0)
     }
     let h = fnv1aHash(parentId: parentId, name: name, off: nameOff, len: nameLen)
-    let bIdx = (h & 127).to[Int]()
+    let bIdx = (h & 255).to[Int]()
 
     epoch.withEpoch({
         gNc.withLock({ tbl =>
@@ -180,9 +180,9 @@ public func ncEnter(
     ncPurgeEntry(parentId: parentId, name: name, nameOff: nameOff, nameLen: nameLen)
 
     let h = fnv1aHash(parentId: parentId, name: name, off: nameOff, len: nameLen)
-    let bIdx = (h & 127).to[Int]()
+    let bIdx = (h & 255).to[Int]()
 
-    gNc.withLock({ tbl =>
+    let inserted: Bool = gNc.withLock({ tbl =>
         var slot: Int = -1
         var i: Int = 0
         while i < NC_MAX_ENTRIES {
@@ -192,7 +192,7 @@ public func ncEnter(
             }
             i = i &+ 1
         }
-        if slot < 0 { return }
+        if slot < 0 { return false }
         tbl.entries[slot].allocated.store(1, order: .relaxed)
         tbl.entries[slot].parentId = parentId
         tbl.entries[slot].targetId = targetId
@@ -207,7 +207,39 @@ public func ncEnter(
         tbl.entries[slot].next.store(head, order: .relaxed)
         tbl.entries[slot].valid.store(1, order: .release)
         tbl.buckets[bIdx].store((slot &+ 1).toWrapping[UInt32](), order: .release)
+        true
     })
+    if !inserted {
+        let _ = epoch.epochPoll()
+        ncPurgeAll()
+        let _ = epoch.epochPoll()
+        gNc.withLock({ tbl =>
+            var slot: Int = -1
+            var i: Int = 0
+            while i < NC_MAX_ENTRIES {
+                if tbl.entries[i].allocated.load(order: .acquire) == 0 {
+                    slot = i
+                    break
+                }
+                i = i &+ 1
+            }
+            if slot < 0 { return }
+            tbl.entries[slot].allocated.store(1, order: .relaxed)
+            tbl.entries[slot].parentId = parentId
+            tbl.entries[slot].targetId = targetId
+            tbl.entries[slot].hash = h
+            tbl.entries[slot].nameLen = nameLen
+            var k: Int = 0
+            while k < nameLen {
+                tbl.entries[slot].name[k] = name.get(nameOff &+ k) ?? 0
+                k = k &+ 1
+            }
+            let head = tbl.buckets[bIdx].load(order: .relaxed)
+            tbl.entries[slot].next.store(head, order: .relaxed)
+            tbl.entries[slot].valid.store(1, order: .release)
+            tbl.buckets[bIdx].store((slot &+ 1).toWrapping[UInt32](), order: .release)
+        })
+    }
 }
 
 public func ncPurgeEntry(
@@ -218,7 +250,7 @@ public func ncPurgeEntry(
 ) {
     if parentId == 0 || nameLen <= 0 || nameLen > 63 { return }
     let h = fnv1aHash(parentId: parentId, name: name, off: nameOff, len: nameLen)
-    let bIdx = (h & 127).to[Int]()
+    let bIdx = (h & 255).to[Int]()
 
     let retiredSlot: UInt32 = gNc.withLock({ tbl =>
         var prev: UInt32 = 0

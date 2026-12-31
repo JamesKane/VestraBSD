@@ -149,6 +149,18 @@ public func main() -> Int32 {
     if !checkClean("ww-mutex-deadlock-free", models.WwMutexDeadlockFreeModel(bugIgnoreWound: false), weak: false) { return 62 }
     if !checkBug("ww-mutex-deadlock-free/ignore-wound", models.WwMutexDeadlockFreeModel(bugIgnoreWound: true), weak: false) { return 63 }
 
-    io.print("VB_CHECK_OK (27/27 clean models passed, 36/36 planted bugs caught)")
+    // Model 28 (M7): power island break-even idle timer vs concurrent hold race (clean + 1 planted bug)
+    if !checkClean("power-breakeven-race", models.PowerBreakevenRaceModel(bugSkipHoldRecheck: false), weak: true) { return 64 }
+    if !checkBug("power-breakeven-race/skip-hold-recheck", models.PowerBreakevenRaceModel(bugSkipHoldRecheck: true), weak: true) { return 65 }
+
+    // Model 29 (M7): power island failure rollback order & shared-step refcount (clean + 1 planted bug)
+    if !checkClean("power-rollback-order", models.PowerRollbackOrderModel(bugLeakSharedRef: false), weak: true) { return 66 }
+    if !checkBug("power-rollback-order/leak-shared-ref", models.PowerRollbackOrderModel(bugLeakSharedRef: true), weak: true) { return 67 }
+
+    // Model 30 (M7): critical thermal emergency latch vs concurrent powerd write (clean + 1 planted bug)
+    if !checkClean("thermal-emergency-latch", models.ThermalEmergencyLatchModel(bugOverwriteCriticalOpp: false), weak: false) { return 68 }
+    if !checkBug("thermal-emergency-latch/overwrite-critical-opp", models.ThermalEmergencyLatchModel(bugOverwriteCriticalOpp: true), weak: false) { return 69 }
+
+    io.print("VB_CHECK_OK (30/30 clean models passed, 39/39 planted bugs caught)")
     0
 }

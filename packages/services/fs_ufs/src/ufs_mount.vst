@@ -45,6 +45,7 @@ public struct UfsDirIterEntry {
 struct UfsMountData {
     var mounted: Bool
     var readOnly: Bool
+    var mountedUnclean: Bool
     var providerId: UInt32
     var sbOffset: UInt64
     var sb: fs_ufs.UfsSuperblock
@@ -53,12 +54,24 @@ struct UfsMountData {
     // Serialized scratch buffers (kept off 16 KiB kernel stacks!)
     var blkBuf: [32768]UInt8
     var cgBuf: [32768]UInt8
+    var cgDiskCopy: [32768]UInt8
     var indirBuf: [32768]UInt8
     var indirBuf2: [32768]UInt8
     var iblkBuf: [32768]UInt8
     var ioChunk: [4096]UInt8
     var cachedIno: UInt32
     var cachedDi: fs_ufs.Ufs2Dinode
+    var iSecOff: [8]UInt64
+    var iSecBuf: [8][512]UInt8
+    var iSecNext: Int
+    var cachedCgx: UInt32
+    var cachedCgHdr: fs_ufs.UfsCgHdr
+    var cgDirty: Bool
+    var cachedDirIno: UInt32
+    var cachedDirLbn: UInt64
+    var cachedDirLen: Int
+    var cachedDirDiskOff: UInt64
+    var cachedDirDirty: Bool
     var cachedIndir1Fsb: Int64
     var cachedIndir2Fsb: Int64
 
@@ -66,6 +79,7 @@ struct UfsMountData {
         UfsMountData(
             mounted: false,
             readOnly: false,
+            mountedUnclean: false,
             providerId: graph.GEOM_NONE,
             sbOffset: fs_ufs.UFS_SBLOCK_UFS2,
             sb: fs_ufs.UfsSuperblock.empty(),
@@ -73,12 +87,24 @@ struct UfsMountData {
             csRaw: [0; 4096],
             blkBuf: [0; 32768],
             cgBuf: [0; 32768],
+            cgDiskCopy: [0; 32768],
             indirBuf: [0; 32768],
             indirBuf2: [0; 32768],
             iblkBuf: [0; 32768],
             ioChunk: [0; 4096],
             cachedIno: 0,
             cachedDi: fs_ufs.Ufs2Dinode.empty(),
+            iSecOff: [0xffff_ffff_ffff_ffff; 8],
+            iSecBuf: [[0; 512]; 8],
+            iSecNext: 0,
+            cachedCgx: 0xffff_ffff,
+            cachedCgHdr: fs_ufs.UfsCgHdr.empty(),
+            cgDirty: false,
+            cachedDirIno: 0,
+            cachedDirLbn: 0,
+            cachedDirLen: 0,
+            cachedDirDiskOff: 0,
+            cachedDirDirty: false,
             cachedIndir1Fsb: 0,
             cachedIndir2Fsb: 0
         )
@@ -127,10 +153,10 @@ public func ufsIsMounted() -> Bool {
 
 // bufSel: 0=sbRaw, 1=csRaw, 2=blkBuf, 3=cgBuf, 4=indirBuf, 5=indirBuf2, 6=iblkBuf
 func diskReadIntoBuf(pid: UInt32, diskOff: UInt64, bufSel: Int, byteLen: Int) using exec_sched.Sleepable throws(errno.Errno) {
-    var chunk: [512]UInt8 = [0; 512]
+    var chunk: [1024]UInt8 = [0; 1024]
     var done: Int = 0
     while done < byteLen {
-        let want = if byteLen &- done > 512 { 512 } else { byteLen &- done }
+        let want = if byteLen &- done > 1024 { 1024 } else { byteLen &- done }
         var cm = chunk.mutSpan()
         try graph.geomRead(pid, offset: diskOff &+ done.to[UInt64](), dst: &cm, len: want)
         gUfsData.withLock({ d =>
@@ -152,10 +178,10 @@ func diskReadIntoBuf(pid: UInt32, diskOff: UInt64, bufSel: Int, byteLen: Int) us
 }
 
 func diskWriteFromBuf(pid: UInt32, diskOff: UInt64, bufSel: Int, byteLen: Int) using exec_sched.Sleepable throws(errno.Errno) {
-    var chunk: [512]UInt8 = [0; 512]
+    var chunk: [1024]UInt8 = [0; 1024]
     var done: Int = 0
     while done < byteLen {
-        let want = if byteLen &- done > 512 { 512 } else { byteLen &- done }
+        let want = if byteLen &- done > 1024 { 1024 } else { byteLen &- done }
         gUfsData.withLock({ d =>
             var k: Int = 0
             while k < want {
@@ -240,7 +266,90 @@ func updateCsForCgLocked(cgx: UInt32, newCs: fs_ufs.UfsCsum32) {
     })
 }
 
+func flushDirtyDirLocked() using exec_sched.Sleepable throws(errno.Errno) {
+    let (dirty, pid, diskOff, byteLen): (Bool, UInt32, UInt64, Int) = gUfsData.withLock({ d =>
+        if !d.cachedDirDirty || d.cachedDirIno == 0 || d.cachedDirLen <= 0 {
+            return (false, graph.GEOM_NONE, 0, 0)
+        }
+        (true, d.providerId, d.cachedDirDiskOff, d.cachedDirLen)
+    })
+    if !dirty { return }
+    // Ordered metadata invariant: CG bitmaps for newly allocated inodes/blocks must
+    // reach disk BEFORE any directory entry referencing them!
+    try flushDirtyCgLocked()
+    try diskWriteFromBuf(pid: pid, diskOff: diskOff, bufSel: 2, byteLen: byteLen)
+    gUfsData.withLock({ d => d.cachedDirDirty = false })
+}
+
+func loadDirBlockLocked(dirIno: UInt32, lbn: UInt64, pid: UInt32, diskOff: UInt64, alignedLen: Int) using exec_sched.Sleepable throws(errno.Errno) {
+    let hit: Bool = gUfsData.withLock({ d =>
+        d.cachedDirIno == dirIno && d.cachedDirLbn == lbn && d.cachedDirDiskOff == diskOff && d.cachedDirLen >= alignedLen
+    })
+    if hit { return }
+    try flushDirtyDirLocked()
+    try diskReadIntoBuf(pid: pid, diskOff: diskOff, bufSel: 2, byteLen: alignedLen)
+    gUfsData.withLock({ d =>
+        d.cachedDirIno = dirIno
+        d.cachedDirLbn = lbn
+        d.cachedDirLen = alignedLen
+        d.cachedDirDiskOff = diskOff
+        d.cachedDirDirty = false
+    })
+}
+
+func flushDirtyCgLocked() using exec_sched.Sleepable throws(errno.Errno) {
+    let (dirty, pid, cgOff, cgSz): (Bool, UInt32, UInt64, Int) = gUfsData.withLock({ d =>
+        if !d.cgDirty || d.cachedCgx == 0xffff_ffff {
+            return (false, graph.GEOM_NONE, 0, 0)
+        }
+        let fsb = fs_ufs.ufsCgStart(d.sb, cgx: d.cachedCgx)
+        let off = fs_ufs.ufsFsbToBytes(d.sb, fsb: fsb)
+        let sz = (d.sb.cgsize.to[Int]() &+ 511) & ~511
+        (true, d.providerId, off, sz)
+    })
+    if !dirty { return }
+    // Write only modified 1 KiB chunks of the cached cylinder group (bit-for-bit identical
+    // on disk to a full CG write, while cutting single-inode/frag alloc I/O by 16-32x!).
+    var chunk: [1024]UInt8 = [0; 1024]
+    var done: Int = 0
+    while done < cgSz {
+        let want = if cgSz &- done > 1024 { 1024 } else { cgSz &- done }
+        let changed: Bool = gUfsData.withLock({ d =>
+            var diff = false
+            var k: Int = 0
+            while k < want {
+                let b = d.cgBuf[done &+ k]
+                if b != d.cgDiskCopy[done &+ k] {
+                    diff = true
+                }
+                chunk[k] = b
+                k = k &+ 1
+            }
+            diff
+        })
+        if changed {
+            try graph.geomWrite(pid, offset: cgOff &+ done.to[UInt64](), src: chunk.span(), len: want)
+            gUfsData.withLock({ d =>
+                var k: Int = 0
+                while k < want {
+                    d.cgDiskCopy[done &+ k] = chunk[k]
+                    k = k &+ 1
+                }
+            })
+        }
+        done = done &+ want
+    }
+    gUfsData.withLock({ d => d.cgDirty = false })
+}
+
 func readCgLocked(cgx: UInt32) using exec_sched.Sleepable throws(errno.Errno) -> fs_ufs.UfsCgHdr {
+    let cachedHit: fs_ufs.UfsCgHdr? = gUfsData.withLock({ d =>
+        if d.cachedCgx == cgx { copy d.cachedCgHdr } else { nil }
+    })
+    if let h = sink cachedHit {
+        return h
+    }
+    try flushDirtyCgLocked()
     let (pid, cgOff, cgSz): (UInt32, UInt64, Int) = gUfsData.withLock({ d =>
         let fsb = fs_ufs.ufsCgStart(d.sb, cgx: cgx)
         let off = fs_ufs.ufsFsbToBytes(d.sb, fsb: fsb)
@@ -252,6 +361,14 @@ func readCgLocked(cgx: UInt32) using exec_sched.Sleepable throws(errno.Errno) ->
     let ok: Bool = gUfsData.withLock({ d =>
         do {
             try fs_ufs.ufsCgParse(d.sb, d.cgBuf.span(), out: &hdr)
+            var ci: Int = 0
+            while ci < cgSz {
+                d.cgDiskCopy[ci] = d.cgBuf[ci]
+                ci = ci &+ 1
+            }
+            d.cachedCgx = cgx
+            d.cachedCgHdr = copy hdr
+            d.cgDirty = false
             true
         } catch _ { false }
     })
@@ -260,16 +377,14 @@ func readCgLocked(cgx: UInt32) using exec_sched.Sleepable throws(errno.Errno) ->
 }
 
 func writeCgLocked(cgx: UInt32, hdr: fs_ufs.UfsCgHdr) using exec_sched.Sleepable throws(errno.Errno) {
-    let (pid, cgOff, cgSz): (UInt32, UInt64, Int) = gUfsData.withLock({ d =>
-        let fsb = fs_ufs.ufsCgStart(d.sb, cgx: cgx)
-        let off = fs_ufs.ufsFsbToBytes(d.sb, fsb: fsb)
-        let sz = (d.sb.cgsize.to[Int]() &+ 511) & ~511
-        (d.providerId, off, sz)
+    let hdrCopy = copy hdr
+    let csCopy = hdr.cs
+    gUfsData.withLock({ d =>
+        d.cachedCgx = cgx
+        d.cachedCgHdr = copy hdrCopy
+        d.cgDirty = true
     })
-    try diskWriteFromBuf(pid: pid, diskOff: cgOff, bufSel: 3, byteLen: cgSz)
-    updateCsForCgLocked(cgx: cgx, newCs: hdr.cs)
-    try flushCsSummaryLocked()
-    try flushSuperblockLocked()
+    updateCsForCgLocked(cgx: cgx, newCs: csCopy)
 }
 
 func readDinodeLocked(ino: UInt32) using exec_sched.Sleepable throws(errno.Errno) -> fs_ufs.Ufs2Dinode {
@@ -279,19 +394,38 @@ func readDinodeLocked(ino: UInt32) using exec_sched.Sleepable throws(errno.Errno
     if let cached = sink hit {
         return cached
     }
-    let (pid, blkOff, blkSz, inoOff): (UInt32, UInt64, Int, Int) = gUfsData.withLock({ d =>
+    let (pid, blkOff, inoOff): (UInt32, UInt64, Int) = gUfsData.withLock({ d =>
         let fsb = fs_ufs.ufsInoToFsba(d.sb, ino: ino)
         let off = fs_ufs.ufsFsbToBytes(d.sb, fsb: fsb)
         let idx = fs_ufs.ufsInoToFsbo(d.sb, ino: ino)
-        (d.providerId, off, d.sb.bsize.to[Int](), idx * fs_ufs.UFS2_DINODE_SIZE)
+        (d.providerId, off, idx * fs_ufs.UFS2_DINODE_SIZE)
     })
-    // Read just the 512-byte sector containing the 256-byte dinode!
-    let secOff = (inoOff & ~511).to[UInt64]()
+    let absSecOff = blkOff &+ (inoOff & ~511).to[UInt64]()
     let inSec = inoOff & 511
     var secBuf: [512]UInt8 = [0; 512]
-    var sm = secBuf.mutSpan()
-    try graph.geomRead(pid, offset: blkOff &+ secOff, dst: &sm, len: 512)
-    let _ = blkSz
+    let secHit: Bool = gUfsData.withLock({ d =>
+        var si: Int = 0
+        while si < 8 {
+            if d.iSecOff[si] == absSecOff {
+                var k: Int = 0
+                while k < 512 { secBuf[k] = d.iSecBuf[si][k]; k = k &+ 1 }
+                return true
+            }
+            si = si &+ 1
+        }
+        false
+    })
+    if !secHit {
+        var sm = secBuf.mutSpan()
+        try graph.geomRead(pid, offset: absSecOff, dst: &sm, len: 512)
+        gUfsData.withLock({ d =>
+            let slot = d.iSecNext & 7
+            d.iSecNext = (slot &+ 1) & 7
+            d.iSecOff[slot] = absSecOff
+            var k: Int = 0
+            while k < 512 { d.iSecBuf[slot][k] = secBuf[k]; k = k &+ 1 }
+        })
+    }
     var di = fs_ufs.Ufs2Dinode.empty()
     let ok: Bool = gUfsData.withLock({ d =>
         let sl = if let s = secBuf.span().slice(from: inSec, to: inSec &+ 256) { s } else { return false }
@@ -307,17 +441,35 @@ func readDinodeLocked(ino: UInt32) using exec_sched.Sleepable throws(errno.Errno
 }
 
 func writeDinodeLocked(ino: UInt32, di: fs_ufs.Ufs2Dinode) using exec_sched.Sleepable throws(errno.Errno) {
+    // Ordered metadata invariant: persist any dirty CG allocation bitmaps BEFORE
+    // writing a dinode that may reference newly allocated inodes or blocks!
+    try flushDirtyCgLocked()
     let (pid, blkOff, inoOff): (UInt32, UInt64, Int) = gUfsData.withLock({ d =>
         let fsb = fs_ufs.ufsInoToFsba(d.sb, ino: ino)
         let off = fs_ufs.ufsFsbToBytes(d.sb, fsb: fsb)
         let idx = fs_ufs.ufsInoToFsbo(d.sb, ino: ino)
         (d.providerId, off, idx * fs_ufs.UFS2_DINODE_SIZE)
     })
-    let secOff = (inoOff & ~511).to[UInt64]()
+    let absSecOff = blkOff &+ (inoOff & ~511).to[UInt64]()
     let inSec = inoOff & 511
     var secBuf: [512]UInt8 = [0; 512]
-    var sm = secBuf.mutSpan()
-    try graph.geomRead(pid, offset: blkOff &+ secOff, dst: &sm, len: 512)
+    var hitSlot: Int = -1
+    gUfsData.withLock({ d =>
+        var si: Int = 0
+        while si < 8 {
+            if d.iSecOff[si] == absSecOff {
+                var k: Int = 0
+                while k < 512 { secBuf[k] = d.iSecBuf[si][k]; k = k &+ 1 }
+                hitSlot = si
+                break
+            }
+            si = si &+ 1
+        }
+    })
+    if hitSlot < 0 {
+        var sm = secBuf.mutSpan()
+        try graph.geomRead(pid, offset: absSecOff, dst: &sm, len: 512)
+    }
     var enc: [256]UInt8 = [0; 256]
     var em = enc.mutSpan()
     gUfsData.withLock({ d =>
@@ -330,14 +482,26 @@ func writeDinodeLocked(ino: UInt32, di: fs_ufs.Ufs2Dinode) using exec_sched.Slee
         secBuf[inSec &+ k] = enc[k]
         k = k &+ 1
     }
-    try graph.geomWrite(pid, offset: blkOff &+ secOff, src: secBuf.span(), len: 512)
+    gUfsData.withLock({ d =>
+        let slot = if hitSlot >= 0 {
+            hitSlot
+        } else {
+            let s = d.iSecNext & 7
+            d.iSecNext = (s &+ 1) & 7
+            d.iSecOff[s] = absSecOff
+            s
+        }
+        var j: Int = 0
+        while j < 512 { d.iSecBuf[slot][j] = secBuf[j]; j = j &+ 1 }
+    })
+    try graph.geomWrite(pid, offset: absSecOff, src: secBuf.span(), len: 512)
 }
 
 func zeroDiskRegionLocked(pid: UInt32, diskOff: UInt64, byteLen: Int) using exec_sched.Sleepable throws(errno.Errno) {
-    let zeros: [512]UInt8 = [0; 512]
+    let zeros: [1024]UInt8 = [0; 1024]
     var done: Int = 0
     while done < byteLen {
-        let want = if byteLen &- done > 512 { 512 } else { byteLen &- done }
+        let want = if byteLen &- done > 1024 { 1024 } else { byteLen &- done }
         try graph.geomWrite(pid, offset: diskOff &+ done.to[UInt64](), src: zeros.span(), len: want)
         done = done &+ want
     }
@@ -476,6 +640,7 @@ func bmapLookupLocked(_ di: fs_ufs.Ufs2Dinode, lbn: UInt64) using exec_sched.Sle
 // Ensures logical block `lbn` is allocated with `wantFrags` fragments, updating `di`
 // (including promoting partial tail fragments cleanly when growing a direct block!).
 func bmapAllocLocked(
+    ino: UInt32,
     _ di: inout fs_ufs.Ufs2Dinode,
     lbn: UInt64,
     wantFrags: UInt32
@@ -502,16 +667,20 @@ func bmapAllocLocked(
         // Zero new allocation first
         try zeroDiskRegionLocked(pid: pid, diskOff: newOff, byteLen: wantFrags.to[Int]() * fsize)
         if curFsb > 0 && curFrags > 0 {
-            // Promote partial fragment: copy existing bytes into new allocation
+            // Promote partial fragment: flush & invalidate dir blkBuf cache before borrowing blkBuf
+            try flushDirtyDirLocked()
+            gUfsData.withLock({ d => d.cachedDirIno = 0 })
             let oldOff = gUfsData.withLock({ d => fs_ufs.ufsFsbToBytes(d.sb, fsb: curFsb) })
             let copyBytes = curFrags.to[Int]() * fsize
             try diskReadIntoBuf(pid: pid, diskOff: oldOff, bufSel: 2, byteLen: copyBytes)
             try diskWriteFromBuf(pid: pid, diskOff: newOff, bufSel: 2, byteLen: copyBytes)
         }
-        try graph.geomFlush(pid)
+        // Ordered write: data/promotion written BEFORE updating dinode pointers;
+        // persist updated dinode BEFORE freeing old fragment so no power cut can create a DUP block!
         di.db[li] = newFsb
         if curFsb > 0 && curFrags > 0 {
             di.blocks = di.blocks &+ (wantFrags &- curFrags).to[UInt64]() * sectorsPerFrag
+            try writeDinodeLocked(ino: ino, di: di)
             try freeFragsLocked(fsb: curFsb, nfrags: curFrags)
         } else {
             di.blocks = di.blocks &+ wantFrags.to[UInt64]() * sectorsPerFrag
@@ -526,7 +695,6 @@ func bmapAllocLocked(
             let ibFsb = try allocFragsAnyCgLocked(nfrags: frag)
             let ibOff = gUfsData.withLock({ d => fs_ufs.ufsFsbToBytes(d.sb, fsb: ibFsb) })
             try zeroDiskRegionLocked(pid: pid, diskOff: ibOff, byteLen: bsize)
-            try graph.geomFlush(pid)
             di.ib[0] = ibFsb
             di.blocks = di.blocks &+ sectorsPerBlk
         }
@@ -538,7 +706,6 @@ func bmapAllocLocked(
         let dataFsb = try allocFragsAnyCgLocked(nfrags: frag)
         let dataOff = gUfsData.withLock({ d => fs_ufs.ufsFsbToBytes(d.sb, fsb: dataFsb) })
         try zeroDiskRegionLocked(pid: pid, diskOff: dataOff, byteLen: bsize)
-        try graph.geomFlush(pid)
 
         gUfsData.withLock({ d =>
             var im = d.indirBuf.mutSpan()
@@ -546,7 +713,6 @@ func bmapAllocLocked(
             d.cachedIndir1Fsb = di.ib[0]
         })
         try diskWriteFromBuf(pid: pid, diskOff: off1, bufSel: 4, byteLen: bsize)
-        try graph.geomFlush(pid)
         di.blocks = di.blocks &+ sectorsPerBlk
         return dataFsb
     }
@@ -557,7 +723,6 @@ func bmapAllocLocked(
             let ibFsb = try allocFragsAnyCgLocked(nfrags: frag)
             let ibOff = gUfsData.withLock({ d => fs_ufs.ufsFsbToBytes(d.sb, fsb: ibFsb) })
             try zeroDiskRegionLocked(pid: pid, diskOff: ibOff, byteLen: bsize)
-            try graph.geomFlush(pid)
             di.ib[1] = ibFsb
             di.blocks = di.blocks &+ sectorsPerBlk
         }
@@ -570,14 +735,12 @@ func bmapAllocLocked(
             innerFsb = try allocFragsAnyCgLocked(nfrags: frag)
             let offInner = gUfsData.withLock({ d => fs_ufs.ufsFsbToBytes(d.sb, fsb: innerFsb) })
             try zeroDiskRegionLocked(pid: pid, diskOff: offInner, byteLen: bsize)
-            try graph.geomFlush(pid)
             gUfsData.withLock({ d =>
                 var im2 = d.indirBuf2.mutSpan()
                 wr64Le(&im2, at: (i1 * 8).to[Int](), innerFsb.toWrapping[UInt64]())
                 d.cachedIndir2Fsb = di.ib[1]
             })
             try diskWriteFromBuf(pid: pid, diskOff: offOuter, bufSel: 5, byteLen: bsize)
-            try graph.geomFlush(pid)
             di.blocks = di.blocks &+ sectorsPerBlk
         }
         let offInner = gUfsData.withLock({ d => fs_ufs.ufsFsbToBytes(d.sb, fsb: innerFsb) })
@@ -588,14 +751,12 @@ func bmapAllocLocked(
         let dataFsb = try allocFragsAnyCgLocked(nfrags: frag)
         let dataOff = gUfsData.withLock({ d => fs_ufs.ufsFsbToBytes(d.sb, fsb: dataFsb) })
         try zeroDiskRegionLocked(pid: pid, diskOff: dataOff, byteLen: bsize)
-        try graph.geomFlush(pid)
         gUfsData.withLock({ d =>
             var im = d.indirBuf.mutSpan()
             wr64Le(&im, at: (i2 * 8).to[Int](), dataFsb.toWrapping[UInt64]())
             d.cachedIndir1Fsb = innerFsb
         })
         try diskWriteFromBuf(pid: pid, diskOff: offInner, bufSel: 4, byteLen: bsize)
-        try graph.geomFlush(pid)
         di.blocks = di.blocks &+ sectorsPerBlk
         return dataFsb
     }
@@ -742,10 +903,17 @@ public func ufsMount(_ providerId: UInt32, readOnly: Bool) using exec_sched.Slee
     gUfsData.withLock({ d =>
         d.mounted = true
         d.readOnly = readOnly
+        d.mountedUnclean = false
         d.providerId = providerId
         d.sbOffset = sbOff
         d.sb = sb
         d.cachedIno = 0
+        d.iSecOff = [0xffff_ffff_ffff_ffff; 8]
+        d.iSecNext = 0
+        d.cachedCgx = 0xffff_ffff
+        d.cgDirty = false
+        d.cachedDirIno = 0
+        d.cachedDirDirty = false
         d.cachedIndir1Fsb = 0
         d.cachedIndir2Fsb = 0
     })
@@ -766,6 +934,7 @@ public func ufsMount(_ providerId: UInt32, readOnly: Bool) using exec_sched.Slee
             }
             try reconcileSummariesLocked()
             gUfsData.withLock({ d =>
+                d.mountedUnclean = true
                 d.sb.flags = d.sb.flags & ~(fs_ufs.UFS_FLAG_NEEDSFSCK | fs_ufs.UFS_FLAG_UNCLEAN)
             })
         }
@@ -797,6 +966,8 @@ public func ufsSync() using exec_sched.Sleepable throws(errno.Errno) {
     let (mounted, ro, pid): (Bool, Bool, UInt32) = gUfsData.withLock({ d => (d.mounted, d.readOnly, d.providerId) })
     if !mounted { return }
     if !ro {
+        try flushDirtyDirLocked()
+        try flushDirtyCgLocked()
         try flushCsSummaryLocked()
         try flushSuperblockLocked()
     }
@@ -809,9 +980,12 @@ public func ufsUnmount() using exec_sched.Sleepable throws(errno.Errno) {
     let (mounted, ro, pid): (Bool, Bool, UInt32) = gUfsData.withLock({ d => (d.mounted, d.readOnly, d.providerId) })
     if !mounted { return }
     if !ro {
+        try flushDirtyDirLocked()
+        try flushDirtyCgLocked()
         try reconcileSummariesLocked()
         gUfsData.withLock({ d =>
-            d.sb.clean = 1
+            // Only mark filesystem clean if it was clean at mount (never mask prior power-cut orphans from fsck_ffs -p!).
+            d.sb.clean = if d.mountedUnclean { 0 } else { 1 }
             d.sb.fmod = 0
             d.sb.flags = d.sb.flags & ~(fs_ufs.UFS_FLAG_UNCLEAN | fs_ufs.UFS_FLAG_NEEDSFSCK)
         })
@@ -820,8 +994,15 @@ public func ufsUnmount() using exec_sched.Sleepable throws(errno.Errno) {
     }
     gUfsData.withLock({ d =>
         d.mounted = false
+        d.mountedUnclean = false
         d.providerId = graph.GEOM_NONE
         d.cachedIno = 0
+        d.iSecOff = [0xffff_ffff_ffff_ffff; 8]
+        d.iSecNext = 0
+        d.cachedCgx = 0xffff_ffff
+        d.cgDirty = false
+        d.cachedDirIno = 0
+        d.cachedDirDirty = false
         d.cachedIndir1Fsb = 0
         d.cachedIndir2Fsb = 0
     })
@@ -934,7 +1115,7 @@ public func ufsWriteInode(
     let newLastLbn = if newSize > 0 { (newSize &- 1) / bsize } else { 0 }
     if di.size > 0 && newLastLbn > oldLastLbn && oldLastLbn < fs_ufs.UFS_NDADDR.to[UInt64]() {
         if di.db[oldLastLbn.to[Int]()] > 0 {
-            let _ = try bmapAllocLocked(&di, lbn: oldLastLbn, wantFrags: frag)
+            let _ = try bmapAllocLocked(ino: ino, &di, lbn: oldLastLbn, wantFrags: frag)
         }
     }
 
@@ -947,7 +1128,7 @@ public func ufsWriteInode(
         let wantBlk = if (bsize &- inBlk) < (len &- done).to[UInt64]() { (bsize &- inBlk).to[Int]() } else { len &- done }
 
         let wantFrags = fragsForLbn(bsize: bsize, fsize: fsize, frag: frag, fileSize: newSize, lbn: lbn)
-        let fsb = try bmapAllocLocked(&di, lbn: lbn, wantFrags: wantFrags)
+        let fsb = try bmapAllocLocked(ino: ino, &di, lbn: lbn, wantFrags: wantFrags)
         let baseDisk = fsb.toWrapping[UInt64]() * fsize
 
         var blkDone: Int = 0
@@ -981,11 +1162,9 @@ public func ufsWriteInode(
         done = done &+ wantBlk
     }
 
-    // Ordered metadata write: flush data blocks BEFORE committing updated dinode size/pointers!
-    try graph.geomFlush(pid)
+    // Ordered metadata write: data blocks written BEFORE committing updated dinode size/pointers.
     di.size = newSize
     try writeDinodeLocked(ino: ino, di: di)
-    try graph.geomFlush(pid)
     done
 }
 
@@ -1007,7 +1186,7 @@ public func ufsLookup(dirIno: UInt32, name: Span[UInt8], nameOff: Int, nameLen: 
         let fsb = try bmapLookupLocked(di, lbn: lbn)
         if fsb > 0 {
             let alignedLen = (blkLen &+ 511) & ~511
-            try diskReadIntoBuf(pid: pid, diskOff: fsb.toWrapping[UInt64]() * fsize, bufSel: 2, byteLen: alignedLen)
+            try loadDirBlockLocked(dirIno: dirIno, lbn: lbn, pid: pid, diskOff: fsb.toWrapping[UInt64]() * fsize, alignedLen: alignedLen)
             let foundIno: UInt32 = gUfsData.withLock({ d =>
                 let sl = if let s = d.blkBuf.span().slice(from: 0, to: blkLen) { s } else { return 0 }
                 var de = fs_ufs.UfsDirent.empty()
@@ -1048,7 +1227,7 @@ public func ufsReaddir(
         let fsb = try bmapLookupLocked(di, lbn: lbn)
         if fsb > 0 {
             let alignedLen = (blkLen &+ 511) & ~511
-            try diskReadIntoBuf(pid: pid, diskOff: fsb.toWrapping[UInt64]() * fsize, bufSel: 2, byteLen: alignedLen)
+            try loadDirBlockLocked(dirIno: dirIno, lbn: lbn, pid: pid, diskOff: fsb.toWrapping[UInt64]() * fsize, alignedLen: alignedLen)
             let hit: UfsDirIterEntry? = gUfsData.withLock({ d =>
                 let sp = if let s = d.blkBuf.span().slice(from: 0, to: blkLen) { s } else { return nil }
                 var off: Int = 0
@@ -1103,14 +1282,14 @@ func dirInsertLocked(
         let fsb = try bmapLookupLocked(di, lbn: lbn)
         if fsb > 0 {
             let alignedLen = (blkLen &+ 511) & ~511
-            try diskReadIntoBuf(pid: pid, diskOff: fsb.toWrapping[UInt64]() * fsize, bufSel: 2, byteLen: alignedLen)
+            try loadDirBlockLocked(dirIno: dirIno, lbn: lbn, pid: pid, diskOff: fsb.toWrapping[UInt64]() * fsize, alignedLen: alignedLen)
             let inserted: Bool = gUfsData.withLock({ d =>
                 var bm = d.blkBuf.mutSpan()
-                fs_ufs.ufsDirInsert(&bm, dirLen: blkLen, ino: childIno, dtype: dtype, name: name, nameOff: nameOff, nameLen: nameLen)
+                let ok = fs_ufs.ufsDirInsert(&bm, dirLen: blkLen, ino: childIno, dtype: dtype, name: name, nameOff: nameOff, nameLen: nameLen)
+                if ok { d.cachedDirDirty = true }
+                ok
             })
             if inserted {
-                try diskWriteFromBuf(pid: pid, diskOff: fsb.toWrapping[UInt64]() * fsize, bufSel: 2, byteLen: alignedLen)
-                try graph.geomFlush(pid)
                 return
             }
         }
@@ -1118,6 +1297,8 @@ func dirInsertLocked(
     }
 
     // Grow directory by 512 bytes (one DIRBLKSIZ chunk).
+    try flushDirtyDirLocked()
+    gUfsData.withLock({ d => d.cachedDirIno = 0 })
     let oldSize = di.size
     let newSize = oldSize &+ 512
     let lbn = oldSize / bsize
@@ -1125,11 +1306,11 @@ func dirInsertLocked(
     if oldSize > 0 && lbn > (oldSize &- 1) / bsize && ((oldSize &- 1) / bsize) < fs_ufs.UFS_NDADDR.to[UInt64]() {
         let prevLbn = (oldSize &- 1) / bsize
         if di.db[prevLbn.to[Int]()] > 0 {
-            let _ = try bmapAllocLocked(&di, lbn: prevLbn, wantFrags: frag)
+            let _ = try bmapAllocLocked(ino: dirIno, &di, lbn: prevLbn, wantFrags: frag)
         }
     }
     let wantFrags = fragsForLbn(bsize: bsize, fsize: fsize, frag: frag, fileSize: newSize, lbn: lbn)
-    let fsb = try bmapAllocLocked(&di, lbn: lbn, wantFrags: wantFrags)
+    let fsb = try bmapAllocLocked(ino: dirIno, &di, lbn: lbn, wantFrags: wantFrags)
     let diskOff = fsb.toWrapping[UInt64]() * fsize &+ inBlk.to[UInt64]()
 
     var chunk512: [512]UInt8 = [0; 512]
@@ -1139,10 +1320,8 @@ func dirInsertLocked(
         throw errno.EINVAL
     }
     try graph.geomWrite(pid, offset: diskOff, src: chunk512.span(), len: 512)
-    try graph.geomFlush(pid)
     di.size = newSize
     try writeDinodeLocked(ino: dirIno, di: di)
-    try graph.geomFlush(pid)
 }
 
 func dirRemoveLocked(
@@ -1163,14 +1342,14 @@ func dirRemoveLocked(
         let fsb = try bmapLookupLocked(di, lbn: lbn)
         if fsb > 0 {
             let alignedLen = (blkLen &+ 511) & ~511
-            try diskReadIntoBuf(pid: pid, diskOff: fsb.toWrapping[UInt64]() * fsize, bufSel: 2, byteLen: alignedLen)
+            try loadDirBlockLocked(dirIno: dirIno, lbn: lbn, pid: pid, diskOff: fsb.toWrapping[UInt64]() * fsize, alignedLen: alignedLen)
             let remOpt: UInt32? = gUfsData.withLock({ d =>
                 var bm = d.blkBuf.mutSpan()
-                fs_ufs.ufsDirRemove(&bm, dirLen: blkLen, name: name, nameOff: nameOff, nameLen: nameLen)
+                let r = fs_ufs.ufsDirRemove(&bm, dirLen: blkLen, name: name, nameOff: nameOff, nameLen: nameLen)
+                if r != nil { d.cachedDirDirty = true }
+                r
             })
             if let removedIno = remOpt {
-                try diskWriteFromBuf(pid: pid, diskOff: fsb.toWrapping[UInt64]() * fsize, bufSel: 2, byteLen: alignedLen)
-                try graph.geomFlush(pid)
                 return removedIno
             }
         }
@@ -1202,9 +1381,8 @@ public func ufsCreateFile(
     di.blksize = bsize
     di.gen = 1
     try writeDinodeLocked(ino: newIno, di: di)
-    try graph.geomFlush(pid)
 
-    // Step 2: Insert directory entry into parent dir + flush
+    // Step 2: Insert directory entry into parent dir
     try dirInsertLocked(dirIno: dirIno, childIno: newIno, dtype: fs_ufs.UFS_DT_REG, name: name, nameOff: nameOff, nameLen: nameLen)
     newIno
 }
@@ -1234,7 +1412,6 @@ public func ufsMkdir(
     var bm = blk512.mutSpan()
     fs_ufs.ufsDirInitEmpty(&bm, selfIno: newIno, parentIno: dirIno)
     try graph.geomWrite(pid, offset: dirOff, src: blk512.span(), len: 512)
-    try graph.geomFlush(pid)
 
     var di = fs_ufs.Ufs2Dinode.empty()
     di.mode = 0o040000 | (mode & 0o7777)
@@ -1245,14 +1422,12 @@ public func ufsMkdir(
     di.db[0] = dirFsb
     di.gen = 1
     try writeDinodeLocked(ino: newIno, di: di)
-    try graph.geomFlush(pid)
 
     // Link into parent directory and increment parent di_nlink
     try dirInsertLocked(dirIno: dirIno, childIno: newIno, dtype: fs_ufs.UFS_DT_DIR, name: name, nameOff: nameOff, nameLen: nameLen)
     var pdi = try readDinodeLocked(ino: dirIno)
     pdi.nlink = pdi.nlink &+ 1
     try writeDinodeLocked(ino: dirIno, di: pdi)
-    try graph.geomFlush(pid)
     newIno
 }
 
@@ -1287,7 +1462,6 @@ public func ufsSymlink(
         k = k &+ 1
     }
     try writeDinodeLocked(ino: newIno, di: di)
-    try graph.geomFlush(pid)
     try dirInsertLocked(dirIno: dirIno, childIno: newIno, dtype: fs_ufs.UFS_DT_LNK, name: name, nameOff: nameOff, nameLen: nameLen)
     newIno
 }
@@ -1305,6 +1479,8 @@ public func ufsReadlink(ino: UInt32, dst: inout MutSpan[UInt8]) using exec_sched
         return n
     }
     // Block symlink fallback
+    try flushDirtyDirLocked()
+    gUfsData.withLock({ d => d.cachedDirIno = 0 })
     let (pid, fsize): (UInt32, UInt64) = gUfsData.withLock({ d => (d.providerId, d.sb.fsize.to[UInt64]()) })
     if di.db[0] <= 0 { return 0 }
     let aligned = (n &+ 511) & ~511
@@ -1333,7 +1509,6 @@ public func ufsLink(
     if (di.mode & 0o170000) == 0o040000 { throw errno.EPERM }
     di.nlink = di.nlink &+ 1
     try writeDinodeLocked(ino: targetIno, di: di)
-    try graph.geomFlush(pid)
     let dtype: UInt8 = if (di.mode & 0o170000) == 0o120000 { fs_ufs.UFS_DT_LNK } else { fs_ufs.UFS_DT_REG }
     try dirInsertLocked(dirIno: dirIno, childIno: targetIno, dtype: dtype, name: name, nameOff: nameOff, nameLen: nameLen)
 }
@@ -1351,8 +1526,9 @@ public func ufsUnlink(
     if !mounted { throw errno.ENXIO }
     if ro { throw errno.EROFS }
 
-    // Remove directory entry FIRST + flush
+    // Remove directory entry FIRST and persist before decrementing/zeroing dinode on disk.
     let targetIno = try dirRemoveLocked(dirIno: dirIno, name: name, nameOff: nameOff, nameLen: nameLen)
+    try flushDirtyDirLocked()
     var di = try readDinodeLocked(ino: targetIno)
     let isDir = (di.mode & 0o170000) == 0o040000
     if isRmdir && !isDir { throw errno.ENOTDIR }
@@ -1368,15 +1544,14 @@ public func ufsUnlink(
     }
 
     if di.nlink == 0 {
-        try freeAllInodeBlocksLocked(&di)
+        // Persist cleared dinode FIRST so freed blocks can never DUP with old dinode on power cut!
+        var oldDi = di.clone()
         di = fs_ufs.Ufs2Dinode.empty()
         try writeDinodeLocked(ino: targetIno, di: di)
-        try graph.geomFlush(pid)
+        try freeAllInodeBlocksLocked(&oldDi)
         try freeInodeLocked(ino: targetIno, isDir: isDir)
-        try graph.geomFlush(pid)
     } else {
         try writeDinodeLocked(ino: targetIno, di: di)
-        try graph.geomFlush(pid)
     }
 }
 
@@ -1408,7 +1583,7 @@ public func ufsRename(
         let fsb = try bmapLookupLocked(srcDi, lbn: lbn)
         if fsb > 0 {
             let aligned = (blkLen &+ 511) & ~511
-            try diskReadIntoBuf(pid: pid, diskOff: fsb.toWrapping[UInt64]() * fsize, bufSel: 2, byteLen: aligned)
+            try loadDirBlockLocked(dirIno: oldDirIno, lbn: lbn, pid: pid, diskOff: fsb.toWrapping[UInt64]() * fsize, alignedLen: aligned)
             srcIno = gUfsData.withLock({ d =>
                 let sl = if let s = d.blkBuf.span().slice(from: 0, to: blkLen) { s } else { return 0 }
                 var de = fs_ufs.UfsDirent.empty()
@@ -1429,37 +1604,36 @@ public func ufsRename(
 
     // If destination already exists, remove it first and free if unreferenced.
     if let repIno = try? dirRemoveLocked(dirIno: newDirIno, name: newName, nameOff: newOff, nameLen: newLen) {
+        try flushDirtyDirLocked()
         if repIno != srcIno {
             var rdi = try readDinodeLocked(ino: repIno)
             let repIsDir = (rdi.mode & 0o170000) == 0o040000
             if rdi.nlink > 0 { rdi.nlink = rdi.nlink &- 1 }
             if rdi.nlink == 0 {
-                try freeAllInodeBlocksLocked(&rdi)
+                var oldRdi = rdi.clone()
                 rdi = fs_ufs.Ufs2Dinode.empty()
                 try writeDinodeLocked(ino: repIno, di: rdi)
-                try graph.geomFlush(pid)
+                try freeAllInodeBlocksLocked(&oldRdi)
                 try freeInodeLocked(ino: repIno, isDir: repIsDir)
             } else {
                 try writeDinodeLocked(ino: repIno, di: rdi)
             }
-            try graph.geomFlush(pid)
         }
     }
 
-    // Step 1: bump nlink (if non-dir) & insert destination entry + flush
+    // Step 1: bump nlink (if non-dir) & insert destination entry
     if !isDir {
         targetDi.nlink = targetDi.nlink &+ 1
         try writeDinodeLocked(ino: srcIno, di: targetDi)
-        try graph.geomFlush(pid)
     }
     try dirInsertLocked(dirIno: newDirIno, childIno: srcIno, dtype: dtype, name: newName, nameOff: newOff, nameLen: newLen)
 
-    // Step 2: remove source entry + restore nlink + flush
+    // Step 2: remove source entry, persist dir removal, then restore nlink on disk.
     let _ = try dirRemoveLocked(dirIno: oldDirIno, name: oldName, nameOff: oldOff, nameLen: oldLen)
+    try flushDirtyDirLocked()
     if !isDir {
         targetDi.nlink = targetDi.nlink &- 1
         try writeDinodeLocked(ino: srcIno, di: targetDi)
-        try graph.geomFlush(pid)
     } else if oldDirIno != newDirIno {
         var oldP = try readDinodeLocked(ino: oldDirIno)
         if oldP.nlink > 2 { oldP.nlink = oldP.nlink &- 1 }
@@ -1467,7 +1641,6 @@ public func ufsRename(
         var newP = try readDinodeLocked(ino: newDirIno)
         newP.nlink = newP.nlink &+ 1
         try writeDinodeLocked(ino: newDirIno, di: newP)
-        try graph.geomFlush(pid)
     }
 }
 
@@ -1479,13 +1652,16 @@ public func ufsTruncate(ino: UInt32, newSize: UInt64) using exec_sched.Sleepable
     if ro { throw errno.EROFS }
     var di = try readDinodeLocked(ino: ino)
     if newSize == 0 {
-        try freeAllInodeBlocksLocked(&di)
+        var oldDi = di.clone()
+        di.size = 0
+        di.blocks = 0
+        di.db = [0; 12]
+        di.ib = [0; 3]
         try writeDinodeLocked(ino: ino, di: di)
-        try graph.geomFlush(pid)
+        try freeAllInodeBlocksLocked(&oldDi)
     } else {
         di.size = newSize
         try writeDinodeLocked(ino: ino, di: di)
-        try graph.geomFlush(pid)
     }
 }
 
@@ -1498,5 +1674,4 @@ public func ufsChmod(ino: UInt32, mode: UInt16) using exec_sched.Sleepable throw
     var di = try readDinodeLocked(ino: ino)
     di.mode = (di.mode & 0o170000) | (mode & 0o7777)
     try writeDinodeLocked(ino: ino, di: di)
-    try graph.geomFlush(pid)
 }

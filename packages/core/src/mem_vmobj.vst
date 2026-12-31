@@ -412,12 +412,18 @@ public func vmObjResolveForWrite(_ id: UInt32, pageIdx: UInt64) -> UInt64 {
             depth = depth &+ 1
         }
 
-        let newPa = allocZeroFrame(mem_frames.USE_USER)
+        let newPa: UInt64 = if srcPa != 0 {
+            if let pa = mem_frames.frameAlloc(use: mem_frames.USE_USER) {
+                copyDirectPage(dstPa: pa.raw, srcPa: srcPa)
+                pa.raw
+            } else {
+                0
+            }
+        } else {
+            allocZeroFrame(mem_frames.USE_USER)
+        }
         if newPa == 0 {
             return 0
-        }
-        if srcPa != 0 {
-            copyDirectPage(dstPa: newPa, srcPa: srcPa)
         }
         var l1 = top[0].l1DirPa
         if !radixSetSlot(&l1, pageIdx, newPa | SLOT_RESIDENT) {
@@ -480,13 +486,19 @@ public func vmObjRead(_ id: UInt32, offset: UInt64, dst: inout MutSpan[UInt8], l
                 k = k &+ 1
             }
         } else {
-            // Safety: reads `chunk` bytes from resident direct-mapped frame `pa`.
+            // Safety: reads `chunk` bytes from resident direct-mapped frame `pa` using 64-bit word copies.
             with RawMemory {
                 let srcVa = address_map.physToDirect(types.PhysAddr(raw: pa)).raw &+ pgOff.to[UInt64]()
                 let sp = Ptr[UInt8].fromAddress(srcVa.toWrapping[UInt]())
+                let dp = dst.pointer.byteOffset(by: done)
                 var k: Int = 0
+                while k &+ 8 <= chunk {
+                    let w = sp.byteOffset(by: k).cast[UInt64]().load()
+                    dp.byteOffset(by: k).cast[UInt64]().store(w)
+                    k = k &+ 8
+                }
                 while k < chunk {
-                    dst[done &+ k] = sp.byteOffset(by: k).load()
+                    dp.byteOffset(by: k).store(sp.byteOffset(by: k).load())
                     k = k &+ 1
                 }
             }
@@ -512,13 +524,19 @@ public func vmObjWrite(_ id: UInt32, offset: UInt64, src: Span[UInt8], len: Int)
         if pa == 0 {
             break
         }
-        // Safety: writes `chunk` bytes into direct-mapped resident frame `pa`.
+        // Safety: writes `chunk` bytes into direct-mapped resident frame `pa` using 64-bit word copies.
         with RawMemory {
             let dstVa = address_map.physToDirect(types.PhysAddr(raw: pa)).raw &+ pgOff.to[UInt64]()
             let dp = MutPtr[UInt8].fromAddress(dstVa.toWrapping[UInt]())
+            let sp = src.pointer.byteOffset(by: done)
             var k: Int = 0
+            while k &+ 8 <= chunk {
+                let w = sp.byteOffset(by: k).cast[UInt64]().load()
+                dp.byteOffset(by: k).cast[UInt64]().store(w)
+                k = k &+ 8
+            }
             while k < chunk {
-                dp.byteOffset(by: k).store(src.get(done &+ k) ?? 0)
+                dp.byteOffset(by: k).store(sp.byteOffset(by: k).load())
                 k = k &+ 1
             }
         }
@@ -582,13 +600,14 @@ public func vmObjInstallPage(_ id: UInt32, pageIdx: UInt64, src: Span[UInt8], ma
     if pa == 0 {
         return false
     }
-    // Safety: copies 4096 bytes into direct-mapped resident page `pa`.
+    // Safety: copies 4096 bytes into direct-mapped resident page `pa` using 64-bit word transfers.
     with RawMemory {
         let dstVa = address_map.physToDirect(types.PhysAddr(raw: pa)).raw
-        let dp = MutPtr[UInt8].fromAddress(dstVa.toWrapping[UInt]())
+        let dp = MutPtr[UInt64].fromAddress(dstVa.toWrapping[UInt]())
+        let sp = src.pointer.cast[UInt64]()
         var i: Int = 0
-        while i < 4096 {
-            dp.byteOffset(by: i).store(src.get(i) ?? 0)
+        while i < 512 {
+            dp.offset(by: i).store(sp.offset(by: i).load())
             i = i &+ 1
         }
     }

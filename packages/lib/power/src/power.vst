@@ -1,0 +1,1228 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Layer 2 Zero-Unsafe Power Islands, SCMI v2.0 Edge Validator, Performance
+// Domains, and Unified Integer PID Thermal Group Budget Controller
+// (docs/lld/islands.md, docs/lld/thermal-budget.md).
+// Zero RawMemory/Mmio/Asm/Extern; zero floating-point operations.
+
+module powerlib
+forbid RawMemory, Mmio, Asm, Extern
+
+import foundation.errno
+
+// =========================================================================
+// Constants
+// =========================================================================
+
+public const MAX_ISLANDS: Int = 32
+public const MAX_ISLAND_STEPS: Int = 8
+public const MAX_SHARED_STEPS: Int = 64
+public const ISLAND_NONE: UInt16 = 0xffff
+
+public const MAX_OPPS: Int = 16
+public const MAX_GROUP_SENSORS: Int = 8
+public const MAX_GROUP_DOMAINS: Int = 8
+
+// =========================================================================
+// Power Islands State Machine
+// =========================================================================
+
+public enum IslandState: UInt8 {
+    case off = 0
+    case poweringUp = 1
+    case on = 2
+    case idleWait = 3
+    case poweringDown = 4
+    case failed = 5
+}
+derive(Eq) for IslandState
+
+public enum PowerStepTag: UInt8 {
+    case domain = 0
+    case rail = 1
+    case clock = 2
+    case reset = 3
+    case regUpdate = 4
+    case settleUs = 5
+    case acpiMethod = 6
+}
+derive(Eq) for PowerStepTag
+
+public struct PowerStep {
+    public var tag: PowerStepTag
+    public var sharedKey: UInt16
+    public var id: UInt32
+    public var arg0: UInt64
+    public var arg1: UInt64
+    public var arg2: UInt64
+
+    public comptime static func empty() -> PowerStep {
+        PowerStep(tag: .domain, sharedKey: 0, id: 0, arg0: 0, arg1: 0, arg2: 0)
+    }
+
+    public static func domain(_ id: UInt32, sharedKey: UInt16) -> PowerStep {
+        PowerStep(tag: .domain, sharedKey: sharedKey, id: id, arg0: 0, arg1: 0, arg2: 0)
+    }
+
+    public static func clock(_ id: UInt32, rateHz: UInt64, sharedKey: UInt16) -> PowerStep {
+        PowerStep(tag: .clock, sharedKey: sharedKey, id: id, arg0: rateHz, arg1: 0, arg2: 0)
+    }
+
+    public static func reset(_ id: UInt32, sharedKey: UInt16) -> PowerStep {
+        PowerStep(tag: .reset, sharedKey: sharedKey, id: id, arg0: 0, arg1: 0, arg2: 0)
+    }
+
+    public static func settle(_ delayUs: UInt64) -> PowerStep {
+        PowerStep(tag: .settleUs, sharedKey: 0, id: 0, arg0: delayUs, arg1: 0, arg2: 0)
+    }
+}
+
+public struct IslandDesc {
+    public var name: [24]UInt8
+    public var nameLen: Int
+    public var parentId: UInt16
+    public var alwaysOn: Bool
+    public var bootOn: Bool
+    public var breakevenUs: UInt64
+    public var idleMw: UInt32
+    public var activeMw: UInt32
+    public var stepCount: UInt8
+    public var steps: [8]PowerStep
+
+    public comptime static func empty() -> IslandDesc {
+        IslandDesc(
+            name: [0; 24],
+            nameLen: 0,
+            parentId: ISLAND_NONE,
+            alwaysOn: false,
+            bootOn: false,
+            breakevenUs: 0,
+            idleMw: 0,
+            activeMw: 0,
+            stepCount: 0,
+            steps: [PowerStep.empty(); 8]
+        )
+    }
+}
+
+public func islandDescSetName(_ desc: inout IslandDesc, _ s: Str) {
+    let b = s.bytes()
+    var n = b.count
+    if n > 23 { n = 23 }
+    var i: Int = 0
+    while i < 24 {
+        desc.name[i] = if i < n { b.get(i) ?? 0 } else { 0 }
+        i = i &+ 1
+    }
+    desc.nameLen = n
+}
+
+public struct Island {
+    public var used: Bool
+    public var id: UInt16
+    public var desc: IslandDesc
+    public var state: IslandState
+    public var holdCount: UInt32
+    public var idleDeadlineUs: UInt64
+    public var failedStep: UInt8
+    public var failedErr: Int32
+    public var upCount: UInt32
+    public var downCount: UInt32
+    public var cancelCount: UInt32
+    public var failCount: UInt32
+
+    public comptime static func empty() -> Island {
+        Island(
+            used: false,
+            id: 0,
+            desc: IslandDesc.empty(),
+            state: .off,
+            holdCount: 0,
+            idleDeadlineUs: 0,
+            failedStep: 0,
+            failedErr: 0,
+            upCount: 0,
+            downCount: 0,
+            cancelCount: 0,
+            failCount: 0
+        )
+    }
+}
+
+public struct PowerStepOps {
+    public var stepUp: (fn(UInt64, PowerStep) -> Int32)?
+    public var stepDown: (fn(UInt64, PowerStep) -> Unit)?
+    public var prePowerDown: (fn(UInt64, UInt16) -> Unit)?
+
+    public comptime static func empty() -> PowerStepOps {
+        PowerStepOps(stepUp: nil, stepDown: nil, prePowerDown: nil)
+    }
+}
+
+public struct IslandSummary {
+    public var total: UInt16
+    public var onCount: UInt16
+    public var idleWaitCount: UInt16
+    public var offCount: UInt16
+    public var failedCount: UInt16
+    public var totalTransitions: UInt32
+    public var idlePowerMw: UInt32
+    public var activePowerMw: UInt32
+
+    public comptime static func empty() -> IslandSummary {
+        IslandSummary(
+            total: 0,
+            onCount: 0,
+            idleWaitCount: 0,
+            offCount: 0,
+            failedCount: 0,
+            totalTransitions: 0,
+            idlePowerMw: 0,
+            activePowerMw: 0
+        )
+    }
+}
+
+public struct IslandMgr {
+    public var islands: [32]Island
+    public var count: UInt16
+    public var sharedRefs: [64]UInt32
+    public var ops: PowerStepOps
+    public var opsCtx: UInt64
+
+    public comptime static func empty() -> IslandMgr {
+        IslandMgr(
+            islands: [Island.empty(); 32],
+            count: 0,
+            sharedRefs: [0; 64],
+            ops: PowerStepOps.empty(),
+            opsCtx: 0
+        )
+    }
+}
+
+public func islandStateName(_ st: IslandState) -> Str {
+    match st {
+        case .off: "OFF"
+        case .poweringUp: "POWERING_UP"
+        case .on: "ON"
+        case .idleWait: "IDLE_WAIT"
+        case .poweringDown: "POWERING_DOWN"
+        case .failed: "FAILED"
+    }
+}
+
+public func islandMgrInit(_ mgr: inout IslandMgr, ops: PowerStepOps, ctx: UInt64) {
+    mgr = IslandMgr.empty()
+    mgr.ops = ops
+    mgr.opsCtx = ctx
+}
+
+func islandCreatesCycle(_ mgr: IslandMgr, _ startParent: UInt16) -> Bool {
+    var cur = startParent
+    var hops: Int = 0
+    while hops <= MAX_ISLANDS {
+        if cur == ISLAND_NONE { return false }
+        if cur >= mgr.count || !mgr.islands[cur.to[Int]()].used { return true }
+        cur = mgr.islands[cur.to[Int]()].desc.parentId
+        hops = hops &+ 1
+    }
+    true
+}
+
+public func islandRegister(_ mgr: inout IslandMgr, _ desc: IslandDesc) throws(errno.Errno) -> UInt16 {
+    if mgr.count.to[Int]() >= MAX_ISLANDS || desc.stepCount.to[Int]() > MAX_ISLAND_STEPS {
+        throw errno.ENOSPC
+    }
+    if desc.parentId != ISLAND_NONE {
+        if desc.parentId >= mgr.count || !mgr.islands[desc.parentId.to[Int]()].used
+            || islandCreatesCycle(mgr, desc.parentId)
+        {
+            throw errno.EINVAL
+        }
+    }
+    var i: Int = 0
+    while i < desc.stepCount.to[Int]() {
+        if desc.steps[i].sharedKey.to[Int]() >= MAX_SHARED_STEPS {
+            throw errno.EINVAL
+        }
+        i = i &+ 1
+    }
+
+    let id = mgr.count
+    mgr.count = mgr.count &+ 1
+    let idx = id.to[Int]()
+    var isl = Island.empty()
+    isl.used = true
+    isl.id = id
+    isl.desc = copy desc
+    isl.failedErr = 0
+
+    if desc.alwaysOn {
+        isl.state = .on
+        isl.holdCount = 1
+        i = 0
+        while i < desc.stepCount.to[Int]() {
+            let sk = desc.steps[i].sharedKey.to[Int]()
+            if sk > 0 && sk < MAX_SHARED_STEPS {
+                mgr.sharedRefs[sk] = mgr.sharedRefs[sk] &+ 1
+            }
+            i = i &+ 1
+        }
+    } else if desc.bootOn {
+        // Inherited powered from firmware: arm break-even idle countdown so unused islands power off.
+        isl.state = .idleWait
+        isl.holdCount = 0
+        isl.idleDeadlineUs = desc.breakevenUs
+        i = 0
+        while i < desc.stepCount.to[Int]() {
+            let sk = desc.steps[i].sharedKey.to[Int]()
+            if sk > 0 && sk < MAX_SHARED_STEPS {
+                mgr.sharedRefs[sk] = mgr.sharedRefs[sk] &+ 1
+            }
+            i = i &+ 1
+        }
+        if desc.parentId != ISLAND_NONE {
+            let pid = desc.parentId.to[Int]()
+            mgr.islands[pid].holdCount = mgr.islands[pid].holdCount &+ 1
+            mgr.islands[pid].state = .on
+        }
+    } else {
+        isl.state = .off
+    }
+
+    mgr.islands[idx] = isl
+    id
+}
+
+func nameEq(_ arr: [24]UInt8, _ len: Int, _ s: Str) -> Bool {
+    let b = s.bytes()
+    if len != b.count { return false }
+    var i: Int = 0
+    while i < len {
+        if arr[i] != (b.get(i) ?? 0) { return false }
+        i = i &+ 1
+    }
+    true
+}
+
+public func islandFindByName(_ mgr: IslandMgr, _ name: Str) -> UInt16 {
+    var i: Int = 0
+    while i < mgr.count.to[Int]() {
+        if mgr.islands[i].used && nameEq(mgr.islands[i].desc.name, mgr.islands[i].desc.nameLen, name) {
+            return i.toWrapping[UInt16]()
+        }
+        i = i &+ 1
+    }
+    ISLAND_NONE
+}
+
+func runStepUp(_ mgr: inout IslandMgr, _ st: PowerStep) -> Int32 {
+    let sk = st.sharedKey.to[Int]()
+    if sk > 0 && sk < MAX_SHARED_STEPS {
+        if mgr.sharedRefs[sk] > 0 {
+            mgr.sharedRefs[sk] = mgr.sharedRefs[sk] &+ 1
+            return 0
+        }
+    }
+    var err: Int32 = 0
+    if let f = mgr.ops.stepUp {
+        err = f(mgr.opsCtx, st)
+    }
+    if err == 0 && sk > 0 && sk < MAX_SHARED_STEPS {
+        mgr.sharedRefs[sk] = 1
+    }
+    err
+}
+
+func runStepDown(_ mgr: inout IslandMgr, _ st: PowerStep) {
+    let sk = st.sharedKey.to[Int]()
+    if sk > 0 && sk < MAX_SHARED_STEPS {
+        if mgr.sharedRefs[sk] == 0 { return }
+        mgr.sharedRefs[sk] = mgr.sharedRefs[sk] &- 1
+        if mgr.sharedRefs[sk] > 0 { return }
+    }
+    if let f = mgr.ops.stepDown {
+        f(mgr.opsCtx, st)
+    }
+}
+
+func islandPowerDownNow(_ mgr: inout IslandMgr, _ id: UInt16, nowUs: UInt64) {
+    let idx = id.to[Int]()
+    if mgr.islands[idx].desc.alwaysOn { return }
+    mgr.islands[idx].state = .poweringDown
+    if let pre = mgr.ops.prePowerDown {
+        pre(mgr.opsCtx, id)
+    }
+    var r = mgr.islands[idx].desc.stepCount.to[Int]()
+    while r > 0 {
+        r = r &- 1
+        let st = mgr.islands[idx].desc.steps[r]
+        runStepDown(&mgr, st)
+    }
+    mgr.islands[idx].state = .off
+    mgr.islands[idx].idleDeadlineUs = 0
+    mgr.islands[idx].downCount = mgr.islands[idx].downCount &+ 1
+
+    let pid = mgr.islands[idx].desc.parentId
+    if pid != ISLAND_NONE && pid < mgr.count {
+        let _ = do { try islandReleaseAt(&mgr, pid, nowUs: nowUs); true } catch _ { false }
+    }
+}
+
+public func islandHoldSync(_ mgr: inout IslandMgr, _ id: UInt16, nowUs: UInt64) throws(errno.Errno) {
+    if id >= mgr.count || !mgr.islands[id.to[Int]()].used {
+        throw errno.ENOENT
+    }
+    let idx = id.to[Int]()
+    let st = mgr.islands[idx].state
+    if st == .on {
+        if mgr.islands[idx].holdCount == UInt32.max { throw errno.EOVERFLOW }
+        mgr.islands[idx].holdCount = mgr.islands[idx].holdCount &+ 1
+        return
+    }
+    if st == .idleWait {
+        // Break-even timer cancelled: zero hardware transition needed!
+        mgr.islands[idx].state = .on
+        mgr.islands[idx].idleDeadlineUs = 0
+        mgr.islands[idx].holdCount = mgr.islands[idx].holdCount &+ 1
+        mgr.islands[idx].cancelCount = mgr.islands[idx].cancelCount &+ 1
+        return
+    }
+    if st == .failed {
+        let fe = mgr.islands[idx].failedErr
+        throw if fe != 0 { errno.Errno(code: fe) } else { errno.EIO }
+    }
+    if st == .poweringUp || st == .poweringDown {
+        throw errno.EAGAIN
+    }
+
+    // Acquire parent island first if present.
+    let pid = mgr.islands[idx].desc.parentId
+    if pid != ISLAND_NONE {
+        try islandHoldSync(&mgr, pid, nowUs: nowUs)
+    }
+
+    mgr.islands[idx].state = .poweringUp
+    let sc = mgr.islands[idx].desc.stepCount.to[Int]()
+    var k: Int = 0
+    while k < sc {
+        let step = mgr.islands[idx].desc.steps[k]
+        let err = runStepUp(&mgr, step)
+        if err != 0 {
+            // Deterministic reverse rollback of completed steps k-1..0.
+            var r = k
+            while r > 0 {
+                r = r &- 1
+                let revStep = mgr.islands[idx].desc.steps[r]
+                runStepDown(&mgr, revStep)
+            }
+            if pid != ISLAND_NONE {
+                let _ = do { try islandReleaseAt(&mgr, pid, nowUs: nowUs); true } catch _ { false }
+            }
+            mgr.islands[idx].state = .failed
+            mgr.islands[idx].failedStep = k.toWrapping[UInt8]()
+            mgr.islands[idx].failedErr = err
+            mgr.islands[idx].holdCount = 0
+            mgr.islands[idx].failCount = mgr.islands[idx].failCount &+ 1
+            throw errno.Errno(code: err)
+        }
+        k = k &+ 1
+    }
+
+    mgr.islands[idx].state = .on
+    mgr.islands[idx].holdCount = 1
+    mgr.islands[idx].upCount = mgr.islands[idx].upCount &+ 1
+}
+
+public func islandReleaseAt(_ mgr: inout IslandMgr, _ id: UInt16, nowUs: UInt64) throws(errno.Errno) {
+    if id >= mgr.count || !mgr.islands[id.to[Int]()].used {
+        throw errno.ENOENT
+    }
+    let idx = id.to[Int]()
+    if mgr.islands[idx].holdCount == 0 {
+        throw errno.EINVAL
+    }
+    if mgr.islands[idx].desc.alwaysOn {
+        if mgr.islands[idx].holdCount > 1 {
+            mgr.islands[idx].holdCount = mgr.islands[idx].holdCount &- 1
+        }
+        return
+    }
+
+    mgr.islands[idx].holdCount = mgr.islands[idx].holdCount &- 1
+    if mgr.islands[idx].holdCount > 0 {
+        return
+    }
+
+    let be = mgr.islands[idx].desc.breakevenUs
+    if be == 0 {
+        islandPowerDownNow(&mgr, id, nowUs: nowUs)
+    } else {
+        let dl: UInt64 = if UInt64.max &- nowUs < be { UInt64.max } else { nowUs &+ be }
+        mgr.islands[idx].state = .idleWait
+        mgr.islands[idx].idleDeadlineUs = dl
+    }
+}
+
+public func islandTick(_ mgr: inout IslandMgr, nowUs: UInt64) -> UInt32 {
+    var poweredDown: UInt32 = 0
+    // Iterate reverse registration order (children before parents).
+    var idx = mgr.count.to[Int]()
+    while idx > 0 {
+        idx = idx &- 1
+        if !mgr.islands[idx].used || mgr.islands[idx].desc.alwaysOn {
+            continue
+        }
+        if mgr.islands[idx].state == .idleWait && mgr.islands[idx].holdCount == 0
+            && nowUs >= mgr.islands[idx].idleDeadlineUs
+        {
+            islandPowerDownNow(&mgr, idx.toWrapping[UInt16](), nowUs: nowUs)
+            poweredDown = poweredDown &+ 1
+        }
+    }
+    poweredDown
+}
+
+public func islandResetFailed(_ mgr: inout IslandMgr, _ id: UInt16) throws(errno.Errno) {
+    if id >= mgr.count || !mgr.islands[id.to[Int]()].used {
+        throw errno.ENOENT
+    }
+    let idx = id.to[Int]()
+    if mgr.islands[idx].state != .failed {
+        throw errno.EINVAL
+    }
+    mgr.islands[idx].state = .off
+    mgr.islands[idx].failedStep = 0
+    mgr.islands[idx].failedErr = 0
+    mgr.islands[idx].holdCount = 0
+}
+
+public func islandPowerDownAll(_ mgr: inout IslandMgr, nowUs: UInt64) -> UInt32 {
+    var count: UInt32 = 0
+    var idx = mgr.count.to[Int]()
+    while idx > 0 {
+        idx = idx &- 1
+        if !mgr.islands[idx].used || mgr.islands[idx].desc.alwaysOn {
+            continue
+        }
+        let st = mgr.islands[idx].state
+        if st == .on || st == .idleWait {
+            mgr.islands[idx].holdCount = 0
+            islandPowerDownNow(&mgr, idx.toWrapping[UInt16](), nowUs: nowUs)
+            count = count &+ 1
+        }
+    }
+    count
+}
+
+public func islandGetStats(_ mgr: IslandMgr) -> IslandSummary {
+    var out = IslandSummary.empty()
+    out.total = mgr.count
+    var i: Int = 0
+    while i < mgr.count.to[Int]() {
+        if mgr.islands[i].used {
+            out.totalTransitions = out.totalTransitions &+ mgr.islands[i].upCount &+ mgr.islands[i].downCount
+            match mgr.islands[i].state {
+                case .on: {
+                    out.onCount = out.onCount &+ 1
+                    out.activePowerMw = out.activePowerMw &+ mgr.islands[i].desc.activeMw
+                    out.idlePowerMw = out.idlePowerMw &+ mgr.islands[i].desc.idleMw
+                }
+                case .idleWait: {
+                    out.idleWaitCount = out.idleWaitCount &+ 1
+                    out.idlePowerMw = out.idlePowerMw &+ mgr.islands[i].desc.idleMw
+                }
+                case .off | .poweringDown: {
+                    out.offCount = out.offCount &+ 1
+                }
+                case .poweringUp: {
+                    out.onCount = out.onCount &+ 1
+                    out.activePowerMw = out.activePowerMw &+ mgr.islands[i].desc.activeMw
+                }
+                case .failed: {
+                    out.failedCount = out.failedCount &+ 1
+                }
+            }
+        }
+        i = i &+ 1
+    }
+    out
+}
+
+// =========================================================================
+// SCMI v2.0 Edge Response Validation & Decoding
+// =========================================================================
+
+public struct ScmiReply {
+    public var header: UInt32
+    public var status: Int32
+    public var payloadWords: Int
+    public var payload: [8]UInt32
+
+    public comptime static func empty() -> ScmiReply {
+        ScmiReply(header: 0, status: 0, payloadWords: 0, payload: [0; 8])
+    }
+}
+
+public func scmiValidateReply(
+    words: Span[UInt32],
+    expectedHdr: UInt32,
+    rlenBytes: UInt32
+) throws(errno.Errno) -> ScmiReply {
+    // Minimum valid SCMI response: 4-byte header + 4-byte status = 8 bytes.
+    if words.count < 2 || rlenBytes < 8 || (rlenBytes & 3) != 0 {
+        throw errno.EPROTO
+    }
+    let totalWords = (rlenBytes / 4).to[Int]()
+    if totalWords > words.count || totalWords > 10 {
+        throw errno.EPROTO
+    }
+    let w0 = words.get(0) ?? 0
+    let w1 = words.get(1) ?? 0
+    // Header must match message_id (7:0), protocol_id (17:10), token (27:18).
+    let hdrMask: UInt32 = 0x0fff_fcff
+    if (w0 & hdrMask) != (expectedHdr & hdrMask) {
+        throw errno.EPROTO
+    }
+    var out = ScmiReply.empty()
+    out.header = w0
+    out.status = w1.toWrapping[Int32]()
+    out.payloadWords = totalWords &- 2
+    var i: Int = 0
+    while i < out.payloadWords && i < 8 {
+        out.payload[i] = words.get(2 &+ i) ?? 0
+        i = i &+ 1
+    }
+    if out.status == 0 { return out }
+    if out.status == -1 { throw errno.EOPNOTSUPP }
+    if out.status == -2 { throw errno.EINVAL }
+    if out.status == -3 { throw errno.EACCES }
+    if out.status == -4 { throw errno.ENOENT }
+    if out.status == -5 { throw errno.ERANGE }
+    if out.status == -6 { throw errno.EBUSY }
+    throw errno.EIO
+}
+
+public func scmiDecodeU32(_ rep: ScmiReply, idx: Int) throws(errno.Errno) -> UInt32 {
+    if idx < 0 || idx >= rep.payloadWords || idx >= 8 {
+        throw errno.EPROTO
+    }
+    rep.payload[idx]
+}
+
+public func scmiDecodeU64(_ rep: ScmiReply, idx: Int) throws(errno.Errno) -> UInt64 {
+    if idx < 0 || idx &+ 1 >= rep.payloadWords || idx &+ 1 >= 8 {
+        throw errno.EPROTO
+    }
+    rep.payload[idx].to[UInt64]() | (rep.payload[idx &+ 1].to[UInt64]() << 32)
+}
+
+public func scmiDecodeSensorMc(_ rep: ScmiReply) throws(errno.Errno) -> Int32 {
+    let raw = try scmiDecodeU64(rep, idx: 0)
+    let val = raw.toWrapping[Int64]()
+    // Reject physically impossible readings (<-40 C or >150 C).
+    if val < -40_000 || val > 150_000 {
+        throw errno.ERANGE
+    }
+    val.toWrapping[Int32]()
+}
+
+// =========================================================================
+// Performance Domains & Unified Thermal Budget Controller
+// =========================================================================
+
+public enum EngineKind: UInt8 {
+    case cpuPerf = 0
+    case cpuMid = 1
+    case cpuEff = 2
+    case gpu = 3
+    case npu = 4
+    case vpu = 5
+    case display = 6
+}
+derive(Eq) for EngineKind
+
+public enum ThermalState: UInt8 {
+    case normal = 0
+    case passive = 1
+    case hot = 2
+    case critical = 3
+}
+derive(Eq) for ThermalState
+
+public func thermalStateName(_ st: ThermalState) -> Str {
+    match st {
+        case .normal: "NORMAL"
+        case .passive: "PASSIVE"
+        case .hot: "HOT"
+        case .critical: "CRITICAL"
+    }
+}
+
+public struct Opp {
+    public var freqKhz: UInt32
+    public var voltageMv: UInt32
+    public var powerMw: UInt32
+    public var capacity: UInt16
+
+    public comptime static func empty() -> Opp {
+        Opp(freqKhz: 0, voltageMv: 0, powerMw: 0, capacity: 0)
+    }
+}
+
+public struct PerfDomain {
+    public var used: Bool
+    public var name: [24]UInt8
+    public var nameLen: Int
+    public var kind: EngineKind
+    public var islandId: UInt16
+    public var scmiPerfId: UInt32
+    public var weight: UInt32
+    public var oppCount: UInt8
+    public var opps: [16]Opp
+
+    public var demandPct: UInt8
+    public var userMinKhz: UInt32
+    public var userMaxKhz: UInt32
+    public var budgetMw: UInt32
+
+    public var curOpp: UInt8
+    public var curFreqKhz: UInt32
+    public var curPowerMw: UInt32
+    public var curCapacity: UInt16
+
+    public comptime static func empty() -> PerfDomain {
+        PerfDomain(
+            used: false,
+            name: [0; 24],
+            nameLen: 0,
+            kind: .cpuPerf,
+            islandId: ISLAND_NONE,
+            scmiPerfId: 0,
+            weight: 100,
+            oppCount: 0,
+            opps: [Opp.empty(); 16],
+            demandPct: 0,
+            userMinKhz: 0,
+            userMaxKhz: 0,
+            budgetMw: 0,
+            curOpp: 0,
+            curFreqKhz: 0,
+            curPowerMw: 0,
+            curCapacity: 0
+        )
+    }
+}
+
+public struct ThermalSensor {
+    public var used: Bool
+    public var name: [24]UInt8
+    public var nameLen: Int
+    public var scmiSensorId: UInt32
+    public var tempMc: Int32
+    public var faulted: Bool
+    public var faultStreak: UInt8
+
+    public comptime static func empty() -> ThermalSensor {
+        ThermalSensor(
+            used: false,
+            name: [0; 24],
+            nameLen: 0,
+            scmiSensorId: 0,
+            tempMc: 0,
+            faulted: false,
+            faultStreak: 0
+        )
+    }
+}
+
+public struct ThermalGroup {
+    public var name: [24]UInt8
+    public var nameLen: Int
+    public var passiveMc: Int32
+    public var hotMc: Int32
+    public var criticalMc: Int32
+    public var fanOnMc: Int32
+    public var hysteresisMc: Int32
+
+    public var sustainableMw: UInt32
+    public var minBudgetMw: UInt32
+    public var maxBudgetMw: UInt32
+
+    public var kp: Int32
+    public var ki: Int32
+    public var kd: Int32
+    public var integralMc: Int32
+    public var prevTempMc: Int32
+    public var peakTempMc: Int32
+
+    public var state: ThermalState
+    public var groupBudgetMw: UInt32
+    public var allocatedMw: UInt32
+    public var fanPct: UInt8
+    public var pollIntervalMs: UInt32
+    public var anySensorFault: Bool
+    public var emergencyShutdown: Bool
+    public var tripCount: UInt32
+
+    public var sensorCount: UInt8
+    public var sensors: [8]ThermalSensor
+    public var domainCount: UInt8
+    public var domains: [8]PerfDomain
+
+    public comptime static func empty() -> ThermalGroup {
+        ThermalGroup(
+            name: [0; 24],
+            nameLen: 0,
+            passiveMc: 70_000,
+            hotMc: 85_000,
+            criticalMc: 95_000,
+            fanOnMc: 50_000,
+            hysteresisMc: 2_000,
+            sustainableMw: 15_000,
+            minBudgetMw: 3_500,
+            maxBudgetMw: 20_000,
+            kp: 500,
+            ki: 50,
+            kd: 100,
+            integralMc: 0,
+            prevTempMc: 0,
+            peakTempMc: 0,
+            state: .normal,
+            groupBudgetMw: 15_000,
+            allocatedMw: 0,
+            fanPct: 0,
+            pollIntervalMs: 500,
+            anySensorFault: false,
+            emergencyShutdown: false,
+            tripCount: 0,
+            sensorCount: 0,
+            sensors: [ThermalSensor.empty(); 8],
+            domainCount: 0,
+            domains: [PerfDomain.empty(); 8]
+        )
+    }
+}
+
+func copyLabel24(_ dst: inout [24]UInt8, _ s: Str) -> Int {
+    let b = s.bytes()
+    var n = b.count
+    if n > 23 { n = 23 }
+    var i: Int = 0
+    while i < 24 {
+        dst[i] = if i < n { b.get(i) ?? 0 } else { 0 }
+        i = i &+ 1
+    }
+    n
+}
+
+public func perfDomainInit(
+    name: Str,
+    kind: EngineKind,
+    islandId: UInt16,
+    scmiPerfId: UInt32,
+    weight: UInt32,
+    opps: Span[Opp]
+) -> PerfDomain {
+    var dom = PerfDomain.empty()
+    dom.used = true
+    dom.nameLen = copyLabel24(&dom.name, name)
+    dom.kind = kind
+    dom.islandId = islandId
+    dom.scmiPerfId = scmiPerfId
+    dom.weight = if weight == 0 { 100 } else { weight }
+    var n = opps.count
+    if n > MAX_OPPS { n = MAX_OPPS }
+    dom.oppCount = n.toWrapping[UInt8]()
+    var i: Int = 0
+    while i < n {
+        dom.opps[i] = opps.get(i) ?? Opp.empty()
+        i = i &+ 1
+    }
+    if n > 0 {
+        let last = n &- 1
+        dom.userMinKhz = dom.opps[0].freqKhz
+        dom.userMaxKhz = dom.opps[last].freqKhz
+        dom.budgetMw = dom.opps[last].powerMw
+        dom.curOpp = last.toWrapping[UInt8]()
+        dom.curFreqKhz = dom.opps[last].freqKhz
+        dom.curPowerMw = dom.opps[last].powerMw
+        dom.curCapacity = dom.opps[last].capacity
+    }
+    dom
+}
+
+public func perfDomainSelectOpp(_ dom: inout PerfDomain, thermallyClamped: Bool) -> UInt8 {
+    if !dom.used || dom.oppCount == 0 { return 0 }
+    let n = dom.oppCount.to[Int]()
+    let minF = dom.opps[0].freqKhz
+    let maxF = dom.opps[n &- 1].freqKhz
+
+    let dem: UInt32 = if dom.demandPct > 100 { 100 } else { dom.demandPct.to[UInt32]() }
+    let span: UInt32 = if maxF >= minF { maxF &- minF } else { 0 }
+    var targetF = minF &+ ((span.to[UInt64]() &* dem.to[UInt64]()) / 100).toWrapping[UInt32]()
+
+    if dom.userMinKhz > targetF { targetF = dom.userMinKhz }
+    if dom.userMaxKhz > 0 && targetF > dom.userMaxKhz { targetF = dom.userMaxKhz }
+
+    var chosen: Int = 0
+    var i: Int = 0
+    while i < n {
+        if dom.userMaxKhz > 0 && dom.opps[i].freqKhz > dom.userMaxKhz && i > 0 {
+            break
+        }
+        chosen = i
+        if dom.opps[i].freqKhz >= targetF {
+            break
+        }
+        i = i &+ 1
+    }
+
+    // Hard thermal power-budget ceiling always overrides demand and userMinKhz!
+    if thermallyClamped {
+        chosen = 0
+    } else {
+        while chosen > 0 && dom.opps[chosen].powerMw > dom.budgetMw {
+            chosen = chosen &- 1
+        }
+    }
+
+    dom.curOpp = chosen.toWrapping[UInt8]()
+    dom.curFreqKhz = dom.opps[chosen].freqKhz
+    dom.curPowerMw = dom.opps[chosen].powerMw
+    dom.curCapacity = dom.opps[chosen].capacity
+    dom.curOpp
+}
+
+public func thermalGroupInit(
+    _ grp: inout ThermalGroup,
+    name: Str,
+    passiveMc: Int32,
+    hotMc: Int32,
+    criticalMc: Int32,
+    sustainableMw: UInt32,
+    minMw: UInt32,
+    maxMw: UInt32
+) {
+    grp = ThermalGroup.empty()
+    grp.nameLen = copyLabel24(&grp.name, name)
+    grp.passiveMc = passiveMc
+    grp.hotMc = if hotMc > passiveMc { hotMc } else { passiveMc &+ 10_000 }
+    grp.criticalMc = if criticalMc > grp.hotMc { criticalMc } else { grp.hotMc &+ 10_000 }
+    grp.fanOnMc = if passiveMc > 20_000 { passiveMc &- 20_000 } else { 45_000 }
+    grp.hysteresisMc = 2_000
+
+    grp.minBudgetMw = if minMw == 0 { 1_000 } else { minMw }
+    grp.sustainableMw = if sustainableMw < grp.minBudgetMw { grp.minBudgetMw } else { sustainableMw }
+    grp.maxBudgetMw = if maxMw < grp.sustainableMw { grp.sustainableMw } else { maxMw }
+
+    grp.kp = 500
+    grp.ki = 50
+    grp.kd = 100
+    grp.state = .normal
+    grp.groupBudgetMw = grp.sustainableMw
+    grp.pollIntervalMs = 500
+}
+
+public func thermalGroupAddSensor(
+    _ grp: inout ThermalGroup,
+    name: Str,
+    scmiSensorId: UInt32,
+    initialMc: Int32
+) throws(errno.Errno) -> UInt8 {
+    if grp.sensorCount.to[Int]() >= MAX_GROUP_SENSORS { throw errno.ENOSPC }
+    let idx = grp.sensorCount
+    grp.sensorCount = grp.sensorCount &+ 1
+    var s = ThermalSensor.empty()
+    s.used = true
+    s.nameLen = copyLabel24(&s.name, name)
+    s.scmiSensorId = scmiSensorId
+    s.tempMc = initialMc
+    grp.sensors[idx.to[Int]()] = s
+    idx
+}
+
+public func thermalGroupAddDomain(
+    _ grp: inout ThermalGroup,
+    _ dom: PerfDomain
+) throws(errno.Errno) -> UInt8 {
+    if grp.domainCount.to[Int]() >= MAX_GROUP_DOMAINS { throw errno.ENOSPC }
+    let idx = grp.domainCount
+    grp.domainCount = grp.domainCount &+ 1
+    var d = copy dom
+    d.used = true
+    grp.domains[idx.to[Int]()] = d
+    idx
+}
+
+public func thermalGroupUpdateSensor(
+    _ grp: inout ThermalGroup,
+    idx: UInt8,
+    tempMc: Int32,
+    readOk: Bool
+) throws(errno.Errno) {
+    let i = idx.to[Int]()
+    if idx >= grp.sensorCount || !grp.sensors[i].used { throw errno.ENOENT }
+    if !readOk || tempMc < -40_000 || tempMc > 150_000 {
+        grp.sensors[i].faulted = true
+        if grp.sensors[i].faultStreak < 255 {
+            grp.sensors[i].faultStreak = grp.sensors[i].faultStreak &+ 1
+        }
+        throw errno.EIO
+    }
+    grp.sensors[i].tempMc = tempMc
+    grp.sensors[i].faulted = false
+    grp.sensors[i].faultStreak = 0
+}
+
+public func thermalGroupSetDemand(_ grp: inout ThermalGroup, domIdx: UInt8, demandPct: UInt8) {
+    let i = domIdx.to[Int]()
+    if domIdx >= grp.domainCount || !grp.domains[i].used { return }
+    grp.domains[i].demandPct = if demandPct > 100 { 100 } else { demandPct }
+}
+
+public func thermalGroupSetUserLimit(_ grp: inout ThermalGroup, domIdx: UInt8, minKhz: UInt32, maxKhz: UInt32) {
+    let i = domIdx.to[Int]()
+    if domIdx >= grp.domainCount || !grp.domains[i].used { return }
+    if minKhz > 0 { grp.domains[i].userMinKhz = minKhz }
+    if maxKhz > 0 { grp.domains[i].userMaxKhz = maxKhz }
+    if grp.domains[i].userMinKhz > grp.domains[i].userMaxKhz && grp.domains[i].userMaxKhz > 0 {
+        grp.domains[i].userMinKhz = grp.domains[i].userMaxKhz
+    }
+}
+
+public func thermalGroupResetEmergency(_ grp: inout ThermalGroup) {
+    grp.emergencyShutdown = false
+    grp.state = .normal
+    grp.integralMc = 0
+}
+
+// Compile-time `@nopanic @without(Alloc)` critical emergency trip clamp (docs/lld/thermal-budget.md).
+@nopanic
+@without(Alloc)
+public func thermalEmergencyClamp(_ grp: inout ThermalGroup, offMask: UInt32) {
+    if !grp.emergencyShutdown {
+        grp.tripCount = grp.tripCount &+ 1
+    }
+    grp.emergencyShutdown = true
+    grp.state = .critical
+    grp.groupBudgetMw = grp.minBudgetMw
+    grp.fanPct = 100
+    grp.pollIntervalMs = 25
+
+    var allocSum: UInt32 = 0
+    let nd = grp.domainCount.to[Int]()
+    var i: Int = 0
+    var bit: UInt32 = 1
+    while i < nd && i < MAX_GROUP_DOMAINS {
+        let isOff = (offMask & bit) != 0
+        let _ = grp.domains.mutSpan().withMutElement(at: i, { d =>
+            if d.used && d.oppCount > 0 {
+                if let opp0 = d.opps.span().get(0) {
+                    d.budgetMw = opp0.powerMw
+                    d.curOpp = 0
+                    d.curFreqKhz = opp0.freqKhz
+                    d.curPowerMw = if isOff { 0 } else { opp0.powerMw }
+                    d.curCapacity = opp0.capacity
+                    if !isOff {
+                        allocSum = allocSum &+ opp0.powerMw
+                    }
+                }
+            }
+        })
+        bit = bit &+ bit
+        i = i &+ 1
+    }
+    grp.allocatedMw = allocSum
+}
+
+public func domainOffMaskFromIslands(_ grp: ThermalGroup, _ islands: IslandMgr) -> UInt32 {
+    var mask: UInt32 = 0
+    var i: Int = 0
+    while i < grp.domainCount.to[Int]() && i < MAX_GROUP_DOMAINS {
+        let iid = grp.domains[i].islandId
+        if iid != ISLAND_NONE && iid < islands.count {
+            let st = islands.islands[iid.to[Int]()].state
+            if st == .off || st == .failed {
+                mask = mask | (1 << i.toWrapping[UInt32]())
+            }
+        }
+        i = i &+ 1
+    }
+    mask
+}
+
+public func thermalGroupStep(_ grp: inout ThermalGroup, offMask: UInt32) {
+    // 1. Aggregate peak sensor temperature & check faults.
+    var peak: Int32 = -40_000
+    var haveValid = false
+    var sensorFault = false
+    var i: Int = 0
+    while i < grp.sensorCount.to[Int]() {
+        if grp.sensors[i].used {
+            if grp.sensors[i].faulted {
+                sensorFault = true
+            } else {
+                if !haveValid || grp.sensors[i].tempMc > peak {
+                    peak = grp.sensors[i].tempMc
+                    haveValid = true
+                }
+            }
+        }
+        i = i &+ 1
+    }
+    if !haveValid {
+        peak = grp.hotMc
+        sensorFault = true
+    }
+    grp.anySensorFault = sensorFault
+    grp.prevTempMc = grp.peakTempMc
+    grp.peakTempMc = peak
+
+    // 2. Latched critical emergency trip — never relaxed automatically!
+    if grp.emergencyShutdown || peak >= grp.criticalMc {
+        thermalEmergencyClamp(&grp, offMask: offMask)
+        return
+    }
+
+    // 3. State classification with hysteresis & adaptive poll interval.
+    let prevSt = grp.state
+    if sensorFault || peak >= grp.hotMc {
+        grp.state = .hot
+        if prevSt != .hot { grp.tripCount = grp.tripCount &+ 1 }
+        grp.pollIntervalMs = 25
+    } else if peak >= grp.passiveMc
+        || ((prevSt == .passive || prevSt == .hot) && peak >= grp.passiveMc &- grp.hysteresisMc)
+    {
+        grp.state = .passive
+        if prevSt == .normal { grp.tripCount = grp.tripCount &+ 1 }
+        grp.pollIntervalMs = 25
+    } else {
+        grp.state = .normal
+        grp.pollIntervalMs = if peak >= grp.passiveMc &- 10_000 { 100 } else { 500 }
+    }
+
+    // 4. Integer PID controller -> group power budget in mW.
+    if grp.state == .hot {
+        grp.groupBudgetMw = grp.minBudgetMw
+        grp.fanPct = 100
+    } else {
+        let errMc = grp.passiveMc &- peak
+        var newInt: Int64 = grp.integralMc.to[Int64]() &+ errMc.to[Int64]()
+        if newInt > 200_000 { newInt = 200_000 }
+        if newInt < -200_000 { newInt = -200_000 }
+        grp.integralMc = newInt.toWrapping[Int32]()
+
+        let derivMc = grp.prevTempMc &- peak
+        let pTerm: Int64 = (grp.kp.to[Int64]() &* errMc.to[Int64]()) / 1000
+        let iTerm: Int64 = (grp.ki.to[Int64]() &* grp.integralMc.to[Int64]()) / 10_000
+        let dTerm: Int64 = (grp.kd.to[Int64]() &* derivMc.to[Int64]()) / 1000
+        var rawMw: Int64 = grp.sustainableMw.to[Int64]() &+ pTerm &+ iTerm &+ dTerm
+        if rawMw < grp.minBudgetMw.to[Int64]() { rawMw = grp.minBudgetMw.to[Int64]() }
+        if rawMw > grp.maxBudgetMw.to[Int64]() { rawMw = grp.maxBudgetMw.to[Int64]() }
+        grp.groupBudgetMw = rawMw.toWrapping[UInt32]()
+
+        // Fan curve with hysteresis: 0% below fanOnMc - hyst, linear 15..100% up to hotMc.
+        if peak <= grp.fanOnMc &- grp.hysteresisMc {
+            grp.fanPct = 0
+        } else if peak >= grp.hotMc {
+            grp.fanPct = 100
+        } else if peak >= grp.fanOnMc {
+            let num: Int64 = (peak &- grp.fanOnMc).to[Int64]()
+            let den: Int64 = (grp.hotMc &- grp.fanOnMc).to[Int64]()
+            var pct: UInt32 = if den > 0 { ((num &* 100) / den).toWrapping[UInt32]() } else { 100 }
+            if pct > 100 { pct = 100 }
+            if pct < 15 { pct = 15 }
+            grp.fanPct = pct.toWrapping[UInt8]()
+        }
+    }
+
+    // 5. Divide groupBudgetMw strictly across active engines by demand * weight.
+    var reqMw: [8]UInt32 = [0; 8]
+    var floorMw: [8]UInt32 = [0; 8]
+    var score: [8]UInt64 = [0; 8]
+    var totalReq: UInt32 = 0
+    var totalFloor: UInt32 = 0
+    var totalScore: UInt64 = 0
+
+    let nd = grp.domainCount.to[Int]()
+    i = 0
+    while i < nd && i < MAX_GROUP_DOMAINS {
+        let isOff = (offMask & (1 << i.toWrapping[UInt32]())) != 0
+        if !grp.domains[i].used || grp.domains[i].oppCount == 0 || isOff {
+            grp.domains[i].budgetMw = 0
+            if grp.domains[i].used && grp.domains[i].oppCount > 0 {
+                let _ = perfDomainSelectOpp(&grp.domains[i], thermallyClamped: true)
+                grp.domains[i].curPowerMw = 0
+            }
+            i = i &+ 1
+            continue
+        }
+        let maxP = grp.domains[i].opps[(grp.domains[i].oppCount &- 1).to[Int]()].powerMw
+        let minP = grp.domains[i].opps[0].powerMw
+        let dem: UInt32 = if grp.domains[i].demandPct > 100 { 100 } else { grp.domains[i].demandPct.to[UInt32]() }
+        let spanP: UInt32 = if maxP >= minP { maxP &- minP } else { 0 }
+        let r = minP &+ ((spanP.to[UInt64]() &* dem.to[UInt64]()) / 100).toWrapping[UInt32]()
+        reqMw[i] = r
+        floorMw[i] = minP
+        totalReq = totalReq &+ r
+        totalFloor = totalFloor &+ minP
+        if r > minP {
+            score[i] = (r &- minP).to[UInt64]() &* grp.domains[i].weight.to[UInt64]()
+            totalScore = totalScore &+ score[i]
+        }
+        i = i &+ 1
+    }
+
+    let budget = grp.groupBudgetMw
+    var grantedSum: UInt32 = 0
+
+    if totalReq <= budget {
+        i = 0
+        while i < nd && i < MAX_GROUP_DOMAINS {
+            if grp.domains[i].used && grp.domains[i].oppCount > 0 && reqMw[i] > 0 {
+                grp.domains[i].budgetMw = reqMw[i]
+                let _ = perfDomainSelectOpp(&grp.domains[i], thermallyClamped: false)
+                grantedSum = grantedSum &+ grp.domains[i].curPowerMw
+            }
+            i = i &+ 1
+        }
+    } else if budget <= totalFloor {
+        i = 0
+        while i < nd && i < MAX_GROUP_DOMAINS {
+            if grp.domains[i].used && grp.domains[i].oppCount > 0 && reqMw[i] > 0 {
+                let share: UInt32 = if totalFloor > 0 {
+                    ((budget.to[UInt64]() &* floorMw[i].to[UInt64]()) / totalFloor.to[UInt64]()).toWrapping[UInt32]()
+                } else { 0 }
+                grp.domains[i].budgetMw = share
+                let _ = perfDomainSelectOpp(&grp.domains[i], thermallyClamped: true)
+                grantedSum = grantedSum &+ grp.domains[i].curPowerMw
+            }
+            i = i &+ 1
+        }
+    } else {
+        let extra = budget &- totalFloor
+        var usedExtra: UInt32 = 0
+        i = 0
+        while i < nd && i < MAX_GROUP_DOMAINS {
+            if grp.domains[i].used && grp.domains[i].oppCount > 0 && reqMw[i] > 0 {
+                var add: UInt32 = 0
+                if totalScore > 0 && score[i] > 0 {
+                    add = ((score[i] &* extra.to[UInt64]()) / totalScore).toWrapping[UInt32]()
+                    let maxAdd = reqMw[i] &- floorMw[i]
+                    if add > maxAdd { add = maxAdd }
+                    if usedExtra &+ add > extra { add = extra &- usedExtra }
+                    usedExtra = usedExtra &+ add
+                }
+                grp.domains[i].budgetMw = floorMw[i] &+ add
+                let _ = perfDomainSelectOpp(&grp.domains[i], thermallyClamped: false)
+                grantedSum = grantedSum &+ grp.domains[i].curPowerMw
+            }
+            i = i &+ 1
+        }
+    }
+
+    grp.allocatedMw = grantedSum
+}

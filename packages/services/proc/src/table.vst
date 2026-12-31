@@ -11,6 +11,7 @@ forbid RawMemory, Mmio, Asm, Extern
 
 import arch.trap
 import arch.uaccess
+import core.exec_platform
 import core.exec_sched
 import core.mem_vmspace
 import foundation.errno
@@ -286,6 +287,39 @@ struct ProcTable {
 }
 
 static gProcs: sync.SpinLock[ProcTable] = sync.SpinLock[ProcTable].make(ProcTable.empty())
+
+// Zero-lock syscall fast-path guards (mutated under gProcs, read locklessly on syscall entry/exit).
+static gAnyCapMode: Atomic[UInt32] = Atomic(0)
+static gProcWorkMask: [64]Atomic[UInt32] = [Atomic(0); 64]
+
+func markProcWork(_ pid: UInt32) {
+    gProcWorkMask[(pid & 63).to[Int]()].store(1, order: .release)
+    exec_platform.platformSetProcWork(pid, 1)
+}
+
+func refreshProcWorkBucketLocked(_ tbl: ProcTable, _ pid: UInt32) {
+    let bkt = pid & 63
+    var anyLeft = false
+    var si: Int = 0
+    while si < MAX_PROCS {
+        let st = tbl.slots[si].stage
+        if (st == STAGE_ALIVE || st == STAGE_STOPPED) && (tbl.slots[si].pid & 63) == bkt {
+            let pbits = tbl.slots[si].sig.pending.bits[0]
+                | tbl.slots[si].sig.pending.bits[1]
+                | tbl.slots[si].sig.pending.bits[2]
+                | tbl.slots[si].sig.pending.bits[3]
+            if st == STAGE_STOPPED || pbits != 0 || tbl.slots[si].itimerDeadline != 0 {
+                anyLeft = true
+                break
+            }
+        }
+        si = si &+ 1
+    }
+    if !anyLeft {
+        gProcWorkMask[bkt.to[Int]()].store(0, order: .release)
+        exec_platform.platformSetProcWork(pid, 0)
+    }
+}
 
 public func procInit() {
     tty.ttyRegisterSignalCallback(procKillPgrp)
@@ -686,12 +720,14 @@ public func procGetUmaskForPid(_ targetPid: UInt32) -> UInt32? {
 }
 
 public func procInCapMode() -> Bool {
+    if gAnyCapMode.load(order: .relaxed) == 0 { return false }
     let pid = curPid()
     gProcs.withLock({ tbl => if let i = findSlotByPidLocked(tbl, pid) { tbl.slots[i].capMode } else { false } })
 }
 
 public func procEnterCapMode() {
     let pid = curPid()
+    gAnyCapMode.store(1, order: .release)
     gProcs.withLock({ tbl =>
         if let i = findSlotByPidLocked(tbl, pid) {
             tbl.slots[i].capMode = true
@@ -1091,6 +1127,7 @@ public func procPostSignalToPid(_ targetPid: UInt32, sig: Int) -> Bool {
                     wakeParent = tbl.slots[idx].ppid
                 }
                 signals.sigPost(&tbl.slots[idx].sig, sig: sig)
+                markProcWork(targetPid)
                 return true
             }
             if sig == signals.SIGKILL && st == STAGE_STOPPED {
@@ -1098,6 +1135,7 @@ public func procPostSignalToPid(_ targetPid: UInt32, sig: Int) -> Bool {
                 wakeStop = true
             }
             signals.sigPost(&tbl.slots[idx].sig, sig: sig)
+            markProcWork(targetPid)
             return true
         }
         false
@@ -1257,9 +1295,11 @@ public func procSigPending() -> signals.SigSet {
 public func procSigFastblock(cmd: Int32, ptrVa: UInt64) throws(errno.Errno) {
     let lwp = curLwpid()
     if cmd == SIGFASTBLOCK_SETPTR {
+        let myPid = curPid()
         gProcs.withLock({ tbl =>
             if let ti = findThreadByLwpLocked(tbl, lwp) {
                 tbl.threads[ti].sigfastblockVa = ptrVa
+                if ptrVa != 0 { markProcWork(myPid) }
             }
         })
         return
@@ -1274,6 +1314,7 @@ public func procSigFastblock(cmd: Int32, ptrVa: UInt64) throws(errno.Errno) {
     }
     if cmd == SIGFASTBLOCK_UNBLOCK {
         // Pending signals will be checked on return from syscall in procBeforeUserReturn.
+        markProcWork(curPid())
         return
     }
     throw errno.EINVAL
@@ -1357,6 +1398,11 @@ public func procSetItimerReal(valTicks: UInt64, intvTicks: UInt64) -> (UInt64, U
             let oldIntv = tbl.slots[i].itimerInterval
             tbl.slots[i].itimerDeadline = if valTicks > 0 { now &+ valTicks } else { 0 }
             tbl.slots[i].itimerInterval = intvTicks
+            if valTicks > 0 {
+                markProcWork(pid)
+            } else {
+                refreshProcWorkBucketLocked(tbl, pid)
+            }
             return (oldRem, oldIntv)
         }
         (0, 0)
@@ -1375,6 +1421,7 @@ func checkItimer(_ pid: UInt32) {
                     tbl.slots[i].itimerDeadline = 0
                 }
                 signals.sigPost(&tbl.slots[i].sig, sig: signals.SIGALRM)
+                markProcWork(pid)
                 return true
             }
         }
@@ -1386,6 +1433,9 @@ func checkItimer(_ pid: UInt32) {
 public func procBeforeUserReturn(_ tf: inout trap.TrapFrame) using exec_sched.Sleepable {
     let pid = curPid()
     if pid == 0 { return }
+    if gProcWorkMask[(pid & 63).to[Int]()].load(order: .acquire) == 0 {
+        return
+    }
     checkItimer(pid)
 
     // Block while process is STOPPED until SIGCONT or SIGKILL transitions it back to ALIVE.
@@ -1426,11 +1476,14 @@ public func procBeforeUserReturn(_ tf: inout trap.TrapFrame) using exec_sched.Sl
                     parentToWake = tbl.slots[i].ppid
                     if let pi = findSlotByPidLocked(tbl, parentToWake) {
                         signals.sigPost(&tbl.slots[pi].sig, sig: signals.SIGCHLD)
+                        markProcWork(parentToWake)
                     }
                 }
                 return d
             }
         }
+        // Clear work flag for this bucket when no slot in the bucket has pending work.
+        refreshProcWorkBucketLocked(tbl, pid)
         nil
     })
     if let del = delOpt {
@@ -1712,7 +1765,6 @@ public func procUmtxOp(
 // MARK: - User Fault Handler (demand paging, COW, or SIGSEGV/SIGILL)
 
 public func procHandleUserFault(_ info: inout trap.TrapInfo, _ tf: inout trap.TrapFrame) using exec_sched.Sleepable -> UInt8 {
-    let _ = trap.tfPc(tf)
     if info.kind == trap.TRAP_PAGE_FAULT {
         let vmId = exec_sched.threadCurrentVmSpace()
         if vmId != mem_vmspace.VMSPACE_NONE {
@@ -1749,6 +1801,7 @@ public func procHandleUserFault(_ info: inout trap.TrapInfo, _ tf: inout trap.Tr
                     tbl.slots[idx].sig.actions[sig &- 1].handler = signals.SIG_DFL
                 }
                 signals.sigPost(&tbl.slots[idx].sig, sig: sig)
+                markProcWork(myPid)
             }
         })
         return trap.TRAP_HANDLED
@@ -1785,7 +1838,12 @@ public func procFork(_ parentTf: trap.TrapFrame, isVfork: Bool) using exec_sched
         throw errno.EINVAL
     }
 
-    let childVm = try mem_vmspace.vmSpaceFork(parentVm)
+    let childVm: UInt32 = if isVfork {
+        mem_vmspace.vmSpaceRetain(parentVm)
+        parentVm
+    } else {
+        try mem_vmspace.vmSpaceFork(parentVm)
+    }
     var childTf = copy parentTf
     trap.tfSetForkChild(&childTf)
     let parentTls = uaccess.archGetTlsBase()
@@ -1911,7 +1969,9 @@ public func procFork(_ parentTf: trap.TrapFrame, isVfork: Bool) using exec_sched
     fireProcEvent(parentPid, PROC_EV_FORK, childPid.to[UInt64]())
 
     if isVfork {
+        let vfKey = WCHAN_VFORK_BASE | childPid.to[UInt64]()
         while true {
+            let gen = exec_sched.wchanGen(vfKey)
             let waiting: Bool = gProcs.withLock({ tbl =>
                 if let ci = findSlotByPidLocked(tbl, childPid) {
                     tbl.slots[ci].stage == STAGE_ALIVE && tbl.slots[ci].vforkParentPid == parentPid
@@ -1920,7 +1980,7 @@ public func procFork(_ parentTf: trap.TrapFrame, isVfork: Bool) using exec_sched
                 }
             })
             if !waiting { break }
-            exec_sched.wchanSleep(key: WCHAN_VFORK_BASE | childPid.to[UInt64](), timeoutMs: 20)
+            exec_sched.wchanSleepGen(key: vfKey, expectedGen: gen, timeoutMs: 20)
         }
     }
     childPid
@@ -2125,6 +2185,7 @@ public func procExit(code: Int32, signaled: Bool) -> Never {
             par = tbl.slots[me].ppid
             if let pi = findSlotByPidLocked(tbl, par) {
                 signals.sigPost(&tbl.slots[pi].sig, sig: signals.SIGCHLD)
+                markProcWork(par)
             }
         }
         (par, anyReparentedZombie)
@@ -2151,7 +2212,9 @@ public func procWait4(
     let myPid = curPid()
     let myPgrp = try procGetPgrp(0)
 
+    let waitKey = WCHAN_WAIT_BASE | myPid.to[UInt64]()
     while true {
+        let gen = exec_sched.wchanGen(waitKey)
         let (foundPid, status, hasMatch): (UInt32, Int32, Bool) = gProcs.withLock({ tbl =>
             var matchedAny = false
             var i: Int = 0
@@ -2210,7 +2273,7 @@ public func procWait4(
         if procHasPendingSig() {
             throw errno.EINTR
         }
-        exec_sched.wchanSleep(key: WCHAN_WAIT_BASE | myPid.to[UInt64](), timeoutMs: 20)
+        exec_sched.wchanSleepGen(key: waitKey, expectedGen: gen, timeoutMs: 20)
     }
 }
 

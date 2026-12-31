@@ -1,0 +1,21 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+// expect-error: [forbidden-capability]
+// Negative probe (M7): `@nopanic @without(Alloc)` thermal emergency trip rejects allocating calls.
+
+module probe_neg_alloc_in_thermal_emergency
+
+func allocTelemetry(_ peakMc: Int32) using Alloc -> Int32 {
+    peakMc
+}
+
+@nopanic
+@without(Alloc)
+func thermalEmergencyTrip(_ peakMc: Int32) -> Int32 {
+    allocTelemetry(peakMc) // ERROR: cannot call `using Alloc` from `@without(Alloc)`
+}
+
+func main() -> Int32 {
+    let _ = thermalEmergencyTrip(97_000)
+    0
+}

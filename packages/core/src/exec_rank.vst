@@ -32,34 +32,31 @@ public func rankEnable() {
 }
 
 public func rankDepth() -> UInt32 {
-    if gRanksEnabled.load(order: .acquire) == 0 {
+    if gRanksEnabled.load(order: .relaxed) == 0 {
         return 0
     }
-    let saved = console.platformIrqSave()
     let cid = percpu.archCpuId().to[Int]()
     var d: UInt32 = 0
     if cid < types.MAX_CPUS {
-        // Safety: interrupts masked gives CPU `cid` exclusive access to its rank stack.
+        // Safety: each CPU's rank depth is balanced to 0 outside spinlocks by its own lock/unlock pairs.
         with RawMemory {
             let p = gRanks.ptr().cast[CpuRankStack]().offset(by: cid)
             let sp = Span.raw(p, count: 1)
             d = sp[0].depth
         }
     }
-    console.platformIrqRestore(saved)
     d
 }
 
 public func rankAssertNoSpinlocks(_ whereStr: Str) {
-    if gRanksEnabled.load(order: .acquire) == 0 {
+    if gRanksEnabled.load(order: .relaxed) == 0 {
         return
     }
-    let saved = console.platformIrqSave()
     let cid = percpu.archCpuId().to[Int]()
     var depth: UInt32 = 0
     var top: UInt8 = 0
     if cid < types.MAX_CPUS {
-        // Safety: interrupts masked gives CPU `cid` exclusive access to its rank stack.
+        // Safety: local CPU rank stack depth is 0 whenever no spinlock is held.
         with RawMemory {
             let p = gRanks.ptr().cast[CpuRankStack]().offset(by: cid)
             let sp = Span.raw(p, count: 1)
@@ -69,7 +66,6 @@ public func rankAssertNoSpinlocks(_ whereStr: Str) {
             }
         }
     }
-    console.platformIrqRestore(saved)
     if depth != 0 {
         var lb = log.LogBuf.empty()
         lb.appendStr("WITNESS: sleep/resched holding spinlock cpu=")

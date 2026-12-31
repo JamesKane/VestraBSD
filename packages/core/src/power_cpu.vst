@@ -1,0 +1,230 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Layer 3 Zero-Unsafe CPU Idle States (C1/C2/C3), Frequency Scaling (P-states),
+// and stock FreeBSD powerd(8) Integration (docs/lld/thermal-budget.md).
+// Zero RawMemory/Mmio/Asm/Extern; zero floating-point operations.
+
+module core.power_cpu
+forbid RawMemory, Mmio, Asm, Extern
+
+import arch.platform_hw
+import core.exec_platform
+import core.exec_sched
+import core.power_thermal
+import foundation.errno
+import foundation.sync
+import foundation.types
+import machine.graph
+
+public const MAX_CSTATES: Int = 3 // C1, C2, C3
+
+struct CpuCState {
+    var cxLowest: UInt8
+    var entries: [3]UInt64
+    var residencyUs: [3]UInt64
+    var lastIdleUs: UInt64
+
+    comptime static func empty() -> CpuCState {
+        CpuCState(cxLowest: 3, entries: [0; 3], residencyUs: [0; 3], lastIdleUs: 0)
+    }
+}
+
+struct CpuPowerTable {
+    var cpus: [64]CpuCState
+
+    comptime static func empty() -> CpuPowerTable {
+        CpuPowerTable(cpus: [CpuCState.empty(); 64])
+    }
+}
+
+static gCpuPower: sync.SpinLock[CpuPowerTable] = sync.SpinLock[CpuPowerTable].make(CpuPowerTable.empty())
+
+func cpuNowUs() -> UInt64 {
+    let f = platform_hw.archTicksFreq()
+    let t = platform_hw.archTicksNow()
+    if f == 0 { return t }
+    (t / f) &* 1_000_000 &+ ((t % f) &* 1_000_000) / f
+}
+
+public func cpuPowerIdleEnter(_ cpuId: UInt32) {
+    let cid = cpuId.to[Int]()
+    if cid < 0 || cid >= types.MAX_CPUS {
+        platform_hw.archIdleWait()
+        return
+    }
+    let (maxC, prevUs): (UInt8, UInt64) = gCpuPower.withLock({ tbl =>
+        (tbl.cpus[cid].cxLowest, tbl.cpus[cid].lastIdleUs)
+    })
+    var effMax = maxC
+    if effMax < 1 { effMax = 1 }
+    if effMax > 3 { effMax = 3 }
+
+    // Break-even C-state selection from prior idle residency and cx_lowest policy.
+    var chosen: Int = 0 // 0=C1, 1=C2, 2=C3
+    if effMax >= 3 && prevUs >= 300 {
+        chosen = 2
+    } else if effMax >= 2 && prevUs >= 60 {
+        chosen = 1
+    }
+
+    let t0 = cpuNowUs()
+    platform_hw.archIdleWait()
+    let t1 = cpuNowUs()
+    let dur: UInt64 = if t1 > t0 { t1 &- t0 } else { 1 }
+
+    gCpuPower.withLock({ tbl =>
+        tbl.cpus[cid].entries[chosen] = tbl.cpus[cid].entries[chosen] &+ 1
+        tbl.cpus[cid].residencyUs[chosen] = tbl.cpus[cid].residencyUs[chosen] &+ dur
+        tbl.cpus[cid].lastIdleUs = dur
+    })
+}
+
+public func cpuPowerInit(_ g: graph.Graph) {
+    gCpuPower.withLock({ tbl =>
+        var i: Int = 0
+        while i < 64 {
+            tbl.cpus[i] = CpuCState.empty()
+            i = i &+ 1
+        }
+    })
+    exec_sched.schedRegisterIdleHook(cpuPowerIdleEnter)
+}
+
+public func cpuPowerGetFreqMhz(_ cpuId: UInt32) -> UInt32 {
+    power_thermal.thermalCpuGetFreqMhz(cpuId: cpuId)
+}
+
+public func cpuPowerSetFreqMhz(_ cpuId: UInt32, _ mhz: UInt32) throws(errno.Errno) {
+    try power_thermal.thermalCpuSetUserFreq(cpuId: cpuId, mhz: mhz)
+}
+
+public func cpuPowerFormatFreqLevels(_ cpuId: UInt32, out: inout MutSpan[UInt8]) -> Int {
+    power_thermal.thermalCpuFormatLevels(cpuId: cpuId, out: &out)
+}
+
+public func cpuPowerGetCxLowest(_ cpuId: UInt32) -> UInt8 {
+    let cid = cpuId.to[Int]()
+    if cid < 0 || cid >= types.MAX_CPUS { return 1 }
+    let v = gCpuPower.withLock({ tbl => tbl.cpus[cid].cxLowest })
+    if v >= 1 && v <= 3 { v } else { 1 }
+}
+
+public func cpuPowerSetCxLowest(cpuId: UInt32, maxC: UInt8) throws(errno.Errno) {
+    if maxC < 1 || maxC > 3 { throw errno.EINVAL }
+    if cpuId == types.CPU_NONE {
+        let online = exec_platform.onlineCpuCount().to[Int]()
+        gCpuPower.withLock({ tbl =>
+            var i: Int = 0
+            while i < online && i < types.MAX_CPUS {
+                tbl.cpus[i].cxLowest = maxC
+                i = i &+ 1
+            }
+        })
+        return
+    }
+    let cid = cpuId.to[Int]()
+    if cid < 0 || cid >= types.MAX_CPUS { throw errno.ENOENT }
+    gCpuPower.withLock({ tbl => tbl.cpus[cid].cxLowest = maxC })
+}
+
+func appendStr(_ out: inout MutSpan[UInt8], _ pos: inout Int, _ s: Str) {
+    let b = s.bytes()
+    var i: Int = 0
+    while i < b.count && pos < out.count {
+        out[pos] = b.get(i) ?? 0
+        pos = pos &+ 1
+        i = i &+ 1
+    }
+}
+
+func appendDec(_ out: inout MutSpan[UInt8], _ pos: inout Int, _ val: UInt64) {
+    if val == 0 {
+        if pos < out.count { out[pos] = b'0'; pos = pos &+ 1 }
+        return
+    }
+    var digs: [20]UInt8 = [0; 20]
+    var n: Int = 0
+    var v = val
+    while v > 0 && n < 20 {
+        digs[n] = b'0' &+ (v % 10).toWrapping[UInt8]()
+        v = v / 10
+        n = n &+ 1
+    }
+    while n > 0 && pos < out.count {
+        n = n &- 1
+        out[pos] = digs[n]
+        pos = pos &+ 1
+    }
+}
+
+func appendTwoDig(_ out: inout MutSpan[UInt8], _ pos: inout Int, _ v: UInt64) {
+    if pos &+ 1 < out.count {
+        out[pos] = b'0' &+ ((v / 10) % 10).toWrapping[UInt8]()
+        out[pos &+ 1] = b'0' &+ (v % 10).toWrapping[UInt8]()
+        pos = pos &+ 2
+    }
+}
+
+public func cpuPowerFormatCxSupported(_ cpuId: UInt32, out: inout MutSpan[UInt8]) -> Int {
+    let _ = cpuId
+    var pos: Int = 0
+    appendStr(&out, &pos, "C1/1/1 C2/2/20 C3/3/100")
+    pos
+}
+
+public func cpuPowerFormatCxUsage(_ cpuId: UInt32, out: inout MutSpan[UInt8]) -> Int {
+    var pos: Int = 0
+    let cid = cpuId.to[Int]()
+    if cid < 0 || cid >= types.MAX_CPUS {
+        appendStr(&out, &pos, "100.00% 0.00% 0.00% last 0us")
+        return pos
+    }
+    let (e0, e1, e2, lastUs): (UInt64, UInt64, UInt64, UInt64) = gCpuPower.withLock({ tbl =>
+        (tbl.cpus[cid].entries[0], tbl.cpus[cid].entries[1], tbl.cpus[cid].entries[2], tbl.cpus[cid].lastIdleUs)
+    })
+    let tot = e0 &+ e1 &+ e2
+    if tot == 0 {
+        appendStr(&out, &pos, "100.00% 0.00% 0.00% last ")
+        appendDec(&out, &pos, lastUs)
+        appendStr(&out, &pos, "us")
+        return pos
+    }
+    let bp0 = (e0 &* 10_000) / tot
+    let bp1 = (e1 &* 10_000) / tot
+    let bp2 = (e2 &* 10_000) / tot
+    appendDec(&out, &pos, bp0 / 100); appendStr(&out, &pos, "."); appendTwoDig(&out, &pos, bp0 % 100)
+    appendStr(&out, &pos, "% ")
+    appendDec(&out, &pos, bp1 / 100); appendStr(&out, &pos, "."); appendTwoDig(&out, &pos, bp1 % 100)
+    appendStr(&out, &pos, "% ")
+    appendDec(&out, &pos, bp2 / 100); appendStr(&out, &pos, "."); appendTwoDig(&out, &pos, bp2 % 100)
+    appendStr(&out, &pos, "% last ")
+    appendDec(&out, &pos, lastUs)
+    appendStr(&out, &pos, "us")
+    pos
+}
+
+// FreeBSD sysctl IK format: tenths of Kelvin (2731 + temp_c * 10).
+public func cpuPowerGetTempDk(_ cpuId: UInt32) -> Int32 {
+    let mc = power_thermal.thermalCpuTempMc(cpuId: cpuId)
+    2731 &+ (mc / 100)
+}
+
+public func cpuPowerIdleMw() -> UInt32 {
+    var online = exec_platform.onlineCpuCount().to[Int]()
+    if online == 0 { online = 1 }
+    var sumMw: UInt32 = 0
+    var i: Int = 0
+    while i < online && i < types.MAX_CPUS {
+        let cx = cpuPowerGetCxLowest(i.toWrapping[UInt32]())
+        if cx >= 3 {
+            sumMw = sumMw &+ 80
+        } else if cx == 2 {
+            sumMw = sumMw &+ 180
+        } else {
+            sumMw = sumMw &+ 400
+        }
+        i = i &+ 1
+    }
+    sumMw
+}

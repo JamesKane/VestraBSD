@@ -1,0 +1,512 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Layer 3 Zero-Unsafe Unified Thermal Group Budget Controller & Performance
+// Domains (docs/lld/thermal-budget.md):
+//   - Manages Sky1/generic multi-engine thermal group (cpu-perf, cpu-eff,
+//     gpu-mali, npu-zhouyi, vpu-linlon sharing one cooling envelope)
+//   - Drives integer PID wattage budget, fan actuator, SCMI perf levels, and
+//     immediate scheduler thermal capacity ceilings (`schedSetThermalCeiling`)
+//   - `@nopanic @without(Alloc)` critical emergency trip path
+// Zero RawMemory/Mmio/Asm/Extern; zero floating-point operations.
+
+module core.power_thermal
+forbid RawMemory, Mmio, Asm, Extern
+
+import arch.console
+import core.exec_platform
+import core.exec_sched
+import core.power_islands
+import foundation.errno
+import foundation.log
+import foundation.sync
+import foundation.types
+import machine.graph
+import powerlib
+
+public struct ThermalSnapshot {
+    public var state: powerlib.ThermalState
+    public var peakTempMc: Int32
+    public var groupBudgetMw: UInt32
+    public var allocatedMw: UInt32
+    public var fanPct: UInt8
+    public var pollIntervalMs: UInt32
+    public var emergencyTrip: Bool
+    public var tripCount: UInt32
+    public var anySensorFault: Bool
+
+    public comptime static func empty() -> ThermalSnapshot {
+        ThermalSnapshot(
+            state: .normal,
+            peakTempMc: 40_000,
+            groupBudgetMw: 15_000,
+            allocatedMw: 0,
+            fanPct: 0,
+            pollIntervalMs: 500,
+            emergencyTrip: false,
+            tripCount: 0,
+            anySensorFault: false
+        )
+    }
+}
+
+struct ThermalRuntime {
+    var inited: Bool
+    var grp: powerlib.ThermalGroup
+    var synthTempMc: Int32
+    var defaultSustainableMw: UInt32
+    var defaultMaxMw: UInt32
+    var emergencyTrapOnly: Bool
+    var emergencyLogged: Bool
+    var cpuDomainMap: [64]UInt8
+
+    comptime static func empty() -> ThermalRuntime {
+        ThermalRuntime(
+            inited: false,
+            grp: powerlib.ThermalGroup.empty(),
+            synthTempMc: 0,
+            defaultSustainableMw: 15_000,
+            defaultMaxMw: 20_000,
+            emergencyTrapOnly: true,
+            emergencyLogged: false,
+            cpuDomainMap: [0; 64]
+        )
+    }
+}
+
+static gThermal: sync.SpinLock[ThermalRuntime] = sync.SpinLock[ThermalRuntime].make(ThermalRuntime.empty())
+
+// Compile-time `@nopanic @without(Alloc)` critical thermal emergency logging & halt hook.
+@nopanic
+@without(Alloc)
+public func thermalEmergencyNotify(peakMc: Int32, fanPct: UInt8, haltNow: Bool) {
+    var lb = log.LogBuf.empty()
+    lb.appendStr("  power: VB_THERMAL_EMERGENCY_TRIP peak=")
+    let pPos: UInt64 = if peakMc < 0 { 0 } else { peakMc.toWrapping[UInt64]() }
+    lb.appendDec(pPos)
+    lb.appendStr(" mC (fan=")
+    lb.appendDec(fanPct.to[UInt64]())
+    lb.appendStr("%, budget clamped)")
+    lb.flush()
+    if haltNow {
+        console.earlyPuts("CRITICAL THERMAL SHUTDOWN\n")
+        console.haltForever()
+    }
+}
+
+public func thermalInit(_ g: graph.Graph) {
+    let idSoc = power_islands.powerIslandFind("soc-core")
+    let idGpu = power_islands.powerIslandFind("gpu-mali")
+    let idNpu = power_islands.powerIslandFind("npu-zhouyi")
+    let idVpu = power_islands.powerIslandFind("vpu-linlon")
+
+    let cpuPerfOpps: [5]powerlib.Opp = [
+        powerlib.Opp(freqKhz: 800_000, voltageMv: 700, powerMw: 800, capacity: 320),
+        powerlib.Opp(freqKhz: 1_200_000, voltageMv: 760, powerMw: 1_400, capacity: 480),
+        powerlib.Opp(freqKhz: 1_800_000, voltageMv: 840, powerMw: 2_600, capacity: 720),
+        powerlib.Opp(freqKhz: 2_200_000, voltageMv: 920, powerMw: 3_800, capacity: 880),
+        powerlib.Opp(freqKhz: 2_600_000, voltageMv: 1_000, powerMw: 5_200, capacity: 1024),
+    ]
+    let cpuEffOpps: [4]powerlib.Opp = [
+        powerlib.Opp(freqKhz: 600_000, voltageMv: 650, powerMw: 300, capacity: 192),
+        powerlib.Opp(freqKhz: 1_000_000, voltageMv: 720, powerMw: 600, capacity: 320),
+        powerlib.Opp(freqKhz: 1_400_000, voltageMv: 800, powerMw: 1_100, capacity: 448),
+        powerlib.Opp(freqKhz: 1_800_000, voltageMv: 880, powerMw: 1_700, capacity: 512),
+    ]
+    let gpuOpps: [4]powerlib.Opp = [
+        powerlib.Opp(freqKhz: 300_000, voltageMv: 720, powerMw: 1_000, capacity: 300),
+        powerlib.Opp(freqKhz: 500_000, voltageMv: 800, powerMw: 2_200, capacity: 550),
+        powerlib.Opp(freqKhz: 700_000, voltageMv: 880, powerMw: 3_800, capacity: 800),
+        powerlib.Opp(freqKhz: 900_000, voltageMv: 960, powerMw: 5_500, capacity: 1024),
+    ]
+    let npuOpps: [3]powerlib.Opp = [
+        powerlib.Opp(freqKhz: 400_000, voltageMv: 720, powerMw: 700, capacity: 350),
+        powerlib.Opp(freqKhz: 700_000, voltageMv: 820, powerMw: 1_800, capacity: 680),
+        powerlib.Opp(freqKhz: 1_000_000, voltageMv: 920, powerMw: 4_000, capacity: 1024),
+    ]
+    let vpuOpps: [2]powerlib.Opp = [
+        powerlib.Opp(freqKhz: 300_000, voltageMv: 720, powerMw: 500, capacity: 400),
+        powerlib.Opp(freqKhz: 600_000, voltageMv: 840, powerMw: 2_200, capacity: 1024),
+    ]
+
+    gThermal.withLock({ rt =>
+        powerlib.thermalGroupInit(
+            &rt.grp,
+            name: "soc-package",
+            passiveMc: 70_000,
+            hotMc: 85_000,
+            criticalMc: 95_000,
+            sustainableMw: rt.defaultSustainableMw,
+            minMw: 3_500,
+            maxMw: rt.defaultMaxMw
+        )
+        let _ = try? powerlib.thermalGroupAddSensor(&rt.grp, name: "cpu-pkg", scmiSensorId: 0, initialMc: 42_000)
+        let _ = try? powerlib.thermalGroupAddSensor(&rt.grp, name: "gpu-die", scmiSensorId: 1, initialMc: 39_000)
+        let _ = try? powerlib.thermalGroupAddSensor(&rt.grp, name: "npu-die", scmiSensorId: 2, initialMc: 38_000)
+
+        var d0 = powerlib.perfDomainInit(
+            name: "cpu-perf", kind: .cpuPerf, islandId: idSoc, scmiPerfId: 0, weight: 400, opps: cpuPerfOpps.span()
+        )
+        d0.demandPct = 25
+        let _ = try? powerlib.thermalGroupAddDomain(&rt.grp, d0)
+
+        var d1 = powerlib.perfDomainInit(
+            name: "cpu-eff", kind: .cpuEff, islandId: idSoc, scmiPerfId: 1, weight: 250, opps: cpuEffOpps.span()
+        )
+        d1.demandPct = 20
+        let _ = try? powerlib.thermalGroupAddDomain(&rt.grp, d1)
+
+        var d2 = powerlib.perfDomainInit(
+            name: "gpu-mali", kind: .gpu, islandId: idGpu, scmiPerfId: 2, weight: 300, opps: gpuOpps.span()
+        )
+        d2.demandPct = 0
+        let _ = try? powerlib.thermalGroupAddDomain(&rt.grp, d2)
+
+        var d3 = powerlib.perfDomainInit(
+            name: "npu-zhouyi", kind: .npu, islandId: idNpu, scmiPerfId: 3, weight: 200, opps: npuOpps.span()
+        )
+        d3.demandPct = 0
+        let _ = try? powerlib.thermalGroupAddDomain(&rt.grp, d3)
+
+        var d4 = powerlib.perfDomainInit(
+            name: "vpu-linlon", kind: .vpu, islandId: idVpu, scmiPerfId: 4, weight: 150, opps: vpuOpps.span()
+        )
+        d4.demandPct = 0
+        let _ = try? powerlib.thermalGroupAddDomain(&rt.grp, d4)
+
+        var c: Int = 0
+        while c < 64 {
+            rt.cpuDomainMap[c] = 0
+            c = c &+ 1
+        }
+        let ncpus = g.cpuCount.to[Int]()
+        c = 0
+        while c < ncpus && c < 64 {
+            if g.cpus[c].capacity > 0 && g.cpus[c].capacity < 600 {
+                rt.cpuDomainMap[c] = 1
+            }
+            c = c &+ 1
+        }
+        rt.synthTempMc = 0
+        rt.emergencyTrapOnly = true
+        rt.emergencyLogged = false
+        rt.inited = true
+    })
+
+    power_islands.powerRegisterThermalHooks(onTick: thermalStepNow, pollMs: thermalPollIntervalMs)
+    thermalStepNow()
+}
+
+public func thermalPollIntervalMs() -> UInt32 {
+    gThermal.withLock({ rt => if rt.inited { rt.grp.pollIntervalMs } else { 500 } })
+}
+
+public func thermalStepNow() {
+    var sids: [8]UInt32 = [0; 8]
+    var domIsl: [8]UInt16 = [powerlib.ISLAND_NONE; 8]
+    let (inited, ns, ndSnap): (Bool, Int, Int) = gThermal.withLock({ rt =>
+        if !rt.inited { return (false, 0, 0) }
+        var i: Int = 0
+        while i < rt.grp.sensorCount.to[Int]() && i < 8 {
+            sids[i] = rt.grp.sensors[i].scmiSensorId
+            i = i &+ 1
+        }
+        i = 0
+        while i < rt.grp.domainCount.to[Int]() && i < 8 {
+            domIsl[i] = rt.grp.domains[i].islandId
+            i = i &+ 1
+        }
+        (true, rt.grp.sensorCount.to[Int](), rt.grp.domainCount.to[Int]())
+    })
+    if !inited { return }
+
+    // Query live firmware sensors & island states OUTSIDE gThermal lock (strict lock order!).
+    var hwTemps: [8]Int32 = [0; 8]
+    var hwOk: [8]Bool = [false; 8]
+    var i: Int = 0
+    while i < ns {
+        var reading: Int32 = 0
+        if power_islands.powerPeerSensorRead(sensorId: sids[i], outMc: &reading) == 0 {
+            hwTemps[i] = reading
+            hwOk[i] = true
+        }
+        i = i &+ 1
+    }
+
+    var domOff: [8]Bool = [false; 8]
+    i = 0
+    while i < ndSnap {
+        domOff[i] = power_islands.powerIslandIsOff(domIsl[i])
+        i = i &+ 1
+    }
+
+    var perfIds: [8]UInt32 = [0; 8]
+    var perfFreqs: [8]UInt32 = [0; 8]
+    var domCaps: [8]UInt16 = [0; 8]
+    var cpuMapSnap: [64]UInt8 = [0; 64]
+
+    let (nd, fanPct, peakMc, logEmerg, doHalt): (Int, UInt8, Int32, Bool, Bool) = gThermal.withLock({ rt =>
+        var savedDem: [8]UInt8 = [0; 8]
+        var offMask: UInt32 = 0
+        var j: Int = 0
+        while j < rt.grp.domainCount.to[Int]() && j < 8 {
+            savedDem[j] = rt.grp.domains[j].demandPct
+            // Only treat an island as off in thermal split when it has zero active demand.
+            if domOff[j] && savedDem[j] == 0 {
+                offMask = offMask | (1 << j.toWrapping[UInt32]())
+            }
+            j = j &+ 1
+        }
+
+        j = 0
+        while j < rt.grp.sensorCount.to[Int]() && j < 8 {
+            if rt.synthTempMc > 0 {
+                let _ = try? powerlib.thermalGroupUpdateSensor(&rt.grp, idx: j.toWrapping[UInt8](), tempMc: rt.synthTempMc, readOk: true)
+            } else if hwOk[j] {
+                let _ = try? powerlib.thermalGroupUpdateSensor(&rt.grp, idx: j.toWrapping[UInt8](), tempMc: hwTemps[j], readOk: true)
+            } else {
+                var modelMc: Int32 = 38_000 &+ ((rt.grp.allocatedMw.to[Int64]() &* 24) / 10).toWrapping[Int32]() &- (j * 1500).toWrapping[Int32]()
+                if modelMc < 35_000 { modelMc = 35_000 }
+                let _ = try? powerlib.thermalGroupUpdateSensor(&rt.grp, idx: j.toWrapping[UInt8](), tempMc: modelMc, readOk: true)
+            }
+            j = j &+ 1
+        }
+
+        powerlib.thermalGroupStep(&rt.grp, offMask: offMask)
+
+        let dcnt = rt.grp.domainCount.to[Int]()
+        j = 0
+        while j < dcnt && j < 8 {
+            perfIds[j] = rt.grp.domains[j].scmiPerfId
+            perfFreqs[j] = rt.grp.domains[j].curFreqKhz
+            domCaps[j] = rt.grp.domains[j].curCapacity
+            j = j &+ 1
+        }
+        j = 0
+        while j < 64 {
+            cpuMapSnap[j] = rt.cpuDomainMap[j]
+            j = j &+ 1
+        }
+
+        var logEm = false
+        var haltNow = false
+        if rt.grp.emergencyShutdown {
+            if !rt.emergencyLogged {
+                rt.emergencyLogged = true
+                logEm = true
+            }
+            if !rt.emergencyTrapOnly {
+                haltNow = true
+            }
+        }
+        (dcnt, rt.grp.fanPct, rt.grp.peakTempMc, logEm, haltNow)
+    })
+
+    // Apply actuators OUTSIDE gThermal lock: firmware OPP/fan + immediate scheduler ceilings!
+    i = 0
+    while i < nd {
+        let _ = power_islands.powerPeerPerfSet(perfId: perfIds[i], freqKhz: perfFreqs[i])
+        i = i &+ 1
+    }
+    let _ = power_islands.powerPeerFanSet(fanPct)
+
+    let online = exec_platform.onlineCpuCount()
+    var c: UInt32 = 0
+    while c < online && c.to[Int]() < types.MAX_CPUS {
+        let dIdx = cpuMapSnap[c.to[Int]()].to[Int]()
+        if dIdx < nd && domCaps[dIdx] > 0 {
+            exec_sched.schedSetThermalCeiling(cpuId: c, ceiling: domCaps[dIdx])
+        }
+        c = c &+ 1
+    }
+
+    if logEmerg || doHalt {
+        if doHalt {
+            let _ = power_islands.powerSystemShutdown()
+            exec_platform.stopOtherCpus()
+        }
+        thermalEmergencyNotify(peakMc: peakMc, fanPct: fanPct, haltNow: doHalt)
+    }
+}
+
+// MARK: - Controls & Telemetry
+
+public func thermalSetSynthTemp(_ tempMc: Int32) {
+    gThermal.withLock({ rt =>
+        if rt.inited { rt.synthTempMc = tempMc }
+    })
+    thermalStepNow()
+}
+
+public func thermalSetSynthLoad(_ pct: UInt8) {
+    let clamped: UInt8 = if pct > 100 { 100 } else { pct }
+    gThermal.withLock({ rt =>
+        if !rt.inited { return }
+        var i: Int = 0
+        while i < rt.grp.domainCount.to[Int]() {
+            powerlib.thermalGroupSetDemand(&rt.grp, domIdx: i.toWrapping[UInt8](), demandPct: clamped)
+            i = i &+ 1
+        }
+    })
+    thermalStepNow()
+}
+
+public func thermalSetBudgetCap(_ capMw: UInt32) {
+    gThermal.withLock({ rt =>
+        if !rt.inited { return }
+        if capMw == 0 {
+            rt.grp.sustainableMw = rt.defaultSustainableMw
+            rt.grp.maxBudgetMw = rt.defaultMaxMw
+        } else {
+            let eff: UInt32 = if capMw < rt.grp.minBudgetMw { rt.grp.minBudgetMw } else { capMw }
+            rt.grp.sustainableMw = eff
+            rt.grp.maxBudgetMw = eff
+        }
+    })
+    thermalStepNow()
+}
+
+public func thermalResetEmergency() {
+    gThermal.withLock({ rt =>
+        if !rt.inited { return }
+        rt.synthTempMc = 0
+        rt.emergencyLogged = false
+        powerlib.thermalGroupResetEmergency(&rt.grp)
+    })
+    thermalStepNow()
+}
+
+public func thermalCpuSetUserFreq(cpuId: UInt32, mhz: UInt32) throws(errno.Errno) {
+    if mhz == 0 { throw errno.EINVAL }
+    let khz = mhz &* 1000
+    let err: errno.Errno = gThermal.withLock({ rt =>
+        if !rt.inited { return errno.ENODEV }
+        let dIdx: Int = if cpuId.to[Int]() < 64 { rt.cpuDomainMap[cpuId.to[Int]()].to[Int]() } else { 0 }
+        if dIdx >= rt.grp.domainCount.to[Int]() { return errno.ENOENT }
+        // Update userMin/userMax so requested frequency takes effect when within thermal budget.
+        let minF = rt.grp.domains[dIdx].opps[0].freqKhz
+        let last = (rt.grp.domains[dIdx].oppCount &- 1).to[Int]()
+        let maxF = rt.grp.domains[dIdx].opps[last].freqKhz
+        var clamped = khz
+        if clamped < minF { clamped = minF }
+        if clamped > maxF { clamped = maxF }
+        rt.grp.domains[dIdx].userMinKhz = clamped
+        rt.grp.domains[dIdx].userMaxKhz = clamped
+        errno.OK
+    })
+    if err != errno.OK { throw err }
+    thermalStepNow()
+}
+
+public func thermalCpuGetFreqMhz(cpuId: UInt32) -> UInt32 {
+    gThermal.withLock({ rt =>
+        if !rt.inited { return 2000 }
+        let dIdx: Int = if cpuId.to[Int]() < 64 { rt.cpuDomainMap[cpuId.to[Int]()].to[Int]() } else { 0 }
+        if dIdx >= rt.grp.domainCount.to[Int]() { return 2000 }
+        rt.grp.domains[dIdx].curFreqKhz / 1000
+    })
+}
+
+public func thermalCpuTempMc(cpuId: UInt32) -> Int32 {
+    let _ = cpuId
+    gThermal.withLock({ rt =>
+        if !rt.inited { return 42_000 }
+        rt.grp.peakTempMc
+    })
+}
+
+public func thermalStats() -> ThermalSnapshot {
+    gThermal.withLock({ rt =>
+        if !rt.inited { return ThermalSnapshot.empty() }
+        ThermalSnapshot(
+            state: rt.grp.state,
+            peakTempMc: rt.grp.peakTempMc,
+            groupBudgetMw: rt.grp.groupBudgetMw,
+            allocatedMw: rt.grp.allocatedMw,
+            fanPct: rt.grp.fanPct,
+            pollIntervalMs: rt.grp.pollIntervalMs,
+            emergencyTrip: rt.grp.emergencyShutdown,
+            tripCount: rt.grp.tripCount,
+            anySensorFault: rt.grp.anySensorFault
+        )
+    })
+}
+
+func appendStr(_ out: inout MutSpan[UInt8], _ pos: inout Int, _ s: Str) {
+    let b = s.bytes()
+    var i: Int = 0
+    while i < b.count && pos < out.count {
+        out[pos] = b.get(i) ?? 0
+        pos = pos &+ 1
+        i = i &+ 1
+    }
+}
+
+func appendU64(_ out: inout MutSpan[UInt8], _ pos: inout Int, _ val: UInt64) {
+    if val == 0 {
+        if pos < out.count { out[pos] = b'0'; pos = pos &+ 1 }
+        return
+    }
+    var digs: [20]UInt8 = [0; 20]
+    var n: Int = 0
+    var v = val
+    while v > 0 && n < 20 {
+        digs[n] = b'0' &+ (v % 10).toWrapping[UInt8]()
+        v = v / 10
+        n = n &+ 1
+    }
+    while n > 0 && pos < out.count {
+        n = n &- 1
+        out[pos] = digs[n]
+        pos = pos &+ 1
+    }
+}
+
+// Formats FreeBSD powerd(8) `dev.cpu.N.freq_levels`: descending `"MHz/mW ..."`.
+public func thermalCpuFormatLevels(cpuId: UInt32, out: inout MutSpan[UInt8]) -> Int {
+    gThermal.withLock({ rt =>
+        if !rt.inited { return 0 }
+        let dIdx: Int = if cpuId.to[Int]() < 64 { rt.cpuDomainMap[cpuId.to[Int]()].to[Int]() } else { 0 }
+        if dIdx >= rt.grp.domainCount.to[Int]() { return 0 }
+        var pos: Int = 0
+        var i = rt.grp.domains[dIdx].oppCount.to[Int]()
+        var first = true
+        while i > 0 {
+            i = i &- 1
+            if !first { appendStr(&out, &pos, " ") }
+            first = false
+            appendU64(&out, &pos, (rt.grp.domains[dIdx].opps[i].freqKhz / 1000).to[UInt64]())
+            appendStr(&out, &pos, "/")
+            appendU64(&out, &pos, rt.grp.domains[dIdx].opps[i].powerMw.to[UInt64]())
+        }
+        pos
+    })
+}
+
+public func thermalFormatDomains(out: inout MutSpan[UInt8]) -> Int {
+    gThermal.withLock({ rt =>
+        if !rt.inited { return 0 }
+        var pos: Int = 0
+        var i: Int = 0
+        while i < rt.grp.domainCount.to[Int]() && pos &+ 40 < out.count {
+            if rt.grp.domains[i].used {
+                if i > 0 { appendStr(&out, &pos, " ") }
+                var k: Int = 0
+                while k < rt.grp.domains[i].nameLen && pos < out.count {
+                    out[pos] = rt.grp.domains[i].name[k]
+                    pos = pos &+ 1
+                    k = k &+ 1
+                }
+                appendStr(&out, &pos, "=")
+                appendU64(&out, &pos, (rt.grp.domains[i].curFreqKhz / 1000).to[UInt64]())
+                appendStr(&out, &pos, "MHz/")
+                appendU64(&out, &pos, rt.grp.domains[i].curPowerMw.to[UInt64]())
+                appendStr(&out, &pos, "mW(b=")
+                appendU64(&out, &pos, rt.grp.domains[i].budgetMw.to[UInt64]())
+                appendStr(&out, &pos, ")")
+            }
+            i = i &+ 1
+        }
+        pos
+    })
+}

@@ -10,11 +10,15 @@ module core.mem_vmspace
 
 import arch.address_map
 import arch.mmu_ops
+import arch.percpu
+import arch.platform_hw
 import arch.uaccess
+import core.exec_sched
 import core.mem_frames
 import core.mem_kspace
 import core.mem_shootdown
 import core.mem_vmobj
+import core.page_cache
 import foundation.errno
 import foundation.sync
 import foundation.types
@@ -41,6 +45,57 @@ static gVmSpaceLock: sync.RawSpinLock = sync.RawSpinLock.make(rank: sync.RANK_VM
 static gVmSpaces: sync.StaticCell[[128]VmSpaceSlot] = sync.StaticCell[[128]VmSpaceSlot].make([VmSpaceSlot.empty(); 128])
 static gSharedPagePa: Atomic[UInt64] = Atomic(0)
 static gArm64EmptyTtbr0Pa: Atomic[UInt64] = Atomic(0)
+static gActiveVmOnCpu: [64]Atomic[UInt32] = [Atomic(0); 64]
+static gMaxSeenCpu: Atomic[UInt32] = Atomic(0)
+
+func vmSpaceFlushTlb(_ id: UInt32, va: UInt64, pages: UInt64, flushAllLocal: Bool) {
+    platform_hw.archFenceAfterSeqCst()
+    let myCpu = percpu.archCpuId()
+    let maxCpu = gMaxSeenCpu.load(order: .acquire)
+    var anyOther = false
+    var c: UInt32 = 0
+    while c <= maxCpu && c < 64 {
+        if c != myCpu && gActiveVmOnCpu[c.to[Int]()].load(order: .acquire) == id {
+            anyOther = true
+            break
+        }
+        c = c &+ 1
+    }
+    if anyOther {
+        mem_shootdown.tlbShootdown(types.KernVAddr(raw: va), pages: pages)
+    } else if myCpu < 64 && gActiveVmOnCpu[myCpu.to[Int]()].load(order: .relaxed) == id {
+        if flushAllLocal || pages > 16 {
+            mmu_ops.archTlbInvlAllLocal()
+        } else {
+            mmu_ops.archTlbInvlLocal(types.KernVAddr(raw: va), pages: pages)
+        }
+    }
+}
+
+// Recursively downgrades writable user leaf PTEs to read-only in place for COW fork,
+// preserving all read-only/executable PTEs and intermediate page-table frames.
+func downgradeWritablePtLevel(_ lay: mmu.MmuLayout, _ tblPa: UInt64, _ level: UInt8, _ maxEntries: Int) using RawMemory {
+    if tblPa == 0 {
+        return
+    }
+    let va = address_map.physToDirect(types.PhysAddr(raw: tblPa)).raw
+    let p = MutPtr[UInt64].fromAddress(va.toWrapping[UInt]())
+    var i: Int = 0
+    while i < maxEntries {
+        let pte = p.offset(by: i).load()
+        if pte != 0 {
+            let dec = lay.decode(pte, level: level)
+            if dec.kind == mmu.PTE_TABLE && dec.pa.raw != 0 && level > 0 {
+                downgradeWritablePtLevel(lay, dec.pa.raw, level &- 1, 512)
+            } else if dec.kind == mmu.PTE_LEAF && dec.user && dec.prot == mmu.PROT_RW {
+                if let roPte = lay.makeLeaf(pa: dec.pa, level: level, prot: mmu.PROT_RO, memtype: dec.memtype, user: true, global: false) {
+                    p.offset(by: i).store(roPte)
+                }
+            }
+        }
+        i = i &+ 1
+    }
+}
 
 func zeroPagePa(_ pa: UInt64) using RawMemory {
     let va = address_map.physToDirect(types.PhysAddr(raw: pa)).raw
@@ -167,10 +222,6 @@ public func vmSpaceCreate() -> UInt32 {
     // Safety: initializes user root page table and RangeMap in newly allocated direct-mapped frames.
     with RawMemory {
         zeroPagePa(rootPa)
-        zeroPagePa(mapPa)
-        zeroPagePa(mapPa &+ 4096)
-        zeroPagePa(mapPa &+ 8192)
-        zeroPagePa(mapPa &+ 12288)
 
         // Mirror kernel upper-half entries (256..511) into user root on amd64 and riscv64.
         comptime if cfg.arch != .aarch64 {
@@ -287,6 +338,13 @@ public func vmSpaceRelease(_ id: UInt32) {
 }
 
 public func vmSpaceActivate(_ id: UInt32) {
+    let cid = percpu.archCpuId()
+    if cid < 64 {
+        if cid > gMaxSeenCpu.load(order: .relaxed) {
+            gMaxSeenCpu.store(cid, order: .release)
+        }
+        gActiveVmOnCpu[cid.to[Int]()].store(if validSpace(id) { id } else { 0 }, order: .seqCst)
+    }
     if !validSpace(id) {
         comptime if cfg.arch == .aarch64 {
             let epa = gArm64EmptyTtbr0Pa.load(order: .acquire)
@@ -422,7 +480,7 @@ public func vmSpaceMmap(
         throw errOut
     }
     if needShootdown {
-        mem_shootdown.tlbShootdown(types.KernVAddr(raw: mappedVa), pages: alignedLen / 4096)
+        vmSpaceFlushTlb(id, va: mappedVa, pages: alignedLen / 4096, flushAllLocal: false)
     }
     mappedVa
 }
@@ -465,7 +523,7 @@ public func vmSpaceMunmap(_ id: UInt32, va: UInt64, len: UInt64) throws(errno.Er
     if errOut != errno.OK {
         throw errOut
     }
-    mem_shootdown.tlbShootdown(types.KernVAddr(raw: va), pages: alignedLen / 4096)
+    vmSpaceFlushTlb(id, va: va, pages: alignedLen / 4096, flushAllLocal: false)
 }
 
 public func vmSpaceMprotect(_ id: UInt32, va: UInt64, len: UInt64, prot: UInt8) throws(errno.Errno) {
@@ -506,11 +564,11 @@ public func vmSpaceMprotect(_ id: UInt32, va: UInt64, len: UInt64, prot: UInt8) 
     if errOut != errno.OK {
         throw errOut
     }
-    mem_shootdown.tlbShootdown(types.KernVAddr(raw: va), pages: alignedLen / 4096)
+    vmSpaceFlushTlb(id, va: va, pages: alignedLen / 4096, flushAllLocal: false)
 }
 
-// COW fork: clones RangeMap with needsCopy on private entries, clears parent's user PTEs (re-mapping shared page),
-// and shoots down TLB across all active CPUs so both parent and child fault cleanly on write!
+// COW fork: clones RangeMap with needsCopy on private entries, downgrades parent's writable PTEs in place,
+// and flushes TLB (local when single-threaded, cross-CPU IPI when active on another CPU).
 public func vmSpaceFork(_ parentId: UInt32) throws(errno.Errno) -> UInt32 {
     if !validSpace(parentId) {
         throw errno.EINVAL
@@ -542,21 +600,20 @@ public func vmSpaceFork(_ parentId: UInt32) throws(errno.Errno) -> UInt32 {
                 i = i &+ 1
             }
 
-            // Clear all user PTEs in parent so any subsequent write triggers COW cleanly,
-            // then re-map the read-only shared page.
+            // Downgrade writable user leaf PTEs in parent to read-only so any subsequent
+            // write triggers COW cleanly while keeping read-only code/libc mappings intact.
             let pRoot = pv[0].rootPa.load(order: .acquire)
-            freeUserPtLevel(lay, pRoot, lay.topLevel, topUserEntries())
-            let _ = mapSharedPageInto(lay, rootPa: pRoot)
+            downgradeWritablePtLevel(lay, pRoot, lay.topLevel, topUserEntries())
         }
     })
 
-    // Flush TLB on all CPUs so stale writable parent PTEs cannot bypass COW.
-    mem_shootdown.tlbShootdown(types.KernVAddr(raw: address_map.userMinVa()), pages: 64)
+    // Flush TLB locally (or across CPUs if parent address space is active elsewhere).
+    vmSpaceFlushTlb(parentId, va: address_map.userMinVa(), pages: 64, flushAllLocal: true)
     childId
 }
 
-// Page fault resolver (demand-zero, file-backed, and COW copy-on-write).
-public func vmSpaceFault(_ id: UInt32, faultVa: UInt64, isWrite: Bool, isExec: Bool) -> Bool {
+// Page fault resolver (demand-zero, demand file-backed pager, and COW copy-on-write).
+public func vmSpaceFault(_ id: UInt32, faultVa: UInt64, isWrite: Bool, isExec: Bool) using exec_sched.Sleepable -> Bool {
     if !validSpace(id) || faultVa >= address_map.userMaxVa() {
         return false
     }
@@ -577,85 +634,140 @@ public func vmSpaceFault(_ id: UInt32, faultVa: UInt64, isWrite: Bool, isExec: B
 
     var needShadowShootdown = false
     var resolved = false
+    var attempt: Int = 0
 
-    gVmSpaceLock.withLock({
-        // Safety: guarded by gVmSpaceLock; resolves MapEntry, shadow COW object, and user PTE.
-        with RawMemory {
-            let v = Span.raw(gVmSpaces.ptr().cast[VmSpaceSlot]().offset(by: (id &- 1).to[Int]()), count: 1)
-            if v[0].inUse {
-                var mp = MutSpan.raw(mapPtr(v[0].mapFramePa), count: 1)
-                if let idx = maps.mapLookup(mp[0], va: pageVa) {
-                    let prot = mp[0].entries[idx].prot
-                    let permOk = prot != maps.PROT_NONE
-                        && (!isWrite || (prot & maps.PROT_WRITE) != 0)
-                        && (!isExec || (prot & maps.PROT_EXEC) != 0)
-                    if permOk {
-                        var objId = mp[0].entries[idx].objId
-                        var shadowOk = true
-                        if isWrite && mp[0].entries[idx].needsCopy && !mp[0].entries[idx].isShared {
-                            if mem_vmobj.vmObjTryClaimSole(objId) {
-                                mp[0].entries[idx].needsCopy = false
-                            } else {
-                                let shadow = mem_vmobj.vmObjCreate(initialBytes: mem_vmobj.vmObjGetSize(objId), backing: objId)
-                                if shadow == mem_vmobj.VM_OBJ_NONE {
-                                    shadowOk = false
-                                } else {
-                                    mem_vmobj.vmObjRelease(objId)
-                                    mp[0].entries[idx].objId = shadow
-                                    mp[0].entries[idx].needsCopy = false
-                                    objId = shadow
-                                }
-                            }
-                        }
+    while attempt < 2 {
+        var pagerObj: UInt32 = mem_vmobj.VM_OBJ_NONE
+        var pagerPg: UInt64 = 0
 
-                        if shadowOk {
+        gVmSpaceLock.withLock({
+            // Safety: guarded by gVmSpaceLock; resolves MapEntry, shadow COW object, and user PTE.
+            with RawMemory {
+                let v = Span.raw(gVmSpaces.ptr().cast[VmSpaceSlot]().offset(by: (id &- 1).to[Int]()), count: 1)
+                if v[0].inUse {
+                    var mp = MutSpan.raw(mapPtr(v[0].mapFramePa), count: 1)
+                    if let idx = maps.mapLookup(mp[0], va: pageVa) {
+                        let prot = mp[0].entries[idx].prot
+                        let permOk = prot != maps.PROT_NONE
+                            && (!isWrite || (prot & maps.PROT_WRITE) != 0)
+                            && (!isExec || (prot & maps.PROT_EXEC) != 0)
+                        if permOk {
+                            var objId = mp[0].entries[idx].objId
                             let pgIdx = (mp[0].entries[idx].offset &+ (pageVa &- mp[0].entries[idx].start)) >> 12
-                            var targetPa: UInt64 = 0
-                            var pteProt: UInt8 = mmu.PROT_RO
-
-                            if isWrite {
-                                targetPa = mem_vmobj.vmObjResolveForWrite(objId, pageIdx: pgIdx)
-                                pteProt = mmu.PROT_RW
-                                needShadowShootdown = true
-                            } else {
-                                let (pa, writable) = mem_vmobj.vmObjResolveForRead(objId, pageIdx: pgIdx)
-                                targetPa = pa
-                                if (prot & maps.PROT_EXEC) != 0 {
-                                    pteProt = mmu.PROT_RX
-                                } else if (prot & maps.PROT_WRITE) != 0 && writable && !mp[0].entries[idx].needsCopy {
-                                    pteProt = mmu.PROT_RW
+                            // If this is a cold pager-backed file page, drop gVmSpaceLock and page it in!
+                            if attempt == 0 && page_cache.pcacheHasPagerFast(objId)
+                                && !mem_vmobj.vmObjHasResidentPage(objId, pageIdx: pgIdx)
+                            {
+                                pagerObj = objId
+                                pagerPg = pgIdx
+                                return
+                            }
+                            let hadNeedsCopy = mp[0].entries[idx].needsCopy
+                            var shadowOk = true
+                            if isWrite && hadNeedsCopy && !mp[0].entries[idx].isShared {
+                                if mem_vmobj.vmObjTryClaimSole(objId) {
+                                    mp[0].entries[idx].needsCopy = false
                                 } else {
-                                    pteProt = mmu.PROT_RO
+                                    let shadow = mem_vmobj.vmObjCreate(initialBytes: mem_vmobj.vmObjGetSize(objId), backing: objId)
+                                    if shadow == mem_vmobj.VM_OBJ_NONE {
+                                        shadowOk = false
+                                    } else {
+                                        mem_vmobj.vmObjRelease(objId)
+                                        mp[0].entries[idx].objId = shadow
+                                        mp[0].entries[idx].needsCopy = false
+                                        objId = shadow
+                                    }
                                 }
                             }
 
-                            if targetPa != 0 {
-                                var ops = mem_kspace.KernelPtOps()
-                                let mapOk: Bool = do {
-                                    try walker.ptMap(
-                                        lay,
-                                        &ops,
-                                        rootPa: types.PhysAddr(raw: v[0].rootPa.load(order: .acquire)),
-                                        va: types.KernVAddr(raw: pageVa),
-                                        pa: types.PhysAddr(raw: targetPa),
-                                        size: 4096,
-                                        prot: pteProt,
-                                        memtype: mmu.MEM_NORMAL,
-                                        user: true,
-                                        global: false
-                                    )
-                                    true
-                                } catch _ {
-                                    false
+                            if shadowOk {
+                                var targetPa: UInt64 = 0
+                                var pteProt: UInt8 = mmu.PROT_RO
+
+                                if isWrite {
+                                    targetPa = mem_vmobj.vmObjResolveForWrite(objId, pageIdx: pgIdx)
+                                    pteProt = mmu.PROT_RW
+                                    needShadowShootdown = true
+                                } else {
+                                    let (pa, writable) = mem_vmobj.vmObjResolveForRead(objId, pageIdx: pgIdx)
+                                    targetPa = pa
+                                    if (prot & maps.PROT_EXEC) != 0 {
+                                        pteProt = mmu.PROT_RX
+                                    } else if (prot & maps.PROT_WRITE) != 0 && writable && !mp[0].entries[idx].needsCopy {
+                                        pteProt = mmu.PROT_RW
+                                    } else {
+                                        pteProt = mmu.PROT_RO
+                                    }
                                 }
-                                resolved = mapOk
+
+                                if targetPa != 0 {
+                                    let rootP = types.PhysAddr(raw: v[0].rootPa.load(order: .acquire))
+                                    var ops = mem_kspace.KernelPtOps()
+                                    let mapOk: Bool = do {
+                                        try walker.ptMap(
+                                            lay,
+                                            &ops,
+                                            rootPa: rootP,
+                                            va: types.KernVAddr(raw: pageVa),
+                                            pa: types.PhysAddr(raw: targetPa),
+                                            size: 4096,
+                                            prot: pteProt,
+                                            memtype: mmu.MEM_NORMAL,
+                                            user: true,
+                                            global: false
+                                        )
+                                        true
+                                    } catch _ {
+                                        false
+                                    }
+                                    resolved = mapOk
+                                    // Read-ahead prefault up to 15 adjacent already-resident read-only/exec pages
+                                    // in the same MapEntry (matches FreeBSD vm_fault_prefault).
+                                    if mapOk && !isWrite && (prot & maps.PROT_WRITE) == 0 {
+                                        let entryEnd = mp[0].entries[idx].end
+                                        var pf: UInt64 = 1
+                                        while pf < 16 {
+                                            let nextVa = pageVa &+ pf * 4096
+                                            if nextVa >= entryEnd { break }
+                                            let nextPg = pgIdx &+ pf
+                                            if !mem_vmobj.vmObjHasResidentPage(objId, pageIdx: nextPg) {
+                                                break
+                                            }
+                                            let (pfPa, _) = mem_vmobj.vmObjResolveForRead(objId, pageIdx: nextPg)
+                                            if pfPa == 0 { break }
+                                            let _ = do {
+                                                try walker.ptMap(
+                                                    lay,
+                                                    &ops,
+                                                    rootPa: rootP,
+                                                    va: types.KernVAddr(raw: nextVa),
+                                                    pa: types.PhysAddr(raw: pfPa),
+                                                    size: 4096,
+                                                    prot: pteProt,
+                                                    memtype: mmu.MEM_NORMAL,
+                                                    user: true,
+                                                    global: false
+                                                )
+                                                true
+                                            } catch _ { false }
+                                            pf = pf &+ 1
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
                 }
             }
+        })
+
+        if pagerObj != mem_vmobj.VM_OBJ_NONE {
+            page_cache.pcacheEnsurePage(pagerObj, pageIdx: pagerPg)
+            attempt = attempt &+ 1
+            continue
         }
-    })
+        break
+    }
 
     if resolved {
         if needShootdownNeeded(needShadowShootdown) {

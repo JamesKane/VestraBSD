@@ -41,6 +41,7 @@ public const FILE_SNDSTAT: UInt8 = 20
 public const FILE_DRM: UInt8 = 21
 public const FILE_DMABUF: UInt8 = 22
 public const FILE_SYNC_FILE: UInt8 = 23
+public const FILE_ACPI: UInt8 = 24
 
 // Open flags (FreeBSD sys/fcntl.h)
 public const O_RDONLY: UInt32 = 0x0000

@@ -18,6 +18,7 @@ asm {
     .set VB_PERCPU_KSTACK_TOP, 48
     .set VB_PERCPU_ESTACK_TOP, 56
     .set VB_PERCPU_ON_ESTACK,  64
+    .set VB_PERCPU_FAST_GETPID, 72
 
     .section .text.trap, "ax", @progbits
     .balign 4
@@ -56,6 +57,21 @@ asm {
     .Lfrom_user:
         sd sp, VB_PERCPU_SCRATCH0(tp)
         sd t0, VB_PERCPU_SCRATCH1(tp)
+        addi t0, t0, -20
+        bnez t0, .Lfrom_user_full
+        csrr t0, scause
+        addi t0, t0, -8
+        bnez t0, .Lfrom_user_full
+        ld t0, VB_PERCPU_FAST_GETPID(tp)
+        beqz t0, .Lfrom_user_full
+        mv a0, t0
+        csrr t0, sepc
+        addi t0, t0, 4
+        csrw sepc, t0
+        li t0, 0
+        csrrw tp, sscratch, tp
+        sret
+    .Lfrom_user_full:
         ld sp, VB_PERCPU_KSTACK_TOP(tp)
         addi sp, sp, -288
         ld t0, VB_PERCPU_SCRATCH0(tp)
@@ -295,6 +311,21 @@ asm {
         li t2, 1
         slli t2, t2, 18
         csrs sstatus, t2
+        or t1, a0, a1
+        andi t1, t1, 7
+        bnez t1, .Lcopy_loop
+        li t3, 8
+        bltu a2, t3, .Lcopy_loop
+    .Lcopy8_loop:
+    .Lcopy8_ld:
+        ld t0, 0(a1)
+    .Lcopy8_st:
+        sd t0, 0(a0)
+        addi a1, a1, 8
+        addi a0, a0, 8
+        addi a2, a2, -8
+        bgeu a2, t3, .Lcopy8_loop
+        beqz a2, .Lcopy_done_sum
     .Lcopy_loop:
     .Lcopy_ld:
         lbu t0, 0(a1)
@@ -304,6 +335,7 @@ asm {
         addi a0, a0, 1
         addi a2, a2, -1
         bnez a2, .Lcopy_loop
+    .Lcopy_done_sum:
         csrc sstatus, t2
     .Lcopy_ok_nosum:
         li a0, 0
@@ -318,6 +350,10 @@ asm {
 
     .section .fixups, "a", @progbits
     .balign 8
+        .quad .Lcopy8_ld
+        .quad .Lcopy_fail
+        .quad .Lcopy8_st
+        .quad .Lcopy_fail
         .quad .Lcopy_ld
         .quad .Lcopy_fail
         .quad .Lcopy_st

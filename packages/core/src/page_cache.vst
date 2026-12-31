@@ -37,10 +37,17 @@ struct ShrinkerSlot {
 const MAX_SHRINKERS: Int = 16
 static gPcacheLock: sync.RawSpinLock = sync.RawSpinLock.make(rank: sync.RANK_DEFAULT)
 static gPagers: sync.StaticCell[[mem_vmobj.MAX_VM_OBJS]PagerOps] = sync.StaticCell[[mem_vmobj.MAX_VM_OBJS]PagerOps].make([PagerOps.empty(); mem_vmobj.MAX_VM_OBJS])
+static gPagerPresent: [mem_vmobj.MAX_VM_OBJS]Atomic[UInt8] = [Atomic(0); mem_vmobj.MAX_VM_OBJS]
 static gShrinkers: sync.StaticCell[[MAX_SHRINKERS]ShrinkerSlot] = sync.StaticCell[[MAX_SHRINKERS]ShrinkerSlot].make([ShrinkerSlot.empty(); MAX_SHRINKERS])
+
+public func pcacheHasPagerFast(_ objId: UInt32) -> Bool {
+    if objId == 0 || objId.to[Int]() > mem_vmobj.MAX_VM_OBJS { return false }
+    gPagerPresent[(objId &- 1).to[Int]()].load(order: .acquire) != 0
+}
 
 public func pcacheAttachPager(_ objId: UInt32, _ ops: PagerOps) {
     if objId == 0 || objId.to[Int]() > mem_vmobj.MAX_VM_OBJS { return }
+    let hasIn: UInt8 = if ops.pageIn != nil { 1 } else { 0 }
     gPcacheLock.lock()
     defer { gPcacheLock.unlock() }
     // Safety: gPcacheLock serializes pager binding table.
@@ -48,6 +55,7 @@ public func pcacheAttachPager(_ objId: UInt32, _ ops: PagerOps) {
         var sp = MutSpan.raw(gPagers.ptr().cast[PagerOps]().offset(by: (objId &- 1).to[Int]()), count: 1)
         sp[0] = ops
     }
+    gPagerPresent[(objId &- 1).to[Int]()].store(hasIn, order: .release)
 }
 
 public func pcacheDetachPager(_ objId: UInt32) {
@@ -94,6 +102,29 @@ func fetchPageViaPager(_ objId: UInt32, pageIdx: UInt64, pager: PagerOps) using 
         if !installed {
             throw errno.ENOMEM
         }
+    }
+}
+
+// Demand-fault helper for `core.mem_vmspace.vmSpaceFault`: fetches `pageIdx` plus up to
+// 3 sequential read-ahead pages via the attached pager with no VM spinlocks held.
+public func pcacheEnsurePage(_ objId: UInt32, pageIdx: UInt64) using exec_sched.Sleepable {
+    if !pcacheHasPagerFast(objId) { return }
+    let sz = mem_vmobj.vmObjGetSize(objId)
+    if sz == 0 || pageIdx * 4096 >= sz { return }
+    let pager = getPager(objId)
+    if pager.pageIn == nil { return }
+    let maxFilePg = (sz &- 1) >> 12
+    var ra: UInt64 = 0
+    while ra < 4 && pageIdx &+ ra <= maxFilePg {
+        if !mem_vmobj.vmObjHasResidentPage(objId, pageIdx: pageIdx &+ ra) {
+            let _ = do {
+                try fetchPageViaPager(objId, pageIdx: pageIdx &+ ra, pager: pager)
+                true
+            } catch _ {
+                break
+            }
+        }
+        ra = ra &+ 1
     }
 }
 

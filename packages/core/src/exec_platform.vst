@@ -175,6 +175,14 @@ static gSyscallHandler: sync.StaticCell[(fn(inout trap.TrapFrame) using exec_sch
 static gUserFaultHandler: sync.StaticCell[(fn(inout trap.TrapInfo, inout trap.TrapFrame) using exec_sched.Sleepable -> UInt8)?] = sync.StaticCell.make(nil)
 static gUserReturnHandler: sync.StaticCell[(fn(inout trap.TrapFrame) using exec_sched.Sleepable -> Unit)?] = sync.StaticCell.make(nil)
 static gConsoleRxHandler: sync.StaticCell[(fn() -> Unit)?] = sync.StaticCell.make(nil)
+static gProcPendingWork: [64]Atomic[UInt32] = [Atomic(0); 64]
+
+public func platformSetProcWork(_ pid: UInt32, _ v: UInt32) {
+    gProcPendingWork[(pid & 63).to[Int]()].store(v, order: .release)
+    if v != 0 {
+        percpu.archClearAllFastGetpid()
+    }
+}
 
 public func registerUserHandlers(
     onSyscall: fn(inout trap.TrapFrame) using exec_sched.Sleepable -> Unit,
@@ -331,7 +339,29 @@ public func coreOnTrap(_ info: inout trap.TrapInfo, _ tf: inout trap.TrapFrame) 
 
 @extern("C")
 @symbol("vb_core_on_syscall")
-public func coreOnSyscall(_ tf: inout trap.TrapFrame) {
+public func coreOnSyscall(_ tf: inout trap.TrapFrame) -> UInt8 {
+    // Fast-path Capsicum-safe trivial read-only syscall: SYS_getpid (20).
+    let sysNum: UInt32 = comptime if cfg.arch == .x86_64 {
+        tf.rax.toWrapping[UInt32]()
+    } else if cfg.arch == .aarch64 {
+        tf.x[8].toWrapping[UInt32]()
+    } else {
+        tf.t[0].toWrapping[UInt32]()
+    }
+    if sysNum == 20 {
+        let cid = percpu.archCpuId()
+        let pid = exec_sched.threadCurrentProcId()
+        exec_sched.schedIncSyscallCountCpu(cid)
+        trap.tfSetSyscallVal(&tf, pid.to[UInt64]())
+        let hasWork = gProcPendingWork[(pid & 63).to[Int]()].load(order: .acquire) != 0
+        if !exec_sched.schedNeedsResched(cid) && !hasWork {
+            if pid != 0 {
+                percpu.archSetFastGetpid(cpuId: cid, pid: pid.to[UInt64]())
+            }
+            return 1
+        }
+        return 0
+    }
     // Safety: reads registered L6 syscall dispatcher (immutable after boot).
     let handler = with RawMemory { gSyscallHandler.ptr().load() }
     if let f = handler {
@@ -339,6 +369,7 @@ public func coreOnSyscall(_ tf: inout trap.TrapFrame) {
             f(&tf)
         })
     }
+    0
 }
 
 @extern("C")
@@ -360,19 +391,31 @@ public func coreBeforeReturn(_ tf: inout trap.TrapFrame) {
     if percpu.archCurrentThreadPtr() == 0 || exec_rank.rankDepth() != 0 {
         return
     }
-    let saved = console.platformIrqSave()
     let cid = percpu.archCpuId()
     if exec_sched.schedNeedsResched(cid) {
-        exec_sched.schedReschedule(exec_sched.SCHED_PREEMPT)
+        let saved = console.platformIrqSave()
+        if exec_sched.schedNeedsResched(cid) {
+            exec_sched.schedReschedule(exec_sched.SCHED_PREEMPT)
+        }
+        console.platformIrqRestore(saved)
     }
-    console.platformIrqRestore(saved)
-    if trap.tfFromUser(tf) {
-        // Safety: reads registered L5 user-return signal delivery callback (immutable after boot).
-        let handler = with RawMemory { gUserReturnHandler.ptr().load() }
-        if let f = handler {
-            exec_sched.withSleepable({
-                f(&tf)
-            })
+    let fromUser: Bool = comptime if cfg.arch == .x86_64 {
+        (tf.cs & 3) == 3
+    } else if cfg.arch == .aarch64 {
+        (tf.spsr & 0xf) == 0
+    } else {
+        (tf.sstatus & (1 << 8)) == 0
+    }
+    if fromUser {
+        let pid = exec_sched.threadCurrentProcId()
+        if gProcPendingWork[(pid & 63).to[Int]()].load(order: .acquire) != 0 {
+            // Safety: reads registered L5 user-return signal delivery callback (immutable after boot).
+            let handler = with RawMemory { gUserReturnHandler.ptr().load() }
+            if let f = handler {
+                exec_sched.withSleepable({
+                    f(&tf)
+                })
+            }
         }
     }
 }

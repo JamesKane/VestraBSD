@@ -218,6 +218,7 @@ public func archFenceAfterSeqCst() {
 @when(cfg.arch == .x86_64) static gHpetVa: Atomic[UInt64] = Atomic(0)
 @when(cfg.arch == .x86_64) static gTicksFreq: Atomic[UInt64] = Atomic(10_000_000)
 @when(cfg.arch == .x86_64) static gLapicTimerHz: Atomic[UInt64] = Atomic(100_000_000)
+@when(cfg.arch == .x86_64) static gTscCalibrated: Atomic[UInt32] = Atomic(0)
 
 @when(cfg.arch == .x86_64)
 @repr(align(4096))
@@ -761,19 +762,27 @@ public func archIpiSend(targetCpu: UInt32, targetHwId: UInt32, kind: UInt8) {
 
 // MARK: - Monotonic Counter & One-Shot Timer
 
+@when(cfg.arch == .x86_64)
+@nopanic func readRdtsc() -> UInt64 {
+    var lo: UInt32 = 0
+    var hi: UInt32 = 0
+    // Safety: RDTSC reads calibrated monotonic CPU timestamp counter without HPET MMIO VMEXIT.
+    with Asm {
+        asm(out: ["eax": &lo, "edx": &hi]) { "rdtsc" }
+    }
+    (hi.to[UInt64]() << 32) | lo.to[UInt64]()
+}
+
 @nopanic public func archTicksNow() -> UInt64 {
     comptime if cfg.arch == .x86_64 {
+        if gTscCalibrated.load(order: .acquire) != 0 {
+            return readRdtsc()
+        }
         let hpet = gHpetVa.load(order: .acquire)
         if hpet != 0 {
             return mmioRead64(hpet &+ 0xf0)
         }
-        var lo: UInt32 = 0
-        var hi: UInt32 = 0
-        // Safety: RDTSC fallback when HPET is unavailable.
-        with Asm {
-            asm(out: ["eax": &lo, "edx": &hi]) { "rdtsc" }
-        }
-        (hi.to[UInt64]() << 32) | lo.to[UInt64]()
+        readRdtsc()
     } else if cfg.arch == .aarch64 {
         var v: UInt64 = 0
         // Safety: reads virtual counter CNTVCT_EL0 with preceding ISB.
@@ -844,15 +853,24 @@ public func archTimerInitBsp(_ cfgIn: TimerCfg) {
                 lapicWrite(0x320, (1 << 16) | LAPIC_VEC_TIMER)
                 let waitTicks = archTicksFreq() / 200
                 let t0 = archTicksNow()
+                let tsc0 = readRdtsc()
                 lapicWrite(0x380, 0xffff_ffff)
                 while (archTicksNow() &- t0) < waitTicks {
                     console.platformCpuRelax()
                 }
+                let tsc1 = readRdtsc()
                 let rem = lapicRead(0x390)
                 lapicWrite(0x380, 0)
                 let elapsed = (0xffff_ffff &- rem).to[UInt64]()
                 if elapsed > 100 {
                     gLapicTimerHz.store(elapsed * 200, order: .release)
+                }
+                if tsc1 > tsc0 {
+                    let tscDelta = tsc1 &- tsc0
+                    if tscDelta > 100_000 {
+                        gTicksFreq.store(tscDelta * 200, order: .release)
+                        gTscCalibrated.store(1, order: .release)
+                    }
                 }
             }
         }

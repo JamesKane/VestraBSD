@@ -1,0 +1,386 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Native host unit tests & 50,000-iteration fuzz campaign for M7 zero-unsafe
+// `packages/lib/power` (docs/lld/islands.md, docs/lld/thermal-budget.md).
+
+module host_m7
+
+import foundation.errno
+import powerlib
+import std.io
+
+@extern("C") @symbol("vb_platform_irq_save") public func hostIrqSave() -> UInt64 { 0x200 }
+@extern("C") @symbol("vb_platform_irq_restore") public func hostIrqRestore(_ s: UInt64) { let _ = s }
+@extern("C") @symbol("vb_platform_cpu_relax") public func hostCpuRelax() {}
+@extern("C") @symbol("vb_platform_lock_check_acquire") public func hostLockAcq(_ r: UInt8) { let _ = r }
+@extern("C") @symbol("vb_platform_lock_check_release") public func hostLockRel(_ r: UInt8) { let _ = r }
+@extern("C") @symbol("vb_platform_post_irq_enable") public func hostPostIrq() {}
+@extern("C") @symbol("vb_platform_log_write") public func hostLogWrite(_ buf: Ptr[UInt8], _ len: UInt) {
+    let _ = buf; let _ = len
+}
+
+// Recorded step trace for deterministic unit verification (no globals needed via static atomics).
+static gUpCalls: Atomic[UInt32] = Atomic(0)
+static gDownCalls: Atomic[UInt32] = Atomic(0)
+static gFailAtStep: Atomic[Int32] = Atomic(-1)
+static gStepSeq: Atomic[UInt32] = Atomic(0)
+static gUndoOrder: Atomic[UInt64] = Atomic(0)
+
+func mockStepUp(_ ctx: UInt64, _ st: powerlib.PowerStep) -> Int32 {
+    let _ = ctx
+    let idx = gStepSeq.fetchAdd(1, order: .relaxed).toWrapping[Int32]()
+    let failAt = gFailAtStep.load(order: .relaxed)
+    if failAt >= 0 && idx == failAt {
+        return errno.EIO.code
+    }
+    let _ = gUpCalls.fetchAdd(1, order: .relaxed)
+    0
+}
+
+func mockStepDown(_ ctx: UInt64, _ st: powerlib.PowerStep) {
+    let _ = ctx
+    let _ = gDownCalls.fetchAdd(1, order: .relaxed)
+    let cur = gUndoOrder.load(order: .relaxed)
+    gUndoOrder.store((cur << 8) | (st.id & 0xff).to[UInt64](), order: .relaxed)
+}
+
+func resetMock(_ failStep: Int32) {
+    gUpCalls.store(0, order: .relaxed)
+    gDownCalls.store(0, order: .relaxed)
+    gFailAtStep.store(failStep, order: .relaxed)
+    gStepSeq.store(0, order: .relaxed)
+    gUndoOrder.store(0, order: .relaxed)
+}
+
+func makeDesc(
+    name: Str,
+    parent: UInt16,
+    alwaysOn: Bool,
+    bootOn: Bool,
+    breakevenUs: UInt64,
+    domId: UInt32,
+    clkId: UInt32,
+    sharedClk: UInt16,
+    rstId: UInt32
+) -> powerlib.IslandDesc {
+    var d = powerlib.IslandDesc.empty()
+    powerlib.islandDescSetName(&d, name)
+    d.parentId = parent
+    d.alwaysOn = alwaysOn
+    d.bootOn = bootOn
+    d.breakevenUs = breakevenUs
+    d.idleMw = 200
+    d.activeMw = 1500
+    if !alwaysOn {
+        d.steps[0] = powerlib.PowerStep.domain(domId, sharedKey: 0)
+        d.steps[1] = powerlib.PowerStep.clock(clkId, rateHz: 400_000_000, sharedKey: sharedClk)
+        d.steps[2] = powerlib.PowerStep.reset(rstId, sharedKey: 0)
+        d.stepCount = 3
+    }
+    d
+}
+
+func testIslandsAndSharedRefs() -> Bool {
+    resetMock(-1)
+    var mgr = powerlib.IslandMgr.empty()
+    let ops = powerlib.PowerStepOps(stepUp: mockStepUp, stepDown: mockStepDown, prePowerDown: nil)
+    powerlib.islandMgrInit(&mgr, ops: ops, ctx: 0)
+
+    let idSoc = (try? powerlib.islandRegister(&mgr, makeDesc(
+        name: "soc", parent: powerlib.ISLAND_NONE, alwaysOn: true, bootOn: true,
+        breakevenUs: 0, domId: 0, clkId: 0, sharedClk: 0, rstId: 0
+    ))) ?? powerlib.ISLAND_NONE
+    if idSoc != 0 { return false }
+
+    // Two islands sharing clock key 1
+    let idA = (try? powerlib.islandRegister(&mgr, makeDesc(
+        name: "gpu", parent: idSoc, alwaysOn: false, bootOn: false,
+        breakevenUs: 1000, domId: 10, clkId: 20, sharedClk: 1, rstId: 30
+    ))) ?? powerlib.ISLAND_NONE
+    let idB = (try? powerlib.islandRegister(&mgr, makeDesc(
+        name: "npu", parent: idSoc, alwaysOn: false, bootOn: false,
+        breakevenUs: 1000, domId: 11, clkId: 21, sharedClk: 1, rstId: 31
+    ))) ?? powerlib.ISLAND_NONE
+    if idA != 1 || idB != 2 { return false }
+
+    // Invalid parent rejected
+    let bad = makeDesc(
+        name: "bad", parent: 99, alwaysOn: false, bootOn: false,
+        breakevenUs: 0, domId: 1, clkId: 1, sharedClk: 0, rstId: 1
+    )
+    if (try? powerlib.islandRegister(&mgr, bad)) != nil { return false }
+
+    // Hold A: 3 steps up (shared_refs[1] = 1)
+    if (try? powerlib.islandHoldSync(&mgr, idA, nowUs: 100)) == nil { return false }
+    if gUpCalls.load(order: .relaxed) != 3 || mgr.sharedRefs[1] != 1 { return false }
+
+    // Hold B: shared clock key 1 hits refcount 2 -> only 2 HW steps up (domain + reset)!
+    if (try? powerlib.islandHoldSync(&mgr, idB, nowUs: 200)) == nil { return false }
+    if gUpCalls.load(order: .relaxed) != 5 || mgr.sharedRefs[1] != 2 { return false }
+
+    // Release A -> enters IDLE_WAIT; rapid re-hold cancels timer with ZERO HW transitions!
+    if (try? powerlib.islandReleaseAt(&mgr, idA, nowUs: 300)) == nil { return false }
+    if mgr.islands[1].state != .idleWait { return false }
+    if (try? powerlib.islandHoldSync(&mgr, idA, nowUs: 500)) == nil { return false }
+    if mgr.islands[1].state != .on || mgr.islands[1].cancelCount != 1 { return false }
+    if gUpCalls.load(order: .relaxed) != 5 || gDownCalls.load(order: .relaxed) != 0 { return false }
+
+    // Release A and expire break-even -> A powers down (2 HW steps down: reset + domain; shared clock stays on!)
+    if (try? powerlib.islandReleaseAt(&mgr, idA, nowUs: 600)) == nil { return false }
+    let p1 = powerlib.islandTick(&mgr, nowUs: 1599)
+    if p1 != 0 || mgr.islands[1].state != .idleWait { return false }
+    let p2 = powerlib.islandTick(&mgr, nowUs: 1600)
+    if p2 != 1 || mgr.islands[1].state != .off { return false }
+    if mgr.sharedRefs[1] != 1 || gDownCalls.load(order: .relaxed) != 2 { return false }
+
+    // Release B and expire -> B powers down ALL 3 steps including shared clock (ref 1->0)!
+    if (try? powerlib.islandReleaseAt(&mgr, idB, nowUs: 2000)) == nil { return false }
+    let p3 = powerlib.islandTick(&mgr, nowUs: 3000)
+    if p3 != 1 || mgr.islands[2].state != .off { return false }
+    if mgr.sharedRefs[1] != 0 || gDownCalls.load(order: .relaxed) != 5 { return false }
+    true
+}
+
+func testIslandRollbackAndRecovery() -> Bool {
+    resetMock(2) // Fail at step index 2 (reset step) after domain(10) and clock(20) succeeded!
+    var mgr = powerlib.IslandMgr.empty()
+    let ops = powerlib.PowerStepOps(stepUp: mockStepUp, stepDown: mockStepDown, prePowerDown: nil)
+    powerlib.islandMgrInit(&mgr, ops: ops, ctx: 0)
+
+    let idSoc = (try? powerlib.islandRegister(&mgr, makeDesc(
+        name: "soc", parent: powerlib.ISLAND_NONE, alwaysOn: true, bootOn: true,
+        breakevenUs: 0, domId: 0, clkId: 0, sharedClk: 0, rstId: 0
+    ))) ?? 0
+    let idVpu = (try? powerlib.islandRegister(&mgr, makeDesc(
+        name: "vpu", parent: idSoc, alwaysOn: false, bootOn: false,
+        breakevenUs: 500, domId: 10, clkId: 20, sharedClk: 3, rstId: 30
+    ))) ?? 1
+
+    let ok = do {
+        try powerlib.islandHoldSync(&mgr, idVpu, nowUs: 100)
+        true
+    } catch _ { false }
+    if ok { return false }
+    if mgr.islands[1].state != .failed || mgr.islands[1].failedStep != 2 { return false }
+    if mgr.sharedRefs[3] != 0 { return false }
+    // Reverse undo order MUST be clock(20) then domain(10): 0x140a
+    if gUndoOrder.load(order: .relaxed) != ((20 << 8) | 10) { return false }
+
+    // Subsequent hold while FAILED is rejected
+    if (try? powerlib.islandHoldSync(&mgr, idVpu, nowUs: 200)) != nil { return false }
+
+    // Reset failed island and re-hold cleanly!
+    if (try? powerlib.islandResetFailed(&mgr, idVpu)) == nil { return false }
+    if mgr.islands[1].state != .off { return false }
+    resetMock(-1)
+    if (try? powerlib.islandHoldSync(&mgr, idVpu, nowUs: 300)) == nil { return false }
+    if mgr.islands[1].state != .on || mgr.sharedRefs[3] != 1 { return false }
+    true
+}
+
+func testScmiEdgeValidator() -> Bool {
+    let hdr: UInt32 = 0x06 | (0x15 << 10) | (7 << 18)
+    // Valid sensor reply: 65,250 mC
+    let good: [4]UInt32 = [hdr, 0, 65_250, 0]
+    let rep = if let r = try? powerlib.scmiValidateReply(words: good.span(), expectedHdr: hdr, rlenBytes: 16) { r } else { return false }
+    let temp = if let t = try? powerlib.scmiDecodeSensorMc(rep) { t } else { return false }
+    if temp != 65_250 { return false }
+
+    // Header mismatch rejected (protocol_id / token mismatch)
+    let badHdr: [4]UInt32 = [hdr ^ 0x400, 0, 42_000, 0]
+    if (try? powerlib.scmiValidateReply(words: badHdr.span(), expectedHdr: hdr, rlenBytes: 16)) != nil { return false }
+
+    // Truncated / misaligned rejected
+    if (try? powerlib.scmiValidateReply(words: good.span(), expectedHdr: hdr, rlenBytes: 4)) != nil { return false }
+    if (try? powerlib.scmiValidateReply(words: good.span(), expectedHdr: hdr, rlenBytes: 10)) != nil { return false }
+
+    // Out-of-range temperature (250 C) rejected
+    let hot: [4]UInt32 = [hdr, 0, 250_000, 0]
+    let hotRep = if let r = try? powerlib.scmiValidateReply(words: hot.span(), expectedHdr: hdr, rlenBytes: 16) { r } else { return false }
+    if (try? powerlib.scmiDecodeSensorMc(hotRep)) != nil { return false }
+    true
+}
+
+func buildTestThermalGroup() -> powerlib.ThermalGroup {
+    var grp = powerlib.ThermalGroup.empty()
+    powerlib.thermalGroupInit(
+        &grp, name: "soc", passiveMc: 70_000, hotMc: 85_000, criticalMc: 95_000,
+        sustainableMw: 10_000, minMw: 3_500, maxMw: 15_000
+    )
+    let _ = try? powerlib.thermalGroupAddSensor(&grp, name: "cpu", scmiSensorId: 0, initialMc: 45_000)
+    let _ = try? powerlib.thermalGroupAddSensor(&grp, name: "gpu", scmiSensorId: 1, initialMc: 42_000)
+
+    let cpuOpps: [4]powerlib.Opp = [
+        powerlib.Opp(freqKhz: 800_000, voltageMv: 700, powerMw: 800, capacity: 320),
+        powerlib.Opp(freqKhz: 1_400_000, voltageMv: 800, powerMw: 1_800, capacity: 600),
+        powerlib.Opp(freqKhz: 2_000_000, voltageMv: 900, powerMw: 3_200, capacity: 850),
+        powerlib.Opp(freqKhz: 2_600_000, voltageMv: 1_000, powerMw: 5_200, capacity: 1024),
+    ]
+    let cpuEffOpps: [3]powerlib.Opp = [
+        powerlib.Opp(freqKhz: 600_000, voltageMv: 650, powerMw: 300, capacity: 192),
+        powerlib.Opp(freqKhz: 1_200_000, voltageMv: 760, powerMw: 900, capacity: 384),
+        powerlib.Opp(freqKhz: 1_800_000, voltageMv: 880, powerMw: 1_700, capacity: 512),
+    ]
+    let gpuOpps: [3]powerlib.Opp = [
+        powerlib.Opp(freqKhz: 300_000, voltageMv: 720, powerMw: 1_000, capacity: 300),
+        powerlib.Opp(freqKhz: 600_000, voltageMv: 840, powerMw: 2_800, capacity: 700),
+        powerlib.Opp(freqKhz: 900_000, voltageMv: 960, powerMw: 5_500, capacity: 1024),
+    ]
+    let npuOpps: [2]powerlib.Opp = [
+        powerlib.Opp(freqKhz: 400_000, voltageMv: 720, powerMw: 700, capacity: 350),
+        powerlib.Opp(freqKhz: 1_000_000, voltageMv: 920, powerMw: 4_000, capacity: 1024),
+    ]
+    let vpuOpps: [2]powerlib.Opp = [
+        powerlib.Opp(freqKhz: 300_000, voltageMv: 720, powerMw: 500, capacity: 400),
+        powerlib.Opp(freqKhz: 600_000, voltageMv: 840, powerMw: 2_200, capacity: 1024),
+    ]
+
+    let _ = try? powerlib.thermalGroupAddDomain(&grp, powerlib.perfDomainInit(name: "cpu-perf", kind: .cpuPerf, islandId: 0, scmiPerfId: 0, weight: 400, opps: cpuOpps.span()))
+    let _ = try? powerlib.thermalGroupAddDomain(&grp, powerlib.perfDomainInit(name: "cpu-eff", kind: .cpuEff, islandId: 0, scmiPerfId: 1, weight: 250, opps: cpuEffOpps.span()))
+    let _ = try? powerlib.thermalGroupAddDomain(&grp, powerlib.perfDomainInit(name: "gpu", kind: .gpu, islandId: 1, scmiPerfId: 2, weight: 300, opps: gpuOpps.span()))
+    let _ = try? powerlib.thermalGroupAddDomain(&grp, powerlib.perfDomainInit(name: "npu", kind: .npu, islandId: 2, scmiPerfId: 3, weight: 200, opps: npuOpps.span()))
+    let _ = try? powerlib.thermalGroupAddDomain(&grp, powerlib.perfDomainInit(name: "vpu", kind: .vpu, islandId: 3, scmiPerfId: 4, weight: 150, opps: vpuOpps.span()))
+    grp
+}
+
+func testThermalBudgetAndEmergency() -> Bool {
+    var grp = buildTestThermalGroup()
+    var d: UInt8 = 0
+    while d < 5 {
+        powerlib.thermalGroupSetDemand(&grp, domIdx: d, demandPct: 100)
+        d = d &+ 1
+    }
+    // User requests max CPU freq, but thermal budget at 80 C MUST override it!
+    powerlib.thermalGroupSetUserLimit(&grp, domIdx: 0, minKhz: 2_600_000, maxKhz: 2_600_000)
+    let _ = try? powerlib.thermalGroupUpdateSensor(&grp, idx: 0, tempMc: 80_000, readOk: true)
+    let _ = try? powerlib.thermalGroupUpdateSensor(&grp, idx: 1, tempMc: 78_000, readOk: true)
+    powerlib.thermalGroupStep(&grp, offMask: 0)
+
+    if grp.state != .passive { return false }
+    if grp.allocatedMw > grp.groupBudgetMw { return false }
+    if grp.fanPct < 50 || grp.pollIntervalMs != 25 { return false }
+    if grp.domains[0].curFreqKhz >= 2_600_000 { return false } // Thermal ceiling overrode userMinKhz!
+
+    // Sensor fault triggers conservative fail-safe HOT + 100% fan
+    let _ = try? powerlib.thermalGroupUpdateSensor(&grp, idx: 0, tempMc: 999_000, readOk: true)
+    powerlib.thermalGroupStep(&grp, offMask: 0)
+    if grp.state != .hot || grp.fanPct != 100 || !grp.anySensorFault { return false }
+
+    // Critical 97 C latches emergency trip; cooling + user writes CANNOT relax it until reset!
+    let _ = try? powerlib.thermalGroupUpdateSensor(&grp, idx: 0, tempMc: 97_000, readOk: true)
+    powerlib.thermalGroupStep(&grp, offMask: 0)
+    if !grp.emergencyShutdown || grp.state != .critical || grp.fanPct != 100 { return false }
+
+    let _ = try? powerlib.thermalGroupUpdateSensor(&grp, idx: 0, tempMc: 40_000, readOk: true)
+    let _ = try? powerlib.thermalGroupUpdateSensor(&grp, idx: 1, tempMc: 40_000, readOk: true)
+    powerlib.thermalGroupStep(&grp, offMask: 0)
+    if !grp.emergencyShutdown || grp.state != .critical { return false }
+
+    powerlib.thermalGroupResetEmergency(&grp)
+    powerlib.thermalGroupStep(&grp, offMask: 0)
+    if grp.emergencyShutdown || grp.state != .normal { return false }
+    true
+}
+
+func fuzzM750k() -> Bool {
+    var seed: UInt64 = 0x5642_4d37_5057_5221
+    var mgr = powerlib.IslandMgr.empty()
+    resetMock(-1)
+    let ops = powerlib.PowerStepOps(stepUp: mockStepUp, stepDown: mockStepDown, prePowerDown: nil)
+    powerlib.islandMgrInit(&mgr, ops: ops, ctx: 0)
+    let idSoc = (try? powerlib.islandRegister(&mgr, makeDesc(
+        name: "soc", parent: powerlib.ISLAND_NONE, alwaysOn: true, bootOn: true,
+        breakevenUs: 0, domId: 0, clkId: 0, sharedClk: 0, rstId: 0
+    ))) ?? 0
+    var k: UInt32 = 1
+    while k < 6 {
+        let _ = try? powerlib.islandRegister(&mgr, makeDesc(
+            name: "dev", parent: idSoc, alwaysOn: false, bootOn: false,
+            breakevenUs: (k * 100).to[UInt64](), domId: k, clkId: k, sharedClk: (k & 1).toWrapping[UInt16](), rstId: k
+        ))
+        k = k &+ 1
+    }
+
+    var grp = buildTestThermalGroup()
+    var nowUs: UInt64 = 1000
+    var iter: Int = 0
+    while iter < 50_000 {
+        seed = seed &* 6364136223846793005 &+ 1442695040888963407
+        let op = ((seed >> 32) & 7).to[Int]()
+        let iid = (((seed >> 40) % 5) &+ 1).toWrapping[UInt16]()
+        nowUs = nowUs &+ (((seed >> 16) & 0xff) &+ 1)
+
+        if op == 0 {
+            gFailAtStep.store(-1, order: .relaxed)
+            let _ = try? powerlib.islandHoldSync(&mgr, iid, nowUs: nowUs)
+        } else if op == 1 {
+            let _ = try? powerlib.islandReleaseAt(&mgr, iid, nowUs: nowUs)
+        } else if op == 2 {
+            let _ = powerlib.islandTick(&mgr, nowUs: nowUs)
+        } else if op == 3 {
+            gFailAtStep.store(((seed >> 8) % 3).toWrapping[Int32](), order: .relaxed)
+            gStepSeq.store(0, order: .relaxed)
+            let _ = try? powerlib.islandHoldSync(&mgr, iid, nowUs: nowUs)
+            gFailAtStep.store(-1, order: .relaxed)
+        } else if op == 4 {
+            let _ = try? powerlib.islandResetFailed(&mgr, iid)
+        } else if op == 5 {
+            // Fuzz SCMI reply edge validator
+            let words: [4]UInt32 = [
+                (seed & 0xffff_ffff).toWrapping[UInt32](),
+                ((seed >> 32) & 0xffff_ffff).toWrapping[UInt32](),
+                ((seed >> 17) & 0xffff_ffff).toWrapping[UInt32](),
+                ((seed >> 41) & 0xffff_ffff).toWrapping[UInt32](),
+            ]
+            let rlen = ((seed >> 24) & 0x3f).toWrapping[UInt32]()
+            let _ = try? powerlib.scmiValidateReply(words: words.span(), expectedHdr: words[0], rlenBytes: rlen)
+        } else {
+            // Fuzz thermal group step & assert strict budget invariant!
+            let sIdx = ((seed >> 48) & 1).toWrapping[UInt8]()
+            let tempMc: Int32 = (((seed >> 20) % 140_000).toWrapping[Int32]()) &- 20_000
+            let _ = try? powerlib.thermalGroupUpdateSensor(&grp, idx: sIdx, tempMc: tempMc, readOk: (seed & 31) != 0)
+            let dIdx = ((seed >> 52) % 5).toWrapping[UInt8]()
+            powerlib.thermalGroupSetDemand(&grp, domIdx: dIdx, demandPct: ((seed >> 12) % 101).toWrapping[UInt8]())
+            let offMask = powerlib.domainOffMaskFromIslands(grp, mgr)
+            powerlib.thermalGroupStep(&grp, offMask: offMask)
+            if grp.allocatedMw > grp.groupBudgetMw && grp.state != .critical {
+                return false
+            }
+            if (iter & 127) == 0 && grp.emergencyShutdown {
+                powerlib.thermalGroupResetEmergency(&grp)
+            }
+        }
+        iter = iter &+ 1
+    }
+
+    // Power down all islands and verify zero leaked shared refs!
+    let _ = powerlib.islandPowerDownAll(&mgr, nowUs: nowUs &+ 10_000)
+    if mgr.sharedRefs[1] != 0 { return false }
+    true
+}
+
+public func main() -> Int32 {
+    if !testIslandsAndSharedRefs() {
+        io.printError("FAIL: testIslandsAndSharedRefs")
+        return 1
+    }
+    if !testIslandRollbackAndRecovery() {
+        io.printError("FAIL: testIslandRollbackAndRecovery")
+        return 2
+    }
+    if !testScmiEdgeValidator() {
+        io.printError("FAIL: testScmiEdgeValidator")
+        return 3
+    }
+    if !testThermalBudgetAndEmergency() {
+        io.printError("FAIL: testThermalBudgetAndEmergency")
+        return 4
+    }
+    if !fuzzM750k() {
+        io.printError("FAIL: fuzzM750k")
+        return 5
+    }
+    io.print("HOST_M7_OK (power islands, rollback, SCMI validator, thermal budget, 50k fuzz)")
+    0
+}
