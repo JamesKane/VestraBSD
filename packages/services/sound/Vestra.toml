@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: BSD-2-Clause
+# Copyright (c) 2026, James R Kane
+#
+# Layer 5 Zero-Unsafe OSS Sound Service (/dev/dsp*, /dev/mixer*, /dev/sndstat,
+# multi-client vchan integer mixing, Track H3, docs/lld/sound.md).
+
+[package]
+name = "svc_sound"
+targets = ["vestrabsd-amd64", "vestrabsd-arm64", "vestrabsd-riscv64"]
+forbid = ["RawMemory", "Mmio", "Asm", "Extern"]
+
+[dependencies]
+platform   = { path = "../../platform" }
+foundation = { path = "../../foundation" }
+sound_lib  = { path = "../../lib/sound" }
+core       = { path = "../../core" }
+drivers    = { path = "../../drivers/bus" }
+
+[modules]
+"svc_sound.sound_svc" = ["src/sound_svc.vst"]
+
+[build]
+nofp = true

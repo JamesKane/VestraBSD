@@ -1,0 +1,529 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Layer 4 Zero-Unsafe VirtIO 1.0 Modern PCI Input Driver (0x1af4:0x1052, Track H1,
+// docs/lld/input.md). Supports up to 8 concurrent VirtIO input devices (keyboard,
+// mouse, tablet, multitouch) under L3 leases and IOMMU DMA views.
+
+module drivers.virtio_input
+forbid RawMemory, Mmio, Asm, Extern
+
+import core.dma
+import core.exec_sched
+import core.lease
+import drivers.input_core
+import drivers.pci_types
+import foundation.errno
+import foundation.log
+import foundation.mmio
+import foundation.sync
+import foundation.types
+import input_lib
+import lease_core
+
+const VINP_MAX_UNITS: Int = 8
+const VINP_VQ_SIZE: UInt16 = 32
+const VINP_DESC_F_WRITE: UInt16 = 2
+
+// VirtIO Input config selectors (VirtIO 1.2 §5.8.2)
+const VINP_CFG_UNSET: UInt8 = 0x00
+const VINP_CFG_ID_NAME: UInt8 = 0x01
+const VINP_CFG_ID_SERIAL: UInt8 = 0x02
+const VINP_CFG_ID_DEVIDS: UInt8 = 0x03
+const VINP_CFG_PROP_BITS: UInt8 = 0x10
+const VINP_CFG_EV_BITS: UInt8 = 0x11
+const VINP_CFG_ABS_INFO: UInt8 = 0x12
+
+// Single 4 KiB DMA page layout:
+//   0x000..0x1ff : desc[32] (32 * 16 = 512B)
+//   0x200..0x245 : avail ring (flags, idx, ring[32], used_event)
+//   0x800..0x905 : used ring (flags, idx, ring[32] * 8B, avail_event)
+//   0xc00..0xcff : wire event buffers[32] (32 * 8 = 256B)
+const OFF_DESC: Int = 0
+const OFF_AVAIL: Int = 512
+const OFF_USED: Int = 2048
+const OFF_EVENTS: Int = 3072
+
+struct VinpUnit {
+    var inUse: Bool
+    var unitIdx: UInt32
+    var inputUnit: UInt32
+    var pci: pci_types.PciDev
+    var leaseId: UInt32
+    var view: dma.MemView
+    var commonCfg: mmio.RegHandle
+    var notifyCfg: mmio.RegHandle
+    var isrCfg: mmio.RegHandle
+    var devCfg: mmio.RegHandle
+    var notifyOffMult: UInt32
+    var queueNotifyOff: UInt16
+    var qsz: UInt16
+    var isMsix: Bool
+    var stopped: Bool
+    var vqDma: dma.DmaCoherentHandle
+    var availIdx: UInt16
+    var lastUsedIdx: UInt16
+
+    comptime static func empty() -> VinpUnit {
+        VinpUnit(
+            inUse: false, unitIdx: 0, inputUnit: input_core.INPUT_UNIT_NONE,
+            pci: pci_types.PciDev.empty(), leaseId: lease.LEASE_NONE,
+            view: dma.MemView.default64(),
+            commonCfg: mmio.RegHandle.empty(), notifyCfg: mmio.RegHandle.empty(),
+            isrCfg: mmio.RegHandle.empty(), devCfg: mmio.RegHandle.empty(),
+            notifyOffMult: 0, queueNotifyOff: 0, qsz: 0, isMsix: false, stopped: false,
+            vqDma: dma.DmaCoherentHandle.empty(), availIdx: 0, lastUsedIdx: 0
+        )
+    }
+}
+
+struct VinpTable {
+    var units: [8]VinpUnit
+    var nextIdx: UInt32
+
+    comptime static func empty() -> VinpTable {
+        VinpTable(units: [VinpUnit.empty(); 8], nextIdx: 0)
+    }
+}
+
+static gVinp: sync.SpinLock[VinpTable] = sync.SpinLock[VinpTable].make(VinpTable.empty())
+
+func findVirtioCap(
+    _ d: pci_types.PciDev,
+    cfgType: UInt8
+) -> (Bool, UInt8, UInt32, UInt32, UInt32) {
+    let status = pci_types.pciCfgRead16(d, off: 0x06)
+    if (status & (1 << 4)) == 0 {
+        return (false, 0, 0, 0, 0)
+    }
+    var ptr = pci_types.pciCfgRead8(d, off: 0x34) & 0xfc
+    var hops: Int = 0
+    while hops < 48 && ptr >= 0x40 {
+        let p = ptr.to[UInt]()
+        let id = pci_types.pciCfgRead8(d, off: p)
+        let next = pci_types.pciCfgRead8(d, off: p &+ 1) & 0xfc
+        if id == 0x09 {
+            let ct = pci_types.pciCfgRead8(d, off: p &+ 3)
+            let bar = pci_types.pciCfgRead8(d, off: p &+ 4)
+            if ct == cfgType && bar < 6 {
+                let bi = bar.to[Int]()
+                if !d.barIsIo[bi] && d.barPa[bi] != 0 {
+                    let off = pci_types.pciCfgRead32(d, off: p &+ 8)
+                    let len = pci_types.pciCfgRead32(d, off: p &+ 12)
+                    let mult = if cfgType == 2 { pci_types.pciCfgRead32(d, off: p &+ 16) } else { 0 }
+                    return (true, bar, off, len, mult)
+                }
+            }
+        }
+        ptr = next
+        hops = hops &+ 1
+    }
+    (false, 0, 0, 0, 0)
+}
+
+func vinpNotify(_ notifyCfg: mmio.RegHandle, qNotifyOff: UInt16, mult: UInt32) {
+    if !notifyCfg.isValid() { return }
+    let off = (qNotifyOff.to[UInt32]() * mult).to[UInt]()
+    dma.dmaFence()
+    notifyCfg.live().write16(mmio.RegRW16(offset: off), 0)
+}
+
+func vinpCfgQuery(_ devCfg: mmio.RegHandle, sel: UInt8, subsel: UInt8, out: inout MutSpan[UInt8]) -> Int {
+    let lr = devCfg.live()
+    lr.write8(mmio.RegRW8(offset: 0x00), sel)
+    lr.write8(mmio.RegRW8(offset: 0x01), subsel)
+    var sz = lr.read8(mmio.RegRO8(offset: 0x02)).to[Int]()
+    if sz > out.count { sz = out.count }
+    var i: Int = 0
+    while i < sz {
+        out[i] = lr.read8(mmio.RegRO8(offset: (8 &+ i).to[UInt]()))
+        i = i &+ 1
+    }
+    lr.write8(mmio.RegRW8(offset: 0x00), VINP_CFG_UNSET)
+    sz
+}
+
+func readLe32(_ b: Span[UInt8], off: Int) -> UInt32 {
+    let b0 = (b.get(off) ?? 0).to[UInt32]()
+    let b1 = (b.get(off &+ 1) ?? 0).to[UInt32]()
+    let b2 = (b.get(off &+ 2) ?? 0).to[UInt32]()
+    let b3 = (b.get(off &+ 3) ?? 0).to[UInt32]()
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+struct WireEv {
+    var evType: UInt16
+    var code: UInt16
+    var value: Int32
+
+    comptime static func empty() -> WireEv {
+        WireEv(evType: 0, code: 0, value: 0)
+    }
+}
+
+func vinpIrqHandler(_ ctx: UInt64) -> Bool {
+    let u = ctx.to[Int]()
+    if u < 0 || u >= VINP_MAX_UNITS { return false }
+
+    var batch: [32]WireEv = [WireEv.empty(); 32]
+    var nbatch: Int = 0
+    let (handled, inputUnit): (Bool, UInt32) = gVinp.withLock({ tbl =>
+        if !tbl.units[u].inUse || tbl.units[u].stopped || !tbl.units[u].vqDma.isValid() {
+            return (false, input_core.INPUT_UNIT_NONE)
+        }
+        if !tbl.units[u].isMsix && tbl.units[u].isrCfg.isValid() {
+            let isr = tbl.units[u].isrCfg.live().read8(mmio.RegRO8(offset: 0))
+            if (isr & 1) == 0 {
+                return (false, input_core.INPUT_UNIT_NONE)
+            }
+        }
+        let vq = tbl.units[u].vqDma
+        let qsz = tbl.units[u].qsz
+        if qsz == 0 { return (tbl.units[u].isMsix, input_core.INPUT_UNIT_NONE) }
+        dma.dmaFence()
+        let uidx = dma.dmaReadU16(vq, at: OFF_USED &+ 2)
+        var reposted = false
+        while tbl.units[u].lastUsedIdx != uidx && nbatch < 32 {
+            let slot = (tbl.units[u].lastUsedIdx % qsz).to[Int]()
+            let did = dma.dmaReadU32(vq, at: OFF_USED &+ 4 &+ slot * 8)
+            if did < qsz.to[UInt32]() {
+                let eoff = OFF_EVENTS &+ did.to[Int]() * 8
+                let et = dma.dmaReadU16(vq, at: eoff)
+                let ec = dma.dmaReadU16(vq, at: eoff &+ 2)
+                let ev = dma.dmaReadU32(vq, at: eoff &+ 4).toWrapping[Int32]()
+                batch[nbatch] = WireEv(evType: et, code: ec, value: ev)
+                nbatch = nbatch &+ 1
+
+                // Repost descriptor immediately for subsequent events
+                let aslot = (tbl.units[u].availIdx % qsz).to[Int]()
+                dma.dmaWriteU16(vq, at: OFF_AVAIL &+ 4 &+ aslot * 2, did.toWrapping[UInt16]())
+                tbl.units[u].availIdx = tbl.units[u].availIdx &+ 1
+                reposted = true
+            }
+            tbl.units[u].lastUsedIdx = tbl.units[u].lastUsedIdx &+ 1
+        }
+        if reposted {
+            dma.dmaFence()
+            dma.dmaWriteU16(vq, at: OFF_AVAIL &+ 2, tbl.units[u].availIdx)
+            vinpNotify(tbl.units[u].notifyCfg, qNotifyOff: tbl.units[u].queueNotifyOff, mult: tbl.units[u].notifyOffMult)
+        }
+        (nbatch > 0 || tbl.units[u].isMsix, tbl.units[u].inputUnit)
+    })
+
+    // Push events OUTSIDE driver spinlock (RANK_INPUT < RANK_VIRTIO_INPUT)!
+    if inputUnit != input_core.INPUT_UNIT_NONE {
+        var i: Int = 0
+        while i < nbatch {
+            input_core.inputPushEvent(unit: inputUnit, evType: batch[i].evType, code: batch[i].code, value: batch[i].value)
+            i = i &+ 1
+        }
+    }
+    handled
+}
+
+func vinpPubRevoke(_ ctx: UInt64) {
+    let u = ctx.to[Int]()
+    if u < 0 || u >= VINP_MAX_UNITS { return }
+    let iu: UInt32 = gVinp.withLock({ tbl =>
+        let cur = tbl.units[u].inputUnit
+        tbl.units[u].inputUnit = input_core.INPUT_UNIT_NONE
+        cur
+    })
+    if iu != input_core.INPUT_UNIT_NONE {
+        input_core.inputUnregister(iu)
+    }
+}
+
+func vinpStop(_ leaseId: UInt32, _ ctx: UInt64, _ cause: lease_core.EndCause) {
+    let _ = leaseId; let _ = cause
+    let u = ctx.to[Int]()
+    if u < 0 || u >= VINP_MAX_UNITS { return }
+    let (common, iu): (mmio.RegHandle, UInt32) = gVinp.withLock({ tbl =>
+        tbl.units[u].stopped = true
+        let cur = tbl.units[u].inputUnit
+        tbl.units[u].inputUnit = input_core.INPUT_UNIT_NONE
+        (tbl.units[u].commonCfg, cur)
+    })
+    if common.isValid() {
+        common.live().write8(mmio.RegRW8(offset: 0x14), 0)
+    }
+    if iu != input_core.INPUT_UNIT_NONE {
+        input_core.inputUnregister(iu)
+    }
+}
+
+func vinpBusIsolate(_ ctx: UInt64) -> Bool {
+    let u = ctx.to[Int]()
+    if u < 0 || u >= VINP_MAX_UNITS { return true }
+    let pd = gVinp.withLock({ tbl => tbl.units[u].pci.clone() })
+    pci_types.pciIsolateConfig(pd)
+}
+
+func vinpFailInflight(_ leaseId: UInt32, _ ctx: UInt64, _ err: errno.Errno) {
+    let _ = leaseId; let _ = err
+    let u = ctx.to[Int]()
+    if u < 0 || u >= VINP_MAX_UNITS { return }
+    gVinp.withLock({ tbl => tbl.units[u].stopped = true })
+}
+
+func vinpDestroy(_ ctx: UInt64) {
+    let u = ctx.to[Int]()
+    if u < 0 || u >= VINP_MAX_UNITS { return }
+    gVinp.withLock({ tbl => tbl.units[u] = VinpUnit.empty() })
+}
+
+public func virtioInputAttach(_ d: pci_types.PciDev) using exec_sched.Sleepable throws(errno.Errno) {
+    let (cOk, cBar, cOff, cLen, _) = findVirtioCap(d, cfgType: 1)
+    let (nOk, nBar, nOff, nLen, nMult) = findVirtioCap(d, cfgType: 2)
+    let (iOk, iBar, iOff, iLen, _) = findVirtioCap(d, cfgType: 3)
+    let (dOk, dBar, dOff, dLen, _) = findVirtioCap(d, cfgType: 4)
+    if !cOk || !nOk || !iOk || !dOk {
+        throw errno.ENOENT
+    }
+
+    let (slotIdx, unitNum): (Int, UInt32) = gVinp.withLock({ tbl =>
+        var idx: Int = -1
+        var i: Int = 0
+        while i < VINP_MAX_UNITS {
+            if !tbl.units[i].inUse { idx = i; break }
+            i = i &+ 1
+        }
+        if idx < 0 { return (-1, 0) }
+        let un = tbl.nextIdx
+        tbl.nextIdx = un &+ 1
+        tbl.units[idx] = VinpUnit.empty()
+        tbl.units[idx].inUse = true
+        tbl.units[idx].unitIdx = un
+        tbl.units[idx].pci = d.clone()
+        (idx, un)
+    })
+    if slotIdx < 0 { throw errno.ENOSPC }
+    let ctx = slotIdx.to[UInt64]()
+
+    let ops = lease.LeaseOps(
+        stop: vinpStop,
+        failInflight: vinpFailInflight,
+        destroy: vinpDestroy,
+        busIsolate: vinpBusIsolate
+    )
+    let lid = try lease.leaseCreate(
+        name: "virtio-input",
+        parentId: d.busLeaseId,
+        ops: ops,
+        drvCtx: ctx,
+        busCtx: ctx
+    )
+
+    let initOk: Bool = do {
+        let cSz: UInt64 = if cLen < 64 { 64 } else { cLen.to[UInt64]() }
+        let nSz: UInt64 = if nLen < 64 { 64 } else { nLen.to[UInt64]() }
+        let iSz: UInt64 = if iLen < 4 { 4 } else { iLen.to[UInt64]() }
+        let dSz: UInt64 = if dLen < 256 { 256 } else { dLen.to[UInt64]() }
+        let commonCfg = try lease.leaseGrantRegs(lid, pa: types.PhysAddr(raw: d.barPa[cBar.to[Int]()] &+ cOff.to[UInt64]()), size: cSz)
+        let notifyCfg = try lease.leaseGrantRegs(lid, pa: types.PhysAddr(raw: d.barPa[nBar.to[Int]()] &+ nOff.to[UInt64]()), size: nSz)
+        let isrCfg = try lease.leaseGrantRegs(lid, pa: types.PhysAddr(raw: d.barPa[iBar.to[Int]()] &+ iOff.to[UInt64]()), size: iSz)
+        let devCfg = try lease.leaseGrantRegs(lid, pa: types.PhysAddr(raw: d.barPa[dBar.to[Int]()] &+ dOff.to[UInt64]()), size: dSz)
+
+        // Reset & negotiate VirtIO 1.0 modern features
+        let cc = commonCfg.live()
+        cc.write8(mmio.RegRW8(offset: 0x14), 0)
+        cc.write8(mmio.RegRW8(offset: 0x14), 3) // ACKNOWLEDGE | DRIVER
+        cc.write32(mmio.RegRW32(offset: 0x00), 1)
+        let fHi = cc.read32(mmio.RegRO32(offset: 0x04))
+        let drvHi = fHi & 3 // VERSION_1 | ACCESS_PLATFORM
+        cc.write32(mmio.RegRW32(offset: 0x08), 0)
+        cc.write32(mmio.RegRW32(offset: 0x0c), 0)
+        cc.write32(mmio.RegRW32(offset: 0x08), 1)
+        cc.write32(mmio.RegRW32(offset: 0x0c), drvHi)
+        cc.write8(mmio.RegRW8(offset: 0x14), 11) // FEATURES_OK
+
+        let view = if (drvHi & 2) != 0 {
+            dma.MemView.forPci(bus: d.bus, dev: d.dev, funcNum: d.funcNum)
+        } else {
+            dma.MemView.default64()
+        }
+
+        // Query VirtIO input identity & capability bitmaps from devCfg
+        var desc = input_core.InputDevDesc.empty()
+        desc.leaseId = lid
+        desc.isVirtio = true
+
+        var nameBuf: [64]UInt8 = [0; 64]
+        var nameSp = nameBuf.mutSpan()
+        let nGot = vinpCfgQuery(devCfg, sel: VINP_CFG_ID_NAME, subsel: 0, out: &nameSp)
+        if nGot > 0 {
+            var k: Int = 0
+            while k < nGot && k < 63 {
+                desc.name[k] = nameBuf[k]
+                k = k &+ 1
+            }
+            desc.name[k] = 0
+            desc.nameLen = k
+        } else {
+            desc.setNameStr("VirtIO Input")
+        }
+        desc.setPhysStr("pci/virtio-input")
+
+        var serBuf: [32]UInt8 = [0; 32]
+        var serSp = serBuf.mutSpan()
+        let sGot = vinpCfgQuery(devCfg, sel: VINP_CFG_ID_SERIAL, subsel: 0, out: &serSp)
+        if sGot > 0 {
+            var k: Int = 0
+            while k < sGot && k < 31 {
+                desc.uniq[k] = serBuf[k]
+                k = k &+ 1
+            }
+            desc.uniq[k] = 0
+            desc.uniqLen = k
+        }
+
+        var devIds: [8]UInt8 = [0; 8]
+        var idSp = devIds.mutSpan()
+        if vinpCfgQuery(devCfg, sel: VINP_CFG_ID_DEVIDS, subsel: 0, out: &idSp) >= 8 {
+            desc.bustype = devIds[0].to[UInt16]() | (devIds[1].to[UInt16]() << 8)
+            desc.vendor = devIds[2].to[UInt16]() | (devIds[3].to[UInt16]() << 8)
+            desc.product = devIds[4].to[UInt16]() | (devIds[5].to[UInt16]() << 8)
+            desc.version = devIds[6].to[UInt16]() | (devIds[7].to[UInt16]() << 8)
+        } else {
+            desc.bustype = input_lib.BUS_VIRTUAL
+            desc.vendor = d.vendorId
+            desc.product = d.deviceId
+            desc.version = 1
+        }
+
+        var propSp = desc.propBits.mutSpan()
+        let _ = vinpCfgQuery(devCfg, sel: VINP_CFG_PROP_BITS, subsel: 0, out: &propSp)
+
+        var evSp = desc.evBits.mutSpan()
+        input_lib.evBitSet(&evSp, bit: input_lib.EV_SYN)
+
+        var keySp = desc.keyBits.mutSpan()
+        if vinpCfgQuery(devCfg, sel: VINP_CFG_EV_BITS, subsel: input_lib.EV_KEY.toWrapping[UInt8](), out: &keySp) > 0 {
+            input_lib.evBitSet(&evSp, bit: input_lib.EV_KEY)
+        }
+        var relSp = desc.relBits.mutSpan()
+        let hasRel = vinpCfgQuery(devCfg, sel: VINP_CFG_EV_BITS, subsel: input_lib.EV_REL.toWrapping[UInt8](), out: &relSp) > 0
+        if hasRel {
+            input_lib.evBitSet(&evSp, bit: input_lib.EV_REL)
+        }
+        var absSp = desc.absBits.mutSpan()
+        let hasAbs = vinpCfgQuery(devCfg, sel: VINP_CFG_EV_BITS, subsel: input_lib.EV_ABS.toWrapping[UInt8](), out: &absSp) > 0
+        if hasAbs {
+            input_lib.evBitSet(&evSp, bit: input_lib.EV_ABS)
+            var axis: UInt8 = 0
+            while axis < 64 {
+                if input_lib.evBitTest(desc.absBits.span(), bit: axis.to[UInt16]()) {
+                    var abuf: [20]UInt8 = [0; 20]
+                    var asp = abuf.mutSpan()
+                    if vinpCfgQuery(devCfg, sel: VINP_CFG_ABS_INFO, subsel: axis, out: &asp) >= 20 {
+                        let ai = axis.to[Int]()
+                        desc.absInfo[ai].minimum = readLe32(abuf.span(), off: 0).toWrapping[Int32]()
+                        desc.absInfo[ai].maximum = readLe32(abuf.span(), off: 4).toWrapping[Int32]()
+                        desc.absInfo[ai].fuzz = readLe32(abuf.span(), off: 8).toWrapping[Int32]()
+                        desc.absInfo[ai].flat = readLe32(abuf.span(), off: 12).toWrapping[Int32]()
+                        desc.absInfo[ai].resolution = readLe32(abuf.span(), off: 16).toWrapping[Int32]()
+                    }
+                }
+                axis = axis &+ 1
+            }
+        }
+        if hasAbs {
+            desc.kind = if input_lib.evBitTest(desc.absBits.span(), bit: input_lib.ABS_MT_POSITION_X) {
+                .touchpad
+            } else {
+                .tablet
+            }
+        } else if hasRel {
+            desc.kind = .mouse
+        } else {
+            desc.kind = .keyboard
+        }
+
+        // Configure eventq (virtqueue 0)
+        cc.write16(mmio.RegRW16(offset: 0x16), 0)
+        var maxQsz = cc.read16(mmio.RegRO16(offset: 0x18))
+        if maxQsz == 0 { throw errno.EIO }
+        var qsz = if maxQsz > VINP_VQ_SIZE { VINP_VQ_SIZE } else { maxQsz }
+        let qNotifyOff = cc.read16(mmio.RegRO16(offset: 0x1e))
+
+        let vqDma = try dma.dmaAllocCoherent(leaseId: lid, view: view, byteLen: 4096)
+        // Populate descriptors and avail ring
+        var di: UInt16 = 0
+        while di < qsz {
+            let dOff = OFF_DESC &+ di.to[Int]() * 16
+            let eAddr = vqDma.busAddr &+ (OFF_EVENTS &+ di.to[Int]() * 8).to[UInt64]()
+            dma.dmaWriteU64(vqDma, at: dOff, eAddr)
+            dma.dmaWriteU32(vqDma, at: dOff &+ 8, 8)
+            dma.dmaWriteU16(vqDma, at: dOff &+ 12, VINP_DESC_F_WRITE)
+            dma.dmaWriteU16(vqDma, at: dOff &+ 14, 0)
+            dma.dmaWriteU16(vqDma, at: OFF_AVAIL &+ 4 &+ di.to[Int]() * 2, di)
+            di = di &+ 1
+        }
+        dma.dmaFence()
+        dma.dmaWriteU16(vqDma, at: OFF_AVAIL &+ 2, qsz)
+
+        let descPa = vqDma.busAddr
+        let availPa = vqDma.busAddr &+ OFF_AVAIL.to[UInt64]()
+        let usedPa = vqDma.busAddr &+ OFF_USED.to[UInt64]()
+        cc.write16(mmio.RegRW16(offset: 0x18), qsz)
+        cc.write32(mmio.RegRW32(offset: 0x20), (descPa & 0xffff_ffff).toWrapping[UInt32]())
+        cc.write32(mmio.RegRW32(offset: 0x24), (descPa >> 32).toWrapping[UInt32]())
+        cc.write32(mmio.RegRW32(offset: 0x28), (availPa & 0xffff_ffff).toWrapping[UInt32]())
+        cc.write32(mmio.RegRW32(offset: 0x2c), (availPa >> 32).toWrapping[UInt32]())
+        cc.write32(mmio.RegRW32(offset: 0x30), (usedPa & 0xffff_ffff).toWrapping[UInt32]())
+        cc.write32(mmio.RegRW32(offset: 0x34), (usedPa >> 32).toWrapping[UInt32]())
+
+        let isMsix = try pci_types.pciSetupIrq(d, leaseId: lid, handler: vinpIrqHandler, ctx: ctx)
+        if isMsix {
+            cc.write16(mmio.RegRW16(offset: 0x10), 0) // config msix vector
+            cc.write16(mmio.RegRW16(offset: 0x1a), 0) // queue 0 msix vector
+        }
+
+        let inputUnit = input_core.inputRegister(desc)
+        if inputUnit == input_core.INPUT_UNIT_NONE { throw errno.ENOSPC }
+
+        gVinp.withLock({ tbl =>
+            tbl.units[slotIdx].leaseId = lid
+            tbl.units[slotIdx].view = view
+            tbl.units[slotIdx].commonCfg = commonCfg
+            tbl.units[slotIdx].notifyCfg = notifyCfg
+            tbl.units[slotIdx].isrCfg = isrCfg
+            tbl.units[slotIdx].devCfg = devCfg
+            tbl.units[slotIdx].notifyOffMult = nMult
+            tbl.units[slotIdx].queueNotifyOff = qNotifyOff
+            tbl.units[slotIdx].qsz = qsz
+            tbl.units[slotIdx].isMsix = isMsix
+            tbl.units[slotIdx].vqDma = vqDma
+            tbl.units[slotIdx].availIdx = qsz
+            tbl.units[slotIdx].lastUsedIdx = 0
+            tbl.units[slotIdx].inputUnit = inputUnit
+        })
+
+        cc.write16(mmio.RegRW16(offset: 0x1c), 1) // queue_enable
+        cc.write8(mmio.RegRW8(offset: 0x14), 15) // DRIVER_OK
+        vinpNotify(notifyCfg, qNotifyOff: qNotifyOff, mult: nMult)
+
+        let _ = try lease.leaseGrantPublish(lid, onRevoke: vinpPubRevoke, ctx: ctx)
+        lease.leaseMarkLive(lid)
+
+        var lb = log.LogBuf.empty()
+        lb.appendStr("  input: vtinput")
+        lb.appendDec(unitNum.to[UInt64]())
+        lb.appendStr(" -> /dev/input/event")
+        lb.appendDec(inputUnit.to[UInt64]())
+        lb.appendStr(" (")
+        lb.appendStr(if isMsix { "MSI-X" } else { "INTx" })
+        if view.hasIommu { lb.appendStr(", IOMMU") }
+        lb.appendStr(")")
+        lb.flush()
+        true
+    } catch _ {
+        false
+    }
+
+    if !initOk {
+        let _ = lease.leaseEnd(lid, cause: .failed)
+        gVinp.withLock({ tbl => tbl.units[slotIdx] = VinpUnit.empty() })
+        throw errno.EIO
+    }
+}

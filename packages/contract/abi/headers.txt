@@ -147,6 +147,9 @@ sys/devctl.h
 sys/rman.h
 sys/pciio.h
 dev/pci/pcireg.h
+dev/evdev/input.h
+dev/evdev/input-event-codes.h
+sys/soundcard.h
 sys/power.h
 sys/cpuctl.h
 sys/pmc.h

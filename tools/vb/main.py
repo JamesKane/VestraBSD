@@ -15,6 +15,7 @@ if str(_THIS_DIR) not in sys.path:
 
 from commands import (
     cmd_abi,
+    cmd_avtest,
     cmd_bench,
     cmd_boot,
     cmd_build,
@@ -65,6 +66,7 @@ def print_help() -> None:
         "  ./vb nettest [isa...]            Run M5 network mirror, pkg, tcpdump, vtnet0 unbind & dual-VM TCP\n"
         "  ./vb metaltest [isa...]          Run M6 first-metal NVMe, e1000e, xHCI(ukbd0+da0), SDHCI & IOMMU suite\n"
         "  ./vb modtest [isa...]            Run Track K1 native .ko module preload, ABI, dep & 4-thread unload suite\n"
+        "  ./vb avtest [isa...]             Run Track H input/evdev, USB HID, virtio-sound, HDA & USB audio suite\n"
         "  ./vb bench [isa...]              Run interleaved VestraBSD vs Stock FreeBSD NVMe benchmarks (M6)\n"
         "  ./vb metalimg [isa...]           Build flashable UEFI GPT metal images (amd64, arm64, riscv64)\n"
         "  ./vb measure [--local] [isa...]  Trace stock FreeBSD contract with DTrace in QEMU (M0.4)\n"
@@ -94,6 +96,7 @@ COMMANDS: Dict[str, Callable[[WorkspaceEnv, Sequence[str]], int]] = {
     "nettest": cmd_nettest,
     "metaltest": cmd_metaltest,
     "modtest": cmd_modtest,
+    "avtest": cmd_avtest,
     "bench": cmd_bench,
     "metalimg": cmd_metalimg,
     "measure": cmd_measure,

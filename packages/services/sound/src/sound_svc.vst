@@ -1,0 +1,632 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Layer 5 Zero-Unsafe, Strictly Integer-Only OSS Sound Service (Track H3,
+// docs/lld/sound.md). Implements:
+//   - /dev/dsp, /dev/dspN with multi-client vchan saturating integer mixing
+//   - Full-duplex playback & capture
+//   - /dev/mixer, /dev/mixerN volume/gain/recsrc controls
+//   - /dev/sndstat FreeBSD-compatible text projection
+//   - poll(2)/kqueue(2) readiness and lease-unbind ENXIO revocation
+
+module svc_sound.sound_svc
+forbid RawMemory, Mmio, Asm, Extern
+
+import core.exec_sched
+import drivers.sound_core
+import foundation.errno
+import foundation.sync
+import sound_lib
+
+const MAX_DSP_CLIENTS: Int = 32
+const MAX_MIXER_CLIENTS: Int = 16
+
+const POLLIN: UInt16 = 0x0001
+const POLLOUT: UInt16 = 0x0004
+const POLLHUP: UInt16 = 0x0010
+
+struct SoundDevState {
+    var mixerLevels: [25]Int32
+    var recSrc: Int32
+    var mixScratch: [512]Int16
+    var mixPending: Int
+    var openPlayCount: UInt32
+    var framesPlayed: UInt64
+    var framesCaptured: UInt64
+
+    comptime static func empty() -> SoundDevState {
+        var levels: [25]Int32 = [0; 25]
+        levels[sound_lib.SOUND_MIXER_VOLUME] = (75 << 8) | 75
+        levels[sound_lib.SOUND_MIXER_PCM] = (75 << 8) | 75
+        levels[sound_lib.SOUND_MIXER_MIC] = (50 << 8) | 50
+        levels[sound_lib.SOUND_MIXER_RECLEV] = (50 << 8) | 50
+        levels[sound_lib.SOUND_MIXER_IGAIN] = (75 << 8) | 75
+        levels[sound_lib.SOUND_MIXER_OGAIN] = (75 << 8) | 75
+        SoundDevState(
+            mixerLevels: levels,
+            recSrc: 1 << sound_lib.SOUND_MIXER_MIC,
+            mixScratch: [0; 512],
+            mixPending: 0,
+            openPlayCount: 0,
+            framesPlayed: 0,
+            framesCaptured: 0
+        )
+    }
+}
+
+struct DspClient {
+    var inUse: Bool
+    var unit: UInt32
+    var revoked: Bool
+    var nonblock: Bool
+    var params: sound_lib.PcmParams
+    var playBytes: UInt64
+    var playBlocks: UInt32
+    var recBytes: UInt64
+    var recBlocks: UInt32
+    var startedPlay: Bool
+    var startedRec: Bool
+
+    comptime static func empty() -> DspClient {
+        DspClient(
+            inUse: false,
+            unit: sound_core.SOUND_UNIT_NONE,
+            revoked: false,
+            nonblock: false,
+            params: sound_lib.PcmParams.defaultParams(),
+            playBytes: 0,
+            playBlocks: 0,
+            recBytes: 0,
+            recBlocks: 0,
+            startedPlay: false,
+            startedRec: false
+        )
+    }
+}
+
+struct MixerClient {
+    var inUse: Bool
+    var unit: UInt32
+    var revoked: Bool
+
+    comptime static func empty() -> MixerClient {
+        MixerClient(inUse: false, unit: sound_core.SOUND_UNIT_NONE, revoked: false)
+    }
+}
+
+struct SoundSvcState {
+    var devs: [8]SoundDevState
+    var dspClients: [32]DspClient
+    var mixClients: [16]MixerClient
+    var defaultUnit: UInt32
+    var verbose: UInt32
+    var maxAutoVchans: UInt32
+    var onWake: (fn() -> Unit)?
+
+    comptime static func empty() -> SoundSvcState {
+        SoundSvcState(
+            devs: [SoundDevState.empty(); 8],
+            dspClients: [DspClient.empty(); 32],
+            mixClients: [MixerClient.empty(); 16],
+            defaultUnit: 0,
+            verbose: 1,
+            maxAutoVchans: 16,
+            onWake: nil
+        )
+    }
+}
+
+static gSoundSvc: sync.SpinLock[SoundSvcState] = sync.SpinLock[SoundSvcState].make(SoundSvcState.empty())
+
+func onSoundUnregister(_ unit: UInt32) {
+    if unit == sound_core.SOUND_UNIT_NONE || unit.to[Int]() >= sound_core.SOUND_MAX_DEVS { return }
+    let cb: (fn() -> Unit)? = gSoundSvc.withLock({ st =>
+        var i: Int = 0
+        while i < MAX_DSP_CLIENTS {
+            if st.dspClients[i].inUse && st.dspClients[i].unit == unit {
+                st.dspClients[i].revoked = true
+            }
+            i = i &+ 1
+        }
+        i = 0
+        while i < MAX_MIXER_CLIENTS {
+            if st.mixClients[i].inUse && st.mixClients[i].unit == unit {
+                st.mixClients[i].revoked = true
+            }
+            i = i &+ 1
+        }
+        st.onWake
+    })
+    if let f = cb { f() }
+}
+
+public func soundSvcInit(onWake: fn() -> Unit) {
+    gSoundSvc.withLock({ st => st.onWake = onWake })
+    sound_core.soundRegisterServiceHook(onUnregister: onSoundUnregister)
+}
+
+func resolveUnit(unit: UInt32, isDefault: Bool) -> UInt32 {
+    if !isDefault { return unit }
+    let defU = gSoundSvc.withLock({ st => st.defaultUnit })
+    if sound_core.soundIsActive(defU) { return defU }
+    var u: UInt32 = 0
+    while u.to[Int]() < sound_core.SOUND_MAX_DEVS {
+        if sound_core.soundIsActive(u) { return u }
+        u = u &+ 1
+    }
+    sound_core.SOUND_UNIT_NONE
+}
+
+// MARK: - DSP Client Lifecycle & I/O
+
+public func dspOpen(unit: UInt32, isDefault: Bool) throws(errno.Errno) -> UInt32 {
+    let target = resolveUnit(unit: unit, isDefault: isDefault)
+    if target == sound_core.SOUND_UNIT_NONE || !sound_core.soundIsActive(target) {
+        throw errno.ENXIO
+    }
+    let cid: UInt32 = gSoundSvc.withLock({ st =>
+        var i: Int = 0
+        while i < MAX_DSP_CLIENTS {
+            if !st.dspClients[i].inUse {
+                st.dspClients[i] = DspClient.empty()
+                st.dspClients[i].inUse = true
+                st.dspClients[i].unit = target
+                st.devs[target.to[Int]()].openPlayCount = st.devs[target.to[Int]()].openPlayCount &+ 1
+                return (i &+ 1).toWrapping[UInt32]()
+            }
+            i = i &+ 1
+        }
+        0
+    })
+    if cid == 0 { throw errno.EMFILE }
+    cid
+}
+
+public func dspClose(_ clientId: UInt32) {
+    if clientId == 0 || clientId.to[Int]() > MAX_DSP_CLIENTS { return }
+    let idx = (clientId &- 1).to[Int]()
+    gSoundSvc.withLock({ st =>
+        if st.dspClients[idx].inUse {
+            let u = st.dspClients[idx].unit
+            if u != sound_core.SOUND_UNIT_NONE && u.to[Int]() < sound_core.SOUND_MAX_DEVS {
+                if st.devs[u.to[Int]()].openPlayCount > 0 {
+                    st.devs[u.to[Int]()].openPlayCount = st.devs[u.to[Int]()].openPlayCount &- 1
+                }
+            }
+            st.dspClients[idx] = DspClient.empty()
+        }
+    })
+}
+
+public func dspClientInfo(_ clientId: UInt32) -> (Bool, UInt32, Bool, sound_lib.PcmParams) {
+    if clientId == 0 || clientId.to[Int]() > MAX_DSP_CLIENTS {
+        return (false, sound_core.SOUND_UNIT_NONE, true, sound_lib.PcmParams.defaultParams())
+    }
+    let idx = (clientId &- 1).to[Int]()
+    gSoundSvc.withLock({ st =>
+        if !st.dspClients[idx].inUse {
+            (false, sound_core.SOUND_UNIT_NONE, true, sound_lib.PcmParams.defaultParams())
+        } else {
+            (true, st.dspClients[idx].unit, st.dspClients[idx].revoked, st.dspClients[idx].params)
+        }
+    })
+}
+
+public func dspPoll(_ clientId: UInt32) -> UInt16 {
+    let (ok, unit, revoked, _) = dspClientInfo(clientId)
+    if !ok || revoked || !sound_core.soundIsActive(unit) {
+        return POLLHUP | POLLIN | POLLOUT
+    }
+    POLLIN | POLLOUT
+}
+
+public func dspWrite(
+    _ clientId: UInt32,
+    src: Span[UInt8],
+    len: Int
+) using exec_sched.Sleepable throws(errno.Errno) -> Int {
+    if clientId == 0 || clientId.to[Int]() > MAX_DSP_CLIENTS { throw errno.EBADF }
+    let idx = (clientId &- 1).to[Int]()
+    let (ok, unit, revoked, params) = dspClientInfo(clientId)
+    if !ok { throw errno.EBADF }
+    if revoked || !sound_core.soundIsActive(unit) { throw errno.ENXIO }
+    if len <= 0 { return 0 }
+
+    let sb = sound_lib.pcmSampleBytes(params.format)
+    if sb <= 0 { throw errno.EINVAL }
+    let maxBytes = if len < src.count { len } else { src.count }
+    var doneBytes: Int = 0
+
+    while doneBytes < maxBytes {
+        let remBytes = maxBytes &- doneBytes
+        let chunkMaxBytes = 512 * sb
+        let cBytes = if remBytes < chunkMaxBytes { remBytes } else { chunkMaxBytes }
+        let chunkSpan = src.slice(from: doneBytes, to: doneBytes &+ cBytes) ?? src
+        var samples: [512]Int16 = [0; 512]
+        var sMut = samples.mutSpan()
+        let nSamples = sound_lib.pcmConvertToS16le(fmt: params.format, src: chunkSpan, srcBytes: cBytes, dst: &sMut)
+        if nSamples <= 0 { break }
+
+        // Apply master VOLUME and PCM gain (pure integer!) and saturating vchan mix.
+        let uidx = unit.to[Int]()
+        var mixed: [512]Int16 = [0; 512]
+        let (masterVol, pcmVol, isMulti): (Int32, Int32, Bool) = gSoundSvc.withLock({ st =>
+            (
+                st.devs[uidx].mixerLevels[sound_lib.SOUND_MIXER_VOLUME],
+                st.devs[uidx].mixerLevels[sound_lib.SOUND_MIXER_PCM],
+                st.devs[uidx].openPlayCount > 1
+            )
+        })
+        sound_lib.pcmApplyVolumeS16le(&sMut, count: nSamples, packedVol: masterVol)
+        sound_lib.pcmApplyVolumeS16le(&sMut, count: nSamples, packedVol: pcmVol)
+
+        if isMulti {
+            gSoundSvc.withLock({ st =>
+                var mMut = st.devs[uidx].mixScratch.mutSpan()
+                if st.devs[uidx].mixPending == 0 {
+                    var i: Int = 0
+                    while i < nSamples {
+                        mMut[i] = samples[i]
+                        mixed[i] = samples[i]
+                        i = i &+ 1
+                    }
+                    st.devs[uidx].mixPending = nSamples
+                } else {
+                    sound_lib.pcmMixS16le(&mMut, add: samples.span(), count: nSamples)
+                    var i: Int = 0
+                    while i < nSamples {
+                        mixed[i] = mMut[i]
+                        i = i &+ 1
+                    }
+                    st.devs[uidx].mixPending = 0
+                }
+            })
+        } else {
+            var i: Int = 0
+            while i < nSamples { mixed[i] = samples[i]; i = i &+ 1 }
+        }
+
+        if let err = sound_core.soundPlay(unit: unit, samples: mixed.span(), count: nSamples) {
+            throw err
+        }
+        let consumed = nSamples * sb
+        doneBytes = doneBytes &+ consumed
+
+        let frames = (nSamples / params.channels.to[Int]()).to[UInt64]()
+        gSoundSvc.withLock({ st =>
+            if st.dspClients[idx].inUse {
+                let fs = st.dspClients[idx].params.fragSize.to[UInt64]()
+                let oldB = if fs > 0 { st.dspClients[idx].playBytes / fs } else { 0 }
+                st.dspClients[idx].playBytes = st.dspClients[idx].playBytes &+ consumed.to[UInt64]()
+                let newB = if fs > 0 { st.dspClients[idx].playBytes / fs } else { 0 }
+                if newB > oldB {
+                    st.dspClients[idx].playBlocks = st.dspClients[idx].playBlocks &+ (newB &- oldB).toWrapping[UInt32]()
+                }
+                st.dspClients[idx].startedPlay = true
+            }
+            st.devs[uidx].framesPlayed = st.devs[uidx].framesPlayed &+ frames
+        })
+    }
+    doneBytes
+}
+
+public func dspRead(
+    _ clientId: UInt32,
+    dst: inout MutSpan[UInt8],
+    len: Int
+) using exec_sched.Sleepable throws(errno.Errno) -> Int {
+    if clientId == 0 || clientId.to[Int]() > MAX_DSP_CLIENTS { throw errno.EBADF }
+    let idx = (clientId &- 1).to[Int]()
+    let (ok, unit, revoked, params) = dspClientInfo(clientId)
+    if !ok { throw errno.EBADF }
+    if revoked || !sound_core.soundIsActive(unit) { throw errno.ENXIO }
+    if len <= 0 { return 0 }
+
+    let sb = sound_lib.pcmSampleBytes(params.format)
+    if sb <= 0 { throw errno.EINVAL }
+    let maxBytes = if len < dst.count { len } else { dst.count }
+    var doneBytes: Int = 0
+    let uidx = unit.to[Int]()
+
+    while doneBytes < maxBytes {
+        let remBytes = maxBytes &- doneBytes
+        var wantSamples = remBytes / sb
+        if wantSamples <= 0 { break }
+        if wantSamples > 512 { wantSamples = 512 }
+        var samples: [512]Int16 = [0; 512]
+        var sMut = samples.mutSpan()
+        let got = sound_core.soundCapture(unit: unit, dst: &sMut, maxSamples: wantSamples)
+        if got < 0 { throw errno.ENXIO }
+        if got == 0 { break }
+        if let sub = dst.slice(from: doneBytes, to: doneBytes &+ remBytes) {
+            var subMut = sub
+            let written = sound_lib.pcmConvertFromS16le(fmt: params.format, src: samples.span(), sampleCount: got, dst: &subMut)
+            doneBytes = doneBytes &+ written
+            let frames = (got / params.channels.to[Int]()).to[UInt64]()
+            gSoundSvc.withLock({ st =>
+                if st.dspClients[idx].inUse {
+                    let fs = st.dspClients[idx].params.fragSize.to[UInt64]()
+                    let oldB = if fs > 0 { st.dspClients[idx].recBytes / fs } else { 0 }
+                    st.dspClients[idx].recBytes = st.dspClients[idx].recBytes &+ written.to[UInt64]()
+                    let newB = if fs > 0 { st.dspClients[idx].recBytes / fs } else { 0 }
+                    if newB > oldB {
+                        st.dspClients[idx].recBlocks = st.dspClients[idx].recBlocks &+ (newB &- oldB).toWrapping[UInt32]()
+                    }
+                    st.dspClients[idx].startedRec = true
+                }
+                st.devs[uidx].framesCaptured = st.devs[uidx].framesCaptured &+ frames
+            })
+        } else {
+            break
+        }
+    }
+    doneBytes
+}
+
+// MARK: - DSP Ioctl Operations
+
+public func dspSetFmt(_ clientId: UInt32, reqFmt: UInt32) using exec_sched.Sleepable throws(errno.Errno) -> UInt32 {
+    if clientId == 0 || clientId.to[Int]() > MAX_DSP_CLIENTS { throw errno.EBADF }
+    let idx = (clientId &- 1).to[Int]()
+    let (err, unit, newParams): (errno.Errno, UInt32, sound_lib.PcmParams) = gSoundSvc.withLock({ st =>
+        if !st.dspClients[idx].inUse { return (errno.EBADF, sound_core.SOUND_UNIT_NONE, sound_lib.PcmParams.defaultParams()) }
+        if st.dspClients[idx].revoked { return (errno.ENXIO, sound_core.SOUND_UNIT_NONE, sound_lib.PcmParams.defaultParams()) }
+        if reqFmt != sound_lib.AFMT_QUERY {
+            st.dspClients[idx].params.format = sound_lib.pcmValidateFormat(reqFmt)
+        }
+        (errno.OK, st.dspClients[idx].unit, st.dspClients[idx].params)
+    })
+    if err != errno.OK { throw err }
+    if let ce = sound_core.soundConfigure(unit: unit, params: newParams) { throw ce }
+    newParams.format
+}
+
+public func dspSetSpeed(_ clientId: UInt32, reqRate: UInt32) using exec_sched.Sleepable throws(errno.Errno) -> UInt32 {
+    if clientId == 0 || clientId.to[Int]() > MAX_DSP_CLIENTS { throw errno.EBADF }
+    let idx = (clientId &- 1).to[Int]()
+    let (err, unit, newParams): (errno.Errno, UInt32, sound_lib.PcmParams) = gSoundSvc.withLock({ st =>
+        if !st.dspClients[idx].inUse { return (errno.EBADF, sound_core.SOUND_UNIT_NONE, sound_lib.PcmParams.defaultParams()) }
+        if st.dspClients[idx].revoked { return (errno.ENXIO, sound_core.SOUND_UNIT_NONE, sound_lib.PcmParams.defaultParams()) }
+        if reqRate > 0 {
+            st.dspClients[idx].params.rateHz = sound_lib.pcmClampRate(reqRate)
+        }
+        (errno.OK, st.dspClients[idx].unit, st.dspClients[idx].params)
+    })
+    if err != errno.OK { throw err }
+    if let ce = sound_core.soundConfigure(unit: unit, params: newParams) { throw ce }
+    newParams.rateHz
+}
+
+public func dspSetChannels(_ clientId: UInt32, reqCh: Int32) using exec_sched.Sleepable throws(errno.Errno) -> Int32 {
+    if clientId == 0 || clientId.to[Int]() > MAX_DSP_CLIENTS { throw errno.EBADF }
+    let idx = (clientId &- 1).to[Int]()
+    let (err, unit, newParams): (errno.Errno, UInt32, sound_lib.PcmParams) = gSoundSvc.withLock({ st =>
+        if !st.dspClients[idx].inUse { return (errno.EBADF, sound_core.SOUND_UNIT_NONE, sound_lib.PcmParams.defaultParams()) }
+        if st.dspClients[idx].revoked { return (errno.ENXIO, sound_core.SOUND_UNIT_NONE, sound_lib.PcmParams.defaultParams()) }
+        if reqCh > 0 {
+            st.dspClients[idx].params.channels = sound_lib.pcmClampChannels(reqCh)
+        }
+        (errno.OK, st.dspClients[idx].unit, st.dspClients[idx].params)
+    })
+    if err != errno.OK { throw err }
+    if let ce = sound_core.soundConfigure(unit: unit, params: newParams) { throw ce }
+    newParams.channels.to[Int32]()
+}
+
+public func dspSetFragment(_ clientId: UInt32, rawFrag: UInt32) throws(errno.Errno) -> UInt32 {
+    if clientId == 0 || clientId.to[Int]() > MAX_DSP_CLIENTS { throw errno.EBADF }
+    let idx = (clientId &- 1).to[Int]()
+    let (fsize, fcnt) = sound_lib.pcmParseFragment(rawFrag)
+    let err: errno.Errno = gSoundSvc.withLock({ st =>
+        if !st.dspClients[idx].inUse { return errno.EBADF }
+        if st.dspClients[idx].revoked { return errno.ENXIO }
+        st.dspClients[idx].params.fragSize = fsize
+        st.dspClients[idx].params.fragCount = fcnt
+        errno.OK
+    })
+    if err != errno.OK { throw err }
+    rawFrag
+}
+
+public func dspGetSpace(_ clientId: UInt32) throws(errno.Errno) -> (Int32, Int32, Int32, Int32) {
+    let (ok, unit, revoked, p) = dspClientInfo(clientId)
+    if !ok { throw errno.EBADF }
+    if revoked || !sound_core.soundIsActive(unit) { throw errno.ENXIO }
+    let fc = p.fragCount.toWrapping[Int32]()
+    let fs = p.fragSize.toWrapping[Int32]()
+    (fc, fc, fs, fc * fs)
+}
+
+public func dspGetPtr(_ clientId: UInt32, isOut: Bool) throws(errno.Errno) -> (Int32, Int32, Int32) {
+    if clientId == 0 || clientId.to[Int]() > MAX_DSP_CLIENTS { throw errno.EBADF }
+    let idx = (clientId &- 1).to[Int]()
+    let (err, bytes, blocks, fsz): (errno.Errno, UInt64, UInt32, UInt32) = gSoundSvc.withLock({ st =>
+        if !st.dspClients[idx].inUse { return (errno.EBADF, 0, 0, 2048) }
+        if st.dspClients[idx].revoked { return (errno.ENXIO, 0, 0, 2048) }
+        let b = if isOut { st.dspClients[idx].playBytes } else { st.dspClients[idx].recBytes }
+        let blk = if isOut { st.dspClients[idx].playBlocks } else { st.dspClients[idx].recBlocks }
+        (errno.OK, b, blk, st.dspClients[idx].params.fragSize)
+    })
+    if err != errno.OK { throw err }
+    let ptrVal = if fsz > 0 { (bytes % (fsz.to[UInt64]() * 4)).toWrapping[Int32]() } else { 0 }
+    ((bytes & 0x7fff_ffff).toWrapping[Int32](), blocks.toWrapping[Int32](), ptrVal)
+}
+
+public func dspReset(_ clientId: UInt32) using exec_sched.Sleepable throws(errno.Errno) {
+    let (ok, unit, revoked, _) = dspClientInfo(clientId)
+    if !ok { throw errno.EBADF }
+    if revoked || !sound_core.soundIsActive(unit) { throw errno.ENXIO }
+    let _ = sound_core.soundStop(unit: unit, playback: true)
+    let _ = sound_core.soundStop(unit: unit, playback: false)
+}
+
+// MARK: - Mixer Operations
+
+public func mixerOpen(unit: UInt32, isDefault: Bool) throws(errno.Errno) -> UInt32 {
+    let target = resolveUnit(unit: unit, isDefault: isDefault)
+    if target == sound_core.SOUND_UNIT_NONE || !sound_core.soundIsActive(target) {
+        throw errno.ENXIO
+    }
+    let cid: UInt32 = gSoundSvc.withLock({ st =>
+        var i: Int = 0
+        while i < MAX_MIXER_CLIENTS {
+            if !st.mixClients[i].inUse {
+                st.mixClients[i] = MixerClient(inUse: true, unit: target, revoked: false)
+                return (i &+ 1).toWrapping[UInt32]()
+            }
+            i = i &+ 1
+        }
+        0
+    })
+    if cid == 0 { throw errno.EMFILE }
+    cid
+}
+
+public func mixerClose(_ clientId: UInt32) {
+    if clientId == 0 || clientId.to[Int]() > MAX_MIXER_CLIENTS { return }
+    let idx = (clientId &- 1).to[Int]()
+    gSoundSvc.withLock({ st => st.mixClients[idx] = MixerClient.empty() })
+}
+
+public func mixerClientUnit(_ clientId: UInt32) throws(errno.Errno) -> UInt32 {
+    if clientId == 0 || clientId.to[Int]() > MAX_MIXER_CLIENTS { throw errno.EBADF }
+    let idx = (clientId &- 1).to[Int]()
+    let (ok, rev, u): (Bool, Bool, UInt32) = gSoundSvc.withLock({ st =>
+        if !st.mixClients[idx].inUse { (false, true, sound_core.SOUND_UNIT_NONE) }
+        else { (true, st.mixClients[idx].revoked, st.mixClients[idx].unit) }
+    })
+    if !ok { throw errno.EBADF }
+    if rev || !sound_core.soundIsActive(u) { throw errno.ENXIO }
+    u
+}
+
+public func mixerReadChannel(_ clientId: UInt32, ch: Int) throws(errno.Errno) -> Int32 {
+    let unit = try mixerClientUnit(clientId)
+    if ch < 0 || ch >= sound_lib.SOUND_MIXER_NRDEVICES { throw errno.EINVAL }
+    gSoundSvc.withLock({ st => st.devs[unit.to[Int]()].mixerLevels[ch] })
+}
+
+public func mixerWriteChannel(_ clientId: UInt32, ch: Int, val: Int32) throws(errno.Errno) -> Int32 {
+    let unit = try mixerClientUnit(clientId)
+    if ch < 0 || ch >= sound_lib.SOUND_MIXER_NRDEVICES { throw errno.EINVAL }
+    var l = val & 0xff
+    var r = (val >> 8) & 0xff
+    if l < 0 { l = 0 } else if l > 100 { l = 100 }
+    if r < 0 { r = 0 } else if r > 100 { r = 100 }
+    let packed = (r << 8) | l
+    gSoundSvc.withLock({ st => st.devs[unit.to[Int]()].mixerLevels[ch] = packed })
+    sound_core.soundSetMixer(unit: unit, channel: ch, packedVol: packed)
+    packed
+}
+
+public func mixerReadRecSrc(_ clientId: UInt32) throws(errno.Errno) -> Int32 {
+    let unit = try mixerClientUnit(clientId)
+    gSoundSvc.withLock({ st => st.devs[unit.to[Int]()].recSrc })
+}
+
+public func mixerWriteRecSrc(_ clientId: UInt32, mask: Int32) throws(errno.Errno) -> Int32 {
+    let unit = try mixerClientUnit(clientId)
+    let eff = mask & sound_lib.MIXER_RECMASK_DEFAULT
+    gSoundSvc.withLock({ st => st.devs[unit.to[Int]()].recSrc = eff })
+    eff
+}
+
+// MARK: - /dev/sndstat & Sysctl Accessors
+
+func appendBytes(_ out: inout MutSpan[UInt8], pos: inout Int, s: Str) {
+    let sp = s.bytes()
+    var i: Int = 0
+    while i < sp.count && pos < out.count {
+        out[pos] = sp.get(i) ?? 0
+        pos = pos &+ 1
+        i = i &+ 1
+    }
+}
+
+func appendU32Dec(_ out: inout MutSpan[UInt8], pos: inout Int, v: UInt32) {
+    if v == 0 {
+        if pos < out.count { out[pos] = b'0'; pos = pos &+ 1 }
+        return
+    }
+    var tmp: [16]UInt8 = [0; 16]
+    var n: Int = 0
+    var x = v
+    while x > 0 && n < 16 {
+        tmp[n] = b'0' &+ (x % 10).toWrapping[UInt8]()
+        x = x / 10
+        n = n &+ 1
+    }
+    while n > 0 && pos < out.count {
+        n = n &- 1
+        out[pos] = tmp[n]
+        pos = pos &+ 1
+    }
+}
+
+public func sndstatFormat(_ out: inout MutSpan[UInt8]) -> Int {
+    var pos: Int = 0
+    let defU = gSoundSvc.withLock({ st => st.defaultUnit })
+    appendBytes(&out, pos: &pos, s: "Installed devices:\n")
+    var any = false
+    var u: UInt32 = 0
+    while u.to[Int]() < sound_core.SOUND_MAX_DEVS {
+        if let d = sound_core.soundGetDev(u) {
+            any = true
+            appendBytes(&out, pos: &pos, s: "pcm")
+            appendU32Dec(&out, pos: &pos, v: u)
+            appendBytes(&out, pos: &pos, s: ": <")
+            var i: Int = 0
+            while i < d.nameLen && pos < out.count {
+                out[pos] = d.name[i]
+                pos = pos &+ 1
+                i = i &+ 1
+            }
+            appendBytes(&out, pos: &pos, s: "> (play/rec)")
+            if u == defU {
+                appendBytes(&out, pos: &pos, s: " default")
+            }
+            appendBytes(&out, pos: &pos, s: "\n")
+        }
+        u = u &+ 1
+    }
+    if !any {
+        appendBytes(&out, pos: &pos, s: "No devices installed.\n")
+    }
+    pos
+}
+
+public func soundSvcDefaultUnit() -> UInt32 {
+    gSoundSvc.withLock({ st => st.defaultUnit })
+}
+
+public func soundSvcSetDefaultUnit(_ u: UInt32) {
+    if u.to[Int]() < sound_core.SOUND_MAX_DEVS {
+        gSoundSvc.withLock({ st => st.defaultUnit = u })
+    }
+}
+
+public func soundSvcVerbose() -> UInt32 {
+    gSoundSvc.withLock({ st => st.verbose })
+}
+
+public func soundSvcSetVerbose(_ v: UInt32) {
+    gSoundSvc.withLock({ st => st.verbose = v })
+}
+
+public func soundSvcMaxAutoVchans() -> UInt32 {
+    gSoundSvc.withLock({ st => st.maxAutoVchans })
+}
+
+public func soundSvcTotals() -> (UInt64, UInt64) {
+    gSoundSvc.withLock({ st =>
+        var p: UInt64 = 0
+        var c: UInt64 = 0
+        var i: Int = 0
+        while i < sound_core.SOUND_MAX_DEVS {
+            p = p &+ st.devs[i].framesPlayed
+            c = c &+ st.devs[i].framesCaptured
+            i = i &+ 1
+        }
+        (p, c)
+    })
+}

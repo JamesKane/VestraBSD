@@ -1,0 +1,325 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Layer 5 Zero-Unsafe /dev/input/eventN Multi-Client Fan-Out Service
+// (Track H1 + H2, docs/lld/input.md). Implements:
+//   - Per-client EvRing with SYN_DROPPED overflow detection
+//   - Exclusive EVIOCGRAB (auto-released on close)
+//   - Permanent per-FD EVIOCREVOKE (ENXIO)
+//   - Blocking & O_NONBLOCK read(2), write(2) event injection, poll(2)/kqueue(2)
+//   - Lease-unbind revocation waking all blocked waiters with POLLHUP/ENXIO
+
+module svc_input.input_svc
+forbid RawMemory, Mmio, Asm, Extern
+
+import core.exec_sched
+import drivers.input_core
+import foundation.errno
+import foundation.sync
+import input_lib
+
+const MAX_EVDEV_CLIENTS: Int = 32
+const WCHAN_INPUT_BASE: UInt64 = 0x5642_494e_5055_0000
+
+const POLLIN: UInt16 = 0x0001
+const POLLHUP: UInt16 = 0x0010
+
+struct EvdevClient {
+    var inUse: Bool
+    var unit: UInt32
+    var revoked: Bool
+    var grabbed: Bool
+    var clockId: Int32
+    var ring: input_lib.EvRing
+
+    comptime static func empty() -> EvdevClient {
+        EvdevClient(
+            inUse: false,
+            unit: input_core.INPUT_UNIT_NONE,
+            revoked: false,
+            grabbed: false,
+            clockId: 0,
+            ring: input_lib.EvRing.empty()
+        )
+    }
+}
+
+struct DevInputMeta {
+    var grabberClientId: UInt32
+    var repDelay: UInt32
+    var repPeriod: UInt32
+
+    comptime static func empty() -> DevInputMeta {
+        DevInputMeta(grabberClientId: 0, repDelay: 250, repPeriod: 33)
+    }
+}
+
+struct InputSvcState {
+    var clients: [32]EvdevClient
+    var devMeta: [16]DevInputMeta
+    var onWake: (fn() -> Unit)?
+
+    comptime static func empty() -> InputSvcState {
+        InputSvcState(
+            clients: [EvdevClient.empty(); 32],
+            devMeta: [DevInputMeta.empty(); 16],
+            onWake: nil
+        )
+    }
+}
+
+static gInputSvc: sync.SpinLock[InputSvcState] = sync.SpinLock[InputSvcState].make(InputSvcState.empty())
+
+func notifyWake(_ unit: UInt32) {
+    exec_sched.wchanWakeAll(key: WCHAN_INPUT_BASE &+ unit.to[UInt64]())
+    let cb = gInputSvc.withLock({ st => st.onWake })
+    if let f = cb { f() }
+}
+
+func onDriverEvent(_ unit: UInt32, _ ev: input_lib.EvEvent) {
+    if unit == input_core.INPUT_UNIT_NONE || unit.to[Int]() >= input_core.INPUT_MAX_DEVS { return }
+    let uidx = unit.to[Int]()
+    let delivered: Bool = gInputSvc.withLock({ st =>
+        let grabber = st.devMeta[uidx].grabberClientId
+        var any = false
+        var i: Int = 0
+        while i < MAX_EVDEV_CLIENTS {
+            if st.clients[i].inUse && !st.clients[i].revoked && st.clients[i].unit == unit {
+                let cid = (i &+ 1).toWrapping[UInt32]()
+                if grabber == 0 || grabber == cid {
+                    st.clients[i].ring.push(ev)
+                    any = true
+                }
+            }
+            i = i &+ 1
+        }
+        any
+    })
+    if delivered {
+        notifyWake(unit)
+    }
+}
+
+func onDriverUnregister(_ unit: UInt32) {
+    if unit == input_core.INPUT_UNIT_NONE || unit.to[Int]() >= input_core.INPUT_MAX_DEVS { return }
+    let uidx = unit.to[Int]()
+    gInputSvc.withLock({ st =>
+        st.devMeta[uidx].grabberClientId = 0
+        var i: Int = 0
+        while i < MAX_EVDEV_CLIENTS {
+            if st.clients[i].inUse && st.clients[i].unit == unit {
+                st.clients[i].revoked = true
+                st.clients[i].grabbed = false
+            }
+            i = i &+ 1
+        }
+    })
+    notifyWake(unit)
+}
+
+public func inputSvcInit(onWake: fn() -> Unit) {
+    gInputSvc.withLock({ st => st.onWake = onWake })
+    input_core.inputRegisterServiceHooks(onEvent: onDriverEvent, onUnregister: onDriverUnregister)
+}
+
+public func inputClientOpen(unit: UInt32) throws(errno.Errno) -> UInt32 {
+    if !input_core.inputIsActive(unit) {
+        throw errno.ENXIO
+    }
+    let cid: UInt32 = gInputSvc.withLock({ st =>
+        var i: Int = 0
+        while i < MAX_EVDEV_CLIENTS {
+            if !st.clients[i].inUse {
+                st.clients[i] = EvdevClient.empty()
+                st.clients[i].inUse = true
+                st.clients[i].unit = unit
+                return (i &+ 1).toWrapping[UInt32]()
+            }
+            i = i &+ 1
+        }
+        0
+    })
+    if cid == 0 { throw errno.EMFILE }
+    cid
+}
+
+public func inputClientClose(_ clientId: UInt32) {
+    if clientId == 0 || clientId.to[Int]() > MAX_EVDEV_CLIENTS { return }
+    let idx = (clientId &- 1).to[Int]()
+    gInputSvc.withLock({ st =>
+        if st.clients[idx].inUse {
+            let u = st.clients[idx].unit
+            if u != input_core.INPUT_UNIT_NONE && u.to[Int]() < input_core.INPUT_MAX_DEVS {
+                if st.devMeta[u.to[Int]()].grabberClientId == clientId {
+                    st.devMeta[u.to[Int]()].grabberClientId = 0
+                }
+            }
+            st.clients[idx] = EvdevClient.empty()
+        }
+    })
+}
+
+public func inputClientInfo(_ clientId: UInt32) -> (Bool, UInt32, Bool) {
+    if clientId == 0 || clientId.to[Int]() > MAX_EVDEV_CLIENTS {
+        return (false, input_core.INPUT_UNIT_NONE, true)
+    }
+    let idx = (clientId &- 1).to[Int]()
+    gInputSvc.withLock({ st =>
+        if !st.clients[idx].inUse {
+            (false, input_core.INPUT_UNIT_NONE, true)
+        } else {
+            (true, st.clients[idx].unit, st.clients[idx].revoked)
+        }
+    })
+}
+
+public func inputClientPoll(_ clientId: UInt32) -> UInt16 {
+    if clientId == 0 || clientId.to[Int]() > MAX_EVDEV_CLIENTS { return POLLHUP }
+    let idx = (clientId &- 1).to[Int]()
+    gInputSvc.withLock({ st =>
+        if !st.clients[idx].inUse || st.clients[idx].revoked {
+            return POLLHUP | POLLIN
+        }
+        if !st.clients[idx].ring.isEmpty() { POLLIN } else { 0 }
+    })
+}
+
+public func inputClientRead(
+    _ clientId: UInt32,
+    nonblock: Bool,
+    out: inout MutSpan[input_lib.EvEvent],
+    maxEvents: Int
+) using exec_sched.Sleepable throws(errno.Errno) -> Int {
+    if clientId == 0 || clientId.to[Int]() > MAX_EVDEV_CLIENTS { throw errno.EBADF }
+    let idx = (clientId &- 1).to[Int]()
+    let want = if maxEvents < out.count { maxEvents } else { out.count }
+    if want <= 0 { throw errno.EINVAL }
+
+    while true {
+        let (ok, revoked, unit, got): (Bool, Bool, UInt32, Int) = gInputSvc.withLock({ st =>
+            if !st.clients[idx].inUse {
+                return (false, true, input_core.INPUT_UNIT_NONE, 0)
+            }
+            if st.clients[idx].revoked {
+                return (true, true, st.clients[idx].unit, 0)
+            }
+            var n: Int = 0
+            while n < want {
+                if let ev = st.clients[idx].ring.pop() {
+                    out[n] = ev
+                    n = n &+ 1
+                } else {
+                    break
+                }
+            }
+            (true, false, st.clients[idx].unit, n)
+        })
+        if !ok { throw errno.EBADF }
+        if revoked { throw errno.ENXIO }
+        if got > 0 { return got }
+        if nonblock { throw errno.EAGAIN }
+        exec_sched.wchanSleep(key: WCHAN_INPUT_BASE &+ unit.to[UInt64](), timeoutMs: 25)
+    }
+}
+
+public func inputClientWrite(
+    _ clientId: UInt32,
+    evs: Span[input_lib.EvEvent],
+    count: Int
+) throws(errno.Errno) -> Int {
+    let (ok, unit, revoked) = inputClientInfo(clientId)
+    if !ok { throw errno.EBADF }
+    if revoked || !input_core.inputIsActive(unit) { throw errno.ENXIO }
+    let n = if count < evs.count { count } else { evs.count }
+    var i: Int = 0
+    while i < n {
+        if let ev = evs.get(i) {
+            input_core.inputPushEvent(unit: unit, evType: ev.evType, code: ev.code, value: ev.value)
+        }
+        i = i &+ 1
+    }
+    n
+}
+
+public func inputClientGrab(_ clientId: UInt32, enable: Bool) throws(errno.Errno) {
+    if clientId == 0 || clientId.to[Int]() > MAX_EVDEV_CLIENTS { throw errno.EBADF }
+    let idx = (clientId &- 1).to[Int]()
+    let err: errno.Errno = gInputSvc.withLock({ st =>
+        if !st.clients[idx].inUse { return errno.EBADF }
+        if st.clients[idx].revoked { return errno.ENXIO }
+        let u = st.clients[idx].unit
+        if u == input_core.INPUT_UNIT_NONE || u.to[Int]() >= input_core.INPUT_MAX_DEVS {
+            return errno.ENXIO
+        }
+        let uidx = u.to[Int]()
+        if enable {
+            let cur = st.devMeta[uidx].grabberClientId
+            if cur != 0 && cur != clientId {
+                return errno.EBUSY
+            }
+            st.devMeta[uidx].grabberClientId = clientId
+            st.clients[idx].grabbed = true
+        } else {
+            if st.devMeta[uidx].grabberClientId == clientId {
+                st.devMeta[uidx].grabberClientId = 0
+            }
+            st.clients[idx].grabbed = false
+        }
+        errno.OK
+    })
+    if err != errno.OK { throw err }
+}
+
+public func inputClientRevoke(_ clientId: UInt32) throws(errno.Errno) {
+    if clientId == 0 || clientId.to[Int]() > MAX_EVDEV_CLIENTS { throw errno.EBADF }
+    let idx = (clientId &- 1).to[Int]()
+    let (err, unit): (errno.Errno, UInt32) = gInputSvc.withLock({ st =>
+        if !st.clients[idx].inUse { return (errno.EBADF, input_core.INPUT_UNIT_NONE) }
+        let u = st.clients[idx].unit
+        st.clients[idx].revoked = true
+        st.clients[idx].grabbed = false
+        if u != input_core.INPUT_UNIT_NONE && u.to[Int]() < input_core.INPUT_MAX_DEVS {
+            if st.devMeta[u.to[Int]()].grabberClientId == clientId {
+                st.devMeta[u.to[Int]()].grabberClientId = 0
+            }
+        }
+        (errno.OK, u)
+    })
+    if err != errno.OK { throw err }
+    if unit != input_core.INPUT_UNIT_NONE {
+        notifyWake(unit)
+    }
+}
+
+public func inputClientGetRep(_ clientId: UInt32) throws(errno.Errno) -> (UInt32, UInt32) {
+    let (ok, unit, revoked) = inputClientInfo(clientId)
+    if !ok { throw errno.EBADF }
+    if revoked { throw errno.ENXIO }
+    let uidx = unit.to[Int]()
+    gInputSvc.withLock({ st =>
+        (st.devMeta[uidx].repDelay, st.devMeta[uidx].repPeriod)
+    })
+}
+
+public func inputClientSetRep(_ clientId: UInt32, delay: UInt32, period: UInt32) throws(errno.Errno) {
+    let (ok, unit, revoked) = inputClientInfo(clientId)
+    if !ok { throw errno.EBADF }
+    if revoked { throw errno.ENXIO }
+    let uidx = unit.to[Int]()
+    gInputSvc.withLock({ st =>
+        st.devMeta[uidx].repDelay = delay
+        st.devMeta[uidx].repPeriod = period
+    })
+}
+
+public func inputClientSetClock(_ clientId: UInt32, clockId: Int32) throws(errno.Errno) {
+    if clientId == 0 || clientId.to[Int]() > MAX_EVDEV_CLIENTS { throw errno.EBADF }
+    let idx = (clientId &- 1).to[Int]()
+    let err: errno.Errno = gInputSvc.withLock({ st =>
+        if !st.clients[idx].inUse { return errno.EBADF }
+        if st.clients[idx].revoked { return errno.ENXIO }
+        st.clients[idx].clockId = clockId
+        errno.OK
+    })
+    if err != errno.OK { throw err }
+}

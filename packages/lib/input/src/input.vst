@@ -1,0 +1,936 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Layer 2 Zero-Unsafe Input & USB HID Library (Track H1 + H2, docs/lld/input.md).
+// Provides:
+//   - FreeBSD 16 evdev event constants (EV_*, SYN_*, KEY_*, BTN_*, REL_*, ABS_*, BUS_*)
+//   - EvRing circular queue with SYN_DROPPED overflow detection
+//   - Bitset helpers for evdev capability bitmaps
+//   - USB HID Usage Page 0x07 -> evdev KEY_* and ASCII/control translators
+//   - Bounded USB HID Report Descriptor parser (max 64 fields, depth 8)
+//   - HID report decoders for keyboards, mice, tablets, touchpads/MT, and gamepads
+
+module input_lib
+forbid RawMemory, Mmio, Asm, Extern
+
+// MARK: - FreeBSD 16 evdev constants (dev/evdev/input.h, input-event-codes.h)
+
+public const EV_VERSION: Int32 = 0x010001
+
+public const EV_SYN: UInt16 = 0x00
+public const EV_KEY: UInt16 = 0x01
+public const EV_REL: UInt16 = 0x02
+public const EV_ABS: UInt16 = 0x03
+public const EV_MSC: UInt16 = 0x04
+public const EV_SW: UInt16 = 0x05
+public const EV_LED: UInt16 = 0x11
+public const EV_SND: UInt16 = 0x12
+public const EV_REP: UInt16 = 0x14
+public const EV_MAX: UInt16 = 0x1f
+
+public const SYN_REPORT: UInt16 = 0
+public const SYN_CONFIG: UInt16 = 1
+public const SYN_MT_REPORT: UInt16 = 2
+public const SYN_DROPPED: UInt16 = 3
+
+public const REL_X: UInt16 = 0x00
+public const REL_Y: UInt16 = 0x01
+public const REL_Z: UInt16 = 0x02
+public const REL_HWHEEL: UInt16 = 0x06
+public const REL_WHEEL: UInt16 = 0x08
+
+public const ABS_X: UInt16 = 0x00
+public const ABS_Y: UInt16 = 0x01
+public const ABS_Z: UInt16 = 0x02
+public const ABS_RX: UInt16 = 0x03
+public const ABS_RY: UInt16 = 0x04
+public const ABS_RZ: UInt16 = 0x05
+public const ABS_HAT0X: UInt16 = 0x10
+public const ABS_HAT0Y: UInt16 = 0x11
+public const ABS_MT_SLOT: UInt16 = 0x2f
+public const ABS_MT_POSITION_X: UInt16 = 0x35
+public const ABS_MT_POSITION_Y: UInt16 = 0x36
+public const ABS_MT_TRACKING_ID: UInt16 = 0x39
+public const ABS_CNT: Int = 64
+
+public const BUS_PCI: UInt16 = 0x01
+public const BUS_USB: UInt16 = 0x03
+public const BUS_VIRTUAL: UInt16 = 0x06
+
+public const INPUT_PROP_POINTER: UInt16 = 0x00
+public const INPUT_PROP_DIRECT: UInt16 = 0x01
+public const INPUT_PROP_BUTTONPAD: UInt16 = 0x02
+
+// Common evdev KEY_* and BTN_* codes
+public const KEY_RESERVED: UInt16 = 0
+public const KEY_ESC: UInt16 = 1
+public const KEY_1: UInt16 = 2
+public const KEY_2: UInt16 = 3
+public const KEY_3: UInt16 = 4
+public const KEY_4: UInt16 = 5
+public const KEY_5: UInt16 = 6
+public const KEY_6: UInt16 = 7
+public const KEY_7: UInt16 = 8
+public const KEY_8: UInt16 = 9
+public const KEY_9: UInt16 = 10
+public const KEY_0: UInt16 = 11
+public const KEY_MINUS: UInt16 = 12
+public const KEY_EQUAL: UInt16 = 13
+public const KEY_BACKSPACE: UInt16 = 14
+public const KEY_TAB: UInt16 = 15
+public const KEY_Q: UInt16 = 16
+public const KEY_W: UInt16 = 17
+public const KEY_E: UInt16 = 18
+public const KEY_R: UInt16 = 19
+public const KEY_T: UInt16 = 20
+public const KEY_Y: UInt16 = 21
+public const KEY_U: UInt16 = 22
+public const KEY_I: UInt16 = 23
+public const KEY_O: UInt16 = 24
+public const KEY_P: UInt16 = 25
+public const KEY_LEFTBRACE: UInt16 = 26
+public const KEY_RIGHTBRACE: UInt16 = 27
+public const KEY_ENTER: UInt16 = 28
+public const KEY_LEFTCTRL: UInt16 = 29
+public const KEY_A: UInt16 = 30
+public const KEY_S: UInt16 = 31
+public const KEY_D: UInt16 = 32
+public const KEY_F: UInt16 = 33
+public const KEY_G: UInt16 = 34
+public const KEY_H: UInt16 = 35
+public const KEY_J: UInt16 = 36
+public const KEY_K: UInt16 = 37
+public const KEY_L: UInt16 = 38
+public const KEY_SEMICOLON: UInt16 = 39
+public const KEY_APOSTROPHE: UInt16 = 40
+public const KEY_GRAVE: UInt16 = 41
+public const KEY_LEFTSHIFT: UInt16 = 42
+public const KEY_BACKSLASH: UInt16 = 43
+public const KEY_Z: UInt16 = 44
+public const KEY_X: UInt16 = 45
+public const KEY_C: UInt16 = 46
+public const KEY_V: UInt16 = 47
+public const KEY_B: UInt16 = 48
+public const KEY_N: UInt16 = 49
+public const KEY_M: UInt16 = 50
+public const KEY_COMMA: UInt16 = 51
+public const KEY_DOT: UInt16 = 52
+public const KEY_SLASH: UInt16 = 53
+public const KEY_RIGHTSHIFT: UInt16 = 54
+public const KEY_KPASTERISK: UInt16 = 55
+public const KEY_LEFTALT: UInt16 = 56
+public const KEY_SPACE: UInt16 = 57
+public const KEY_CAPSLOCK: UInt16 = 58
+public const KEY_F1: UInt16 = 59
+public const KEY_F2: UInt16 = 60
+public const KEY_F3: UInt16 = 61
+public const KEY_F4: UInt16 = 62
+public const KEY_F5: UInt16 = 63
+public const KEY_F6: UInt16 = 64
+public const KEY_F7: UInt16 = 65
+public const KEY_F8: UInt16 = 66
+public const KEY_F9: UInt16 = 67
+public const KEY_F10: UInt16 = 68
+public const KEY_NUMLOCK: UInt16 = 69
+public const KEY_SCROLLLOCK: UInt16 = 70
+public const KEY_F11: UInt16 = 87
+public const KEY_F12: UInt16 = 88
+public const KEY_RIGHTCTRL: UInt16 = 97
+public const KEY_RIGHTALT: UInt16 = 100
+public const KEY_HOME: UInt16 = 102
+public const KEY_UP: UInt16 = 103
+public const KEY_PAGEUP: UInt16 = 104
+public const KEY_LEFT: UInt16 = 105
+public const KEY_RIGHT: UInt16 = 106
+public const KEY_END: UInt16 = 107
+public const KEY_DOWN: UInt16 = 108
+public const KEY_PAGEDOWN: UInt16 = 109
+public const KEY_INSERT: UInt16 = 110
+public const KEY_DELETE: UInt16 = 111
+public const KEY_LEFTMETA: UInt16 = 125
+public const KEY_RIGHTMETA: UInt16 = 126
+
+public const BTN_LEFT: UInt16 = 0x110
+public const BTN_RIGHT: UInt16 = 0x111
+public const BTN_MIDDLE: UInt16 = 0x112
+public const BTN_SIDE: UInt16 = 0x113
+public const BTN_EXTRA: UInt16 = 0x114
+public const BTN_GAMEPAD: UInt16 = 0x130
+public const BTN_SOUTH: UInt16 = 0x130
+public const BTN_EAST: UInt16 = 0x131
+public const BTN_NORTH: UInt16 = 0x133
+public const BTN_WEST: UInt16 = 0x134
+public const BTN_TOUCH: UInt16 = 0x14a
+
+// MARK: - Core Data Types
+
+public enum InputDevKind {
+    case keyboard
+    case mouse
+    case touchpad
+    case tablet
+    case gamepad
+}
+derive(Eq) for InputDevKind
+
+public struct EvEvent {
+    public var timeNs: UInt64
+    public var evType: UInt16
+    public var code: UInt16
+    public var value: Int32
+
+    public comptime static func empty() -> EvEvent {
+        EvEvent(timeNs: 0, evType: 0, code: 0, value: 0)
+    }
+}
+
+public struct AbsInfo {
+    public var value: Int32
+    public var minimum: Int32
+    public var maximum: Int32
+    public var fuzz: Int32
+    public var flat: Int32
+    public var resolution: Int32
+
+    public comptime static func empty() -> AbsInfo {
+        AbsInfo(value: 0, minimum: 0, maximum: 0, fuzz: 0, flat: 0, resolution: 0)
+    }
+}
+
+// MARK: - Bitset Helpers
+
+public func evBitSet(_ bits: inout MutSpan[UInt8], bit: UInt16) {
+    let idx = (bit >> 3).to[Int]()
+    if idx >= 0 && idx < bits.count {
+        let mask: UInt8 = (1 << (bit & 7).toWrapping[UInt8]()).toWrapping[UInt8]()
+        bits[idx] = bits[idx] | mask
+    }
+}
+
+public func evBitTest(_ bits: Span[UInt8], bit: UInt16) -> Bool {
+    let idx = (bit >> 3).to[Int]()
+    if let b = bits.get(idx) {
+        let mask: UInt8 = (1 << (bit & 7).toWrapping[UInt8]()).toWrapping[UInt8]()
+        (b & mask) != 0
+    } else {
+        false
+    }
+}
+
+// MARK: - EvRing (128-slot ring buffer with SYN_DROPPED overflow detection)
+
+public const EV_RING_CAP: Int = 128
+
+public struct EvRing {
+    public var items: [128]EvEvent
+    public var head: Int
+    public var tail: Int
+    public var count: Int
+    public var dropped: UInt64
+
+    public comptime static func empty() -> EvRing {
+        EvRing(items: [EvEvent.empty(); 128], head: 0, tail: 0, count: 0, dropped: 0)
+    }
+
+    @nopanic public func isEmpty() -> Bool {
+        self.count == 0
+    }
+
+    public inout func push(_ ev: EvEvent) {
+        if self.count >= EV_RING_CAP {
+            // Drop oldest event and mark queue head with SYN_DROPPED per evdev semantics.
+            self.head = (self.head &+ 1) & 127
+            self.count = self.count &- 1
+            self.dropped = self.dropped &+ 1
+            self.items[self.head] = EvEvent(timeNs: ev.timeNs, evType: EV_SYN, code: SYN_DROPPED, value: 0)
+        }
+        self.items[self.tail] = ev
+        self.tail = (self.tail &+ 1) & 127
+        self.count = self.count &+ 1
+    }
+
+    public inout func pop() -> EvEvent? {
+        if self.count == 0 {
+            return nil
+        }
+        let ev = self.items[self.head]
+        self.head = (self.head &+ 1) & 127
+        self.count = self.count &- 1
+        ev
+    }
+}
+
+// MARK: - USB HID Usage Page 0x07 -> evdev KEY_* & ASCII Translators
+
+static HID_TO_EVDEV_KEY: [128]UInt16 = [
+    0, 0, 0, 0,
+    KEY_A, KEY_B, KEY_C, KEY_D, KEY_E, KEY_F, KEY_G, KEY_H,
+    KEY_I, KEY_J, KEY_K, KEY_L, KEY_M, KEY_N, KEY_O, KEY_P,
+    KEY_Q, KEY_R, KEY_S, KEY_T, KEY_U, KEY_V, KEY_W, KEY_X,
+    KEY_Y, KEY_Z,
+    KEY_1, KEY_2, KEY_3, KEY_4, KEY_5, KEY_6, KEY_7, KEY_8, KEY_9, KEY_0,
+    KEY_ENTER, KEY_ESC, KEY_BACKSPACE, KEY_TAB, KEY_SPACE,
+    KEY_MINUS, KEY_EQUAL, KEY_LEFTBRACE, KEY_RIGHTBRACE, KEY_BACKSLASH,
+    KEY_BACKSLASH, KEY_SEMICOLON, KEY_APOSTROPHE, KEY_GRAVE, KEY_COMMA, KEY_DOT, KEY_SLASH,
+    KEY_CAPSLOCK,
+    KEY_F1, KEY_F2, KEY_F3, KEY_F4, KEY_F5, KEY_F6,
+    KEY_F7, KEY_F8, KEY_F9, KEY_F10, KEY_F11, KEY_F12,
+    0, KEY_SCROLLLOCK, 0,
+    KEY_INSERT, KEY_HOME, KEY_PAGEUP, KEY_DELETE, KEY_END, KEY_PAGEDOWN,
+    KEY_RIGHT, KEY_LEFT, KEY_DOWN, KEY_UP,
+    KEY_NUMLOCK, KEY_SLASH, KEY_KPASTERISK, KEY_MINUS, 0, KEY_ENTER,
+    KEY_1, KEY_2, KEY_3, KEY_4, KEY_5, KEY_6, KEY_7, KEY_8, KEY_9, KEY_0,
+    KEY_DOT, 0, 0, 0, KEY_EQUAL,
+    0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0,
+]
+
+public func hidUsageToEvdevKey(_ usage: UInt8) -> UInt16 {
+    if usage >= 0xe0 && usage <= 0xe7 {
+        match usage {
+            case 0xe0: return KEY_LEFTCTRL
+            case 0xe1: return KEY_LEFTSHIFT
+            case 0xe2: return KEY_LEFTALT
+            case 0xe3: return KEY_LEFTMETA
+            case 0xe4: return KEY_RIGHTCTRL
+            case 0xe5: return KEY_RIGHTSHIFT
+            case 0xe6: return KEY_RIGHTALT
+            default: return KEY_RIGHTMETA
+        }
+    }
+    let idx = usage.to[Int]()
+    if idx < 128 {
+        return HID_TO_EVDEV_KEY.span().get(idx) ?? 0
+    }
+    0
+}
+
+public func hidKeycodeToAscii(_ code: UInt8, mods: UInt8) -> UInt8 {
+    let shift = (mods & 0x22) != 0
+    let ctrl = (mods & 0x11) != 0
+    if code >= 0x04 && code <= 0x1d {
+        let base = b'a' &+ (code &- 0x04)
+        if ctrl { return (base &- b'a') &+ 1 }
+        return if shift { (base &- b'a') &+ b'A' } else { base }
+    }
+    if code >= 0x1e && code <= 0x27 {
+        let idx = (code &- 0x1e).to[Int]()
+        if shift {
+            if idx == 0 { return b'!' } else if idx == 1 { return b'@' }
+            else if idx == 2 { return b'#' } else if idx == 3 { return b'$' }
+            else if idx == 4 { return b'%' } else if idx == 5 { return b'^' }
+            else if idx == 6 { return b'&' } else if idx == 7 { return b'*' }
+            else if idx == 8 { return b'(' } else { return b')' }
+        } else {
+            return if idx == 9 { b'0' } else { b'1' &+ idx.toWrapping[UInt8]() }
+        }
+    }
+    if code == 0x28 { return 0x0a }
+    if code == 0x29 { return 0x1b }
+    if code == 0x2a { return 0x08 }
+    if code == 0x2b { return 0x09 }
+    if code == 0x2c { return b' ' }
+    if code == 0x2d { return if shift { b'_' } else { b'-' } }
+    if code == 0x2e { return if shift { b'+' } else { b'=' } }
+    if code == 0x2f { return if shift { b'{' } else { b'[' } }
+    if code == 0x30 { return if shift { b'}' } else { b']' } }
+    if code == 0x31 { return if shift { b'|' } else { b'\\' } }
+    if code == 0x33 { return if shift { b':' } else { b';' } }
+    if code == 0x34 { return if shift { b'"' } else { b'\'' } }
+    if code == 0x35 { return if shift { b'~' } else { b'`' } }
+    if code == 0x36 { return if shift { b'<' } else { b',' } }
+    if code == 0x37 { return if shift { b'>' } else { b'.' } }
+    if code == 0x38 { return if shift { b'?' } else { b'/' } }
+    0
+}
+
+// MARK: - Bounded USB HID Report Descriptor Parser (max 64 fields, depth 8)
+
+public const HID_MAX_FIELDS: Int = 64
+public const HID_MAX_STACK: Int = 8
+
+public const HID_FLAG_CONST: UInt32 = 1 << 0
+public const HID_FLAG_VAR: UInt32 = 1 << 1
+public const HID_FLAG_REL: UInt32 = 1 << 2
+
+public struct HidField {
+    public var reportId: UInt8
+    public var bitOffset: UInt16
+    public var bitSize: UInt8
+    public var count: UInt8
+    public var usagePage: UInt16
+    public var usageMin: UInt16
+    public var usageMax: UInt16
+    public var logicalMin: Int32
+    public var logicalMax: Int32
+    public var flags: UInt32
+
+    public comptime static func empty() -> HidField {
+        HidField(
+            reportId: 0, bitOffset: 0, bitSize: 0, count: 0,
+            usagePage: 0, usageMin: 0, usageMax: 0,
+            logicalMin: 0, logicalMax: 0, flags: 0
+        )
+    }
+}
+
+public struct HidReportDesc {
+    public var valid: Bool
+    public var kind: InputDevKind
+    public var usesReportIds: Bool
+    public var fieldCount: Int
+    public var totalBits: UInt32
+    public var absXMax: Int32
+    public var absYMax: Int32
+    public var hasAbsXY: Bool
+    public var hasRelXY: Bool
+    public var hasButtons: Bool
+    public var hasKeys: Bool
+    public var isMultitouch: Bool
+    public var fields: [64]HidField
+
+    public comptime static func empty() -> HidReportDesc {
+        HidReportDesc(
+            valid: false,
+            kind: .keyboard,
+            usesReportIds: false,
+            fieldCount: 0,
+            totalBits: 0,
+            absXMax: 32767,
+            absYMax: 32767,
+            hasAbsXY: false,
+            hasRelXY: false,
+            hasButtons: false,
+            hasKeys: false,
+            isMultitouch: false,
+            fields: [HidField.empty(); 64]
+        )
+    }
+}
+
+struct HidGlobalState {
+    var usagePage: UInt16
+    var logicalMin: Int32
+    var logicalMax: Int32
+    var reportSize: UInt16
+    var reportId: UInt8
+    var reportCount: UInt16
+
+    comptime static func empty() -> HidGlobalState {
+        HidGlobalState(usagePage: 0, logicalMin: 0, logicalMax: 0, reportSize: 0, reportId: 0, reportCount: 0)
+    }
+}
+
+func hidSignExtend(_ raw: UInt32, bytes: Int) -> Int32 {
+    if bytes == 1 {
+        let v = (raw & 0xff).toWrapping[Int8]()
+        return v.to[Int32]()
+    }
+    if bytes == 2 {
+        let v = (raw & 0xffff).toWrapping[Int16]()
+        return v.to[Int32]()
+    }
+    raw.toWrapping[Int32]()
+}
+
+public func hidParseReportDesc(_ bytes: Span[UInt8], out: inout HidReportDesc) -> Bool {
+    out = HidReportDesc.empty()
+    if bytes.count < 2 || bytes.count > 4096 {
+        return false
+    }
+
+    var g = HidGlobalState.empty()
+    var gstack: [8]HidGlobalState = [HidGlobalState.empty(); 8]
+    var sp: Int = 0
+    var depth: Int = 0
+
+    var localUsage: [16]UInt16 = [0; 16]
+    var localUsageCnt: Int = 0
+    var usageMin: UInt16 = 0
+    var usageMax: UInt16 = 0
+    var hasRange = false
+
+    var appPage: UInt16 = 0
+    var appUsage: UInt16 = 0
+    var bitPos: UInt32 = 0
+
+    var pos: Int = 0
+    var steps: Int = 0
+    while pos < bytes.count && steps < 2048 {
+        steps = steps &+ 1
+        let prefix = bytes.get(pos) ?? 0
+        pos = pos &+ 1
+        if prefix == 0xfe {
+            // Long item: skip bDataSize + bLongItemTag
+            if pos &+ 2 > bytes.count { return false }
+            let dlen = (bytes.get(pos) ?? 0).to[Int]()
+            pos = pos &+ 2 &+ dlen
+            if pos > bytes.count { return false }
+            continue
+        }
+
+        let szCode = (prefix & 0x03).to[Int]()
+        let dlen: Int = if szCode == 3 { 4 } else { szCode }
+        let bType = (prefix >> 2) & 0x03
+        let bTag = (prefix >> 4) & 0x0f
+        if pos &+ dlen > bytes.count {
+            return false
+        }
+
+        var uval: UInt32 = 0
+        var i: Int = 0
+        while i < dlen {
+            let b = (bytes.get(pos &+ i) ?? 0).to[UInt32]()
+            uval = uval | (b << (i * 8).toWrapping[UInt32]())
+            i = i &+ 1
+        }
+        pos = pos &+ dlen
+
+        if bType == 1 {
+            // Global item
+            if bTag == 0 {
+                g.usagePage = (uval & 0xffff).toWrapping[UInt16]()
+            } else if bTag == 1 {
+                g.logicalMin = hidSignExtend(uval, bytes: dlen)
+            } else if bTag == 2 {
+                g.logicalMax = hidSignExtend(uval, bytes: dlen)
+            } else if bTag == 7 {
+                g.reportSize = (uval & 0xffff).toWrapping[UInt16]()
+            } else if bTag == 8 {
+                let rid = (uval & 0xff).toWrapping[UInt8]()
+                if rid != 0 {
+                    out.usesReportIds = true
+                    if rid != g.reportId {
+                        bitPos = 0
+                    }
+                }
+                g.reportId = rid
+            } else if bTag == 9 {
+                g.reportCount = (uval & 0xffff).toWrapping[UInt16]()
+            } else if bTag == 10 {
+                if sp >= HID_MAX_STACK { return false }
+                gstack[sp] = g
+                sp = sp &+ 1
+            } else if bTag == 11 {
+                if sp <= 0 { return false }
+                sp = sp &- 1
+                g = gstack[sp]
+            }
+        } else if bType == 2 {
+            // Local item
+            if bTag == 0 {
+                let u = (uval & 0xffff).toWrapping[UInt16]()
+                if localUsageCnt < 16 {
+                    localUsage[localUsageCnt] = u
+                    localUsageCnt = localUsageCnt &+ 1
+                }
+            } else if bTag == 1 {
+                usageMin = (uval & 0xffff).toWrapping[UInt16]()
+                hasRange = true
+            } else if bTag == 2 {
+                usageMax = (uval & 0xffff).toWrapping[UInt16]()
+                hasRange = true
+            }
+        } else if bType == 0 {
+            // Main item
+            if bTag == 10 {
+                // Collection
+                if depth >= HID_MAX_STACK { return false }
+                if depth == 0 && (uval & 0xff) == 1 {
+                    appPage = g.usagePage
+                    appUsage = if localUsageCnt > 0 { localUsage[0] } else { usageMin }
+                }
+                depth = depth &+ 1
+            } else if bTag == 12 {
+                // End Collection
+                if depth <= 0 { return false }
+                depth = depth &- 1
+            } else if bTag == 8 {
+                // Input item
+                let rsize = g.reportSize.to[UInt32]()
+                let rcnt = g.reportCount.to[UInt32]()
+                let totalFieldBits = rsize * rcnt
+                if rsize > 32 || rcnt > 128 || bitPos &+ totalFieldBits > 8192 {
+                    return false
+                }
+                let isConst = (uval & HID_FLAG_CONST) != 0
+                let isVar = (uval & HID_FLAG_VAR) != 0
+                let isRel = (uval & HID_FLAG_REL) != 0
+                if !isConst && rsize > 0 && rcnt > 0 {
+                    if isVar && localUsageCnt > 1 && !hasRange {
+                        // Emit individual variable fields matching each local usage
+                        var ui: Int = 0
+                        while ui < rcnt.to[Int]() && out.fieldCount < HID_MAX_FIELDS {
+                            let u = if ui < localUsageCnt { localUsage[ui] } else { localUsage[localUsageCnt &- 1] }
+                            var f = HidField.empty()
+                            f.reportId = g.reportId
+                            f.bitOffset = (bitPos &+ (ui.to[UInt32]() * rsize)).toWrapping[UInt16]()
+                            f.bitSize = rsize.toWrapping[UInt8]()
+                            f.count = 1
+                            f.usagePage = g.usagePage
+                            f.usageMin = u
+                            f.usageMax = u
+                            f.logicalMin = g.logicalMin
+                            f.logicalMax = g.logicalMax
+                            f.flags = uval
+                            out.fields[out.fieldCount] = f
+                            out.fieldCount = out.fieldCount &+ 1
+                            ui = ui &+ 1
+                        }
+                    } else if out.fieldCount < HID_MAX_FIELDS {
+                        var f = HidField.empty()
+                        f.reportId = g.reportId
+                        f.bitOffset = bitPos.toWrapping[UInt16]()
+                        f.bitSize = rsize.toWrapping[UInt8]()
+                        f.count = rcnt.toWrapping[UInt8]()
+                        f.usagePage = g.usagePage
+                        if hasRange {
+                            f.usageMin = usageMin
+                            f.usageMax = if usageMax >= usageMin { usageMax } else { usageMin }
+                        } else if localUsageCnt > 0 {
+                            f.usageMin = localUsage[0]
+                            f.usageMax = localUsage[localUsageCnt &- 1]
+                        }
+                        f.logicalMin = g.logicalMin
+                        f.logicalMax = g.logicalMax
+                        f.flags = uval
+                        out.fields[out.fieldCount] = f
+                        out.fieldCount = out.fieldCount &+ 1
+                    }
+                    // Track observed capabilities
+                    if g.usagePage == 0x07 {
+                        out.hasKeys = true
+                    } else if g.usagePage == 0x09 {
+                        out.hasButtons = true
+                    } else if g.usagePage == 0x0d {
+                        out.isMultitouch = true
+                    } else if g.usagePage == 0x01 {
+                        let touchesXY = (hasRange && usageMin <= 0x31 && usageMax >= 0x30)
+                            || (!hasRange && localUsageCnt > 0 && (localUsage[0] == 0x30 || localUsage[0] == 0x31))
+                        if isRel {
+                            if touchesXY { out.hasRelXY = true }
+                        } else if touchesXY {
+                            out.hasAbsXY = true
+                            if g.logicalMax > 0 {
+                                if out.absXMax == 32767 || g.logicalMax > out.absXMax {
+                                    out.absXMax = g.logicalMax
+                                }
+                                if out.absYMax == 32767 || g.logicalMax > out.absYMax {
+                                    out.absYMax = g.logicalMax
+                                }
+                            }
+                        }
+                    }
+                }
+                bitPos = bitPos &+ totalFieldBits
+                if bitPos > out.totalBits { out.totalBits = bitPos }
+            }
+            // Main items clear local state per HID spec §6.2.2.8.
+            localUsageCnt = 0
+            usageMin = 0
+            usageMax = 0
+            hasRange = false
+        }
+    }
+
+    if out.fieldCount == 0 {
+        return false
+    }
+
+    // Classify device kind from Application Collection and parsed fields
+    if appPage == 0x0d {
+        out.kind = if out.isMultitouch { .touchpad } else { .tablet }
+    } else if appPage == 0x01 && (appUsage == 0x04 || appUsage == 0x05) {
+        out.kind = .gamepad
+    } else if appPage == 0x01 && appUsage == 0x06 {
+        out.kind = .keyboard
+    } else if appPage == 0x01 && appUsage == 0x02 {
+        out.kind = if out.hasAbsXY { .tablet } else { .mouse }
+    } else if out.hasKeys {
+        out.kind = .keyboard
+    } else if out.hasAbsXY {
+        out.kind = .tablet
+    } else if out.hasRelXY {
+        out.kind = .mouse
+    } else {
+        out.kind = .gamepad
+    }
+    out.valid = true
+    true
+}
+
+// MARK: - Bitfield Extraction & Report Decoders
+
+public func hidExtractBits(_ report: Span[UInt8], bitOff: Int, bitSize: Int, isSigned: Bool) -> Int32 {
+    if bitSize <= 0 || bitSize > 32 || bitOff < 0 {
+        return 0
+    }
+    let endBit = bitOff &+ bitSize
+    if endBit > report.count * 8 {
+        return 0
+    }
+    var acc: UInt32 = 0
+    var i: Int = 0
+    while i < bitSize {
+        let bpos = bitOff &+ i
+        let byteIdx = bpos >> 3
+        let bitIdx = (bpos & 7).toWrapping[UInt8]()
+        let bv = report.get(byteIdx) ?? 0
+        if ((bv >> bitIdx) & 1) != 0 {
+            acc = acc | (1 << i.toWrapping[UInt32]())
+        }
+        i = i &+ 1
+    }
+    if isSigned && bitSize < 32 {
+        let signBit: UInt32 = 1 << (bitSize &- 1).toWrapping[UInt32]()
+        if (acc & signBit) != 0 {
+            let extMask: UInt32 = ~((1 << bitSize.toWrapping[UInt32]()) &- 1)
+            acc = acc | extMask
+        }
+    }
+    acc.toWrapping[Int32]()
+}
+
+func pushOutEv(_ out: inout MutSpan[EvEvent], count: inout Int, evType: UInt16, code: UInt16, value: Int32, timeNs: UInt64) {
+    if count < out.count {
+        out[count] = EvEvent(timeNs: timeNs, evType: evType, code: code, value: value)
+        count = count &+ 1
+    }
+}
+
+// Decode a standard 8-byte USB HID boot keyboard report comparing against prevReport.
+public func hidDecodeBootKeyboard(
+    report: Span[UInt8],
+    prev: Span[UInt8],
+    timeNs: UInt64,
+    out: inout MutSpan[EvEvent]
+) -> Int {
+    if report.count < 8 || prev.count < 8 {
+        return 0
+    }
+    var cnt: Int = 0
+    let curMod = report.get(0) ?? 0
+    let prevMod = prev.get(0) ?? 0
+    let diffMod = curMod ^ prevMod
+    var b: UInt8 = 0
+    while b < 8 {
+        let mask: UInt8 = (1 << b).toWrapping[UInt8]()
+        if (diffMod & mask) != 0 {
+            let kc = hidUsageToEvdevKey(0xe0 &+ b)
+            if kc != 0 {
+                let pressed: Int32 = if (curMod & mask) != 0 { 1 } else { 0 }
+                pushOutEv(&out, count: &cnt, evType: EV_KEY, code: kc, value: pressed, timeNs: timeNs)
+            }
+        }
+        b = b &+ 1
+    }
+
+    // Key releases
+    var i: Int = 2
+    while i < 8 {
+        let oldKey = prev.get(i) ?? 0
+        if oldKey >= 4 {
+            var stillHeld = false
+            var j: Int = 2
+            while j < 8 {
+                if (report.get(j) ?? 0) == oldKey { stillHeld = true; break }
+                j = j &+ 1
+            }
+            if !stillHeld {
+                let kc = hidUsageToEvdevKey(oldKey)
+                if kc != 0 {
+                    pushOutEv(&out, count: &cnt, evType: EV_KEY, code: kc, value: 0, timeNs: timeNs)
+                }
+            }
+        }
+        i = i &+ 1
+    }
+
+    // Key presses
+    i = 2
+    while i < 8 {
+        let newKey = report.get(i) ?? 0
+        if newKey >= 4 {
+            var wasHeld = false
+            var j: Int = 2
+            while j < 8 {
+                if (prev.get(j) ?? 0) == newKey { wasHeld = true; break }
+                j = j &+ 1
+            }
+            if !wasHeld {
+                let kc = hidUsageToEvdevKey(newKey)
+                if kc != 0 {
+                    pushOutEv(&out, count: &cnt, evType: EV_KEY, code: kc, value: 1, timeNs: timeNs)
+                }
+            }
+        }
+        i = i &+ 1
+    }
+
+    if cnt > 0 {
+        pushOutEv(&out, count: &cnt, evType: EV_SYN, code: SYN_REPORT, value: 0, timeNs: timeNs)
+    }
+    cnt
+}
+
+// Decode a standard 3-4 byte USB HID boot mouse report.
+public func hidDecodeBootMouse(
+    report: Span[UInt8],
+    prevButtons: UInt8,
+    timeNs: UInt64,
+    out: inout MutSpan[EvEvent]
+) -> (Int, UInt8) {
+    if report.count < 3 {
+        return (0, prevButtons)
+    }
+    var cnt: Int = 0
+    let btns = report.get(0) ?? 0
+    let diff = btns ^ prevButtons
+    var b: UInt8 = 0
+    while b < 5 {
+        let mask: UInt8 = (1 << b).toWrapping[UInt8]()
+        if (diff & mask) != 0 {
+            let v: Int32 = if (btns & mask) != 0 { 1 } else { 0 }
+            pushOutEv(&out, count: &cnt, evType: EV_KEY, code: BTN_LEFT &+ b.to[UInt16](), value: v, timeNs: timeNs)
+        }
+        b = b &+ 1
+    }
+    let dx = (report.get(1) ?? 0).toWrapping[Int8]().to[Int32]()
+    let dy = (report.get(2) ?? 0).toWrapping[Int8]().to[Int32]()
+    if dx != 0 {
+        pushOutEv(&out, count: &cnt, evType: EV_REL, code: REL_X, value: dx, timeNs: timeNs)
+    }
+    if dy != 0 {
+        pushOutEv(&out, count: &cnt, evType: EV_REL, code: REL_Y, value: dy, timeNs: timeNs)
+    }
+    if report.count >= 4 {
+        let wheel = (report.get(3) ?? 0).toWrapping[Int8]().to[Int32]()
+        if wheel != 0 {
+            pushOutEv(&out, count: &cnt, evType: EV_REL, code: REL_WHEEL, value: wheel, timeNs: timeNs)
+        }
+    }
+    if cnt > 0 {
+        pushOutEv(&out, count: &cnt, evType: EV_SYN, code: SYN_REPORT, value: 0, timeNs: timeNs)
+    }
+    (cnt, btns)
+}
+
+// Decode a general report using a parsed HidReportDesc (tablet, touchpad/MT, mouse, gamepad, keyboard).
+public func hidDecodeReport(
+    desc: HidReportDesc,
+    report: Span[UInt8],
+    prev: Span[UInt8],
+    timeNs: UInt64,
+    out: inout MutSpan[EvEvent]
+) -> Int {
+    if !desc.valid || report.count == 0 {
+        return 0
+    }
+    if desc.kind == .keyboard && report.count >= 8 && prev.count >= 8 && !desc.usesReportIds {
+        return hidDecodeBootKeyboard(report: report, prev: prev, timeNs: timeNs, out: &out)
+    }
+
+    var rid: UInt8 = 0
+    var bitBase: Int = 0
+    if desc.usesReportIds {
+        rid = report.get(0) ?? 0
+        bitBase = 8
+    }
+
+    var cnt: Int = 0
+    var fi: Int = 0
+    while fi < desc.fieldCount && fi < HID_MAX_FIELDS {
+        let f = desc.fields[fi]
+        if desc.usesReportIds && f.reportId != rid {
+            fi = fi &+ 1
+            continue
+        }
+        let isSigned = f.logicalMin < 0
+        let isRel = (f.flags & HID_FLAG_REL) != 0
+        let isVar = (f.flags & HID_FLAG_VAR) != 0
+        let fBitOff = bitBase &+ f.bitOffset.to[Int]()
+        let fBitSz = f.bitSize.to[Int]()
+        let fCnt = f.count.to[Int]()
+
+        if f.usagePage == 0x09 && isVar {
+            // Buttons (mouse or gamepad)
+            let baseBtn: UInt16 = if desc.kind == .gamepad { BTN_GAMEPAD } else { BTN_LEFT }
+            var bi: Int = 0
+            while bi < fCnt && bi < 16 {
+                let bo = fBitOff &+ bi * fBitSz
+                let cur = hidExtractBits(report, bitOff: bo, bitSize: fBitSz, isSigned: false)
+                let old = if prev.count >= report.count {
+                    hidExtractBits(prev, bitOff: bo, bitSize: fBitSz, isSigned: false)
+                } else {
+                    0
+                }
+                if cur != old {
+                    pushOutEv(&out, count: &cnt, evType: EV_KEY, code: baseBtn &+ bi.toWrapping[UInt16](), value: if cur != 0 { 1 } else { 0 }, timeNs: timeNs)
+                }
+                bi = bi &+ 1
+            }
+        } else if f.usagePage == 0x01 && isVar {
+            // Generic Desktop axes (X, Y, Z, Rx, Ry, Rz, Wheel, Hat Switch)
+            var ai: Int = 0
+            while ai < fCnt && ai < 8 {
+                let usage = f.usageMin &+ ai.toWrapping[UInt16]()
+                let bo = fBitOff &+ ai * fBitSz
+                let val = hidExtractBits(report, bitOff: bo, bitSize: fBitSz, isSigned: isSigned)
+                if isRel {
+                    if val != 0 {
+                        if usage == 0x30 { pushOutEv(&out, count: &cnt, evType: EV_REL, code: REL_X, value: val, timeNs: timeNs) }
+                        else if usage == 0x31 { pushOutEv(&out, count: &cnt, evType: EV_REL, code: REL_Y, value: val, timeNs: timeNs) }
+                        else if usage == 0x38 { pushOutEv(&out, count: &cnt, evType: EV_REL, code: REL_WHEEL, value: val, timeNs: timeNs) }
+                    }
+                } else {
+                    if usage == 0x30 {
+                        pushOutEv(&out, count: &cnt, evType: EV_ABS, code: ABS_X, value: val, timeNs: timeNs)
+                        if desc.isMultitouch {
+                            pushOutEv(&out, count: &cnt, evType: EV_ABS, code: ABS_MT_POSITION_X, value: val, timeNs: timeNs)
+                        }
+                    } else if usage == 0x31 {
+                        pushOutEv(&out, count: &cnt, evType: EV_ABS, code: ABS_Y, value: val, timeNs: timeNs)
+                        if desc.isMultitouch {
+                            pushOutEv(&out, count: &cnt, evType: EV_ABS, code: ABS_MT_POSITION_Y, value: val, timeNs: timeNs)
+                        }
+                    } else if usage == 0x32 {
+                        pushOutEv(&out, count: &cnt, evType: EV_ABS, code: ABS_Z, value: val, timeNs: timeNs)
+                    } else if usage == 0x33 {
+                        pushOutEv(&out, count: &cnt, evType: EV_ABS, code: ABS_RX, value: val, timeNs: timeNs)
+                    } else if usage == 0x34 {
+                        pushOutEv(&out, count: &cnt, evType: EV_ABS, code: ABS_RY, value: val, timeNs: timeNs)
+                    } else if usage == 0x35 {
+                        pushOutEv(&out, count: &cnt, evType: EV_ABS, code: ABS_RZ, value: val, timeNs: timeNs)
+                    } else if usage == 0x39 {
+                        // Hat switch (0..7 clockwise from N, else centered)
+                        var hx: Int32 = 0
+                        var hy: Int32 = 0
+                        if val == 0 || val == 1 || val == 7 { hy = -1 }
+                        if val == 3 || val == 4 || val == 5 { hy = 1 }
+                        if val == 1 || val == 2 || val == 3 { hx = 1 }
+                        if val == 5 || val == 6 || val == 7 { hx = -1 }
+                        pushOutEv(&out, count: &cnt, evType: EV_ABS, code: ABS_HAT0X, value: hx, timeNs: timeNs)
+                        pushOutEv(&out, count: &cnt, evType: EV_ABS, code: ABS_HAT0Y, value: hy, timeNs: timeNs)
+                    }
+                }
+                ai = ai &+ 1
+            }
+        } else if f.usagePage == 0x0d && isVar {
+            // Digitizer / Touchpad MT contact (Tip Switch 0x42, Contact ID 0x51)
+            let val = hidExtractBits(report, bitOff: fBitOff, bitSize: fBitSz, isSigned: false)
+            if f.usageMin == 0x42 {
+                pushOutEv(&out, count: &cnt, evType: EV_KEY, code: BTN_TOUCH, value: if val != 0 { 1 } else { 0 }, timeNs: timeNs)
+                pushOutEv(&out, count: &cnt, evType: EV_ABS, code: ABS_MT_TRACKING_ID, value: if val != 0 { 1 } else { -1 }, timeNs: timeNs)
+            } else if f.usageMin == 0x51 {
+                pushOutEv(&out, count: &cnt, evType: EV_ABS, code: ABS_MT_SLOT, value: val & 7, timeNs: timeNs)
+            }
+        }
+        fi = fi &+ 1
+    }
+
+    if cnt > 0 {
+        pushOutEv(&out, count: &cnt, evType: EV_SYN, code: SYN_REPORT, value: 0, timeNs: timeNs)
+    }
+    cnt
+}

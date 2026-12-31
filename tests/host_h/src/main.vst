@@ -1,0 +1,287 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Track H native host unit tests + 50,000-iteration fuzz campaign covering:
+//   - input_lib: EvRing SYN_DROPPED, bitsets, HID Usage Page 0x07 -> evdev/ASCII,
+//     HID report descriptor parser (keyboard, mouse, tablet, touchpad/MT, gamepad),
+//     boot & descriptor-driven report decoders + 25,000 fuzz iterations
+//   - sound_lib: PCM validation, PcmRing, integer-only format conversions
+//     (U8, S16_LE, S16_BE, S24_LE, S32_LE), stereo volume scaling, saturating
+//     vchan mixer, HDA fmt/verb/pin-cfg helpers, UAC parser + 25,000 fuzz iterations
+
+module host_h
+
+import input_lib
+import sound_lib
+import std.io
+
+@extern("C") @symbol("vb_platform_irq_save") public func hostIrqSave() -> UInt64 { 0x200 }
+@extern("C") @symbol("vb_platform_irq_restore") public func hostIrqRestore(_ s: UInt64) { let _ = s }
+@extern("C") @symbol("vb_platform_cpu_relax") public func hostCpuRelax() {}
+@extern("C") @symbol("vb_platform_lock_check_acquire") public func hostLockAcq(_ r: UInt8) { let _ = r }
+@extern("C") @symbol("vb_platform_lock_check_release") public func hostLockRel(_ r: UInt8) { let _ = r }
+@extern("C") @symbol("vb_platform_post_irq_enable") public func hostPostIrq() {}
+@extern("C") @symbol("vb_platform_log_write") public func hostLogWrite(_ buf: Ptr[UInt8], _ len: UInt) {
+    let _ = buf; let _ = len
+}
+
+func fail(_ msg: Str) -> Int32 {
+    io.printError("FAIL [host_h]: ")
+    io.printError(msg)
+    1
+}
+
+func nextPrng(_ s: inout UInt64) -> UInt64 {
+    var x = s
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    s = x
+    x
+}
+
+func testEvRingAndBitset() -> Bool {
+    var ring = input_lib.EvRing.empty()
+    var i: Int = 0
+    while i < 140 {
+        ring.push(input_lib.EvEvent(timeNs: i.to[UInt64]() * 1000, evType: input_lib.EV_KEY, code: input_lib.KEY_A, value: i.toWrapping[Int32]()))
+        i = i &+ 1
+    }
+    if ring.dropped == 0 { return false }
+    // Head after overflow must be SYN_DROPPED
+    let first = ring.pop()
+    if let ev = first {
+        if ev.evType != input_lib.EV_SYN || ev.code != input_lib.SYN_DROPPED { return false }
+    } else {
+        return false
+    }
+
+    var bits: [8]UInt8 = [0; 8]
+    var bMut = bits.mutSpan()
+    input_lib.evBitSet(&bMut, bit: 0)
+    input_lib.evBitSet(&bMut, bit: 35)
+    if !input_lib.evBitTest(bits.span(), bit: 0) { return false }
+    if !input_lib.evBitTest(bits.span(), bit: 35) { return false }
+    if input_lib.evBitTest(bits.span(), bit: 36) { return false }
+    true
+}
+
+func testHidKeycodesAndBootReports() -> Bool {
+    if input_lib.hidUsageToEvdevKey(0x04) != input_lib.KEY_A { return false }
+    if input_lib.hidUsageToEvdevKey(0x0b) != input_lib.KEY_H { return false }
+    if input_lib.hidUsageToEvdevKey(0x28) != input_lib.KEY_ENTER { return false }
+    if input_lib.hidUsageToEvdevKey(0xe1) != input_lib.KEY_LEFTSHIFT { return false }
+    if input_lib.hidKeycodeToAscii(0x04, mods: 0) != b'a' { return false }
+    if input_lib.hidKeycodeToAscii(0x04, mods: 0x02) != b'A' { return false }
+
+    let prev: [8]UInt8 = [0; 8]
+    var rep: [8]UInt8 = [0; 8]
+    rep[0] = 0x02 // Left Shift
+    rep[2] = 0x0b // H
+    var out: [16]input_lib.EvEvent = [input_lib.EvEvent.empty(); 16]
+    var outSp = out.mutSpan()
+    let n = input_lib.hidDecodeBootKeyboard(report: rep.span(), prev: prev.span(), timeNs: 42, out: &outSp)
+    if n != 3 { return false } // LSHIFT, KEY_H, SYN_REPORT
+    if out[0].code != input_lib.KEY_LEFTSHIFT || out[1].code != input_lib.KEY_H || out[2].evType != input_lib.EV_SYN {
+        return false
+    }
+
+    let mrep: [4]UInt8 = [0x01, 5, 253, 1] // BTN_LEFT, dx=+5, dy=-3, wheel=+1
+    var outSp2 = out.mutSpan()
+    let (mn, nb) = input_lib.hidDecodeBootMouse(report: mrep.span(), prevButtons: 0, timeNs: 99, out: &outSp2)
+    if nb != 1 || mn != 5 { return false }
+    if out[0].code != input_lib.BTN_LEFT || out[1].code != input_lib.REL_X || out[1].value != 5 || out[2].value != -3 {
+        return false
+    }
+    true
+}
+
+func testHidReportDescriptors() -> Bool {
+    // 1. Absolute USB Tablet (QEMU usb-tablet style): UsagePage(Desktop), Usage(Mouse), Collection(App),
+    //    UsagePage(Button), UsageMin(1), UsageMax(3), ReportSize(1), ReportCount(3), Input(Var),
+    //    ReportSize(5), ReportCount(1), Input(Const),
+    //    UsagePage(Desktop), Usage(X), Usage(Y), LogicalMin(0), LogicalMax(32767), ReportSize(16), ReportCount(2), Input(Var|Abs)
+    let tabletDesc: [36]UInt8 = [
+        0x05, 0x01, 0x09, 0x02, 0xa1, 0x01,
+        0x05, 0x09, 0x19, 0x01, 0x29, 0x03, 0x75, 0x01, 0x95, 0x03, 0x81, 0x02,
+        0x75, 0x05, 0x95, 0x01, 0x81, 0x01,
+        0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x15, 0x00, 0x26, 0xff, 0x7f, 0x75,
+    ]
+    var fullTablet: [42]UInt8 = [0; 42]
+    var i: Int = 0
+    while i < 36 { fullTablet[i] = tabletDesc[i]; i = i &+ 1 }
+    fullTablet[36] = 0x10; fullTablet[37] = 0x95; fullTablet[38] = 0x02; fullTablet[39] = 0x81; fullTablet[40] = 0x02; fullTablet[41] = 0xc0
+
+    var td = input_lib.HidReportDesc.empty()
+    if !input_lib.hidParseReportDesc(fullTablet.span(), out: &td) { return false }
+    if td.kind != .tablet || !td.hasAbsXY || td.absXMax != 32767 { return false }
+
+    // Decode a tablet report: button 0 pressed, X=16000 (0x3e80), Y=8000 (0x1f40)
+    let trep: [5]UInt8 = [0x01, 0x80, 0x3e, 0x40, 0x1f]
+    let tprev: [5]UInt8 = [0; 5]
+    var out: [16]input_lib.EvEvent = [input_lib.EvEvent.empty(); 16]
+    var outSp = out.mutSpan()
+    let tn = input_lib.hidDecodeReport(desc: td, report: trep.span(), prev: tprev.span(), timeNs: 1, out: &outSp)
+    if tn < 4 { return false }
+    if out[0].code != input_lib.BTN_LEFT || out[1].code != input_lib.ABS_X || out[1].value != 16000 || out[2].value != 8000 {
+        return false
+    }
+
+    // 2. Gamepad descriptor: UsagePage(Desktop), Usage(Gamepad=0x05), Collection(App),
+    //    UsagePage(Button) 4 buttons + HatSwitch (0x39, 4-bit)
+    let padDesc: [34]UInt8 = [
+        0x05, 0x01, 0x09, 0x05, 0xa1, 0x01,
+        0x05, 0x09, 0x19, 0x01, 0x29, 0x04, 0x75, 0x01, 0x95, 0x04, 0x81, 0x02,
+        0x05, 0x01, 0x09, 0x39, 0x15, 0x00, 0x25, 0x07, 0x75, 0x04, 0x95, 0x01, 0x81, 0x02,
+        0xc0, 0x00,
+    ]
+    var pd = input_lib.HidReportDesc.empty()
+    if !input_lib.hidParseReportDesc(padDesc.span().slice(from: 0, to: 33) ?? padDesc.span(), out: &pd) { return false }
+    if pd.kind != .gamepad { return false }
+    let prep: [1]UInt8 = [0x11] // btn 0 pressed, hat=1 (NE -> hx=+1, hy=-1)
+    let pprev: [1]UInt8 = [0x00]
+    var outSp2 = out.mutSpan()
+    let pn = input_lib.hidDecodeReport(desc: pd, report: prep.span(), prev: pprev.span(), timeNs: 2, out: &outSp2)
+    if pn < 4 { return false }
+    if out[0].code != input_lib.BTN_GAMEPAD || out[1].code != input_lib.ABS_HAT0X || out[1].value != 1 || out[2].value != -1 {
+        return false
+    }
+    true
+}
+
+func testSoundPcmAndDrivers() -> Bool {
+    // Integer PCM format conversions (U8, S16_LE, S16_BE, S24_LE, S32_LE)
+    let inS16: [4]Int16 = [12000, -12000, 30000, -30000]
+    var raw: [16]UInt8 = [0; 16]
+    var back: [4]Int16 = [0; 4]
+
+    let fmts: [4]UInt32 = [sound_lib.AFMT_S16_LE, sound_lib.AFMT_S16_BE, sound_lib.AFMT_S24_LE, sound_lib.AFMT_S32_LE]
+    var fi: Int = 0
+    while fi < 4 {
+        var rSp = raw.mutSpan()
+        let wb = sound_lib.pcmConvertFromS16le(fmt: fmts[fi], src: inS16.span(), sampleCount: 4, dst: &rSp)
+        if wb <= 0 { return false }
+        var bSp = back.mutSpan()
+        let ns = sound_lib.pcmConvertToS16le(fmt: fmts[fi], src: raw.span(), srcBytes: wb, dst: &bSp)
+        if ns != 4 { return false }
+        var k: Int = 0
+        while k < 4 {
+            if back[k] != inS16[k] { return false }
+            k = k &+ 1
+        }
+        fi = fi &+ 1
+    }
+
+    // Stereo volume scaling: L=50%, R=100%
+    var vsamp: [2]Int16 = [10000, -10000]
+    var vSp = vsamp.mutSpan()
+    sound_lib.pcmApplyVolumeS16le(&vSp, count: 2, packedVol: (100 << 8) | 50)
+    if vsamp[0] != 5000 || vsamp[1] != -10000 { return false }
+
+    // Saturating vchan mix (positive and negative clipping)
+    var acc: [2]Int16 = [30000, -30000]
+    let add: [2]Int16 = [10000, -10000]
+    var aSp = acc.mutSpan()
+    sound_lib.pcmMixS16le(&aSp, add: add.span(), count: 2)
+    if acc[0] != 32767 || acc[1] != -32768 { return false }
+
+    // HDA stream format, verb encoding & pin config
+    if sound_lib.hdaEncodeFmt(rateHz: 48000, bits: 16, channels: 2) != 0x0011 { return false }
+    if sound_lib.hdaMakeVerb(cad: 0, nid: 2, verb: 0xf00, payload: 0x09) != 0x002f_0009 { return false }
+    let pinOut = sound_lib.hdaParsePinCfg(0x0101_4010) // LineOut jack
+    let pinIn = sound_lib.hdaParsePinCfg(0x01a1_9020)  // MicIn jack
+    if !pinOut.isOutput || !pinIn.isInput { return false }
+
+    // UAC 1.0 config descriptor parser
+    let uacCfg: [45]UInt8 = [
+        9, 2, 45, 0, 2, 1, 0, 0x80, 50,         // Config
+        9, 4, 0, 0, 0, 0x01, 0x01, 0x00, 0,     // AudioControl iface 0
+        9, 4, 1, 1, 1, 0x01, 0x02, 0x00, 0,     // AudioStreaming iface 1 alt 1
+        11, 0x24, 0x02, 0x01, 2, 2, 16, 1, 0x80, 0xbb, 0x00, // FormatType I: 2ch, 48000Hz (0x00bb80)
+        7, 5, 0x01, 0x01, 0xc0, 0x00, 1,        // Isoch OUT EP 1, MPS=192
+    ]
+    var uinfo = sound_lib.UacInfo.empty()
+    if !sound_lib.uacParseConfig(uacCfg.span(), out: &uinfo) { return false }
+    if !uinfo.valid || !uinfo.hasPlay || uinfo.playEp != 1 || uinfo.rateHz != 48000 || uinfo.channels != 2 {
+        return false
+    }
+    true
+}
+
+func runFuzz50k() -> Bool {
+    var seed: UInt64 = 0x5642_5452_4143_4b48
+    var buf: [256]UInt8 = [0; 256]
+    var rep: [16]UInt8 = [0; 16]
+    var prev: [16]UInt8 = [0; 16]
+    var outEv: [32]input_lib.EvEvent = [input_lib.EvEvent.empty(); 32]
+    var rdesc = input_lib.HidReportDesc.empty()
+    var uac = sound_lib.UacInfo.empty()
+    var s16a: [64]Int16 = [0; 64]
+    var s16b: [64]Int16 = [0; 64]
+    var convOut: [256]UInt8 = [0; 256]
+
+    // 25,000 iterations fuzzing HID report descriptor parser + report decoders
+    var iter: Int = 0
+    while iter < 25000 {
+        let len = (nextPrng(&seed) % 256).to[Int]()
+        var i: Int = 0
+        while i < len {
+            buf[i] = (nextPrng(&seed) & 0xff).toWrapping[UInt8]()
+            i = i &+ 1
+        }
+        let sp = buf.span().slice(from: 0, to: len) ?? buf.span()
+        let ok = input_lib.hidParseReportDesc(sp, out: &rdesc)
+        if ok {
+            var j: Int = 0
+            while j < 16 {
+                prev[j] = rep[j]
+                rep[j] = (nextPrng(&seed) & 0xff).toWrapping[UInt8]()
+                j = j &+ 1
+            }
+            var evSp = outEv.mutSpan()
+            let _ = input_lib.hidDecodeReport(desc: rdesc, report: rep.span(), prev: prev.span(), timeNs: iter.to[UInt64](), out: &evSp)
+        }
+        iter = iter &+ 1
+    }
+
+    // 25,000 iterations fuzzing UAC parser, HDA parsers, and integer PCM converters/mixer
+    iter = 0
+    while iter < 25000 {
+        let len = (nextPrng(&seed) % 256).to[Int]()
+        var i: Int = 0
+        while i < len {
+            buf[i] = (nextPrng(&seed) & 0xff).toWrapping[UInt8]()
+            i = i &+ 1
+        }
+        let sp = buf.span().slice(from: 0, to: len) ?? buf.span()
+        let _ = sound_lib.uacParseConfig(sp, out: &uac)
+        let _ = sound_lib.hdaParsePinCfg((nextPrng(&seed) & 0xffff_ffff).toWrapping[UInt32]())
+        let fmtSel = (nextPrng(&seed) % 5).to[Int]()
+        let fmt: UInt32 = if fmtSel == 0 { sound_lib.AFMT_U8 }
+            else if fmtSel == 1 { sound_lib.AFMT_S16_LE }
+            else if fmtSel == 2 { sound_lib.AFMT_S16_BE }
+            else if fmtSel == 3 { sound_lib.AFMT_S24_LE }
+            else { sound_lib.AFMT_S32_LE }
+        var aSp = s16a.mutSpan()
+        var bSp = s16b.mutSpan()
+        let n = sound_lib.pcmConvertToS16le(fmt: fmt, src: sp, srcBytes: len, dst: &aSp)
+        let _ = sound_lib.pcmConvertToS16le(fmt: fmt, src: sp, srcBytes: len, dst: &bSp)
+        let vol = (nextPrng(&seed) & 0xffff).toWrapping[Int32]()
+        sound_lib.pcmApplyVolumeS16le(&aSp, count: n, packedVol: vol)
+        sound_lib.pcmMixS16le(&aSp, add: s16b.span(), count: n)
+        var cSp = convOut.mutSpan()
+        let _ = sound_lib.pcmConvertFromS16le(fmt: fmt, src: s16a.span(), sampleCount: n, dst: &cSp)
+        iter = iter &+ 1
+    }
+    true
+}
+
+public func main() -> Int32 {
+    if !testEvRingAndBitset() { return fail("EvRing/bitset") }
+    if !testHidKeycodesAndBootReports() { return fail("HID keycodes/boot reports") }
+    if !testHidReportDescriptors() { return fail("HID report descriptors (tablet/gamepad)") }
+    if !testSoundPcmAndDrivers() { return fail("Sound PCM/mixer/HDA/UAC") }
+    if !runFuzz50k() { return fail("50k Track H fuzz campaign") }
+    io.print("VB_HOST_H_OK (input_lib + sound_lib + 50k HID/UAC/HDA/PCM fuzz passed)")
+    0
+}

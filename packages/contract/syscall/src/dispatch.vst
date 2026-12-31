@@ -24,8 +24,10 @@ import core.exec_sched
 import core.kld
 import core.mem_vmobj
 import core.mem_vmspace
+import drivers.input_core
 import drivers.pci
 import drivers.platform_bus
+import drivers.sound_core
 import drivers.xhci
 import foundation.errno
 import foundation.log
@@ -37,11 +39,13 @@ import proc.table
 import signals
 import svc_event.event
 import svc_geom.graph
+import svc_input.input_svc
 import svc_net.bpf
 import svc_net.ipc
 import svc_net.netstack
 import svc_net.socket
 import svc_net.transport
+import svc_sound.sound_svc
 import vfs.fd
 import vfs.pipe
 import vfs.tty
@@ -970,13 +974,29 @@ func bufMatches(_ b: [32]UInt8, _ len: Int, _ s: Str) -> Bool {
 }
 
 public func bootstrapSystem(_ info: boot_info.BootInfo, _ mg: machine.graph.Graph) using exec_sched.Sleepable throws(errno.Errno) -> UInt8 {
-    // Always bring up Epoch/SMR, GEOM, VFS, USB keyboard TTY hook, PCIe + platform bus drivers.
+    // Always bring up Epoch/SMR, GEOM, VFS, AV services, USB keyboard TTY hook, PCIe + platform bus drivers.
     epoch.epochInit()
     svc_geom.graph.geomInit()
     vnode.vfsInit()
+    input_svc.inputSvcInit(onWake: event.eventWakeAll)
+    sound_svc.soundSvcInit(onWake: event.eventWakeAll)
     xhci.usbSetKbdCallback(tty.ttyPushInputByte)
     let _ = do { try pci.pciProbeAll(); true } catch _ { false }
     platform_bus.platformBusInit(mg)
+    var avUnit: UInt32 = 0
+    while avUnit.to[Int]() < input_core.INPUT_MAX_DEVS {
+        if input_core.inputIsActive(avUnit) {
+            vnode.vfsPublishInputDev(avUnit)
+        }
+        avUnit = avUnit &+ 1
+    }
+    avUnit = 0
+    while avUnit.to[Int]() < sound_core.SOUND_MAX_DEVS {
+        if sound_core.soundIsActive(avUnit) {
+            vnode.vfsPublishSoundDev(avUnit)
+        }
+        avUnit = avUnit &+ 1
+    }
 
     // Check explicit loader.conf test mode (`vestrabsd.mode`).
     var mbuf: [32]UInt8 = [0; 32]
@@ -1015,6 +1035,7 @@ public func bootstrapSystem(_ info: boot_info.BootInfo, _ mg: machine.graph.Grap
         onEventWake: event.eventWakeAll
     )
     event.eventRegisterHooks(sockPoll: socket.sockPollFlags, bpfPoll: bpf.bpfPollFlags, procExited: table.procIsExited)
+    event.eventRegisterAvHooks(evdevPoll: input_svc.inputClientPoll, dspPoll: sound_svc.dspPoll)
     pipe.pipeRegisterEventWake(event.eventWakeAll)
     netstack.netStackInit()
     transport.inetTransportInit()

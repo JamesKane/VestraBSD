@@ -69,6 +69,8 @@ packages/contract/abi/freebsd/sys/arm64/include/vm.h	freebsd-src/sys/arm64/inclu
 packages/contract/abi/freebsd/sys/arm64/include/vmparam.h	freebsd-src/sys/arm64/include/vmparam.h	4ae5cb639ea4	BSD-3-Clause (by text)
 packages/contract/abi/freebsd/sys/bsm/audit.h	freebsd-src/sys/bsm/audit.h	4ae5cb639ea4	BSD-3-Clause
 packages/contract/abi/freebsd/sys/bsm/audit_kevents.h	freebsd-src/sys/bsm/audit_kevents.h	4ae5cb639ea4	BSD-3-Clause
+packages/contract/abi/freebsd/sys/dev/evdev/input-event-codes.h	freebsd-src/sys/dev/evdev/input-event-codes.h	4ae5cb639ea4	BSD-2-Clause (by text)
+packages/contract/abi/freebsd/sys/dev/evdev/input.h	freebsd-src/sys/dev/evdev/input.h	4ae5cb639ea4	BSD-2-Clause (by text)
 packages/contract/abi/freebsd/sys/dev/hwpmc/hwpmc_amd.h	freebsd-src/sys/dev/hwpmc/hwpmc_amd.h	4ae5cb639ea4	BSD-2-Clause
 packages/contract/abi/freebsd/sys/dev/hwpmc/hwpmc_arm64.h	freebsd-src/sys/dev/hwpmc/hwpmc_arm64.h	4ae5cb639ea4	BSD-2-Clause (by text)
 packages/contract/abi/freebsd/sys/dev/hwpmc/hwpmc_cmn600.h	freebsd-src/sys/dev/hwpmc/hwpmc_cmn600.h	4ae5cb639ea4	BSD-2-Clause
@@ -321,6 +323,7 @@ packages/contract/abi/freebsd/sys/sys/smr_types.h	freebsd-src/sys/sys/smr_types.
 packages/contract/abi/freebsd/sys/sys/socket.h	freebsd-src/sys/sys/socket.h	4ae5cb639ea4	BSD-3-Clause
 packages/contract/abi/freebsd/sys/sys/socketvar.h	freebsd-src/sys/sys/socketvar.h	4ae5cb639ea4	BSD-3-Clause
 packages/contract/abi/freebsd/sys/sys/sockio.h	freebsd-src/sys/sys/sockio.h	4ae5cb639ea4	BSD-3-Clause
+packages/contract/abi/freebsd/sys/sys/soundcard.h	freebsd-src/sys/sys/soundcard.h	4ae5cb639ea4	BSD-2-Clause
 packages/contract/abi/freebsd/sys/sys/specialfd.h	freebsd-src/sys/sys/specialfd.h	4ae5cb639ea4	BSD-2-Clause
 packages/contract/abi/freebsd/sys/sys/stat.h	freebsd-src/sys/sys/stat.h	4ae5cb639ea4	BSD-3-Clause
 packages/contract/abi/freebsd/sys/sys/statvfs.h	freebsd-src/sys/sys/statvfs.h	4ae5cb639ea4	Permissive (by text)

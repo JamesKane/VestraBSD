@@ -19,6 +19,8 @@ maps       = { path = "../../lib/maps" }
 signals    = { path = "../../lib/signals" }
 auth       = { path = "../../lib/auth" }
 lease_core = { path = "../../lib/lease" }
+input_lib  = { path = "../../lib/input" }
+sound_lib  = { path = "../../lib/sound" }
 netparse   = { path = "../../lib/netparse" }
 tcplib     = { path = "../../lib/tcp" }
 machine    = { path = "../../machine" }
@@ -31,9 +33,12 @@ svc_msdos  = { path = "../../services/fs_msdos" }
 vfs        = { path = "../../services/vfs" }
 proc       = { path = "../../services/proc" }
 svc_event  = { path = "../../services/event" }
+svc_input  = { path = "../../services/input" }
+svc_sound  = { path = "../../services/sound" }
 svc_net    = { path = "../../services/net" }
 
 [modules]
+"contract_syscall.av_ops"      = ["src/av_ops.vst"]
 "contract_syscall.m5_net_ops"  = ["src/m5_net_ops.vst"]
 "contract_syscall.sysctl"      = ["src/sysctl.vst"]
 "contract_syscall.io_ops"      = ["src/io_ops.vst"]

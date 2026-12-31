@@ -1964,3 +1964,176 @@ extension KldFsMountUnloadModel: engine.Model {
         true
     }
 }
+
+// =========================================================================
+// Model 24 (Track H): evdev IRQ Push vs Exclusive EVIOCGRAB vs Lease Unbind
+// =========================================================================
+
+public struct EvdevGrabUnbindModel {
+    public let bugIgnoreGrab: Bool
+    public let bugFreeBeforeRevoke: Bool
+}
+
+extension EvdevGrabUnbindModel: engine.Model {
+    public func initWorld(_ w: inout engine.WorldState) {
+        w.actorCount = 3
+        w.actors[0].cpu = 0 // Hardware IRQ producer pushing event
+        w.actors[1].cpu = 1 // Client A grabbing + Client B reading
+        w.actors[2].cpu = 2 // Forced lease unbind thread
+        let _ = engine.wordAlloc(&w, initial: 1) // 0: devActive
+        let _ = engine.wordAlloc(&w, initial: 1) // 1: grabber (1 = client A holds exclusive grab)
+        let _ = engine.wordAlloc(&w, initial: 0) // 2: clientBReceivedWhileGrabbed
+        let _ = engine.wordAlloc(&w, initial: 0) // 3: clientRevoked
+        let _ = engine.wordAlloc(&w, initial: 1) // 4: hwRegsMapped
+        let _ = engine.wordAlloc(&w, initial: 0) // 5: activeIrqHandlers
+        let _ = engine.wordAlloc(&w, initial: 0) // 6: violation
+    }
+
+    public func stepActor(_ w: inout engine.WorldState, actorId: Int) -> UInt8 {
+        let pc = w.actors[actorId].pc
+        let cpu = w.actors[actorId].cpu
+        if actorId == 0 {
+            // IRQ producer: check devActive, enter handler, route event respecting grabber
+            if pc == 0 {
+                let n = engine.wordLoad(&w, cpu: cpu, 5, mo: engine.MO_SEQ_CST)
+                engine.wordStore(&w, cpu: cpu, 5, value: n &+ 1, mo: engine.MO_SEQ_CST)
+                w.actors[0].pc = 1
+                return engine.STEP_CONT
+            } else if pc == 1 {
+                if engine.wordLoad(&w, cpu: cpu, 0, mo: engine.MO_SEQ_CST) == 0 {
+                    let n = engine.wordLoad(&w, cpu: cpu, 5, mo: engine.MO_SEQ_CST)
+                    engine.wordStore(&w, cpu: cpu, 5, value: n &- 1, mo: engine.MO_SEQ_CST)
+                    return engine.STEP_DONE
+                }
+                w.actors[0].pc = 2
+                return engine.STEP_CONT
+            } else if pc == 2 {
+                // Access hardware/dev memory while active; must still be mapped
+                if engine.wordLoad(&w, cpu: cpu, 4, mo: engine.MO_SEQ_CST) == 0 {
+                    engine.wordStore(&w, cpu: cpu, 6, value: 1, mo: engine.MO_SEQ_CST)
+                }
+                let grab = engine.wordLoad(&w, cpu: cpu, 1, mo: engine.MO_SEQ_CST)
+                if self.bugIgnoreGrab || grab == 0 {
+                    if grab != 0 {
+                        engine.wordStore(&w, cpu: cpu, 2, value: 1, mo: engine.MO_SEQ_CST)
+                    }
+                }
+                w.actors[0].pc = 3
+                return engine.STEP_CONT
+            } else {
+                let n = engine.wordLoad(&w, cpu: cpu, 5, mo: engine.MO_SEQ_CST)
+                engine.wordStore(&w, cpu: cpu, 5, value: n &- 1, mo: engine.MO_SEQ_CST)
+                return engine.STEP_DONE
+            }
+        } else if actorId == 1 {
+            // Client B observes grab isolation & revocation
+            if engine.wordLoad(&w, cpu: cpu, 2, mo: engine.MO_SEQ_CST) != 0 {
+                engine.wordStore(&w, cpu: cpu, 6, value: 1, mo: engine.MO_SEQ_CST)
+            }
+            return engine.STEP_DONE
+        } else {
+            // Lease unbind: stop dev -> revoke clients -> drain IRQ -> unmap regs
+            if pc == 0 {
+                engine.wordStore(&w, cpu: cpu, 0, value: 0, mo: engine.MO_SEQ_CST)
+                if self.bugFreeBeforeRevoke {
+                    engine.wordStore(&w, cpu: cpu, 4, value: 0, mo: engine.MO_SEQ_CST)
+                    engine.wordStore(&w, cpu: cpu, 3, value: 1, mo: engine.MO_SEQ_CST)
+                    return engine.STEP_DONE
+                }
+                engine.wordStore(&w, cpu: cpu, 3, value: 1, mo: engine.MO_SEQ_CST)
+                w.actors[2].pc = 1
+                return engine.STEP_CONT
+            } else {
+                if engine.wordLoad(&w, cpu: cpu, 5, mo: engine.MO_SEQ_CST) != 0 {
+                    return engine.STEP_CONT
+                }
+                engine.wordStore(&w, cpu: cpu, 4, value: 0, mo: engine.MO_SEQ_CST)
+                return engine.STEP_DONE
+            }
+        }
+    }
+
+    public func checkInvariant(_ w: engine.WorldState, atEnd: Bool) -> Bool {
+        if engine.wordPeek(w, 6) != 0 || engine.wordPeek(w, 2) != 0 { return false }
+        if atEnd && (engine.wordPeek(w, 0) != 0 || engine.wordPeek(w, 3) == 0 || engine.wordPeek(w, 4) != 0) {
+            return false
+        }
+        true
+    }
+}
+
+// =========================================================================
+// Model 25 (Track H): Sound Vchan Write vs DMA IRQ vs Forced Lease Unbind
+// =========================================================================
+
+public struct SoundVchanDmaUnbindModel {
+    public let bugFreeDmaBeforeGateDrain: Bool
+}
+
+extension SoundVchanDmaUnbindModel: engine.Model {
+    public func initWorld(_ w: inout engine.WorldState) {
+        w.actorCount = 2
+        w.actors[0].cpu = 0 // OSS vchan writer entering lease Gate
+        w.actors[1].cpu = 1 // Forced sound lease unbind
+        let _ = engine.wordAlloc(&w, initial: 0) // 0: gateClosing
+        let _ = engine.wordAlloc(&w, initial: 0) // 1: inGateCount
+        let _ = engine.wordAlloc(&w, initial: 1) // 2: dmaMapped
+        let _ = engine.wordAlloc(&w, initial: 0) // 3: violation
+    }
+
+    public func stepActor(_ w: inout engine.WorldState, actorId: Int) -> UInt8 {
+        let pc = w.actors[actorId].pc
+        let cpu = w.actors[actorId].cpu
+        if actorId == 0 {
+            if pc == 0 {
+                let c = engine.wordLoad(&w, cpu: cpu, 1, mo: engine.MO_SEQ_CST)
+                engine.wordStore(&w, cpu: cpu, 1, value: c &+ 1, mo: engine.MO_SEQ_CST)
+                w.actors[0].pc = 1
+                return engine.STEP_CONT
+            } else if pc == 1 {
+                if engine.wordLoad(&w, cpu: cpu, 0, mo: engine.MO_SEQ_CST) != 0 {
+                    let c = engine.wordLoad(&w, cpu: cpu, 1, mo: engine.MO_SEQ_CST)
+                    engine.wordStore(&w, cpu: cpu, 1, value: c &- 1, mo: engine.MO_SEQ_CST)
+                    return engine.STEP_DONE
+                }
+                w.actors[0].pc = 2
+                return engine.STEP_CONT
+            } else if pc == 2 {
+                // Inside Gate: write PCM samples into coherent DMA ring (MUST be mapped!)
+                if engine.wordLoad(&w, cpu: cpu, 2, mo: engine.MO_SEQ_CST) == 0 {
+                    engine.wordStore(&w, cpu: cpu, 3, value: 1, mo: engine.MO_SEQ_CST)
+                }
+                w.actors[0].pc = 3
+                return engine.STEP_CONT
+            } else {
+                let c = engine.wordLoad(&w, cpu: cpu, 1, mo: engine.MO_SEQ_CST)
+                engine.wordStore(&w, cpu: cpu, 1, value: c &- 1, mo: engine.MO_SEQ_CST)
+                return engine.STEP_DONE
+            }
+        } else {
+            if pc == 0 {
+                engine.wordStore(&w, cpu: cpu, 0, value: 1, mo: engine.MO_SEQ_CST)
+                if self.bugFreeDmaBeforeGateDrain {
+                    engine.wordStore(&w, cpu: cpu, 2, value: 0, mo: engine.MO_SEQ_CST)
+                    return engine.STEP_DONE
+                }
+                w.actors[1].pc = 1
+                return engine.STEP_CONT
+            } else {
+                if engine.wordLoad(&w, cpu: cpu, 1, mo: engine.MO_SEQ_CST) != 0 {
+                    return engine.STEP_CONT
+                }
+                engine.wordStore(&w, cpu: cpu, 2, value: 0, mo: engine.MO_SEQ_CST)
+                return engine.STEP_DONE
+            }
+        }
+    }
+
+    public func checkInvariant(_ w: engine.WorldState, atEnd: Bool) -> Bool {
+        if engine.wordPeek(w, 3) != 0 { return false }
+        if atEnd && (engine.wordPeek(w, 0) == 0 || engine.wordPeek(w, 2) != 0 || engine.wordPeek(w, 1) != 0) {
+            return false
+        }
+        true
+    }
+}

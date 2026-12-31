@@ -22,9 +22,11 @@ import core.kld
 import core.mem_frames
 import core.mem_iommu
 import core.mem_vmspace
+import drivers.input_core
 import drivers.nvme
 import drivers.pci
 import drivers.rng
+import drivers.sound_core
 import std.endian
 import std.math
 import std.text
@@ -39,6 +41,7 @@ import proc.table
 import svc_geom.graph
 import svc_net.netstack
 import svc_net.socket
+import svc_sound.sound_svc
 import vfs.fd
 import vfs.vnode
 
@@ -48,6 +51,7 @@ const CTL_KERN: Int32 = 1
 const CTL_VM: Int32 = 2
 const CTL_VFS: Int32 = 3
 const CTL_NET: Int32 = 4
+const CTL_DEBUG: Int32 = 5
 const CTL_HW: Int32 = 6
 const CTL_USER: Int32 = 8
 const CTL_SECURITY: Int32 = 9
@@ -163,6 +167,25 @@ const HW_USB_KEYBOARDS: Int32 = 232
 const HW_USB_DISKS: Int32 = 233
 const HW_USB_HUBS: Int32 = 234
 const HW_USB_KBD_KEYS: Int32 = 235
+const HW_VB_INPUT_DEVS: Int32 = 240
+const HW_VB_INPUT_VIRTIO: Int32 = 241
+const HW_VB_INPUT_USB: Int32 = 242
+const HW_VB_INPUT_EVENTS: Int32 = 243
+const HW_VB_INPUT_UNBIND_REM: Int32 = 244
+const HW_VB_SOUND_DEVS: Int32 = 250
+const HW_VB_SOUND_VIRTIO: Int32 = 251
+const HW_VB_SOUND_HDA: Int32 = 252
+const HW_VB_SOUND_USB: Int32 = 253
+const HW_VB_SOUND_PLAYED: Int32 = 254
+const HW_VB_SOUND_CAPTURED: Int32 = 255
+const HW_VB_SOUND_UNBIND_REM: Int32 = 256
+const HW_SND_DEFAULT_UNIT: Int32 = 260
+const HW_SND_VERBOSE: Int32 = 261
+const HW_SND_MAXAUTOVCHANS: Int32 = 262
+
+// CTL_DEBUG sub-OIDs
+const DEBUG_VB_INPUT_UNBIND: Int32 = 200
+const DEBUG_VB_SOUND_UNBIND: Int32 = 201
 
 // CTL_VM sub-OIDs
 const VM_TOTAL: Int32 = 1
@@ -851,6 +874,23 @@ func nameToOid(_ name: Span[UInt8], _ len: Int, out: inout [4]Int32) -> Int {
     if nameEquals(name, len, "hw.usb.disks") { out[0] = CTL_HW; out[1] = HW_USB_DISKS; return 2 }
     if nameEquals(name, len, "hw.usb.hubs") { out[0] = CTL_HW; out[1] = HW_USB_HUBS; return 2 }
     if nameEquals(name, len, "hw.usb.kbd_keys") { out[0] = CTL_HW; out[1] = HW_USB_KBD_KEYS; return 2 }
+    if nameEquals(name, len, "hw.vb.input.devices") { out[0] = CTL_HW; out[1] = HW_VB_INPUT_DEVS; return 2 }
+    if nameEquals(name, len, "hw.vb.input.virtio_devices") { out[0] = CTL_HW; out[1] = HW_VB_INPUT_VIRTIO; return 2 }
+    if nameEquals(name, len, "hw.vb.input.usb_hid_devices") { out[0] = CTL_HW; out[1] = HW_VB_INPUT_USB; return 2 }
+    if nameEquals(name, len, "hw.vb.input.total_events") { out[0] = CTL_HW; out[1] = HW_VB_INPUT_EVENTS; return 2 }
+    if nameEquals(name, len, "hw.vb.input.last_unbind_ledger_rem") { out[0] = CTL_HW; out[1] = HW_VB_INPUT_UNBIND_REM; return 2 }
+    if nameEquals(name, len, "hw.vb.sound.devices") { out[0] = CTL_HW; out[1] = HW_VB_SOUND_DEVS; return 2 }
+    if nameEquals(name, len, "hw.vb.sound.virtio_snd") { out[0] = CTL_HW; out[1] = HW_VB_SOUND_VIRTIO; return 2 }
+    if nameEquals(name, len, "hw.vb.sound.hda") { out[0] = CTL_HW; out[1] = HW_VB_SOUND_HDA; return 2 }
+    if nameEquals(name, len, "hw.vb.sound.usb_audio") { out[0] = CTL_HW; out[1] = HW_VB_SOUND_USB; return 2 }
+    if nameEquals(name, len, "hw.vb.sound.frames_played") { out[0] = CTL_HW; out[1] = HW_VB_SOUND_PLAYED; return 2 }
+    if nameEquals(name, len, "hw.vb.sound.frames_captured") { out[0] = CTL_HW; out[1] = HW_VB_SOUND_CAPTURED; return 2 }
+    if nameEquals(name, len, "hw.vb.sound.last_unbind_ledger_rem") { out[0] = CTL_HW; out[1] = HW_VB_SOUND_UNBIND_REM; return 2 }
+    if nameEquals(name, len, "hw.snd.default_unit") { out[0] = CTL_HW; out[1] = HW_SND_DEFAULT_UNIT; return 2 }
+    if nameEquals(name, len, "hw.snd.verbose") { out[0] = CTL_HW; out[1] = HW_SND_VERBOSE; return 2 }
+    if nameEquals(name, len, "hw.snd.maxautovchans") { out[0] = CTL_HW; out[1] = HW_SND_MAXAUTOVCHANS; return 2 }
+    if nameEquals(name, len, "debug.vb.input.unbind") { out[0] = CTL_DEBUG; out[1] = DEBUG_VB_INPUT_UNBIND; return 2 }
+    if nameEquals(name, len, "debug.vb.sound.unbind") { out[0] = CTL_DEBUG; out[1] = DEBUG_VB_SOUND_UNBIND; return 2 }
 
     if nameEquals(name, len, "vm.vmtotal") { out[0] = CTL_VM; out[1] = VM_TOTAL; return 2 }
     if nameEquals(name, len, "vm.loadavg") { out[0] = CTL_VM; out[1] = VM_LOADAVG; return 2 }
@@ -958,6 +998,24 @@ func dispatchMib(
                 if t1 == HW_USB_DISKS { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "hw.usb.disks"); return }
                 if t1 == HW_USB_HUBS { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "hw.usb.hubs"); return }
                 if t1 == HW_USB_KBD_KEYS { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "hw.usb.kbd_keys"); return }
+                if t1 == HW_VB_INPUT_DEVS { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "hw.vb.input.devices"); return }
+                if t1 == HW_VB_INPUT_VIRTIO { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "hw.vb.input.virtio_devices"); return }
+                if t1 == HW_VB_INPUT_USB { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "hw.vb.input.usb_hid_devices"); return }
+                if t1 == HW_VB_INPUT_EVENTS { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "hw.vb.input.total_events"); return }
+                if t1 == HW_VB_INPUT_UNBIND_REM { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "hw.vb.input.last_unbind_ledger_rem"); return }
+                if t1 == HW_VB_SOUND_DEVS { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "hw.vb.sound.devices"); return }
+                if t1 == HW_VB_SOUND_VIRTIO { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "hw.vb.sound.virtio_snd"); return }
+                if t1 == HW_VB_SOUND_HDA { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "hw.vb.sound.hda"); return }
+                if t1 == HW_VB_SOUND_USB { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "hw.vb.sound.usb_audio"); return }
+                if t1 == HW_VB_SOUND_PLAYED { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "hw.vb.sound.frames_played"); return }
+                if t1 == HW_VB_SOUND_CAPTURED { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "hw.vb.sound.frames_captured"); return }
+                if t1 == HW_VB_SOUND_UNBIND_REM { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "hw.vb.sound.last_unbind_ledger_rem"); return }
+                if t1 == HW_SND_DEFAULT_UNIT { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "hw.snd.default_unit"); return }
+                if t1 == HW_SND_VERBOSE { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "hw.snd.verbose"); return }
+                if t1 == HW_SND_MAXAUTOVCHANS { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "hw.snd.maxautovchans"); return }
+            } else if t0 == CTL_DEBUG {
+                if t1 == DEBUG_VB_INPUT_UNBIND { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "debug.vb.input.unbind"); return }
+                if t1 == DEBUG_VB_SOUND_UNBIND { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "debug.vb.sound.unbind"); return }
             } else if t0 == CTL_NET {
                 if t1 == NET_TCP_CC_ALGO { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "net.inet.tcp.cc.algorithm"); return }
                 if t1 == NET_TCP_CC_AVAIL { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "net.inet.tcp.cc.available"); return }
@@ -1029,7 +1087,7 @@ func dispatchMib(
             } else if t0 == CTL_USER {
                 isStr = true
             } else if (t0 == CTL_KERN && (t1 == KERN_USRSTACK || t1 == KERN_PS_STRINGS || t1 == KERN_HOSTID || t1 == KERN_SCHED_STEALS || t1 == KERN_SCHED_MIGRATIONS || t1 == KERN_VB_MOD_TOTAL_LOADS || t1 == KERN_VB_MOD_TOTAL_UNLOADS || t1 == KERN_VB_MOD_ABI_REJECTIONS || t1 == KERN_VB_MOD_LAST_LEDGER_REM || t1 == KERN_VB_MOD_ABI_HASH))
-                || (t0 == CTL_HW && (t1 == HW_PHYSMEM || t1 == HW_USERMEM || t1 == HW_AVAILPAGES || t1 == HW_IOMMU_MAPPED_PAGES || t1 == HW_IOMMU_UNMAPPED_PAGES || t1 == HW_IOMMU_IOTLB_FLUSHES || t1 == HW_USB_KBD_KEYS))
+                || (t0 == CTL_HW && (t1 == HW_PHYSMEM || t1 == HW_USERMEM || t1 == HW_AVAILPAGES || t1 == HW_IOMMU_MAPPED_PAGES || t1 == HW_IOMMU_UNMAPPED_PAGES || t1 == HW_IOMMU_IOTLB_FLUSHES || t1 == HW_USB_KBD_KEYS || t1 == HW_VB_INPUT_EVENTS || t1 == HW_VB_SOUND_PLAYED || t1 == HW_VB_SOUND_CAPTURED))
                 || (t0 == CTL_VFS && t1 == VFS_BUFSPACE)
             {
                 isU64 = true
@@ -1037,6 +1095,8 @@ func dispatchMib(
             var fbuf: [8]UInt8 = [0; 8]
             let isWr = (t0 == CTL_KERN && (t1 == KERN_HOSTNAME || t1 == KERN_HOSTID || t1 == KERN_MODULE_PATH || t1 == KERN_VB_NVME_UNBIND || t1 == KERN_VB_XHCI_UNBIND))
                 || (t0 == CTL_NET && (t1 == NET_TCP_CC_ALGO || t1 == NET_VTNET_UNBIND))
+                || (t0 == CTL_HW && (t1 == HW_SND_DEFAULT_UNIT || t1 == HW_SND_VERBOSE))
+                || (t0 == CTL_DEBUG && (t1 == DEBUG_VB_INPUT_UNBIND || t1 == DEBUG_VB_SOUND_UNBIND))
             let flags: UInt32 = 0x8000_0000 | (if isWr { 0x4000_0000 } else { 0 })
             let kind: UInt32 = (if isStr { 3 } else if isU64 { 4 } else { 2 }) | flags
             fbuf[0] = (kind & 0xff).toWrapping[UInt8]()
@@ -1345,6 +1405,76 @@ func dispatchMib(
             if sub == HW_USB_DISKS { try writeOutU32(oldp: oldp, oldlenp: oldlenp, val: ust.disks); return }
             if sub == HW_USB_HUBS { try writeOutU32(oldp: oldp, oldlenp: oldlenp, val: ust.hubs); return }
             try writeOutU64(oldp: oldp, oldlenp: oldlenp, val: ust.kbdKeysRx)
+            return
+        }
+        if sub >= HW_VB_INPUT_DEVS && sub <= HW_VB_INPUT_UNBIND_REM {
+            let ist = input_core.inputGetStats()
+            if sub == HW_VB_INPUT_DEVS { try writeOutU32(oldp: oldp, oldlenp: oldlenp, val: ist.devices); return }
+            if sub == HW_VB_INPUT_VIRTIO { try writeOutU32(oldp: oldp, oldlenp: oldlenp, val: ist.virtioDevices); return }
+            if sub == HW_VB_INPUT_USB { try writeOutU32(oldp: oldp, oldlenp: oldlenp, val: ist.usbHidDevices); return }
+            if sub == HW_VB_INPUT_EVENTS { try writeOutU64(oldp: oldp, oldlenp: oldlenp, val: ist.totalEvents); return }
+            try writeOutU32(oldp: oldp, oldlenp: oldlenp, val: ist.lastUnbindLedgerRem)
+            return
+        }
+        if sub >= HW_VB_SOUND_DEVS && sub <= HW_VB_SOUND_UNBIND_REM {
+            let sst = sound_core.soundGetStats()
+            let (fp, fc) = sound_svc.soundSvcTotals()
+            if sub == HW_VB_SOUND_DEVS { try writeOutU32(oldp: oldp, oldlenp: oldlenp, val: sst.devices); return }
+            if sub == HW_VB_SOUND_VIRTIO { try writeOutU32(oldp: oldp, oldlenp: oldlenp, val: sst.virtioSnd); return }
+            if sub == HW_VB_SOUND_HDA { try writeOutU32(oldp: oldp, oldlenp: oldlenp, val: sst.hda); return }
+            if sub == HW_VB_SOUND_USB { try writeOutU32(oldp: oldp, oldlenp: oldlenp, val: sst.usbAudio); return }
+            if sub == HW_VB_SOUND_PLAYED { try writeOutU64(oldp: oldp, oldlenp: oldlenp, val: fp); return }
+            if sub == HW_VB_SOUND_CAPTURED { try writeOutU64(oldp: oldp, oldlenp: oldlenp, val: fc); return }
+            try writeOutU32(oldp: oldp, oldlenp: oldlenp, val: sst.lastUnbindLedgerRem)
+            return
+        }
+        if sub == HW_SND_DEFAULT_UNIT {
+            if newp != 0 && newlen >= 4 {
+                if let v = uaccess.archCopyInU32(newp) { sound_svc.soundSvcSetDefaultUnit(v) }
+            }
+            try writeOutU32(oldp: oldp, oldlenp: oldlenp, val: sound_svc.soundSvcDefaultUnit())
+            return
+        }
+        if sub == HW_SND_VERBOSE {
+            if newp != 0 && newlen >= 4 {
+                if let v = uaccess.archCopyInU32(newp) { sound_svc.soundSvcSetVerbose(v) }
+            }
+            try writeOutU32(oldp: oldp, oldlenp: oldlenp, val: sound_svc.soundSvcVerbose())
+            return
+        }
+        if sub == HW_SND_MAXAUTOVCHANS {
+            try writeOutU32(oldp: oldp, oldlenp: oldlenp, val: sound_svc.soundSvcMaxAutoVchans())
+            return
+        }
+    }
+
+    if top == CTL_DEBUG {
+        if sub == DEBUG_VB_INPUT_UNBIND {
+            if newp != 0 && newlen >= 4 {
+                let u = if let v = uaccess.archCopyInU32(newp) { v } else { throw errno.EFAULT }
+                if let rem = input_core.inputForceUnbind(unit: u) {
+                    vnode.vfsUnpublishInputDev(u)
+                    let _ = rem
+                    if oldp != 0 { try writeOutU32(oldp: oldp, oldlenp: oldlenp, val: rem.toWrapping[UInt32]()) }
+                    return
+                }
+                throw errno.ENOENT
+            }
+            try writeOutU32(oldp: oldp, oldlenp: oldlenp, val: input_core.inputGetStats().lastUnbindLedgerRem)
+            return
+        }
+        if sub == DEBUG_VB_SOUND_UNBIND {
+            if newp != 0 && newlen >= 4 {
+                let u = if let v = uaccess.archCopyInU32(newp) { v } else { throw errno.EFAULT }
+                if let rem = sound_core.soundForceUnbind(unit: u) {
+                    vnode.vfsUnpublishSoundDev(u)
+                    let _ = rem
+                    if oldp != 0 { try writeOutU32(oldp: oldp, oldlenp: oldlenp, val: rem.toWrapping[UInt32]()) }
+                    return
+                }
+                throw errno.ENOENT
+            }
+            try writeOutU32(oldp: oldp, oldlenp: oldlenp, val: sound_core.soundGetStats().lastUnbindLedgerRem)
             return
         }
     }

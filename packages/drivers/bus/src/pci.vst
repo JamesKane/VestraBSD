@@ -12,13 +12,16 @@ import core.exec_platform
 import core.exec_sched
 import core.lease
 import drivers.e1000
+import drivers.hda
 import drivers.nvme
 import drivers.pci_types
 import drivers.rge
 import drivers.sdhci
 import drivers.virtio_blk
+import drivers.virtio_input
 import drivers.virtio_net
 import drivers.virtio_rng
+import drivers.virtio_snd
 import drivers.xhci
 import foundation.errno
 import foundation.kapi
@@ -369,6 +372,15 @@ public func pciProbeAll() using exec_sched.Sleepable throws(errno.Errno) {
             } catch _ {
                 false
             }
+        } else if pd.classCode == 0x04 && pd.subClass == 0x03 {
+            // Intel HD Audio Controller (ICH6/ICH9/generic)
+            let _ = do {
+                try hda.hdaAttach(pd)
+                true
+            } catch _ {
+                log.logLine("  pci: hda attach failed")
+                false
+            }
         } else if pd.vendorId == 0x1af4 {
             if pd.deviceId == 0x1001 || pd.deviceId == 0x1042 {
                 let _ = do {
@@ -392,6 +404,22 @@ public func pciProbeAll() using exec_sched.Sleepable throws(errno.Errno) {
                     true
                 } catch _ {
                     log.logLine("  pci: virtio-net attach failed")
+                    false
+                }
+            } else if pd.deviceId == 0x1052 {
+                let _ = do {
+                    try virtio_input.virtioInputAttach(pd)
+                    true
+                } catch _ {
+                    log.logLine("  pci: virtio-input attach failed")
+                    false
+                }
+            } else if pd.deviceId == 0x1059 {
+                let _ = do {
+                    try virtio_snd.virtioSndAttach(pd)
+                    true
+                } catch _ {
+                    log.logLine("  pci: virtio-snd attach failed")
                     false
                 }
             }

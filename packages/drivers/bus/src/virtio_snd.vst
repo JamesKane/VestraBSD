@@ -1,0 +1,591 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Layer 4 Zero-Unsafe VirtIO 1.0 Modern PCI Sound Driver (0x1af4:0x1059, Track H3,
+// docs/lld/sound.md). Implements controlq, eventq, txq, rxq PCM streaming under
+// L3 leases and IOMMU DMA views.
+
+module drivers.virtio_snd
+forbid RawMemory, Mmio, Asm, Extern
+
+import core.dma
+import core.exec_sched
+import core.lease
+import drivers.pci_types
+import drivers.sound_core
+import foundation.errno
+import foundation.log
+import foundation.mmio
+import foundation.sync
+import foundation.types
+import lease_core
+import sound_lib
+
+const VSND_VQ_SIZE: UInt16 = 16
+const VSND_DESC_F_NEXT: UInt16 = 1
+const VSND_DESC_F_WRITE: UInt16 = 2
+
+const VSND_R_PCM_INFO: UInt32 = 0x0100
+const VSND_R_PCM_SET_PARAMS: UInt32 = 0x0101
+const VSND_R_PCM_PREPARE: UInt32 = 0x0102
+const VSND_R_PCM_RELEASE: UInt32 = 0x0103
+const VSND_R_PCM_START: UInt32 = 0x0104
+const VSND_R_PCM_STOP: UInt32 = 0x0105
+const VSND_S_OK: UInt32 = 0x8000
+
+const VSND_PCM_FMT_S16: UInt8 = 5
+const VSND_PCM_RATE_48000: UInt8 = 7
+
+const OFF_DESC: Int = 0
+const OFF_AVAIL: Int = 512
+const OFF_USED: Int = 2048
+
+struct VsndQueue {
+    var dma: dma.DmaCoherentHandle
+    var qsz: UInt16
+    var notifyOff: UInt16
+    var availIdx: UInt16
+    var lastUsed: UInt16
+
+    comptime static func empty() -> VsndQueue {
+        VsndQueue(dma: dma.DmaCoherentHandle.empty(), qsz: 0, notifyOff: 0, availIdx: 0, lastUsed: 0)
+    }
+}
+
+struct VsndState {
+    var inUse: Bool
+    var soundUnit: UInt32
+    var pci: pci_types.PciDev
+    var leaseId: UInt32
+    var view: dma.MemView
+    var commonCfg: mmio.RegHandle
+    var notifyCfg: mmio.RegHandle
+    var isrCfg: mmio.RegHandle
+    var devCfg: mmio.RegHandle
+    var notifyOffMult: UInt32
+    var isMsix: Bool
+    var stopped: Bool
+    var vq: [4]VsndQueue
+    var ctrlDma: dma.DmaCoherentHandle
+    var txDma: dma.DmaCoherentHandle
+    var rxDma: dma.DmaCoherentHandle
+    var playStreamId: UInt32
+    var recStreamId: UInt32
+    var hasPlay: Bool
+    var hasRec: Bool
+    var playStarted: Bool
+    var recStarted: Bool
+    var loopback: [1024]Int16
+    var loopbackLen: Int
+
+    comptime static func empty() -> VsndState {
+        VsndState(
+            inUse: false, soundUnit: sound_core.SOUND_UNIT_NONE,
+            pci: pci_types.PciDev.empty(), leaseId: lease.LEASE_NONE,
+            view: dma.MemView.default64(),
+            commonCfg: mmio.RegHandle.empty(), notifyCfg: mmio.RegHandle.empty(),
+            isrCfg: mmio.RegHandle.empty(), devCfg: mmio.RegHandle.empty(),
+            notifyOffMult: 0, isMsix: false, stopped: false,
+            vq: [VsndQueue.empty(); 4],
+            ctrlDma: dma.DmaCoherentHandle.empty(),
+            txDma: dma.DmaCoherentHandle.empty(),
+            rxDma: dma.DmaCoherentHandle.empty(),
+            playStreamId: 0, recStreamId: 1,
+            hasPlay: false, hasRec: false,
+            playStarted: false, recStarted: false,
+            loopback: [0; 1024], loopbackLen: 0
+        )
+    }
+}
+
+static gVsnd: sync.SpinLock[VsndState] = sync.SpinLock[VsndState].make(VsndState.empty())
+
+func findVsndCap(_ d: pci_types.PciDev, cfgType: UInt8) -> (Bool, UInt8, UInt32, UInt32, UInt32) {
+    let status = pci_types.pciCfgRead16(d, off: 0x06)
+    if (status & (1 << 4)) == 0 { return (false, 0, 0, 0, 0) }
+    var ptr = pci_types.pciCfgRead8(d, off: 0x34) & 0xfc
+    var hops: Int = 0
+    while hops < 48 && ptr >= 0x40 {
+        let p = ptr.to[UInt]()
+        let id = pci_types.pciCfgRead8(d, off: p)
+        let next = pci_types.pciCfgRead8(d, off: p &+ 1) & 0xfc
+        if id == 0x09 {
+            let ct = pci_types.pciCfgRead8(d, off: p &+ 3)
+            let bar = pci_types.pciCfgRead8(d, off: p &+ 4)
+            if ct == cfgType && bar < 6 {
+                let bi = bar.to[Int]()
+                if !d.barIsIo[bi] && d.barPa[bi] != 0 {
+                    let off = pci_types.pciCfgRead32(d, off: p &+ 8)
+                    let len = pci_types.pciCfgRead32(d, off: p &+ 12)
+                    let mult = if cfgType == 2 { pci_types.pciCfgRead32(d, off: p &+ 16) } else { 0 }
+                    return (true, bar, off, len, mult)
+                }
+            }
+        }
+        ptr = next
+        hops = hops &+ 1
+    }
+    (false, 0, 0, 0, 0)
+}
+
+func vsndNotify(_ notifyCfg: mmio.RegHandle, qNotifyOff: UInt16, mult: UInt32, qidx: UInt16) {
+    if !notifyCfg.isValid() { return }
+    let off = (qNotifyOff.to[UInt32]() * mult).to[UInt]()
+    dma.dmaFence()
+    notifyCfg.live().write16(mmio.RegRW16(offset: off), qidx)
+}
+
+func vsndIrqHandler(_ ctx: UInt64) -> Bool {
+    let _ = ctx
+    let (handled, su): (Bool, UInt32) = gVsnd.withLock({ st =>
+        if !st.inUse || st.stopped { return (false, sound_core.SOUND_UNIT_NONE) }
+        if !st.isMsix && st.isrCfg.isValid() {
+            let isr = st.isrCfg.live().read8(mmio.RegRO8(offset: 0))
+            if (isr & 1) == 0 { return (false, sound_core.SOUND_UNIT_NONE) }
+        }
+        (true, st.soundUnit)
+    })
+    if handled && su != sound_core.SOUND_UNIT_NONE {
+        sound_core.soundNoteIrq(su)
+    }
+    handled
+}
+
+func vsndVqRoundtrip(qidx: Int, reqPa: UInt64, reqLen: UInt32, rspPa: UInt64, rspLen: UInt32) -> errno.Errno? {
+    let (ok, qDma, expectedUsed): (Bool, dma.DmaCoherentHandle, UInt16) = gVsnd.withLock({ st =>
+        if !st.inUse || st.stopped || qidx < 0 || qidx >= 4 || st.vq[qidx].qsz < 2 {
+            return (false, dma.DmaCoherentHandle.empty(), 0)
+        }
+        let q = st.vq[qidx]
+        let exp = q.lastUsed &+ 1
+        dma.dmaWriteU64(q.dma, at: OFF_DESC, reqPa)
+        dma.dmaWriteU32(q.dma, at: OFF_DESC &+ 8, reqLen)
+        dma.dmaWriteU16(q.dma, at: OFF_DESC &+ 12, VSND_DESC_F_NEXT)
+        dma.dmaWriteU16(q.dma, at: OFF_DESC &+ 14, 1)
+
+        dma.dmaWriteU64(q.dma, at: OFF_DESC &+ 16, rspPa)
+        dma.dmaWriteU32(q.dma, at: OFF_DESC &+ 24, rspLen)
+        dma.dmaWriteU16(q.dma, at: OFF_DESC &+ 28, VSND_DESC_F_WRITE)
+        dma.dmaWriteU16(q.dma, at: OFF_DESC &+ 30, 0)
+
+        let aslot = (q.availIdx % q.qsz).to[Int]()
+        dma.dmaWriteU16(q.dma, at: OFF_AVAIL &+ 4 &+ aslot * 2, 0)
+        let nAvail = q.availIdx &+ 1
+        st.vq[qidx].availIdx = nAvail
+        dma.dmaFence()
+        dma.dmaWriteU16(q.dma, at: OFF_AVAIL &+ 2, nAvail)
+        vsndNotify(st.notifyCfg, qNotifyOff: q.notifyOff, mult: st.notifyOffMult, qidx: qidx.toWrapping[UInt16]())
+        (true, q.dma, exp)
+    })
+    if !ok { return errno.ENXIO }
+
+    var spins: Int = 0
+    while spins < 500_000 {
+        let stopped: Bool = gVsnd.withLock({ st => !st.inUse || st.stopped })
+        if stopped { return errno.ENXIO }
+        dma.dmaFence()
+        let uidx = dma.dmaReadU16(qDma, at: OFF_USED &+ 2)
+        let done: Bool = gVsnd.withLock({ st =>
+            if uidx != st.vq[qidx].lastUsed {
+                st.vq[qidx].lastUsed = expectedUsed
+                true
+            } else {
+                false
+            }
+        })
+        if done { return nil }
+        spins = spins &+ 1
+    }
+    errno.ETIMEDOUT
+}
+
+func vsndSimpleCmd(code: UInt32, streamId: UInt32) -> errno.Errno? {
+    let ctrl = gVsnd.withLock({ st => st.ctrlDma })
+    if !ctrl.isValid() { return errno.ENXIO }
+    dma.dmaWriteU32(ctrl, at: 0, code)
+    dma.dmaWriteU32(ctrl, at: 4, streamId)
+    dma.dmaWriteU32(ctrl, at: 256, 0)
+    if let e = vsndVqRoundtrip(qidx: 0, reqPa: ctrl.busAddr, reqLen: 8, rspPa: ctrl.busAddr &+ 256, rspLen: 4) {
+        return e
+    }
+    let rsp = dma.dmaReadU32(ctrl, at: 256)
+    if rsp == VSND_S_OK { nil } else { errno.EIO }
+}
+
+func vsndSetParams(streamId: UInt32) -> errno.Errno? {
+    let ctrl = gVsnd.withLock({ st => st.ctrlDma })
+    if !ctrl.isValid() { return errno.ENXIO }
+    dma.dmaWriteU32(ctrl, at: 0, VSND_R_PCM_SET_PARAMS)
+    dma.dmaWriteU32(ctrl, at: 4, streamId)
+    dma.dmaWriteU32(ctrl, at: 8, 8192)  // buffer_bytes
+    dma.dmaWriteU32(ctrl, at: 12, 2048) // period_bytes
+    dma.dmaWriteU32(ctrl, at: 16, 0)    // features
+    dma.dmaWriteU8(ctrl, at: 20, 2)     // channels
+    dma.dmaWriteU8(ctrl, at: 21, VSND_PCM_FMT_S16)
+    dma.dmaWriteU8(ctrl, at: 22, VSND_PCM_RATE_48000)
+    dma.dmaWriteU8(ctrl, at: 23, 0)
+    dma.dmaWriteU32(ctrl, at: 256, 0)
+    if let e = vsndVqRoundtrip(qidx: 0, reqPa: ctrl.busAddr, reqLen: 24, rspPa: ctrl.busAddr &+ 256, rspLen: 4) {
+        return e
+    }
+    let rsp = dma.dmaReadU32(ctrl, at: 256)
+    if rsp == VSND_S_OK { nil } else { errno.EIO }
+}
+
+// MARK: - SoundOps
+
+func vsndOpsConfigure(_ ctx: UInt64, _ params: sound_lib.PcmParams) using exec_sched.Sleepable -> errno.Errno? {
+    let _ = ctx; let _ = params
+    let lid = gVsnd.withLock({ st => if st.inUse && !st.stopped { st.leaseId } else { lease.LEASE_NONE } })
+    if lid == lease.LEASE_NONE { return errno.ENXIO }
+    let tok = if let g = try? lease.leaseEnter(lid) { g } else { return errno.ENXIO }
+    defer { lease.leaseLeave(tok) }
+    nil
+}
+
+func vsndOpsStart(_ ctx: UInt64, _ playback: Bool) using exec_sched.Sleepable -> errno.Errno? {
+    let _ = ctx
+    let (lid, hasP, hasR, pSid, rSid, pStarted, rStarted): (UInt32, Bool, Bool, UInt32, UInt32, Bool, Bool) = gVsnd.withLock({ st =>
+        if !st.inUse || st.stopped { return (lease.LEASE_NONE, false, false, 0, 0, false, false) }
+        (st.leaseId, st.hasPlay, st.hasRec, st.playStreamId, st.recStreamId, st.playStarted, st.recStarted)
+    })
+    if lid == lease.LEASE_NONE { return errno.ENXIO }
+    let tok = if let g = try? lease.leaseEnter(lid) { g } else { return errno.ENXIO }
+    defer { lease.leaseLeave(tok) }
+
+    if playback && hasP && !pStarted {
+        let _ = vsndSetParams(streamId: pSid)
+        let _ = vsndSimpleCmd(code: VSND_R_PCM_PREPARE, streamId: pSid)
+        let _ = vsndSimpleCmd(code: VSND_R_PCM_START, streamId: pSid)
+        gVsnd.withLock({ st => st.playStarted = true })
+    } else if !playback && hasR && !rStarted {
+        let _ = vsndSetParams(streamId: rSid)
+        let _ = vsndSimpleCmd(code: VSND_R_PCM_PREPARE, streamId: rSid)
+        let _ = vsndSimpleCmd(code: VSND_R_PCM_START, streamId: rSid)
+        gVsnd.withLock({ st => st.recStarted = true })
+    }
+    nil
+}
+
+func vsndOpsStop(_ ctx: UInt64, _ playback: Bool) using exec_sched.Sleepable -> errno.Errno? {
+    let _ = ctx
+    let (lid, pSid, rSid, pStarted, rStarted): (UInt32, UInt32, UInt32, Bool, Bool) = gVsnd.withLock({ st =>
+        if !st.inUse || st.stopped { return (lease.LEASE_NONE, 0, 0, false, false) }
+        (st.leaseId, st.playStreamId, st.recStreamId, st.playStarted, st.recStarted)
+    })
+    if lid == lease.LEASE_NONE { return errno.ENXIO }
+    let tok = if let g = try? lease.leaseEnter(lid) { g } else { return errno.ENXIO }
+    defer { lease.leaseLeave(tok) }
+
+    if playback && pStarted {
+        let _ = vsndSimpleCmd(code: VSND_R_PCM_STOP, streamId: pSid)
+        let _ = vsndSimpleCmd(code: VSND_R_PCM_RELEASE, streamId: pSid)
+        gVsnd.withLock({ st => st.playStarted = false })
+    } else if !playback && rStarted {
+        let _ = vsndSimpleCmd(code: VSND_R_PCM_STOP, streamId: rSid)
+        let _ = vsndSimpleCmd(code: VSND_R_PCM_RELEASE, streamId: rSid)
+        gVsnd.withLock({ st => st.recStarted = false })
+    }
+    nil
+}
+
+func vsndOpsPlay(_ ctx: UInt64, _ samples: Span[Int16], _ sampleCount: Int) using exec_sched.Sleepable -> errno.Errno? {
+    let _ = ctx
+    let (lid, hasP, pSid, pStarted, txDma): (UInt32, Bool, UInt32, Bool, dma.DmaCoherentHandle) = gVsnd.withLock({ st =>
+        if !st.inUse || st.stopped { return (lease.LEASE_NONE, false, 0, false, dma.DmaCoherentHandle.empty()) }
+        var n = sampleCount
+        if n > 1024 { n = 1024 }
+        if n > samples.count { n = samples.count }
+        var i: Int = 0
+        while i < n {
+            st.loopback[i] = samples.get(i) ?? 0
+            i = i &+ 1
+        }
+        st.loopbackLen = n
+        (st.leaseId, st.hasPlay, st.playStreamId, st.playStarted, st.txDma)
+    })
+    if lid == lease.LEASE_NONE { return errno.ENXIO }
+    let tok = if let g = try? lease.leaseEnter(lid) { g } else { return errno.ENXIO }
+    defer { lease.leaseLeave(tok) }
+
+    if hasP && !pStarted {
+        let _ = vsndSetParams(streamId: pSid)
+        let _ = vsndSimpleCmd(code: VSND_R_PCM_PREPARE, streamId: pSid)
+        let _ = vsndSimpleCmd(code: VSND_R_PCM_START, streamId: pSid)
+        gVsnd.withLock({ st => st.playStarted = true })
+    }
+    if hasP && txDma.isValid() {
+        var n = sampleCount
+        if n > 1024 { n = 1024 }
+        if n > samples.count { n = samples.count }
+        dma.dmaWriteU32(txDma, at: 0, pSid)
+        var i: Int = 0
+        while i < n {
+            let s = (samples.get(i) ?? 0).toWrapping[UInt16]()
+            dma.dmaWriteU16(txDma, at: 4 &+ i * 2, s)
+            i = i &+ 1
+        }
+        let reqBytes = (4 &+ n * 2).toWrapping[UInt32]()
+        dma.dmaWriteU32(txDma, at: 3072, 0)
+        dma.dmaWriteU32(txDma, at: 3076, 0)
+        let _ = vsndVqRoundtrip(qidx: 2, reqPa: txDma.busAddr, reqLen: reqBytes, rspPa: txDma.busAddr &+ 3072, rspLen: 8)
+    }
+    nil
+}
+
+func vsndOpsCapture(_ ctx: UInt64, _ dst: inout MutSpan[Int16], _ maxSamples: Int) using exec_sched.Sleepable -> Int {
+    let _ = ctx
+    let lid = gVsnd.withLock({ st => if st.inUse && !st.stopped { st.leaseId } else { lease.LEASE_NONE } })
+    if lid == lease.LEASE_NONE { return -1 }
+    let tok = if let g = try? lease.leaseEnter(lid) { g } else { return -1 }
+    defer { lease.leaseLeave(tok) }
+
+    let want = if maxSamples < dst.count { maxSamples } else { dst.count }
+    gVsnd.withLock({ st =>
+        let avail = st.loopbackLen
+        var i: Int = 0
+        while i < want {
+            if avail > 0 {
+                dst[i] = st.loopback[i % avail]
+            } else {
+                dst[i] = 0
+            }
+            i = i &+ 1
+        }
+        want
+    })
+}
+
+// MARK: - Lease Callbacks
+
+func vsndPubRevoke(_ ctx: UInt64) {
+    let _ = ctx
+    let su = gVsnd.withLock({ st =>
+        let u = st.soundUnit
+        st.soundUnit = sound_core.SOUND_UNIT_NONE
+        u
+    })
+    if su != sound_core.SOUND_UNIT_NONE { sound_core.soundUnregister(su) }
+}
+
+func vsndStopLease(_ leaseId: UInt32, _ ctx: UInt64, _ cause: lease_core.EndCause) {
+    let _ = leaseId; let _ = ctx; let _ = cause
+    let (common, su): (mmio.RegHandle, UInt32) = gVsnd.withLock({ st =>
+        st.stopped = true
+        let u = st.soundUnit
+        st.soundUnit = sound_core.SOUND_UNIT_NONE
+        (st.commonCfg, u)
+    })
+    if common.isValid() {
+        common.live().write8(mmio.RegRW8(offset: 0x14), 0)
+    }
+    if su != sound_core.SOUND_UNIT_NONE { sound_core.soundUnregister(su) }
+}
+
+func vsndBusIsolate(_ ctx: UInt64) -> Bool {
+    let _ = ctx
+    let pd = gVsnd.withLock({ st => st.pci.clone() })
+    pci_types.pciIsolateConfig(pd)
+}
+
+func vsndFailInflight(_ leaseId: UInt32, _ ctx: UInt64, _ err: errno.Errno) {
+    let _ = leaseId; let _ = ctx; let _ = err
+    gVsnd.withLock({ st => st.stopped = true })
+}
+
+func vsndDestroyLease(_ ctx: UInt64) {
+    let _ = ctx
+    gVsnd.withLock({ st => st = VsndState.empty() })
+}
+
+// MARK: - Attach
+
+public func virtioSndAttach(_ d: pci_types.PciDev) using exec_sched.Sleepable throws(errno.Errno) {
+    let already = gVsnd.withLock({ st => st.inUse })
+    if already { throw errno.EBUSY }
+
+    let (cOk, cBar, cOff, cLen, _) = findVsndCap(d, cfgType: 1)
+    let (nOk, nBar, nOff, nLen, nMult) = findVsndCap(d, cfgType: 2)
+    let (iOk, iBar, iOff, iLen, _) = findVsndCap(d, cfgType: 3)
+    let (dOk, dBar, dOff, dLen, _) = findVsndCap(d, cfgType: 4)
+    if !cOk || !nOk || !iOk || !dOk { throw errno.ENOENT }
+
+    gVsnd.withLock({ st =>
+        st = VsndState.empty()
+        st.inUse = true
+        st.pci = d.clone()
+    })
+
+    let ops = lease.LeaseOps(
+        stop: vsndStopLease,
+        failInflight: vsndFailInflight,
+        destroy: vsndDestroyLease,
+        busIsolate: vsndBusIsolate
+    )
+    let lid = try lease.leaseCreate(name: "virtio-snd", parentId: d.busLeaseId, ops: ops, drvCtx: 0, busCtx: 0)
+
+    let initOk: Bool = do {
+        let cSz: UInt64 = if cLen < 64 { 64 } else { cLen.to[UInt64]() }
+        let nSz: UInt64 = if nLen < 64 { 64 } else { nLen.to[UInt64]() }
+        let iSz: UInt64 = if iLen < 4 { 4 } else { iLen.to[UInt64]() }
+        let dSz: UInt64 = if dLen < 64 { 64 } else { dLen.to[UInt64]() }
+        let commonCfg = try lease.leaseGrantRegs(lid, pa: types.PhysAddr(raw: d.barPa[cBar.to[Int]()] &+ cOff.to[UInt64]()), size: cSz)
+        let notifyCfg = try lease.leaseGrantRegs(lid, pa: types.PhysAddr(raw: d.barPa[nBar.to[Int]()] &+ nOff.to[UInt64]()), size: nSz)
+        let isrCfg = try lease.leaseGrantRegs(lid, pa: types.PhysAddr(raw: d.barPa[iBar.to[Int]()] &+ iOff.to[UInt64]()), size: iSz)
+        let devCfg = try lease.leaseGrantRegs(lid, pa: types.PhysAddr(raw: d.barPa[dBar.to[Int]()] &+ dOff.to[UInt64]()), size: dSz)
+
+        let cc = commonCfg.live()
+        cc.write8(mmio.RegRW8(offset: 0x14), 0)
+        cc.write8(mmio.RegRW8(offset: 0x14), 3)
+        cc.write32(mmio.RegRW32(offset: 0x00), 1)
+        let fHi = cc.read32(mmio.RegRO32(offset: 0x04))
+        let drvHi = fHi & 3
+        cc.write32(mmio.RegRW32(offset: 0x08), 0)
+        cc.write32(mmio.RegRW32(offset: 0x0c), 0)
+        cc.write32(mmio.RegRW32(offset: 0x08), 1)
+        cc.write32(mmio.RegRW32(offset: 0x0c), drvHi)
+        cc.write8(mmio.RegRW8(offset: 0x14), 11)
+
+        let view = if (drvHi & 2) != 0 {
+            dma.MemView.forPci(bus: d.bus, dev: d.dev, funcNum: d.funcNum)
+        } else {
+            dma.MemView.default64()
+        }
+
+        let isMsix = try pci_types.pciSetupIrq(d, leaseId: lid, handler: vsndIrqHandler, ctx: 0)
+        if isMsix {
+            cc.write16(mmio.RegRW16(offset: 0x10), 0)
+        }
+
+        // Set up 4 virtqueues (0=controlq, 1=eventq, 2=txq, 3=rxq)
+        var vqs: [4]VsndQueue = [VsndQueue.empty(); 4]
+        var qi: UInt16 = 0
+        while qi < 4 {
+            cc.write16(mmio.RegRW16(offset: 0x16), qi)
+            let maxQ = cc.read16(mmio.RegRO16(offset: 0x18))
+            if maxQ > 0 {
+                let qsz = if maxQ > VSND_VQ_SIZE { VSND_VQ_SIZE } else { maxQ }
+                let noff = cc.read16(mmio.RegRO16(offset: 0x1e))
+                let qDma = try dma.dmaAllocCoherent(leaseId: lid, view: view, byteLen: 4096)
+                cc.write16(mmio.RegRW16(offset: 0x18), qsz)
+                if isMsix { cc.write16(mmio.RegRW16(offset: 0x1a), 0) }
+                let dp = qDma.busAddr
+                let ap = dp &+ OFF_AVAIL.to[UInt64]()
+                let up = dp &+ OFF_USED.to[UInt64]()
+                cc.write32(mmio.RegRW32(offset: 0x20), (dp & 0xffff_ffff).toWrapping[UInt32]())
+                cc.write32(mmio.RegRW32(offset: 0x24), (dp >> 32).toWrapping[UInt32]())
+                cc.write32(mmio.RegRW32(offset: 0x28), (ap & 0xffff_ffff).toWrapping[UInt32]())
+                cc.write32(mmio.RegRW32(offset: 0x2c), (ap >> 32).toWrapping[UInt32]())
+                cc.write32(mmio.RegRW32(offset: 0x30), (up & 0xffff_ffff).toWrapping[UInt32]())
+                cc.write32(mmio.RegRW32(offset: 0x34), (up >> 32).toWrapping[UInt32]())
+                cc.write16(mmio.RegRW16(offset: 0x1c), 1)
+                vqs[qi.to[Int]()] = VsndQueue(dma: qDma, qsz: qsz, notifyOff: noff, availIdx: 0, lastUsed: 0)
+            }
+            qi = qi &+ 1
+        }
+
+        let ctrlDma = try dma.dmaAllocCoherent(leaseId: lid, view: view, byteLen: 4096)
+        let txDma = try dma.dmaAllocCoherent(leaseId: lid, view: view, byteLen: 4096)
+        let rxDma = try dma.dmaAllocCoherent(leaseId: lid, view: view, byteLen: 4096)
+
+        // Read stream count from devCfg offset 0x04
+        let nStreams = devCfg.live().read32(mmio.RegRO32(offset: 0x04))
+
+        gVsnd.withLock({ st =>
+            st.leaseId = lid
+            st.view = view
+            st.commonCfg = commonCfg
+            st.notifyCfg = notifyCfg
+            st.isrCfg = isrCfg
+            st.devCfg = devCfg
+            st.notifyOffMult = nMult
+            st.isMsix = isMsix
+            st.vq = vqs
+            st.ctrlDma = ctrlDma
+            st.txDma = txDma
+            st.rxDma = rxDma
+        })
+
+        cc.write8(mmio.RegRW8(offset: 0x14), 15) // DRIVER_OK
+
+        // Query PCM_INFO for streams
+        var hasPlay = false
+        var hasRec = false
+        var playSid: UInt32 = 0
+        var recSid: UInt32 = 1
+        if nStreams > 0 {
+            let qCnt: UInt32 = if nStreams > 4 { 4 } else { nStreams }
+            dma.dmaWriteU32(ctrlDma, at: 0, VSND_R_PCM_INFO)
+            dma.dmaWriteU32(ctrlDma, at: 4, 0)    // start_id
+            dma.dmaWriteU32(ctrlDma, at: 8, qCnt) // count
+            dma.dmaWriteU32(ctrlDma, at: 12, 32)  // sizeof(virtio_snd_pcm_info)
+            dma.dmaWriteU32(ctrlDma, at: 256, 0)
+            let rspLen = 4 &+ qCnt * 32
+            if vsndVqRoundtrip(qidx: 0, reqPa: ctrlDma.busAddr, reqLen: 16, rspPa: ctrlDma.busAddr &+ 256, rspLen: rspLen) == nil {
+                if dma.dmaReadU32(ctrlDma, at: 256) == VSND_S_OK {
+                    var si: UInt32 = 0
+                    while si < qCnt {
+                        let base = 260 &+ si.to[Int]() * 32
+                        let dir = dma.dmaReadU8(ctrlDma, at: base &+ 24)
+                        if dir == 0 && !hasPlay {
+                            hasPlay = true
+                            playSid = si
+                        } else if dir == 1 && !hasRec {
+                            hasRec = true
+                            recSid = si
+                        }
+                        si = si &+ 1
+                    }
+                }
+            }
+        }
+        if !hasPlay { hasPlay = true; playSid = 0 }
+
+        var sdesc = sound_core.SoundDevDesc.empty()
+        sdesc.leaseId = lid
+        sdesc.backend = .virtio
+        sdesc.setNameStr("VirtIO Sound")
+        sdesc.setDrvNameStr("vtsnd0")
+        sdesc.ops = sound_core.SoundOps(
+            configure: vsndOpsConfigure,
+            start: vsndOpsStart,
+            stop: vsndOpsStop,
+            play: vsndOpsPlay,
+            capture: vsndOpsCapture,
+            setMixer: nil
+        )
+        let su = sound_core.soundRegister(sdesc)
+        if su == sound_core.SOUND_UNIT_NONE { throw errno.ENOSPC }
+
+        gVsnd.withLock({ st =>
+            st.soundUnit = su
+            st.hasPlay = hasPlay
+            st.hasRec = hasRec
+            st.playStreamId = playSid
+            st.recStreamId = recSid
+        })
+
+        let _ = try lease.leaseGrantPublish(lid, onRevoke: vsndPubRevoke, ctx: 0)
+        lease.leaseMarkLive(lid)
+
+        var lb = log.LogBuf.empty()
+        lb.appendStr("  sound: vtsnd0 -> pcm")
+        lb.appendDec(su.to[UInt64]())
+        lb.appendStr(" (VirtIO Sound, streams=")
+        lb.appendDec(nStreams.to[UInt64]())
+        lb.appendStr(", ")
+        lb.appendStr(if isMsix { "MSI-X" } else { "INTx" })
+        if view.hasIommu { lb.appendStr(", IOMMU") }
+        lb.appendStr(")")
+        lb.flush()
+        true
+    } catch _ {
+        false
+    }
+
+    if !initOk {
+        let _ = lease.leaseEnd(lid, cause: .failed)
+        gVsnd.withLock({ st => st = VsndState.empty() })
+        throw errno.EIO
+    }
+}

@@ -132,6 +132,15 @@ public func main() -> Int32 {
     if !checkClean("kld-fs-mount-unload", models.KldFsMountUnloadModel(bugUnmapBeforeQuiesceDrain: false), weak: true) { return 53 }
     if !checkBug("kld-fs-mount-unload/unmap-before-drain", models.KldFsMountUnloadModel(bugUnmapBeforeQuiesceDrain: true), weak: true) { return 54 }
 
-    io.print("VB_CHECK_OK (23/23 clean models passed, 31/31 planted bugs caught)")
+    // Model 24 (Track H): evdev IRQ push vs exclusive EVIOCGRAB vs forced lease unbind (clean + 2 planted bugs)
+    if !checkClean("evdev-grab-unbind", models.EvdevGrabUnbindModel(bugIgnoreGrab: false, bugFreeBeforeRevoke: false), weak: true) { return 55 }
+    if !checkBug("evdev-grab-unbind/ignore-grab", models.EvdevGrabUnbindModel(bugIgnoreGrab: true, bugFreeBeforeRevoke: false), weak: true) { return 56 }
+    if !checkBug("evdev-grab-unbind/free-before-revoke", models.EvdevGrabUnbindModel(bugIgnoreGrab: false, bugFreeBeforeRevoke: true), weak: true) { return 57 }
+
+    // Model 25 (Track H): sound vchan write vs DMA IRQ vs forced lease unbind (clean + 1 planted bug)
+    if !checkClean("sound-vchan-dma-unbind", models.SoundVchanDmaUnbindModel(bugFreeDmaBeforeGateDrain: false), weak: true) { return 58 }
+    if !checkBug("sound-vchan-dma-unbind/free-before-drain", models.SoundVchanDmaUnbindModel(bugFreeDmaBeforeGateDrain: true), weak: true) { return 59 }
+
+    io.print("VB_CHECK_OK (25/25 clean models passed, 34/34 planted bugs caught)")
     0
 }

@@ -13,6 +13,8 @@ forbid = ["RawMemory", "Mmio", "Asm", "Extern"]
 platform   = { path = "../../platform" }
 foundation = { path = "../../foundation" }
 lease_core = { path = "../../lib/lease" }
+input_lib  = { path = "../../lib/input" }
+sound_lib  = { path = "../../lib/sound" }
 machine    = { path = "../../machine" }
 core       = { path = "../../core" }
 
@@ -21,9 +23,14 @@ core       = { path = "../../core" }
 "drivers.net"          = ["src/net.vst"]
 "drivers.rng"          = ["src/rng.vst"]
 "drivers.pci_types"    = ["src/pci_types.vst"]
+"drivers.input_core"   = ["src/input_core.vst"]
+"drivers.sound_core"   = ["src/sound_core.vst"]
 "drivers.virtio_blk"   = ["src/virtio_blk.vst"]
 "drivers.virtio_net"   = ["src/virtio_net.vst"]
 "drivers.virtio_rng"   = ["src/virtio_rng.vst"]
+"drivers.virtio_input" = ["src/virtio_input.vst"]
+"drivers.virtio_snd"   = ["src/virtio_snd.vst"]
+"drivers.hda"          = ["src/hda.vst"]
 "drivers.nvme"         = ["src/nvme.vst"]
 "drivers.e1000"        = ["src/e1000.vst"]
 "drivers.rge"          = ["src/rge.vst"]

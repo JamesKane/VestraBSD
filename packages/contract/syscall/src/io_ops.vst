@@ -8,6 +8,7 @@ module contract_syscall.io_ops
 forbid RawMemory, Mmio, Asm, Extern
 
 import arch.uaccess
+import contract_syscall.av_ops
 import contract_syscall.m5_net_ops
 import contract_syscall.sysctl
 import core.exec_sched
@@ -20,10 +21,12 @@ import proc.table
 import signals
 import svc_event.event
 import svc_geom.graph
+import svc_input.input_svc
 import svc_net.bpf
 import svc_net.netstack
 import svc_net.socket
 import svc_net.transport
+import svc_sound.sound_svc
 import vfs.fd
 import vfs.pipe
 import vfs.pty
@@ -218,6 +221,20 @@ public func sysOpenAt(dirfd: Int32, pathPtr: UInt64, flags: UInt32, mode: UInt32
             fkind = fd.FILE_PCI
         } else if st2.devKind == vnode.DEV_UKBD {
             fkind = fd.FILE_UKBD
+        } else if st2.devKind == vnode.DEV_EVDEV {
+            let unit = vnode.vfsDevUnitOf(vid)
+            auxId = try input_svc.inputClientOpen(unit: unit)
+            fkind = fd.FILE_EVDEV
+        } else if st2.devKind == vnode.DEV_DSP {
+            let u = vnode.vfsDevUnitOf(vid)
+            auxId = try sound_svc.dspOpen(unit: u, isDefault: u == 0xffff_ffff)
+            fkind = fd.FILE_DSP
+        } else if st2.devKind == vnode.DEV_MIXER {
+            let u = vnode.vfsDevUnitOf(vid)
+            auxId = try sound_svc.mixerOpen(unit: u, isDefault: u == 0xffff_ffff)
+            fkind = fd.FILE_MIXER
+        } else if st2.devKind == vnode.DEV_SNDSTAT {
+            fkind = fd.FILE_SNDSTAT
         } else if st2.devKind == vnode.DEV_FD {
             let targetFd = vnode.vfsDevUnitOf(vid).to[Int]()
             let dupd = try table.procFdDupMin(oldFd: targetFd, minFd: 0, cloexec: (flags & fd.O_CLOEXEC) != 0)
@@ -229,6 +246,9 @@ public func sysOpenAt(dirfd: Int32, pathPtr: UInt64, flags: UInt32, mode: UInt32
         try fd.fileAllocAux(kind: fkind, vnodeId: vid, pipeId: 0, auxId: auxId, flags: flags)
     } catch let e {
         if fkind == fd.FILE_BPF { bpf.bpfClose(auxId) }
+        else if fkind == fd.FILE_EVDEV { input_svc.inputClientClose(auxId) }
+        else if fkind == fd.FILE_DSP { sound_svc.dspClose(auxId) }
+        else if fkind == fd.FILE_MIXER { sound_svc.mixerClose(auxId) }
         throw e
     }
     if fkind == fd.FILE_BPF {
@@ -304,6 +324,23 @@ func readFileDesc(
 
     if f.kind == fd.FILE_BPF {
         return try readBpfFileDesc(bpfId: f.auxId, userBuf: userBuf, count: count, nonblock: nonblock)
+    }
+
+    if f.kind == fd.FILE_EVDEV {
+        return try av_ops.handleEvdevRead(clientId: f.auxId, userBuf: userBuf, count: count, nonblock: nonblock)
+    }
+
+    if f.kind == fd.FILE_DSP {
+        return try av_ops.handleDspRead(clientId: f.auxId, userBuf: userBuf, count: count)
+    }
+
+    if f.kind == fd.FILE_SNDSTAT {
+        let curOff = if useExplicitOff { explicitOff } else { f.offset }
+        let got = try av_ops.handleSndstatRead(userBuf: userBuf, count: count, offset: curOff)
+        if !useExplicitOff && got > 0 {
+            fd.fileSetOffset(fileId, curOff &+ got.to[UInt64]())
+        }
+        return got.to[UInt64]()
     }
 
     if f.kind == fd.FILE_UKBD {
@@ -528,6 +565,14 @@ func writeFileDesc(
         if !uaccess.archCopyIn(userBuf, dst: &fSpan, len: count) { throw errno.EFAULT }
         try netstack.netSendRawL2(ifIndex: ifIdx, hdrCmplt: bpf.bpfGetHdrCmplt(f.auxId), frame: fbuf.span(), len: count)
         return count.to[UInt64]()
+    }
+
+    if f.kind == fd.FILE_EVDEV {
+        return try av_ops.handleEvdevWrite(clientId: f.auxId, userBuf: userBuf, count: count)
+    }
+
+    if f.kind == fd.FILE_DSP {
+        return try av_ops.handleDspWrite(clientId: f.auxId, userBuf: userBuf, count: count)
     }
 
     if f.kind == fd.FILE_SOCKET {
@@ -1124,7 +1169,7 @@ func handleSocketIoctl(com: UInt64, dataPtr: UInt64) throws(errno.Errno) -> UInt
     throw errno.ENOTTY
 }
 
-public func sysIoctl(fdNum: Int, com: UInt64, dataPtr: UInt64) throws(errno.Errno) -> UInt64 {
+public func sysIoctl(fdNum: Int, com: UInt64, dataPtr: UInt64) using exec_sched.Sleepable throws(errno.Errno) -> UInt64 {
     let fid = try table.procFdCheckIoctl(fdNum, cmd: com)
     let f = if let desc = fd.fileGet(fid) { desc } else { throw errno.EBADF }
 
@@ -1181,6 +1226,18 @@ public func sysIoctl(fdNum: Int, com: UInt64, dataPtr: UInt64) throws(errno.Errn
 
     if f.kind == fd.FILE_BPF {
         return try m5_net_ops.handleBpfIoctl(bpfId: f.auxId, com: com, dataPtr: dataPtr)
+    }
+
+    if f.kind == fd.FILE_EVDEV {
+        return try av_ops.handleEvdevIoctl(clientId: f.auxId, com: com, dataPtr: dataPtr)
+    }
+
+    if f.kind == fd.FILE_DSP {
+        return try av_ops.handleDspIoctl(clientId: f.auxId, com: com, dataPtr: dataPtr)
+    }
+
+    if f.kind == fd.FILE_MIXER {
+        return try av_ops.handleMixerIoctl(clientId: f.auxId, com: com, dataPtr: dataPtr)
     }
 
     if f.kind == fd.FILE_PCI {

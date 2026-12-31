@@ -34,6 +34,10 @@ public const FILE_SHM: UInt8 = 13
 public const FILE_BPF: UInt8 = 14
 public const FILE_PCI: UInt8 = 15
 public const FILE_UKBD: UInt8 = 16
+public const FILE_EVDEV: UInt8 = 17
+public const FILE_DSP: UInt8 = 18
+public const FILE_MIXER: UInt8 = 19
+public const FILE_SNDSTAT: UInt8 = 20
 
 // Open flags (FreeBSD sys/fcntl.h)
 public const O_RDONLY: UInt32 = 0x0000
@@ -339,7 +343,7 @@ public func fileRelease(_ id: UInt32) {
             pty.ptyRelease(unit: aux, isMaster: true)
         } else if kind == FILE_PTY_SLAVE {
             pty.ptyRelease(unit: aux, isMaster: false)
-        } else if kind == FILE_KQUEUE || kind == FILE_INOTIFY || kind == FILE_SOCKET || kind == FILE_PROCDESC || kind == FILE_SHM || kind == FILE_BPF {
+        } else if kind == FILE_KQUEUE || kind == FILE_INOTIFY || kind == FILE_SOCKET || kind == FILE_PROCDESC || kind == FILE_SHM || kind == FILE_BPF || kind == FILE_EVDEV || kind == FILE_DSP || kind == FILE_MIXER {
             if let ch = closeHook {
                 ch(kind, id, aux)
             }

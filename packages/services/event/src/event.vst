@@ -206,6 +206,8 @@ struct EventTable {
     var sockPollFn: (fn(UInt32) -> UInt16)?
     var bpfPollFn: (fn(UInt32) -> UInt16)?
     var procExitedFn: (fn(UInt32) -> Bool)?
+    var evdevPollFn: (fn(UInt32) -> UInt16)?
+    var dspPollFn: (fn(UInt32) -> UInt16)?
 
     comptime static func empty() -> EventTable {
         EventTable(
@@ -215,7 +217,9 @@ struct EventTable {
             watches: [WatchSlot.empty(); 64],
             sockPollFn: nil,
             bpfPollFn: nil,
-            procExitedFn: nil
+            procExitedFn: nil,
+            evdevPollFn: nil,
+            dspPollFn: nil
         )
     }
 }
@@ -231,6 +235,16 @@ public func eventRegisterHooks(
         st.sockPollFn = sockPoll
         st.bpfPollFn = bpfPoll
         st.procExitedFn = procExited
+    })
+}
+
+public func eventRegisterAvHooks(
+    evdevPoll: fn(UInt32) -> UInt16,
+    dspPoll: fn(UInt32) -> UInt16
+) {
+    gEvent.withLock({ st =>
+        st.evdevPollFn = evdevPoll
+        st.dspPollFn = dspPoll
     })
 }
 
@@ -300,6 +314,23 @@ public func eventPollFile(_ fileId: UInt32) -> UInt16 {
             return fnPtr(f.auxId)
         }
         return POLLOUT
+    }
+    if f.kind == fd.FILE_EVDEV {
+        let cb = gEvent.withLock({ st => st.evdevPollFn })
+        if let fnPtr = cb {
+            return fnPtr(f.auxId)
+        }
+        return 0
+    }
+    if f.kind == fd.FILE_DSP {
+        let cb = gEvent.withLock({ st => st.dspPollFn })
+        if let fnPtr = cb {
+            return fnPtr(f.auxId)
+        }
+        return POLLIN | POLLOUT
+    }
+    if f.kind == fd.FILE_MIXER || f.kind == fd.FILE_SNDSTAT {
+        return POLLIN | POLLOUT
     }
     if f.kind == fd.FILE_PROCDESC {
         let cb = gEvent.withLock({ st => st.procExitedFn })

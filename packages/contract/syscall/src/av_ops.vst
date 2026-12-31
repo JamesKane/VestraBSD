@@ -1,0 +1,582 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Zero-unsafe Layer 6 FreeBSD 16 evdev (/dev/input/eventN) and OSS Sound
+// (/dev/dsp*, /dev/mixer*, /dev/sndstat) read/write/ioctl handlers
+// (Track H, docs/lld/input.md, docs/lld/sound.md).
+
+module contract_syscall.av_ops
+forbid RawMemory, Mmio, Asm, Extern
+
+import abi.av
+import arch.uaccess
+import core.exec_sched
+import drivers.input_core
+import drivers.sound_core
+import foundation.errno
+import input_lib
+import sound_lib
+import svc_input.input_svc
+import svc_sound.sound_svc
+
+func putLE16(_ b: inout MutSpan[UInt8], off: Int, v: UInt16) {
+    if off &+ 1 < b.count {
+        b[off] = (v & 0xff).toWrapping[UInt8]()
+        b[off &+ 1] = ((v >> 8) & 0xff).toWrapping[UInt8]()
+    }
+}
+
+func putLE32(_ b: inout MutSpan[UInt8], off: Int, v: UInt32) {
+    if off &+ 3 < b.count {
+        b[off] = (v & 0xff).toWrapping[UInt8]()
+        b[off &+ 1] = ((v >> 8) & 0xff).toWrapping[UInt8]()
+        b[off &+ 2] = ((v >> 16) & 0xff).toWrapping[UInt8]()
+        b[off &+ 3] = ((v >> 24) & 0xff).toWrapping[UInt8]()
+    }
+}
+
+func putLE64(_ b: inout MutSpan[UInt8], off: Int, v: UInt64) {
+    putLE32(&b, off: off, v: (v & 0xffff_ffff).toWrapping[UInt32]())
+    putLE32(&b, off: off &+ 4, v: (v >> 32).toWrapping[UInt32]())
+}
+
+func getLE16(_ b: Span[UInt8], off: Int) -> UInt16 {
+    let b0 = (b.get(off) ?? 0).to[UInt16]()
+    let b1 = (b.get(off &+ 1) ?? 0).to[UInt16]()
+    b0 | (b1 << 8)
+}
+
+func getLE32(_ b: Span[UInt8], off: Int) -> UInt32 {
+    let b0 = (b.get(off) ?? 0).to[UInt32]()
+    let b1 = (b.get(off &+ 1) ?? 0).to[UInt32]()
+    let b2 = (b.get(off &+ 2) ?? 0).to[UInt32]()
+    let b3 = (b.get(off &+ 3) ?? 0).to[UInt32]()
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+func copyStrAt(_ dst: inout MutSpan[UInt8], off: Int, maxLen: Int, s: Str) {
+    let sp = s.bytes()
+    var n = sp.count
+    if n >= maxLen { n = maxLen &- 1 }
+    var i: Int = 0
+    while i < n && off &+ i < dst.count {
+        dst[off &+ i] = sp.get(i) ?? 0
+        i = i &+ 1
+    }
+    if off &+ i < dst.count { dst[off &+ i] = 0 }
+}
+
+func copyBytesAt(_ dst: inout MutSpan[UInt8], off: Int, maxLen: Int, src: Span[UInt8], srcLen: Int) {
+    var n = srcLen
+    if n >= maxLen { n = maxLen &- 1 }
+    var i: Int = 0
+    while i < n && off &+ i < dst.count {
+        dst[off &+ i] = src.get(i) ?? 0
+        i = i &+ 1
+    }
+    if off &+ i < dst.count { dst[off &+ i] = 0 }
+}
+
+func copyDevNodeAt(_ dst: inout MutSpan[UInt8], off: Int, maxLen: Int, prefix: Str, unit: UInt32) {
+    let sp = prefix.bytes()
+    var pos: Int = 0
+    while pos < sp.count && pos &+ 2 < maxLen && off &+ pos < dst.count {
+        dst[off &+ pos] = sp.get(pos) ?? 0
+        pos = pos &+ 1
+    }
+    if unit < 10 && off &+ pos < dst.count {
+        dst[off &+ pos] = b'0' &+ unit.toWrapping[UInt8]()
+        pos = pos &+ 1
+    } else if off &+ pos &+ 1 < dst.count {
+        dst[off &+ pos] = b'0' &+ (unit / 10).toWrapping[UInt8]()
+        dst[off &+ pos &+ 1] = b'0' &+ (unit % 10).toWrapping[UInt8]()
+        pos = pos &+ 2
+    }
+    if off &+ pos < dst.count { dst[off &+ pos] = 0 }
+}
+
+// MARK: - /dev/input/eventN Read, Write, & EVIOC* Ioctl
+
+public func handleEvdevRead(
+    clientId: UInt32,
+    userBuf: UInt64,
+    count: Int,
+    nonblock: Bool
+) using exec_sched.Sleepable throws(errno.Errno) -> UInt64 {
+    if count < 24 { throw errno.EINVAL }
+    var maxEv = count / 24
+    if maxEv > 16 { maxEv = 16 }
+    var evs: [16]input_lib.EvEvent = [input_lib.EvEvent.empty(); 16]
+    var evSp = evs.mutSpan()
+    let got = try input_svc.inputClientRead(clientId, nonblock: nonblock, out: &evSp, maxEvents: maxEv)
+    var outBuf: [384]UInt8 = [0; 384] // 16 * 24 bytes
+    var outSp = outBuf.mutSpan()
+    var i: Int = 0
+    while i < got {
+        let off = i * 24
+        let sec = evs[i].timeNs / 1_000_000_000
+        let usec = (evs[i].timeNs % 1_000_000_000) / 1000
+        putLE64(&outSp, off: off, v: sec)
+        putLE64(&outSp, off: off &+ 8, v: usec)
+        putLE16(&outSp, off: off &+ 16, v: evs[i].evType)
+        putLE16(&outSp, off: off &+ 18, v: evs[i].code)
+        putLE32(&outSp, off: off &+ 20, v: evs[i].value.toWrapping[UInt32]())
+        i = i &+ 1
+    }
+    let totalBytes = got * 24
+    if totalBytes > 0 && !uaccess.archCopyOut(userBuf, src: outBuf.span(), len: totalBytes) {
+        throw errno.EFAULT
+    }
+    totalBytes.to[UInt64]()
+}
+
+public func handleEvdevWrite(
+    clientId: UInt32,
+    userBuf: UInt64,
+    count: Int
+) throws(errno.Errno) -> UInt64 {
+    if count < 24 { throw errno.EINVAL }
+    var nEv = count / 24
+    if nEv > 16 { nEv = 16 }
+    let inBytes = nEv * 24
+    var raw: [384]UInt8 = [0; 384]
+    var rawSp = raw.mutSpan()
+    if !uaccess.archCopyIn(userBuf, dst: &rawSp, len: inBytes) {
+        throw errno.EFAULT
+    }
+    var evs: [16]input_lib.EvEvent = [input_lib.EvEvent.empty(); 16]
+    var i: Int = 0
+    while i < nEv {
+        let off = i * 24
+        let et = getLE16(raw.span(), off: off &+ 16)
+        let ec = getLE16(raw.span(), off: off &+ 18)
+        let ev = getLE32(raw.span(), off: off &+ 20).toWrapping[Int32]()
+        evs[i] = input_lib.EvEvent(timeNs: 0, evType: et, code: ec, value: ev)
+        i = i &+ 1
+    }
+    let written = try input_svc.inputClientWrite(clientId, evs: evs.span(), count: nEv)
+    (written * 24).to[UInt64]()
+}
+
+public func handleEvdevIoctl(
+    clientId: UInt32,
+    com: UInt64,
+    dataPtr: UInt64
+) throws(errno.Errno) -> UInt64 {
+    let (ok, unit, revoked) = input_svc.inputClientInfo(clientId)
+    if !ok { throw errno.EBADF }
+    if revoked { throw errno.ENXIO }
+    let desc = if let d = input_core.inputGetDev(unit) { d } else { throw errno.ENXIO }
+
+    if com == av.EVIOCGVERSION {
+        if !uaccess.archCopyOutU32(dataPtr, input_lib.EV_VERSION.toWrapping[UInt32]()) { throw errno.EFAULT }
+        return 0
+    }
+    if com == av.EVIOCGID {
+        var buf: [8]UInt8 = [0; 8]
+        var sp = buf.mutSpan()
+        putLE16(&sp, off: 0, v: desc.bustype)
+        putLE16(&sp, off: 2, v: desc.vendor)
+        putLE16(&sp, off: 4, v: desc.product)
+        putLE16(&sp, off: 6, v: desc.version)
+        if !uaccess.archCopyOut(dataPtr, src: buf.span(), len: 8) { throw errno.EFAULT }
+        return 0
+    }
+    if com == av.EVIOCGREP {
+        let (delay, period) = try input_svc.inputClientGetRep(clientId)
+        var buf: [8]UInt8 = [0; 8]
+        var sp = buf.mutSpan()
+        putLE32(&sp, off: 0, v: delay)
+        putLE32(&sp, off: 4, v: period)
+        if !uaccess.archCopyOut(dataPtr, src: buf.span(), len: 8) { throw errno.EFAULT }
+        return 0
+    }
+    if com == av.EVIOCSREP {
+        var buf: [8]UInt8 = [0; 8]
+        var sp = buf.mutSpan()
+        if !uaccess.archCopyIn(dataPtr, dst: &sp, len: 8) { throw errno.EFAULT }
+        try input_svc.inputClientSetRep(clientId, delay: getLE32(buf.span(), off: 0), period: getLE32(buf.span(), off: 4))
+        return 0
+    }
+    if com == av.EVIOCGRAB {
+        // FreeBSD _IOWINT('E', 0x90): dataPtr carries the integer directly (non-zero = grab, 0 = release).
+        try input_svc.inputClientGrab(clientId, enable: dataPtr != 0)
+        return 0
+    }
+    if com == av.EVIOCREVOKE {
+        try input_svc.inputClientRevoke(clientId)
+        return 0
+    }
+    if com == av.EVIOCGEFFECTS {
+        if !uaccess.archCopyOutU32(dataPtr, 0) { throw errno.EFAULT }
+        return 0
+    }
+    if com == av.EVIOCSCLOCKID {
+        let clk = if let v = uaccess.archCopyInU32(dataPtr) { v.toWrapping[Int32]() } else { throw errno.EFAULT }
+        try input_svc.inputClientSetClock(clientId, clockId: clk)
+        return 0
+    }
+
+    let grp = (com >> 8) & 0xff
+    let nr = com & 0xff
+    let iocLen = ((com >> 16) & 0x1fff).to[Int]()
+    if grp != 0x45 { // 'E'
+        throw errno.ENOTTY
+    }
+
+    var outBuf: [128]UInt8 = [0; 128]
+    let copyLen = if iocLen > 128 { 128 } else { iocLen }
+
+    if nr == 0x06 {
+        // EVIOCGNAME(len)
+        var i: Int = 0
+        while i < desc.nameLen && i &+ 1 < copyLen {
+            outBuf[i] = desc.name[i]
+            i = i &+ 1
+        }
+        if copyLen > 0 { outBuf[i] = 0 }
+        if copyLen > 0 && !uaccess.archCopyOut(dataPtr, src: outBuf.span(), len: copyLen) { throw errno.EFAULT }
+        return 0
+    }
+    if nr == 0x07 {
+        // EVIOCGPHYS(len)
+        var i: Int = 0
+        while i < desc.physLen && i &+ 1 < copyLen {
+            outBuf[i] = desc.phys[i]
+            i = i &+ 1
+        }
+        if copyLen > 0 { outBuf[i] = 0 }
+        if copyLen > 0 && !uaccess.archCopyOut(dataPtr, src: outBuf.span(), len: copyLen) { throw errno.EFAULT }
+        return 0
+    }
+    if nr == 0x08 {
+        // EVIOCGUNIQ(len)
+        var i: Int = 0
+        while i < desc.uniqLen && i &+ 1 < copyLen {
+            outBuf[i] = desc.uniq[i]
+            i = i &+ 1
+        }
+        if copyLen > 0 { outBuf[i] = 0 }
+        if copyLen > 0 && !uaccess.archCopyOut(dataPtr, src: outBuf.span(), len: copyLen) { throw errno.EFAULT }
+        return 0
+    }
+    if nr == 0x09 {
+        // EVIOCGPROP(len)
+        var i: Int = 0
+        while i < 4 && i < copyLen { outBuf[i] = desc.propBits[i]; i = i &+ 1 }
+        if copyLen > 0 && !uaccess.archCopyOut(dataPtr, src: outBuf.span(), len: copyLen) { throw errno.EFAULT }
+        return 0
+    }
+    if nr >= 0x18 && nr <= 0x1b {
+        // EVIOCGKEY / EVIOCGLED / EVIOCGSND / EVIOCGSW
+        if copyLen > 0 && !uaccess.archCopyOut(dataPtr, src: outBuf.span(), len: copyLen) { throw errno.EFAULT }
+        return 0
+    }
+    if nr >= 0x20 && nr < 0x40 {
+        // EVIOCGBIT(ev, len)
+        let ev = (nr &- 0x20).to[UInt16]()
+        if ev == 0 {
+            var i: Int = 0
+            while i < 4 && i < copyLen { outBuf[i] = desc.evBits[i]; i = i &+ 1 }
+        } else if ev == input_lib.EV_KEY {
+            var i: Int = 0
+            while i < 96 && i < copyLen { outBuf[i] = desc.keyBits[i]; i = i &+ 1 }
+        } else if ev == input_lib.EV_REL {
+            var i: Int = 0
+            while i < 2 && i < copyLen { outBuf[i] = desc.relBits[i]; i = i &+ 1 }
+        } else if ev == input_lib.EV_ABS {
+            var i: Int = 0
+            while i < 8 && i < copyLen { outBuf[i] = desc.absBits[i]; i = i &+ 1 }
+        }
+        if copyLen > 0 && !uaccess.archCopyOut(dataPtr, src: outBuf.span(), len: copyLen) { throw errno.EFAULT }
+        return 0
+    }
+    if nr >= 0x40 && nr < 0x80 {
+        // EVIOCGABS(abs)
+        let axis = (nr &- 0x40).to[Int]()
+        if axis < 64 {
+            let ai = desc.absInfo[axis]
+            var sp = outBuf.mutSpan()
+            putLE32(&sp, off: 0, v: ai.value.toWrapping[UInt32]())
+            putLE32(&sp, off: 4, v: ai.minimum.toWrapping[UInt32]())
+            putLE32(&sp, off: 8, v: ai.maximum.toWrapping[UInt32]())
+            putLE32(&sp, off: 12, v: ai.fuzz.toWrapping[UInt32]())
+            putLE32(&sp, off: 16, v: ai.flat.toWrapping[UInt32]())
+            putLE32(&sp, off: 20, v: ai.resolution.toWrapping[UInt32]())
+            if !uaccess.archCopyOut(dataPtr, src: outBuf.span(), len: 24) { throw errno.EFAULT }
+            return 0
+        }
+    }
+    if nr == 0x80 {
+        throw errno.EOPNOTSUPP
+    }
+    throw errno.ENOTTY
+}
+
+// MARK: - /dev/sndstat, /dev/dsp*, /dev/mixer* Read, Write, & OSS Ioctls
+
+public func handleSndstatRead(userBuf: UInt64, count: Int, offset: UInt64) throws(errno.Errno) -> Int {
+    var buf: [1024]UInt8 = [0; 1024]
+    var sp = buf.mutSpan()
+    let total = sound_svc.sndstatFormat(&sp)
+    let off = offset.to[Int]()
+    if off >= total || count <= 0 { return 0 }
+    var n = total &- off
+    if n > count { n = count }
+    let sub = buf.span().slice(from: off, to: off &+ n) ?? buf.span()
+    if !uaccess.archCopyOut(userBuf, src: sub, len: n) { throw errno.EFAULT }
+    n
+}
+
+public func handleDspRead(clientId: UInt32, userBuf: UInt64, count: Int) using exec_sched.Sleepable throws(errno.Errno) -> UInt64 {
+    var done: Int = 0
+    var kbuf: [1024]UInt8 = [0; 1024]
+    while done < count {
+        let step = if count &- done < 1024 { count &- done } else { 1024 }
+        var kSp = kbuf.mutSpan()
+        let got = try sound_svc.dspRead(clientId, dst: &kSp, len: step)
+        if got <= 0 { break }
+        if !uaccess.archCopyOut(userBuf &+ done.to[UInt64](), src: kbuf.span(), len: got) {
+            throw errno.EFAULT
+        }
+        done = done &+ got
+    }
+    done.to[UInt64]()
+}
+
+public func handleDspWrite(clientId: UInt32, userBuf: UInt64, count: Int) using exec_sched.Sleepable throws(errno.Errno) -> UInt64 {
+    var done: Int = 0
+    var kbuf: [1024]UInt8 = [0; 1024]
+    while done < count {
+        let step = if count &- done < 1024 { count &- done } else { 1024 }
+        var kSp = kbuf.mutSpan()
+        if !uaccess.archCopyIn(userBuf &+ done.to[UInt64](), dst: &kSp, len: step) {
+            throw errno.EFAULT
+        }
+        let sent = try sound_svc.dspWrite(clientId, src: kbuf.span(), len: step)
+        if sent <= 0 { break }
+        done = done &+ sent
+    }
+    done.to[UInt64]()
+}
+
+func handleOssSysinfo(dataPtr: UInt64) throws(errno.Errno) {
+    let st = sound_core.soundGetStats()
+    var buf: [1280]UInt8 = [0; 1280]
+    var sp = buf.mutSpan()
+    copyStrAt(&sp, off: av.OSS_SYSINFO_OFF_PRODUCT, maxLen: 32, s: "VestraBSD OSS")
+    copyStrAt(&sp, off: av.OSS_SYSINFO_OFF_VERSION, maxLen: 32, s: "4.0")
+    putLE32(&sp, off: av.OSS_SYSINFO_OFF_VERSIONNUM, v: sound_lib.OSS_VERSION_NUM.toWrapping[UInt32]())
+    putLE32(&sp, off: av.OSS_SYSINFO_OFF_NUMAUDIOS, v: st.devices)
+    putLE32(&sp, off: av.OSS_SYSINFO_OFF_NUMMIXERS, v: st.devices)
+    putLE32(&sp, off: av.OSS_SYSINFO_OFF_NUMCARDS, v: st.devices)
+    putLE32(&sp, off: av.OSS_SYSINFO_OFF_NUMAUDIOENGINES, v: st.devices)
+    copyStrAt(&sp, off: av.OSS_SYSINFO_OFF_LICENSE, maxLen: 16, s: "BSD")
+    if !uaccess.archCopyOut(dataPtr, src: buf.span(), len: av.OSS_SYSINFO_SIZE) { throw errno.EFAULT }
+}
+
+func handleOssAudioinfo(defaultUnit: UInt32, dataPtr: UInt64) throws(errno.Errno) {
+    let reqDev = if let v = uaccess.archCopyInU32(dataPtr) { v.toWrapping[Int32]() } else { throw errno.EFAULT }
+    let unit: UInt32 = if reqDev < 0 { defaultUnit } else { reqDev.toWrapping[UInt32]() }
+    let d = if let dev = sound_core.soundGetDev(unit) { dev } else { throw errno.ENXIO }
+    var buf: [1200]UInt8 = [0; 1200]
+    var sp = buf.mutSpan()
+    putLE32(&sp, off: av.OSS_AUDIOINFO_OFF_DEV, v: unit)
+    copyBytesAt(&sp, off: av.OSS_AUDIOINFO_OFF_NAME, maxLen: 64, src: d.name.span(), srcLen: d.nameLen)
+    putLE32(&sp, off: av.OSS_AUDIOINFO_OFF_CAPS, v: sound_lib.PCM_CAP_DEFAULT.toWrapping[UInt32]())
+    putLE32(&sp, off: av.OSS_AUDIOINFO_OFF_IFORMATS, v: sound_lib.AFMT_SUPPORTED_MASK)
+    putLE32(&sp, off: av.OSS_AUDIOINFO_OFF_OFORMATS, v: sound_lib.AFMT_SUPPORTED_MASK)
+    putLE32(&sp, off: av.OSS_AUDIOINFO_OFF_CARD_NUMBER, v: unit)
+    putLE32(&sp, off: av.OSS_AUDIOINFO_OFF_MIXER_DEV, v: unit)
+    putLE32(&sp, off: av.OSS_AUDIOINFO_OFF_ENABLED, v: 1)
+    putLE32(&sp, off: av.OSS_AUDIOINFO_OFF_MIN_RATE, v: 8000)
+    putLE32(&sp, off: av.OSS_AUDIOINFO_OFF_MAX_RATE, v: 192000)
+    putLE32(&sp, off: av.OSS_AUDIOINFO_OFF_MIN_CHANNELS, v: 1)
+    putLE32(&sp, off: av.OSS_AUDIOINFO_OFF_MAX_CHANNELS, v: 2)
+    copyDevNodeAt(&sp, off: av.OSS_AUDIOINFO_OFF_HANDLE, maxLen: 32, prefix: "pcm", unit: unit)
+    copyDevNodeAt(&sp, off: av.OSS_AUDIOINFO_OFF_DEVNODE, maxLen: 32, prefix: "/dev/dsp", unit: unit)
+    if !uaccess.archCopyOut(dataPtr, src: buf.span(), len: av.OSS_AUDIOINFO_SIZE) { throw errno.EFAULT }
+}
+
+func handleOssMixerinfo(defaultUnit: UInt32, dataPtr: UInt64) throws(errno.Errno) {
+    let reqDev = if let v = uaccess.archCopyInU32(dataPtr) { v.toWrapping[Int32]() } else { throw errno.EFAULT }
+    let unit: UInt32 = if reqDev < 0 { defaultUnit } else { reqDev.toWrapping[UInt32]() }
+    let d = if let dev = sound_core.soundGetDev(unit) { dev } else { throw errno.ENXIO }
+    var buf: [1152]UInt8 = [0; 1152]
+    var sp = buf.mutSpan()
+    putLE32(&sp, off: av.OSS_MIXERINFO_OFF_DEV, v: unit)
+    copyDevNodeAt(&sp, off: av.OSS_MIXERINFO_OFF_ID, maxLen: 16, prefix: "mixer", unit: unit)
+    copyBytesAt(&sp, off: av.OSS_MIXERINFO_OFF_NAME, maxLen: 32, src: d.name.span(), srcLen: d.nameLen)
+    putLE32(&sp, off: av.OSS_MIXERINFO_OFF_CARD_NUMBER, v: unit)
+    copyDevNodeAt(&sp, off: av.OSS_MIXERINFO_OFF_HANDLE, maxLen: 32, prefix: "mixer", unit: unit)
+    putLE32(&sp, off: av.OSS_MIXERINFO_OFF_ENABLED, v: 1)
+    copyDevNodeAt(&sp, off: av.OSS_MIXERINFO_OFF_DEVNODE, maxLen: 32, prefix: "/dev/mixer", unit: unit)
+    if !uaccess.archCopyOut(dataPtr, src: buf.span(), len: av.OSS_MIXERINFO_SIZE) { throw errno.EFAULT }
+}
+
+public func handleDspIoctl(
+    clientId: UInt32,
+    com: UInt64,
+    dataPtr: UInt64
+) using exec_sched.Sleepable throws(errno.Errno) -> UInt64 {
+    let (ok, unit, revoked, params) = sound_svc.dspClientInfo(clientId)
+    if !ok { throw errno.EBADF }
+    if revoked || !sound_core.soundIsActive(unit) { throw errno.ENXIO }
+
+    if com == av.OSS_GETVERSION {
+        if !uaccess.archCopyOutU32(dataPtr, sound_lib.OSS_VERSION_NUM.toWrapping[UInt32]()) { throw errno.EFAULT }
+        return 0
+    }
+    if com == av.SNDCTL_SYSINFO {
+        try handleOssSysinfo(dataPtr: dataPtr)
+        return 0
+    }
+    if com == av.SNDCTL_AUDIOINFO {
+        try handleOssAudioinfo(defaultUnit: unit, dataPtr: dataPtr)
+        return 0
+    }
+    if com == av.SNDCTL_MIXERINFO {
+        try handleOssMixerinfo(defaultUnit: unit, dataPtr: dataPtr)
+        return 0
+    }
+    if com == av.SNDCTL_DSP_RESET {
+        try sound_svc.dspReset(clientId)
+        return 0
+    }
+    if com == av.SNDCTL_DSP_SYNC || com == av.SNDCTL_DSP_POST || com == av.SNDCTL_DSP_SETDUPLEX || com == av.SNDCTL_DSP_NONBLOCK {
+        return 0
+    }
+    if com == av.SNDCTL_DSP_GETFMTS {
+        if !uaccess.archCopyOutU32(dataPtr, sound_lib.AFMT_SUPPORTED_MASK) { throw errno.EFAULT }
+        return 0
+    }
+    if com == av.SNDCTL_DSP_SETFMT {
+        let req = if let v = uaccess.archCopyInU32(dataPtr) { v } else { throw errno.EFAULT }
+        let actual = try sound_svc.dspSetFmt(clientId, reqFmt: req)
+        if !uaccess.archCopyOutU32(dataPtr, actual) { throw errno.EFAULT }
+        return 0
+    }
+    if com == av.SNDCTL_DSP_SPEED {
+        let req = if let v = uaccess.archCopyInU32(dataPtr) { v } else { throw errno.EFAULT }
+        let actual = try sound_svc.dspSetSpeed(clientId, reqRate: req)
+        if !uaccess.archCopyOutU32(dataPtr, actual) { throw errno.EFAULT }
+        return 0
+    }
+    if com == av.SNDCTL_DSP_CHANNELS {
+        let req = if let v = uaccess.archCopyInU32(dataPtr) { v.toWrapping[Int32]() } else { throw errno.EFAULT }
+        let actual = try sound_svc.dspSetChannels(clientId, reqCh: req)
+        if !uaccess.archCopyOutU32(dataPtr, actual.toWrapping[UInt32]()) { throw errno.EFAULT }
+        return 0
+    }
+    if com == av.SNDCTL_DSP_STEREO {
+        let req = if let v = uaccess.archCopyInU32(dataPtr) { v } else { throw errno.EFAULT }
+        let actual = try sound_svc.dspSetChannels(clientId, reqCh: if req != 0 { 2 } else { 1 })
+        if !uaccess.archCopyOutU32(dataPtr, if actual >= 2 { 1 } else { 0 }) { throw errno.EFAULT }
+        return 0
+    }
+    if com == av.SNDCTL_DSP_SETFRAGMENT {
+        let req = if let v = uaccess.archCopyInU32(dataPtr) { v } else { throw errno.EFAULT }
+        let actual = try sound_svc.dspSetFragment(clientId, rawFrag: req)
+        if !uaccess.archCopyOutU32(dataPtr, actual) { throw errno.EFAULT }
+        return 0
+    }
+    if com == av.SNDCTL_DSP_GETBLKSIZE {
+        if !uaccess.archCopyOutU32(dataPtr, params.fragSize) { throw errno.EFAULT }
+        return 0
+    }
+    if com == av.SNDCTL_DSP_GETCAPS {
+        if !uaccess.archCopyOutU32(dataPtr, sound_lib.PCM_CAP_DEFAULT.toWrapping[UInt32]()) { throw errno.EFAULT }
+        return 0
+    }
+    if com == av.SNDCTL_DSP_GETOSPACE || com == av.SNDCTL_DSP_GETISPACE {
+        let (frags, total, fsz, bytes) = try sound_svc.dspGetSpace(clientId)
+        var buf: [16]UInt8 = [0; 16]
+        var sp = buf.mutSpan()
+        putLE32(&sp, off: 0, v: frags.toWrapping[UInt32]())
+        putLE32(&sp, off: 4, v: total.toWrapping[UInt32]())
+        putLE32(&sp, off: 8, v: fsz.toWrapping[UInt32]())
+        putLE32(&sp, off: 12, v: bytes.toWrapping[UInt32]())
+        if !uaccess.archCopyOut(dataPtr, src: buf.span(), len: 16) { throw errno.EFAULT }
+        return 0
+    }
+    if com == av.SNDCTL_DSP_GETOPTR || com == av.SNDCTL_DSP_GETIPTR {
+        let (bytes, blocks, ptrVal) = try sound_svc.dspGetPtr(clientId, isOut: com == av.SNDCTL_DSP_GETOPTR)
+        var buf: [12]UInt8 = [0; 12]
+        var sp = buf.mutSpan()
+        putLE32(&sp, off: 0, v: bytes.toWrapping[UInt32]())
+        putLE32(&sp, off: 4, v: blocks.toWrapping[UInt32]())
+        putLE32(&sp, off: 8, v: ptrVal.toWrapping[UInt32]())
+        if !uaccess.archCopyOut(dataPtr, src: buf.span(), len: 12) { throw errno.EFAULT }
+        return 0
+    }
+    if com == av.SNDCTL_DSP_GETODELAY {
+        if !uaccess.archCopyOutU32(dataPtr, 0) { throw errno.EFAULT }
+        return 0
+    }
+    throw errno.ENOTTY
+}
+
+public func handleMixerIoctl(
+    clientId: UInt32,
+    com: UInt64,
+    dataPtr: UInt64
+) throws(errno.Errno) -> UInt64 {
+    let unit = try sound_svc.mixerClientUnit(clientId)
+    if com == av.OSS_GETVERSION {
+        if !uaccess.archCopyOutU32(dataPtr, sound_lib.OSS_VERSION_NUM.toWrapping[UInt32]()) { throw errno.EFAULT }
+        return 0
+    }
+    if com == av.SNDCTL_SYSINFO {
+        try handleOssSysinfo(dataPtr: dataPtr)
+        return 0
+    }
+    if com == av.SNDCTL_AUDIOINFO {
+        try handleOssAudioinfo(defaultUnit: unit, dataPtr: dataPtr)
+        return 0
+    }
+    if com == av.SNDCTL_MIXERINFO {
+        try handleOssMixerinfo(defaultUnit: unit, dataPtr: dataPtr)
+        return 0
+    }
+    if com == av.SOUND_MIXER_READ_DEVMASK || com == av.SOUND_MIXER_READ_STEREODEVS {
+        if !uaccess.archCopyOutU32(dataPtr, sound_lib.MIXER_DEVMASK_DEFAULT.toWrapping[UInt32]()) { throw errno.EFAULT }
+        return 0
+    }
+    if com == av.SOUND_MIXER_READ_RECMASK {
+        if !uaccess.archCopyOutU32(dataPtr, sound_lib.MIXER_RECMASK_DEFAULT.toWrapping[UInt32]()) { throw errno.EFAULT }
+        return 0
+    }
+    if com == av.SOUND_MIXER_READ_CAPS {
+        if !uaccess.archCopyOutU32(dataPtr, 0) { throw errno.EFAULT }
+        return 0
+    }
+    if com == av.SOUND_MIXER_READ_RECSRC {
+        let m = try sound_svc.mixerReadRecSrc(clientId)
+        if !uaccess.archCopyOutU32(dataPtr, m.toWrapping[UInt32]()) { throw errno.EFAULT }
+        return 0
+    }
+    if com == av.SOUND_MIXER_WRITE_RECSRC {
+        let req = if let v = uaccess.archCopyInU32(dataPtr) { v.toWrapping[Int32]() } else { throw errno.EFAULT }
+        let eff = try sound_svc.mixerWriteRecSrc(clientId, mask: req)
+        if !uaccess.archCopyOutU32(dataPtr, eff.toWrapping[UInt32]()) { throw errno.EFAULT }
+        return 0
+    }
+
+    let grp = (com >> 8) & 0xff
+    let nr = (com & 0xff).to[Int]()
+    let dir = (com >> 29) & 0x07
+    if grp == 0x4d && nr < sound_lib.SOUND_MIXER_NRDEVICES { // 'M'
+        if dir == 2 { // IOC_OUT -> SOUND_MIXER_READ_*
+            let v = try sound_svc.mixerReadChannel(clientId, ch: nr)
+            if !uaccess.archCopyOutU32(dataPtr, v.toWrapping[UInt32]()) { throw errno.EFAULT }
+            return 0
+        }
+        if dir == 6 || dir == 4 { // IOC_INOUT / IOC_IN -> SOUND_MIXER_WRITE_*
+            let req = if let v = uaccess.archCopyInU32(dataPtr) { v.toWrapping[Int32]() } else { throw errno.EFAULT }
+            let eff = try sound_svc.mixerWriteChannel(clientId, ch: nr, val: req)
+            if !uaccess.archCopyOutU32(dataPtr, eff.toWrapping[UInt32]()) { throw errno.EFAULT }
+            return 0
+        }
+    }
+    throw errno.ENOTTY
+}

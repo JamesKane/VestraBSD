@@ -1,0 +1,239 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Layer 4 Zero-Unsafe Input Device Registry & Event Bus (Track H1 + H2,
+// docs/lld/input.md). Connects VirtIO Input and USB HID drivers to L5 evdev.
+
+module drivers.input_core
+forbid RawMemory, Mmio, Asm, Extern
+
+import core.exec_sched
+import core.lease
+import foundation.sync
+import input_lib
+
+public const INPUT_MAX_DEVS: Int = 16
+public const INPUT_UNIT_NONE: UInt32 = 0xffff_ffff
+
+public struct InputDevDesc {
+    public var active: Bool
+    public var unit: UInt32
+    public var leaseId: UInt32
+    public var isVirtio: Bool
+    public var isUsb: Bool
+    public var kind: input_lib.InputDevKind
+    public var bustype: UInt16
+    public var vendor: UInt16
+    public var product: UInt16
+    public var version: UInt16
+    public var name: [64]UInt8
+    public var nameLen: Int
+    public var phys: [64]UInt8
+    public var physLen: Int
+    public var uniq: [32]UInt8
+    public var uniqLen: Int
+    public var evBits: [4]UInt8
+    public var keyBits: [96]UInt8
+    public var relBits: [2]UInt8
+    public var absBits: [8]UInt8
+    public var propBits: [4]UInt8
+    public var absInfo: [64]input_lib.AbsInfo
+
+    public comptime static func empty() -> InputDevDesc {
+        InputDevDesc(
+            active: false,
+            unit: INPUT_UNIT_NONE,
+            leaseId: lease.LEASE_NONE,
+            isVirtio: false,
+            isUsb: false,
+            kind: .keyboard,
+            bustype: 0,
+            vendor: 0,
+            product: 0,
+            version: 0,
+            name: [0; 64],
+            nameLen: 0,
+            phys: [0; 64],
+            physLen: 0,
+            uniq: [0; 32],
+            uniqLen: 0,
+            evBits: [0; 4],
+            keyBits: [0; 96],
+            relBits: [0; 2],
+            absBits: [0; 8],
+            propBits: [0; 4],
+            absInfo: [input_lib.AbsInfo.empty(); 64]
+        )
+    }
+
+    public inout func setNameStr(_ s: Str) {
+        let sp = s.bytes()
+        var n = sp.count
+        if n > 63 { n = 63 }
+        var i: Int = 0
+        while i < n {
+            self.name[i] = sp.get(i) ?? 0
+            i = i &+ 1
+        }
+        self.name[n] = 0
+        self.nameLen = n
+    }
+
+    public inout func setPhysStr(_ s: Str) {
+        let sp = s.bytes()
+        var n = sp.count
+        if n > 63 { n = 63 }
+        var i: Int = 0
+        while i < n {
+            self.phys[i] = sp.get(i) ?? 0
+            i = i &+ 1
+        }
+        self.phys[n] = 0
+        self.physLen = n
+    }
+}
+
+public struct InputStats {
+    public var devices: UInt32
+    public var virtioDevices: UInt32
+    public var usbHidDevices: UInt32
+    public var totalEvents: UInt64
+    public var lastUnbindLedgerRem: UInt32
+
+    public comptime static func empty() -> InputStats {
+        InputStats(devices: 0, virtioDevices: 0, usbHidDevices: 0, totalEvents: 0, lastUnbindLedgerRem: 0)
+    }
+}
+
+struct InputCoreState {
+    var devs: [16]InputDevDesc
+    var totalEvents: UInt64
+    var lastUnbindLedgerRem: UInt32
+    var onEvent: (fn(UInt32, input_lib.EvEvent) -> Unit)?
+    var onUnregister: (fn(UInt32) -> Unit)?
+
+    comptime static func empty() -> InputCoreState {
+        InputCoreState(
+            devs: [InputDevDesc.empty(); 16],
+            totalEvents: 0,
+            lastUnbindLedgerRem: 0,
+            onEvent: nil,
+            onUnregister: nil
+        )
+    }
+}
+
+static gInputCore: sync.SpinLock[InputCoreState] = sync.SpinLock[InputCoreState].make(InputCoreState.empty())
+
+public func inputRegisterServiceHooks(
+    onEvent: fn(UInt32, input_lib.EvEvent) -> Unit,
+    onUnregister: fn(UInt32) -> Unit
+) {
+    gInputCore.withLock({ st =>
+        st.onEvent = onEvent
+        st.onUnregister = onUnregister
+    })
+}
+
+public func inputRegister(_ desc: InputDevDesc) -> UInt32 {
+    let unit: UInt32 = gInputCore.withLock({ st =>
+        var i: Int = 0
+        while i < INPUT_MAX_DEVS {
+            if !st.devs[i].active {
+                var d = copy desc
+                d.active = true
+                d.unit = i.toWrapping[UInt32]()
+                st.devs[i] = d
+                return i.toWrapping[UInt32]()
+            }
+            i = i &+ 1
+        }
+        INPUT_UNIT_NONE
+    })
+    unit
+}
+
+public func inputUnregister(_ unit: UInt32) {
+    if unit == INPUT_UNIT_NONE || unit.to[Int]() >= INPUT_MAX_DEVS { return }
+    let idx = unit.to[Int]()
+    let cb: (fn(UInt32) -> Unit)? = gInputCore.withLock({ st =>
+        if !st.devs[idx].active { return nil }
+        st.devs[idx].active = false
+        st.devs[idx].leaseId = lease.LEASE_NONE
+        st.onUnregister
+    })
+    if let f = cb {
+        f(unit)
+    }
+}
+
+func nowNs() -> UInt64 {
+    let freq = exec_sched.ticksFreq()
+    let ticks = exec_sched.ticksNow()
+    if freq == 0 { return ticks }
+    (ticks / freq) * 1_000_000_000 &+ ((ticks % freq) * 1_000_000_000) / freq
+}
+
+public func inputPushEvent(unit: UInt32, evType: UInt16, code: UInt16, value: Int32) {
+    if unit == INPUT_UNIT_NONE || unit.to[Int]() >= INPUT_MAX_DEVS { return }
+    let idx = unit.to[Int]()
+    let ev = input_lib.EvEvent(timeNs: nowNs(), evType: evType, code: code, value: value)
+    let cb: (fn(UInt32, input_lib.EvEvent) -> Unit)? = gInputCore.withLock({ st =>
+        if !st.devs[idx].active { return nil }
+        st.totalEvents = st.totalEvents &+ 1
+        st.onEvent
+    })
+    if let f = cb {
+        f(unit, ev)
+    }
+}
+
+public func inputGetDev(_ unit: UInt32) -> InputDevDesc? {
+    if unit == INPUT_UNIT_NONE || unit.to[Int]() >= INPUT_MAX_DEVS { return nil }
+    let idx = unit.to[Int]()
+    gInputCore.withLock({ st =>
+        if st.devs[idx].active { copy st.devs[idx] } else { nil }
+    })
+}
+
+public func inputIsActive(_ unit: UInt32) -> Bool {
+    if unit == INPUT_UNIT_NONE || unit.to[Int]() >= INPUT_MAX_DEVS { return false }
+    let idx = unit.to[Int]()
+    gInputCore.withLock({ st => st.devs[idx].active })
+}
+
+public func inputForceUnbind(unit: UInt32) -> Int? {
+    if unit == INPUT_UNIT_NONE || unit.to[Int]() >= INPUT_MAX_DEVS { return nil }
+    let idx = unit.to[Int]()
+    let lid: UInt32 = gInputCore.withLock({ st =>
+        if st.devs[idx].active { st.devs[idx].leaseId } else { lease.LEASE_NONE }
+    })
+    if lid == lease.LEASE_NONE { return nil }
+    let rep = lease.leaseEnd(lid, cause: .asked)
+    gInputCore.withLock({ st => st.lastUnbindLedgerRem = rep.leakedGrants.toWrapping[UInt32]() })
+    rep.leakedGrants
+}
+
+public func inputGetStats() -> InputStats {
+    gInputCore.withLock({ st =>
+        var devs: UInt32 = 0
+        var vt: UInt32 = 0
+        var usb: UInt32 = 0
+        var i: Int = 0
+        while i < INPUT_MAX_DEVS {
+            if st.devs[i].active {
+                devs = devs &+ 1
+                if st.devs[i].isVirtio { vt = vt &+ 1 }
+                if st.devs[i].isUsb { usb = usb &+ 1 }
+            }
+            i = i &+ 1
+        }
+        InputStats(
+            devices: devs,
+            virtioDevices: vt,
+            usbHidDevices: usb,
+            totalEvents: st.totalEvents,
+            lastUnbindLedgerRem: st.lastUnbindLedgerRem
+        )
+    })
+}

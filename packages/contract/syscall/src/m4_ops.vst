@@ -21,9 +21,11 @@ import std.endian
 import proc.table
 import signals
 import svc_event.event
+import svc_input.input_svc
 import svc_net.bpf
 import svc_net.ipc
 import svc_net.socket
+import svc_sound.sound_svc
 import svc_net.transport
 import tcplib
 import vfs.fd
@@ -92,6 +94,12 @@ public func m4OnFileClose(kind: UInt8, fileId: UInt32, auxId: UInt32) {
         }
     } else if kind == fd.FILE_BPF {
         bpf.bpfClose(auxId)
+    } else if kind == fd.FILE_EVDEV {
+        input_svc.inputClientClose(auxId)
+    } else if kind == fd.FILE_DSP {
+        sound_svc.dspClose(auxId)
+    } else if kind == fd.FILE_MIXER {
+        sound_svc.mixerClose(auxId)
     }
 }
 

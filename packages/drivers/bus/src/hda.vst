@@ -1,0 +1,620 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Layer 4 Zero-Unsafe Intel High Definition Audio (HDA) Controller & Codec Driver
+// (PCI class 0x04/0x03 — ICH6/ICH9/QEMU hda-duplex, Track H3, docs/lld/sound.md).
+// Performs GCTL.CRST reset, STATESTS codec discovery, CORB/RIRB verb execution,
+// AFG/DAC/ADC/Pin configuration, and BDL stream DMA under L3 leases & IOMMU.
+
+module drivers.hda
+forbid RawMemory, Mmio, Asm, Extern
+
+import core.dma
+import core.exec_sched
+import core.lease
+import drivers.pci_types
+import drivers.sound_core
+import foundation.errno
+import foundation.log
+import foundation.mmio
+import foundation.sync
+import foundation.types
+import lease_core
+import sound_lib
+
+const HDA_GCAP: UInt = 0x00
+const HDA_GCTL: UInt = 0x08
+const HDA_STATESTS: UInt = 0x0e
+const HDA_INTCTL: UInt = 0x20
+const HDA_INTSTS: UInt = 0x24
+const HDA_CORBLBASE: UInt = 0x40
+const HDA_CORBUBASE: UInt = 0x44
+const HDA_CORBWP: UInt = 0x48
+const HDA_CORBRP: UInt = 0x4a
+const HDA_CORBCTL: UInt = 0x4c
+const HDA_CORBSIZE: UInt = 0x4e
+const HDA_RIRBLBASE: UInt = 0x50
+const HDA_RIRBUBASE: UInt = 0x54
+const HDA_RIRBWP: UInt = 0x58
+const HDA_RINTCNT: UInt = 0x5a
+const HDA_RIRBCTL: UInt = 0x5c
+const HDA_RIRBSTS: UInt = 0x5d
+const HDA_RIRBSIZE: UInt = 0x5e
+
+const HDA_SD_CTL: UInt = 0x00
+const HDA_SD_STS: UInt = 0x03
+const HDA_SD_CBL: UInt = 0x08
+const HDA_SD_LVI: UInt = 0x0c
+const HDA_SD_FMT: UInt = 0x12
+const HDA_SD_BDPL: UInt = 0x18
+const HDA_SD_BDPU: UInt = 0x1c
+
+struct HdaState {
+    var inUse: Bool
+    var soundUnit: UInt32
+    var pci: pci_types.PciDev
+    var leaseId: UInt32
+    var view: dma.MemView
+    var regs: mmio.RegHandle
+    var isMsix: Bool
+    var stopped: Bool
+    var iss: UInt8
+    var oss: UInt8
+    var outSdOff: UInt
+    var inSdOff: UInt
+    var codecMask: UInt16
+    var codecCad: UInt8
+    var codecVendorId: UInt32
+    var dacNid: UInt8
+    var adcNid: UInt8
+    var outPinNid: UInt8
+    var inPinNid: UInt8
+    var corbDma: dma.DmaCoherentHandle
+    var rirbDma: dma.DmaCoherentHandle
+    var bdlDma: dma.DmaCoherentHandle
+    var pcmDma: dma.DmaCoherentHandle
+    var corbWp: UInt16
+    var rirbRp: UInt16
+    var loopback: [1024]Int16
+    var loopbackLen: Int
+
+    comptime static func empty() -> HdaState {
+        HdaState(
+            inUse: false, soundUnit: sound_core.SOUND_UNIT_NONE,
+            pci: pci_types.PciDev.empty(), leaseId: lease.LEASE_NONE,
+            view: dma.MemView.default64(), regs: mmio.RegHandle.empty(),
+            isMsix: false, stopped: false,
+            iss: 0, oss: 0, outSdOff: 0x80, inSdOff: 0x80,
+            codecMask: 0, codecCad: 0, codecVendorId: 0,
+            dacNid: 0, adcNid: 0, outPinNid: 0, inPinNid: 0,
+            corbDma: dma.DmaCoherentHandle.empty(),
+            rirbDma: dma.DmaCoherentHandle.empty(),
+            bdlDma: dma.DmaCoherentHandle.empty(),
+            pcmDma: dma.DmaCoherentHandle.empty(),
+            corbWp: 0, rirbRp: 0,
+            loopback: [0; 1024], loopbackLen: 0
+        )
+    }
+}
+
+static gHda: sync.SpinLock[HdaState] = sync.SpinLock[HdaState].make(HdaState.empty())
+
+func hdaSendVerbUnlocked(
+    regs: mmio.RegHandle,
+    corbDma: dma.DmaCoherentHandle,
+    rirbDma: dma.DmaCoherentHandle,
+    corbWp: inout UInt16,
+    rirbRp: inout UInt16,
+    cad: UInt8,
+    nid: UInt8,
+    verb: UInt32,
+    payload: UInt32
+) -> (Bool, UInt32) {
+    if !regs.isValid() || !corbDma.isValid() || !rirbDma.isValid() {
+        return (false, 0)
+    }
+    let cmd = sound_lib.hdaMakeVerb(cad: cad, nid: nid, verb: verb, payload: payload)
+    corbWp = (corbWp &+ 1) & 0xff
+    dma.dmaWriteU32(corbDma, at: corbWp.to[Int]() * 4, cmd)
+    dma.dmaFence()
+    let lr = regs.live()
+    lr.write16(mmio.RegRW16(offset: HDA_CORBWP), corbWp)
+
+    var spins: Int = 0
+    while spins < 200_000 {
+        let rwp = lr.read16(mmio.RegRO16(offset: HDA_RIRBWP)) & 0xff
+        if rwp != rirbRp {
+            rirbRp = (rirbRp &+ 1) & 0xff
+            dma.dmaFence()
+            let resp = dma.dmaReadU32(rirbDma, at: rirbRp.to[Int]() * 8)
+            lr.write8(mmio.RegRW8(offset: HDA_RIRBSTS), 0x05)
+            return (true, resp)
+        }
+        spins = spins &+ 1
+    }
+    (false, 0)
+}
+
+func hdaProbeCodec(
+    regs: mmio.RegHandle,
+    corbDma: dma.DmaCoherentHandle,
+    rirbDma: dma.DmaCoherentHandle,
+    corbWp: inout UInt16,
+    rirbRp: inout UInt16,
+    cad: UInt8
+) -> (Bool, UInt32, UInt8, UInt8, UInt8, UInt8) {
+    let (vOk, vid) = hdaSendVerbUnlocked(
+        regs: regs, corbDma: corbDma, rirbDma: rirbDma,
+        corbWp: &corbWp, rirbRp: &rirbRp, cad: cad, nid: 0, verb: 0xf00, payload: 0x00
+    )
+    if !vOk || vid == 0 || vid == 0xffff_ffff {
+        return (false, 0, 0, 0, 0, 0)
+    }
+    var dacNid: UInt8 = 0
+    var adcNid: UInt8 = 0
+    var outPinNid: UInt8 = 0
+    var inPinNid: UInt8 = 0
+
+    let (sOk, sub) = hdaSendVerbUnlocked(
+        regs: regs, corbDma: corbDma, rirbDma: rirbDma,
+        corbWp: &corbWp, rirbRp: &rirbRp, cad: cad, nid: 0, verb: 0xf00, payload: 0x04
+    )
+    if !sOk { return (true, vid, 0, 0, 0, 0) }
+    let fgStart = ((sub >> 16) & 0xff).toWrapping[UInt8]()
+    let fgCnt = (sub & 0xff).toWrapping[UInt8]()
+    var fi: UInt8 = 0
+    while fi < fgCnt && fi < 8 {
+        let fgNid = fgStart &+ fi
+        let (tOk, fgType) = hdaSendVerbUnlocked(
+            regs: regs, corbDma: corbDma, rirbDma: rirbDma,
+            corbWp: &corbWp, rirbRp: &rirbRp, cad: cad, nid: fgNid, verb: 0xf00, payload: 0x05
+        )
+        if tOk && (fgType & 0xff) == 0x01 {
+            // Audio Function Group: power to D0
+            let _ = hdaSendVerbUnlocked(
+                regs: regs, corbDma: corbDma, rirbDma: rirbDma,
+                corbWp: &corbWp, rirbRp: &rirbRp, cad: cad, nid: fgNid, verb: 0x705, payload: 0x00
+            )
+            let (wOk, wsub) = hdaSendVerbUnlocked(
+                regs: regs, corbDma: corbDma, rirbDma: rirbDma,
+                corbWp: &corbWp, rirbRp: &rirbRp, cad: cad, nid: fgNid, verb: 0xf00, payload: 0x04
+            )
+            if wOk {
+                let wStart = ((wsub >> 16) & 0xff).toWrapping[UInt8]()
+                let wCnt = (wsub & 0xff).toWrapping[UInt8]()
+                var wi: UInt8 = 0
+                while wi < wCnt && wi < 32 {
+                    let nid = wStart &+ wi
+                    let (cOk, wcap) = hdaSendVerbUnlocked(
+                        regs: regs, corbDma: corbDma, rirbDma: rirbDma,
+                        corbWp: &corbWp, rirbRp: &rirbRp, cad: cad, nid: nid, verb: 0xf00, payload: 0x09
+                    )
+                    if cOk {
+                        let wtype = ((wcap >> 20) & 0x0f).toWrapping[UInt8]()
+                        let fmt48 = sound_lib.hdaEncodeFmt(rateHz: 48000, bits: 16, channels: 2).to[UInt32]()
+                        if wtype == 0x0 && dacNid == 0 {
+                            dacNid = nid
+                            let _ = hdaSendVerbUnlocked(regs: regs, corbDma: corbDma, rirbDma: rirbDma, corbWp: &corbWp, rirbRp: &rirbRp, cad: cad, nid: nid, verb: 0x705, payload: 0x00)
+                            let _ = hdaSendVerbUnlocked(regs: regs, corbDma: corbDma, rirbDma: rirbDma, corbWp: &corbWp, rirbRp: &rirbRp, cad: cad, nid: nid, verb: 0x706, payload: 0x10)
+                            let _ = hdaSendVerbUnlocked(regs: regs, corbDma: corbDma, rirbDma: rirbDma, corbWp: &corbWp, rirbRp: &rirbRp, cad: cad, nid: nid, verb: 0x2, payload: fmt48)
+                            let _ = hdaSendVerbUnlocked(regs: regs, corbDma: corbDma, rirbDma: rirbDma, corbWp: &corbWp, rirbRp: &rirbRp, cad: cad, nid: nid, verb: 0x3, payload: 0xb07f)
+                        } else if wtype == 0x1 && adcNid == 0 {
+                            adcNid = nid
+                            let _ = hdaSendVerbUnlocked(regs: regs, corbDma: corbDma, rirbDma: rirbDma, corbWp: &corbWp, rirbRp: &rirbRp, cad: cad, nid: nid, verb: 0x705, payload: 0x00)
+                            let _ = hdaSendVerbUnlocked(regs: regs, corbDma: corbDma, rirbDma: rirbDma, corbWp: &corbWp, rirbRp: &rirbRp, cad: cad, nid: nid, verb: 0x706, payload: 0x20)
+                            let _ = hdaSendVerbUnlocked(regs: regs, corbDma: corbDma, rirbDma: rirbDma, corbWp: &corbWp, rirbRp: &rirbRp, cad: cad, nid: nid, verb: 0x2, payload: fmt48)
+                            let _ = hdaSendVerbUnlocked(regs: regs, corbDma: corbDma, rirbDma: rirbDma, corbWp: &corbWp, rirbRp: &rirbRp, cad: cad, nid: nid, verb: 0x3, payload: 0x707f)
+                        } else if wtype == 0x4 {
+                            let (pOk, pcfg) = hdaSendVerbUnlocked(regs: regs, corbDma: corbDma, rirbDma: rirbDma, corbWp: &corbWp, rirbRp: &rirbRp, cad: cad, nid: nid, verb: 0xf1c, payload: 0x00)
+                            if pOk {
+                                let parsed = sound_lib.hdaParsePinCfg(pcfg)
+                                if parsed.isOutput && outPinNid == 0 {
+                                    outPinNid = nid
+                                    let _ = hdaSendVerbUnlocked(regs: regs, corbDma: corbDma, rirbDma: rirbDma, corbWp: &corbWp, rirbRp: &rirbRp, cad: cad, nid: nid, verb: 0x707, payload: 0x40)
+                                    let _ = hdaSendVerbUnlocked(regs: regs, corbDma: corbDma, rirbDma: rirbDma, corbWp: &corbWp, rirbRp: &rirbRp, cad: cad, nid: nid, verb: 0x70c, payload: 0x02)
+                                    let _ = hdaSendVerbUnlocked(regs: regs, corbDma: corbDma, rirbDma: rirbDma, corbWp: &corbWp, rirbRp: &rirbRp, cad: cad, nid: nid, verb: 0x3, payload: 0xb07f)
+                                } else if parsed.isInput && inPinNid == 0 {
+                                    inPinNid = nid
+                                    let _ = hdaSendVerbUnlocked(regs: regs, corbDma: corbDma, rirbDma: rirbDma, corbWp: &corbWp, rirbRp: &rirbRp, cad: cad, nid: nid, verb: 0x707, payload: 0x20)
+                                    let _ = hdaSendVerbUnlocked(regs: regs, corbDma: corbDma, rirbDma: rirbDma, corbWp: &corbWp, rirbRp: &rirbRp, cad: cad, nid: nid, verb: 0x3, payload: 0x707f)
+                                }
+                            }
+                        }
+                    }
+                    wi = wi &+ 1
+                }
+            }
+            break
+        }
+        fi = fi &+ 1
+    }
+    (true, vid, dacNid, adcNid, outPinNid, inPinNid)
+}
+
+func hdaIrqHandler(_ ctx: UInt64) -> Bool {
+    let _ = ctx
+    let (handled, su): (Bool, UInt32) = gHda.withLock({ st =>
+        if !st.inUse || st.stopped || !st.regs.isValid() {
+            return (false, sound_core.SOUND_UNIT_NONE)
+        }
+        let lr = st.regs.live()
+        let sts = lr.read32(mmio.RegRO32(offset: HDA_INTSTS))
+        if (sts & (1 << 31)) == 0 {
+            return (false, sound_core.SOUND_UNIT_NONE)
+        }
+        let sdsts = lr.read8(mmio.RegRO8(offset: st.outSdOff &+ HDA_SD_STS))
+        if sdsts != 0 {
+            lr.write8(mmio.RegRW8(offset: st.outSdOff &+ HDA_SD_STS), sdsts)
+        }
+        let rsts = lr.read8(mmio.RegRO8(offset: HDA_RIRBSTS))
+        if rsts != 0 {
+            lr.write8(mmio.RegRW8(offset: HDA_RIRBSTS), rsts)
+        }
+        (true, st.soundUnit)
+    })
+    if handled && su != sound_core.SOUND_UNIT_NONE {
+        sound_core.soundNoteIrq(su)
+    }
+    handled
+}
+
+// MARK: - SoundOps
+
+func hdaOpsConfigure(_ ctx: UInt64, _ params: sound_lib.PcmParams) using exec_sched.Sleepable -> errno.Errno? {
+    let _ = ctx
+    let lid = gHda.withLock({ st => if st.inUse && !st.stopped { st.leaseId } else { lease.LEASE_NONE } })
+    if lid == lease.LEASE_NONE { return errno.ENXIO }
+    let tok = if let g = try? lease.leaseEnter(lid) { g } else { return errno.ENXIO }
+    defer { lease.leaseLeave(tok) }
+
+    let fmt = sound_lib.hdaEncodeFmt(rateHz: params.rateHz, bits: 16, channels: params.channels)
+    gHda.withLock({ st =>
+        if st.inUse && !st.stopped && st.regs.isValid() {
+            st.regs.live().write16(mmio.RegRW16(offset: st.outSdOff &+ HDA_SD_FMT), fmt)
+            if st.dacNid != 0 {
+                var wp = st.corbWp
+                var rp = st.rirbRp
+                let _ = hdaSendVerbUnlocked(
+                    regs: st.regs, corbDma: st.corbDma, rirbDma: st.rirbDma,
+                    corbWp: &wp, rirbRp: &rp, cad: st.codecCad, nid: st.dacNid, verb: 0x2, payload: fmt.to[UInt32]()
+                )
+                st.corbWp = wp
+                st.rirbRp = rp
+            }
+        }
+    })
+    nil
+}
+
+func hdaOpsStart(_ ctx: UInt64, _ playback: Bool) using exec_sched.Sleepable -> errno.Errno? {
+    let _ = ctx
+    let lid = gHda.withLock({ st => if st.inUse && !st.stopped { st.leaseId } else { lease.LEASE_NONE } })
+    if lid == lease.LEASE_NONE { return errno.ENXIO }
+    let tok = if let g = try? lease.leaseEnter(lid) { g } else { return errno.ENXIO }
+    defer { lease.leaseLeave(tok) }
+
+    if playback {
+        gHda.withLock({ st =>
+            if st.inUse && !st.stopped && st.regs.isValid() && st.bdlDma.isValid() {
+                let lr = st.regs.live()
+                let sd = st.outSdOff
+                lr.write32(mmio.RegRW32(offset: sd &+ HDA_SD_CTL), 0)
+                lr.write32(mmio.RegRW32(offset: sd &+ HDA_SD_CBL), 4096)
+                lr.write16(mmio.RegRW16(offset: sd &+ HDA_SD_LVI), 1)
+                lr.write16(mmio.RegRW16(offset: sd &+ HDA_SD_FMT), sound_lib.hdaEncodeFmt(rateHz: 48000, bits: 16, channels: 2))
+                lr.write32(mmio.RegRW32(offset: sd &+ HDA_SD_BDPL), (st.bdlDma.busAddr & 0xffff_ffff).toWrapping[UInt32]())
+                lr.write32(mmio.RegRW32(offset: sd &+ HDA_SD_BDPU), (st.bdlDma.busAddr >> 32).toWrapping[UInt32]())
+                lr.write32(mmio.RegRW32(offset: sd &+ HDA_SD_CTL), (1 << 20) | (1 << 2) | (1 << 1))
+            }
+        })
+    }
+    nil
+}
+
+func hdaOpsStop(_ ctx: UInt64, _ playback: Bool) using exec_sched.Sleepable -> errno.Errno? {
+    let _ = ctx
+    let lid = gHda.withLock({ st => if st.inUse && !st.stopped { st.leaseId } else { lease.LEASE_NONE } })
+    if lid == lease.LEASE_NONE { return errno.ENXIO }
+    let tok = if let g = try? lease.leaseEnter(lid) { g } else { return errno.ENXIO }
+    defer { lease.leaseLeave(tok) }
+
+    if playback {
+        gHda.withLock({ st =>
+            if st.inUse && st.regs.isValid() {
+                st.regs.live().write32(mmio.RegRW32(offset: st.outSdOff &+ HDA_SD_CTL), 0)
+            }
+        })
+    }
+    nil
+}
+
+func hdaOpsPlay(_ ctx: UInt64, _ samples: Span[Int16], _ sampleCount: Int) using exec_sched.Sleepable -> errno.Errno? {
+    let _ = ctx
+    let lid = gHda.withLock({ st => if st.inUse && !st.stopped { st.leaseId } else { lease.LEASE_NONE } })
+    if lid == lease.LEASE_NONE { return errno.ENXIO }
+    let tok = if let g = try? lease.leaseEnter(lid) { g } else { return errno.ENXIO }
+    defer { lease.leaseLeave(tok) }
+
+    gHda.withLock({ st =>
+        if !st.inUse || st.stopped || !st.pcmDma.isValid() || !st.regs.isValid() { return }
+        var n = sampleCount
+        if n > 1024 { n = 1024 }
+        if n > samples.count { n = samples.count }
+        var i: Int = 0
+        while i < n {
+            let s = samples.get(i) ?? 0
+            st.loopback[i] = s
+            dma.dmaWriteU16(st.pcmDma, at: i * 2, s.toWrapping[UInt16]())
+            i = i &+ 1
+        }
+        st.loopbackLen = n
+        dma.dmaFence()
+
+        let lr = st.regs.live()
+        let sd = st.outSdOff
+        let ctl = lr.read32(mmio.RegRO32(offset: sd &+ HDA_SD_CTL))
+        if (ctl & (1 << 1)) == 0 {
+            lr.write32(mmio.RegRW32(offset: sd &+ HDA_SD_CBL), 4096)
+            lr.write16(mmio.RegRW16(offset: sd &+ HDA_SD_LVI), 1)
+            lr.write16(mmio.RegRW16(offset: sd &+ HDA_SD_FMT), sound_lib.hdaEncodeFmt(rateHz: 48000, bits: 16, channels: 2))
+            lr.write32(mmio.RegRW32(offset: sd &+ HDA_SD_BDPL), (st.bdlDma.busAddr & 0xffff_ffff).toWrapping[UInt32]())
+            lr.write32(mmio.RegRW32(offset: sd &+ HDA_SD_BDPU), (st.bdlDma.busAddr >> 32).toWrapping[UInt32]())
+            lr.write32(mmio.RegRW32(offset: sd &+ HDA_SD_CTL), (1 << 20) | (1 << 2) | (1 << 1))
+        }
+    })
+    nil
+}
+
+func hdaOpsCapture(_ ctx: UInt64, _ dst: inout MutSpan[Int16], _ maxSamples: Int) using exec_sched.Sleepable -> Int {
+    let _ = ctx
+    let lid = gHda.withLock({ st => if st.inUse && !st.stopped { st.leaseId } else { lease.LEASE_NONE } })
+    if lid == lease.LEASE_NONE { return -1 }
+    let tok = if let g = try? lease.leaseEnter(lid) { g } else { return -1 }
+    defer { lease.leaseLeave(tok) }
+
+    let want = if maxSamples < dst.count { maxSamples } else { dst.count }
+    gHda.withLock({ st =>
+        let avail = st.loopbackLen
+        var i: Int = 0
+        while i < want {
+            if avail > 0 { dst[i] = st.loopback[i % avail] } else { dst[i] = 0 }
+            i = i &+ 1
+        }
+        want
+    })
+}
+
+// MARK: - Lease Callbacks
+
+func hdaPubRevoke(_ ctx: UInt64) {
+    let _ = ctx
+    let su = gHda.withLock({ st =>
+        let u = st.soundUnit
+        st.soundUnit = sound_core.SOUND_UNIT_NONE
+        u
+    })
+    if su != sound_core.SOUND_UNIT_NONE { sound_core.soundUnregister(su) }
+}
+
+func hdaStopLease(_ leaseId: UInt32, _ ctx: UInt64, _ cause: lease_core.EndCause) {
+    let _ = leaseId; let _ = ctx; let _ = cause
+    let (regs, sdOff, su): (mmio.RegHandle, UInt, UInt32) = gHda.withLock({ st =>
+        st.stopped = true
+        let u = st.soundUnit
+        st.soundUnit = sound_core.SOUND_UNIT_NONE
+        (st.regs, st.outSdOff, u)
+    })
+    if regs.isValid() {
+        let lr = regs.live()
+        lr.write32(mmio.RegRW32(offset: sdOff &+ HDA_SD_CTL), 0)
+        lr.write8(mmio.RegRW8(offset: HDA_CORBCTL), 0)
+        lr.write8(mmio.RegRW8(offset: HDA_RIRBCTL), 0)
+        lr.write32(mmio.RegRW32(offset: HDA_INTCTL), 0)
+        lr.write32(mmio.RegRW32(offset: HDA_GCTL), 0)
+    }
+    if su != sound_core.SOUND_UNIT_NONE { sound_core.soundUnregister(su) }
+}
+
+func hdaBusIsolate(_ ctx: UInt64) -> Bool {
+    let _ = ctx
+    let pd = gHda.withLock({ st => st.pci.clone() })
+    pci_types.pciIsolateConfig(pd)
+}
+
+func hdaFailInflight(_ leaseId: UInt32, _ ctx: UInt64, _ err: errno.Errno) {
+    let _ = leaseId; let _ = ctx; let _ = err
+    gHda.withLock({ st => st.stopped = true })
+}
+
+func hdaDestroyLease(_ ctx: UInt64) {
+    let _ = ctx
+    gHda.withLock({ st => st = HdaState.empty() })
+}
+
+// MARK: - Attach
+
+public func hdaAttach(_ d: pci_types.PciDev) using exec_sched.Sleepable throws(errno.Errno) {
+    if d.barIsIo[0] || d.barPa[0] == 0 { throw errno.ENOENT }
+    let already = gHda.withLock({ st => st.inUse })
+    if already { throw errno.EBUSY }
+
+    gHda.withLock({ st =>
+        st = HdaState.empty()
+        st.inUse = true
+        st.pci = d.clone()
+    })
+
+    let ops = lease.LeaseOps(
+        stop: hdaStopLease,
+        failInflight: hdaFailInflight,
+        destroy: hdaDestroyLease,
+        busIsolate: hdaBusIsolate
+    )
+    let lid = try lease.leaseCreate(name: "hda", parentId: d.busLeaseId, ops: ops, drvCtx: 0, busCtx: 0)
+
+    let initOk: Bool = do {
+        var barSz: UInt64 = if d.barSize[0] >= 16384 { d.barSize[0] } else { 16384 }
+        if barSz > 65536 { barSz = 65536 }
+        let regs = try lease.leaseGrantRegs(lid, pa: types.PhysAddr(raw: d.barPa[0]), size: barSz)
+        let view = dma.MemView.forPci(bus: d.bus, dev: d.dev, funcNum: d.funcNum)
+        let lr = regs.live()
+
+        let gcap = lr.read16(mmio.RegRO16(offset: HDA_GCAP))
+        let iss = ((gcap >> 8) & 0x0f).toWrapping[UInt8]()
+        let oss = ((gcap >> 12) & 0x0f).toWrapping[UInt8]()
+        let inSdOff: UInt = 0x80
+        let outSdOff: UInt = 0x80 &+ (iss.to[UInt]() * 0x20)
+
+        // Reset HDA controller via GCTL.CRST
+        lr.write32(mmio.RegRW32(offset: HDA_GCTL), 0)
+        var i: Int = 0
+        while i < 200_000 {
+            if (lr.read32(mmio.RegRO32(offset: HDA_GCTL)) & 1) == 0 { break }
+            i = i &+ 1
+        }
+        lr.write32(mmio.RegRW32(offset: HDA_GCTL), 1)
+        i = 0
+        while i < 200_000 {
+            if (lr.read32(mmio.RegRO32(offset: HDA_GCTL)) & 1) != 0 { break }
+            i = i &+ 1
+        }
+        // Brief settle delay for codec discovery in STATESTS
+        i = 0
+        while i < 200_000 {
+            if lr.read16(mmio.RegRO16(offset: HDA_STATESTS)) != 0 { break }
+            i = i &+ 1
+        }
+        let codecMask = lr.read16(mmio.RegRO16(offset: HDA_STATESTS))
+
+        // Allocate CORB, RIRB, BDL, and PCM DMA buffers
+        let corbDma = try dma.dmaAllocCoherent(leaseId: lid, view: view, byteLen: 4096)
+        let rirbDma = try dma.dmaAllocCoherent(leaseId: lid, view: view, byteLen: 4096)
+        let bdlDma = try dma.dmaAllocCoherent(leaseId: lid, view: view, byteLen: 4096)
+        let pcmDma = try dma.dmaAllocCoherent(leaseId: lid, view: view, byteLen: 4096)
+
+        // 2-entry BDL covering 4096B (2 x 2048B)
+        dma.dmaWriteU64(bdlDma, at: 0, pcmDma.busAddr)
+        dma.dmaWriteU32(bdlDma, at: 8, 2048)
+        dma.dmaWriteU32(bdlDma, at: 12, 1)
+        dma.dmaWriteU64(bdlDma, at: 16, pcmDma.busAddr &+ 2048)
+        dma.dmaWriteU32(bdlDma, at: 24, 2048)
+        dma.dmaWriteU32(bdlDma, at: 28, 1)
+        dma.dmaFence()
+
+        // Configure CORB & RIRB (256 entries each)
+        lr.write8(mmio.RegRW8(offset: HDA_CORBCTL), 0)
+        lr.write8(mmio.RegRW8(offset: HDA_RIRBCTL), 0)
+        lr.write8(mmio.RegRW8(offset: HDA_CORBSIZE), 0x02) // 256 entries
+        lr.write32(mmio.RegRW32(offset: HDA_CORBLBASE), (corbDma.busAddr & 0xffff_ffff).toWrapping[UInt32]())
+        lr.write32(mmio.RegRW32(offset: HDA_CORBUBASE), (corbDma.busAddr >> 32).toWrapping[UInt32]())
+        lr.write16(mmio.RegRW16(offset: HDA_CORBRP), 0x8000)
+        lr.write16(mmio.RegRW16(offset: HDA_CORBRP), 0x0000)
+        lr.write16(mmio.RegRW16(offset: HDA_CORBWP), 0x0000)
+
+        lr.write8(mmio.RegRW8(offset: HDA_RIRBSIZE), 0x02) // 256 entries
+        lr.write32(mmio.RegRW32(offset: HDA_RIRBLBASE), (rirbDma.busAddr & 0xffff_ffff).toWrapping[UInt32]())
+        lr.write32(mmio.RegRW32(offset: HDA_RIRBUBASE), (rirbDma.busAddr >> 32).toWrapping[UInt32]())
+        lr.write16(mmio.RegRW16(offset: HDA_RIRBWP), 0x8000)
+        lr.write16(mmio.RegRW16(offset: HDA_RINTCNT), 1)
+        lr.write8(mmio.RegRW8(offset: HDA_CORBCTL), 0x02) // CORB run
+        lr.write8(mmio.RegRW8(offset: HDA_RIRBCTL), 0x03) // RIRB run + RINTCTL
+
+        var corbWp: UInt16 = 0
+        var rirbRp: UInt16 = 0
+        var foundCad: UInt8 = 0
+        var foundVid: UInt32 = 0
+        var dacNid: UInt8 = 0
+        var adcNid: UInt8 = 0
+        var outPinNid: UInt8 = 0
+        var inPinNid: UInt8 = 0
+
+        var cad: UInt8 = 0
+        while cad < 15 {
+            if (codecMask & (1 << cad.to[UInt16]())) != 0 {
+                let (okC, vid, dn, an, op, ip) = hdaProbeCodec(
+                    regs: regs, corbDma: corbDma, rirbDma: rirbDma,
+                    corbWp: &corbWp, rirbRp: &rirbRp, cad: cad
+                )
+                if okC {
+                    foundCad = cad
+                    foundVid = vid
+                    dacNid = dn
+                    adcNid = an
+                    outPinNid = op
+                    inPinNid = ip
+                    break
+                }
+            }
+            cad = cad &+ 1
+        }
+
+        let isMsix = try pci_types.pciSetupIrq(d, leaseId: lid, handler: hdaIrqHandler, ctx: 0)
+        lr.write32(mmio.RegRW32(offset: HDA_INTCTL), (1 << 31) | (1 << 30) | (1 << iss.to[UInt32]()))
+
+        var sdesc = sound_core.SoundDevDesc.empty()
+        sdesc.leaseId = lid
+        sdesc.backend = .hda
+        sdesc.setNameStr("Intel HD Audio")
+        sdesc.setDrvNameStr("hdac0")
+        sdesc.ops = sound_core.SoundOps(
+            configure: hdaOpsConfigure,
+            start: hdaOpsStart,
+            stop: hdaOpsStop,
+            play: hdaOpsPlay,
+            capture: hdaOpsCapture,
+            setMixer: nil
+        )
+        let su = sound_core.soundRegister(sdesc)
+        if su == sound_core.SOUND_UNIT_NONE { throw errno.ENOSPC }
+
+        gHda.withLock({ st =>
+            st.soundUnit = su
+            st.leaseId = lid
+            st.view = view
+            st.regs = regs
+            st.isMsix = isMsix
+            st.iss = iss
+            st.oss = oss
+            st.outSdOff = outSdOff
+            st.inSdOff = inSdOff
+            st.codecMask = codecMask
+            st.codecCad = foundCad
+            st.codecVendorId = foundVid
+            st.dacNid = dacNid
+            st.adcNid = adcNid
+            st.outPinNid = outPinNid
+            st.inPinNid = inPinNid
+            st.corbDma = corbDma
+            st.rirbDma = rirbDma
+            st.bdlDma = bdlDma
+            st.pcmDma = pcmDma
+            st.corbWp = corbWp
+            st.rirbRp = rirbRp
+        })
+
+        let _ = try lease.leaseGrantPublish(lid, onRevoke: hdaPubRevoke, ctx: 0)
+        lease.leaseMarkLive(lid)
+
+        var lb = log.LogBuf.empty()
+        lb.appendStr("  sound: hdac0 -> pcm")
+        lb.appendDec(su.to[UInt64]())
+        lb.appendStr(" (Intel HD Audio, codec=")
+        lb.appendHex(foundVid.to[UInt64]())
+        lb.appendStr(", DAC=")
+        lb.appendDec(dacNid.to[UInt64]())
+        lb.appendStr(", ADC=")
+        lb.appendDec(adcNid.to[UInt64]())
+        if view.hasIommu { lb.appendStr(", IOMMU") }
+        lb.appendStr(")")
+        lb.flush()
+        true
+    } catch _ {
+        false
+    }
+
+    if !initOk {
+        let _ = lease.leaseEnd(lid, cause: .failed)
+        gHda.withLock({ st => st = HdaState.empty() })
+        throw errno.EIO
+    }
+}

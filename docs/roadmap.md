@@ -252,13 +252,14 @@ Each parallel track publishes a retrospective upon completion of its major phase
 - **G7:** NVIDIA Ada (RTX 4070) via `nvidia-nova` spec only (D15) — ✎ **`nvidia`** (D).
 - **G8:** Intel Gen 9.5 (`i915`, UHD 630) ported from AbyssBSD-v2 — ✎ **`i915`** (C, P).
 
-### Track H: Input and sound
-- **H1:** `/dev/input` + virtio keyboard/pointer (with G1) — ✎ **`input`** (I, C).
-- **H2:** USB HID (keyboards, mice, touchpads, game controllers; after M6 USB).
-- **H3:** `/dev/dsp` and mixer (virtio, HD Audio, USB audio) — ✎ **`sound`** (I, C, P).
+### Track H: Input and sound *(Complete — 2026-12-31)*
+- **H1:** `/dev/input` (`evdev`) + PCI `virtio-input` (`virtio-keyboard`/`mouse`/`tablet`/`multitouch`) — ✎ [**`input`**](lld/input.md) (I, C). **Done (2026-12-31).**
+- **H2:** Multi-device USB HID under xHCI (keyboards, mice, tablets, touchpads, game controllers -> `/dev/input/eventN` + `/dev/ukbd0`). **Done (2026-12-31).**
+- **H3:** `/dev/dsp*`, `/dev/mixer*`, `/dev/sndstat` (integer-only `vchan` mixing, PCI `virtio-sound`, Intel HDA `hdac`, USB Audio Class `uaudio`) — ✎ [**`sound`**](lld/sound.md) (I, C, P). **Done (2026-12-31).**
+- **Exit test.** *Passed on 2026-12-31:* `./vb check` (0 new unsafe discharges across 37 packages), `./vb test` (`tests/host_h` + 50k HID/UAC/HDA/PCM fuzz, `check/` 25/25 clean & 34/34 planted bugs caught), `./vb avtest` on `amd64`, `arm64`, and `riscv64` ([bring-up report](bringup/track-h-input-sound.md)), and [Track H Retrospective](retrospectives/track-h-input-sound.md) published (Charter D17).
 
-### Track K: Native Vestra modules (after M4)
-- **K1:** Native Vestra loadable kernel modules (`SPEC.md` §13.4 `loadable` images once implemented in `vestrac`, or interim ELF64 `.ko` kernel linker with `ModuleDesc`, interface hash, and lease-based unload) — ✎ **`module-linking`** (I, C). Exit test: load and unload a native Vestra driver and filesystem under load.
+### Track K: Native Vestra modules *(K1 Complete — 2026-12-31)*
+- **K1:** Native Vestra loadable kernel modules (3-ISA ELF64 `ET_DYN` kernel linker with `ModuleHeader`, SHA-256 ABI hash, `loader.efi` preload, 5 zero-unsafe `.ko` modules, and lease-based unload) — ✎ [**`module-linking`**](lld/module-linking.md) (I, C). **Done (2026-12-31):** `./vb modtest` passed on `amd64`, `arm64`, and `riscv64` ([bring-up report](bringup/track-k-modules.md), [Track K1 Retrospective](retrospectives/track-k-modules.md)).
 
 ### Track Z: ZFS
 - **Z0:** Decision study for charter D6 (feature flags, `/dev/zfs` ioctls, permissive/clean-room sources vs OpenZFS `ckpi` cost).
