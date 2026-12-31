@@ -38,6 +38,7 @@ svc_net    = { path = "../../services/net" }
 "contract_syscall.sysctl"      = ["src/sysctl.vst"]
 "contract_syscall.io_ops"      = ["src/io_ops.vst"]
 "contract_syscall.m4_ops"      = ["src/m4_ops.vst"]
+"contract_syscall.kld_ops"     = ["src/kld_ops.vst"]
 "contract_syscall.m3_selftest" = ["src/m3_selftest.vst"]
 "contract_syscall.dispatch"    = ["src/dispatch.vst"]
 

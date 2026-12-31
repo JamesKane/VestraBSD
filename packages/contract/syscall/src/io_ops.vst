@@ -428,6 +428,24 @@ func readFileDesc(
             if !useExplicitOff { fd.fileSetOffset(fileId, curOff) }
             return done.to[UInt64]()
         }
+        if st.devKind == vnode.DEV_DYN_CDEV {
+            var curOff = if useExplicitOff { explicitOff } else { f.offset }
+            var total: Int = 0
+            while total < count {
+                let step = if count &- total < 1024 { count &- total } else { 1024 }
+                var kSpan = kbuf.mutSpan()
+                let got = try vnode.vfsDynCdevRead(f.vnodeId, offset: curOff, dst: &kSpan, len: step)
+                if got <= 0 { break }
+                if !uaccess.archCopyOut(userBuf &+ total.to[UInt64](), src: kbuf.span(), len: got) {
+                    throw errno.EFAULT
+                }
+                curOff = curOff &+ got.to[UInt64]()
+                total = total &+ got
+                if got < step { break }
+            }
+            if !useExplicitOff { fd.fileSetOffset(fileId, curOff) }
+            return total.to[UInt64]()
+        }
         return 0
     }
 
@@ -437,7 +455,8 @@ func readFileDesc(
         let step = if count &- total < 1024 { count &- total } else { 1024 }
         var kSpan = kbuf.mutSpan()
         let got = vnode.vfsReadReg(f.vnodeId, offset: curOff, dst: &kSpan, len: step)
-        if got <= 0 { break }
+        if got < 0 { throw errno.Errno(code: (0 &- got).toWrapping[Int32]()) }
+        if got == 0 { break }
         if !uaccess.archCopyOut(userBuf &+ total.to[UInt64](), src: kbuf.span(), len: got) {
             throw errno.EFAULT
         }
@@ -612,6 +631,24 @@ func writeFileDesc(
             if !useExplicitOff { fd.fileSetOffset(fileId, curOff) }
             return done.to[UInt64]()
         }
+        if st.devKind == vnode.DEV_DYN_CDEV {
+            var curOff = if useExplicitOff { explicitOff } else { f.offset }
+            var total: Int = 0
+            while total < count {
+                let step = if count &- total < 1024 { count &- total } else { 1024 }
+                var kSpan = kbuf.mutSpan()
+                if !uaccess.archCopyIn(userBuf &+ total.to[UInt64](), dst: &kSpan, len: step) {
+                    throw errno.EFAULT
+                }
+                let nw = try vnode.vfsDynCdevWrite(f.vnodeId, offset: curOff, src: kbuf.span(), len: step)
+                if nw <= 0 { break }
+                curOff = curOff &+ nw.to[UInt64]()
+                total = total &+ nw
+                if nw < step { break }
+            }
+            if !useExplicitOff { fd.fileSetOffset(fileId, curOff) }
+            return total.to[UInt64]()
+        }
         // /dev/null, /dev/zero, /dev/random absorb writes
         return count.to[UInt64]()
     }
@@ -632,7 +669,8 @@ func writeFileDesc(
             throw errno.EFAULT
         }
         let nw = vnode.vfsWriteReg(f.vnodeId, offset: curOff, src: kbuf.span(), len: step)
-        if nw <= 0 { break }
+        if nw < 0 { throw errno.Errno(code: (0 &- nw).toWrapping[Int32]()) }
+        if nw == 0 { break }
         curOff = curOff &+ nw.to[UInt64]()
         total = total &+ nw
         if nw < step { break }
@@ -1169,6 +1207,21 @@ public func sysIoctl(fdNum: Int, com: UInt64, dataPtr: UInt64) throws(errno.Errn
         return 0
     }
     if f.kind == fd.FILE_VNODE {
+        if vnode.vfsIsDynCdev(f.vnodeId) {
+            let iocLen = ((com >> 16) & 0x1fff).to[Int]()
+            let argLen = if iocLen > 256 { 256 } else { iocLen }
+            var abuf: [256]UInt8 = [0; 256]
+            if (com & 0x8000_0000) != 0 && argLen > 0 {
+                var aIn = abuf.mutSpan()
+                if !uaccess.archCopyIn(dataPtr, dst: &aIn, len: argLen) { throw errno.EFAULT }
+            }
+            var aSpan = abuf.mutSpan()
+            let rc = try vnode.vfsDynCdevIoctl(f.vnodeId, cmd: com, argBuf: &aSpan, argLen: argLen)
+            if (com & 0x4000_0000) != 0 && argLen > 0 {
+                if !uaccess.archCopyOut(dataPtr, src: abuf.span(), len: argLen) { throw errno.EFAULT }
+            }
+            return rc.to[UInt64]()
+        }
         let pid = vnode.vfsGeomProviderOf(f.vnodeId)
         if pid != graph.GEOM_NONE {
             if let pinfo = graph.geomGetProvider(pid) {

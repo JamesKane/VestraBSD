@@ -28,8 +28,15 @@ public const SIZEOF_INOTIFY_EVENT: Int = 16
 public const SIZEOF_XUCRED: Int = 88
 public const SIZEOF_MSGHDR: Int = 48
 public const SIZEOF_CMSGHDR: Int = 12
+public const SIZEOF_KLD_FILE_STAT_1: Int = 1056
 public const SIZEOF_KLD_FILE_STAT: Int = 2080
+public const SIZEOF_KLD_SYM_LOOKUP: Int = 32
+public const SIZEOF_MODULE_STAT_V1: Int = 56
 public const SIZEOF_MODULE_STAT: Int = 1048
+
+public const KLDSYM_LOOKUP: Int32 = 1
+public const LINKER_UNLOAD_NORMAL: Int32 = 0
+public const LINKER_UNLOAD_FORCE: Int32 = 1
 public const SIZEOF_UMUTEX: Int = 32
 public const SIZEOF_UCOND: Int = 16
 public const SIZEOF_URWLOCK: Int = 32
@@ -141,6 +148,20 @@ public const OFF_KLD_ID: Int = 1032
 public const OFF_KLD_ADDRESS: Int = 1040
 public const OFF_KLD_SIZE: Int = 1048
 public const OFF_KLD_PATHNAME: Int = 1056
+
+public const OFF_KLDSYM_VERSION: Int = 0
+public const OFF_KLDSYM_SYMNAME: Int = 8
+public const OFF_KLDSYM_SYMVALUE: Int = 16
+public const OFF_KLDSYM_SYMSIZE: Int = 24
+
+public const OFF_MOD_VERSION: Int = 0
+public const OFF_MOD_NAME: Int = 4
+public const OFF_MOD_V1_REFS: Int = 36
+public const OFF_MOD_V1_ID: Int = 40
+public const OFF_MOD_V1_DATA: Int = 48
+public const OFF_MOD_REFS: Int = 1028
+public const OFF_MOD_ID: Int = 1032
+public const OFF_MOD_DATA: Int = 1040
 
 // MARK: - Verified @repr(C) M4 ABI structs
 

@@ -1792,3 +1792,175 @@ extension SchedStealThermalModel: engine.Model {
         true
     }
 }
+
+// =========================================================================
+// Model 22 (Track K): KLD Module Unload vs Active Callers & Reverse Deps
+// =========================================================================
+
+public struct KldLoadUnloadRaceModel {
+    public let bugFreeBeforeDrain: Bool
+    public let bugIgnoreDepRefs: Bool
+}
+
+extension KldLoadUnloadRaceModel: engine.Model {
+    public func initWorld(_ w: inout engine.WorldState) {
+        w.actorCount = 3
+        w.actors[0].cpu = 0 // Concurrent cdev caller
+        w.actors[1].cpu = 1 // Live dependent module
+        w.actors[2].cpu = 2 // kldunload thread
+        let _ = engine.wordAlloc(&w, initial: 0) // 0: gateClosing
+        let _ = engine.wordAlloc(&w, initial: 0) // 1: activeRefs
+        let _ = engine.wordAlloc(&w, initial: 1) // 2: depRefs
+        let _ = engine.wordAlloc(&w, initial: 1) // 3: textMapped
+        let _ = engine.wordAlloc(&w, initial: 0) // 4: violation
+    }
+
+    public func stepActor(_ w: inout engine.WorldState, actorId: Int) -> UInt8 {
+        let pc = w.actors[actorId].pc
+        let cpu = w.actors[actorId].cpu
+        if actorId == 0 {
+            if pc == 0 {
+                let r = engine.wordLoad(&w, cpu: cpu, 1, mo: engine.MO_SEQ_CST)
+                engine.wordStore(&w, cpu: cpu, 1, value: r &+ 1, mo: engine.MO_SEQ_CST)
+                w.actors[0].pc = 1
+                return engine.STEP_CONT
+            } else if pc == 1 {
+                if engine.wordLoad(&w, cpu: cpu, 0, mo: engine.MO_SEQ_CST) != 0 {
+                    let r = engine.wordLoad(&w, cpu: cpu, 1, mo: engine.MO_SEQ_CST)
+                    engine.wordStore(&w, cpu: cpu, 1, value: r &- 1, mo: engine.MO_SEQ_CST)
+                    return engine.STEP_DONE
+                }
+                w.actors[0].pc = 2
+                return engine.STEP_CONT
+            } else if pc == 2 {
+                // Inside Gate critical section: execute module text (MUST still be mapped!).
+                if engine.wordLoad(&w, cpu: cpu, 3, mo: engine.MO_SEQ_CST) == 0 {
+                    engine.wordStore(&w, cpu: cpu, 4, value: 1, mo: engine.MO_SEQ_CST)
+                }
+                w.actors[0].pc = 3
+                return engine.STEP_CONT
+            } else {
+                let r = engine.wordLoad(&w, cpu: cpu, 1, mo: engine.MO_SEQ_CST)
+                engine.wordStore(&w, cpu: cpu, 1, value: r &- 1, mo: engine.MO_SEQ_CST)
+                return engine.STEP_DONE
+            }
+        } else if actorId == 1 {
+            // Dependent invokes cross-module symbol while holding depRefs == 1, then unloads.
+            if engine.wordLoad(&w, cpu: cpu, 3, mo: engine.MO_SEQ_CST) == 0 {
+                engine.wordStore(&w, cpu: cpu, 4, value: 1, mo: engine.MO_SEQ_CST)
+            }
+            engine.wordStore(&w, cpu: cpu, 2, value: 0, mo: engine.MO_SEQ_CST)
+            return engine.STEP_DONE
+        } else {
+            if pc == 0 {
+                if !self.bugIgnoreDepRefs && engine.wordLoad(&w, cpu: cpu, 2, mo: engine.MO_SEQ_CST) != 0 {
+                    return engine.STEP_CONT
+                }
+                engine.wordStore(&w, cpu: cpu, 0, value: 1, mo: engine.MO_SEQ_CST)
+                if self.bugFreeBeforeDrain {
+                    engine.wordStore(&w, cpu: cpu, 3, value: 0, mo: engine.MO_SEQ_CST)
+                    return engine.STEP_DONE
+                }
+                w.actors[2].pc = 1
+                return engine.STEP_CONT
+            } else {
+                if engine.wordLoad(&w, cpu: cpu, 1, mo: engine.MO_SEQ_CST) != 0 {
+                    return engine.STEP_CONT
+                }
+                engine.wordStore(&w, cpu: cpu, 3, value: 0, mo: engine.MO_SEQ_CST)
+                return engine.STEP_DONE
+            }
+        }
+    }
+
+    public func checkInvariant(_ w: engine.WorldState, atEnd: Bool) -> Bool {
+        if engine.wordPeek(w, 4) != 0 { return false }
+        if atEnd && (engine.wordPeek(w, 3) != 0 || engine.wordPeek(w, 1) != 0 || engine.wordPeek(w, 2) != 0) {
+            return false
+        }
+        true
+    }
+}
+
+// =========================================================================
+// Model 23 (Track K): Dynamic VFS Filesystem Mount vs Forced kldunload -f
+// =========================================================================
+
+public struct KldFsMountUnloadModel {
+    public let bugUnmapBeforeQuiesceDrain: Bool
+}
+
+extension KldFsMountUnloadModel: engine.Model {
+    public func initWorld(_ w: inout engine.WorldState) {
+        w.actorCount = 2
+        w.actors[0].cpu = 0 // VFS file reader
+        w.actors[1].cpu = 1 // Forced kldunload -f thread
+        let _ = engine.wordAlloc(&w, initial: 1) // 0: mountAlive
+        let _ = engine.wordAlloc(&w, initial: 0) // 1: gateClosing
+        let _ = engine.wordAlloc(&w, initial: 0) // 2: activeReaders
+        let _ = engine.wordAlloc(&w, initial: 1) // 3: fsMapped
+        let _ = engine.wordAlloc(&w, initial: 0) // 4: violation
+    }
+
+    public func stepActor(_ w: inout engine.WorldState, actorId: Int) -> UInt8 {
+        let pc = w.actors[actorId].pc
+        let cpu = w.actors[actorId].cpu
+        if actorId == 0 {
+            if pc == 0 {
+                let r = engine.wordLoad(&w, cpu: cpu, 2, mo: engine.MO_SEQ_CST)
+                engine.wordStore(&w, cpu: cpu, 2, value: r &+ 1, mo: engine.MO_SEQ_CST)
+                w.actors[0].pc = 1
+                return engine.STEP_CONT
+            } else if pc == 1 {
+                if engine.wordLoad(&w, cpu: cpu, 1, mo: engine.MO_SEQ_CST) != 0 {
+                    let r = engine.wordLoad(&w, cpu: cpu, 2, mo: engine.MO_SEQ_CST)
+                    engine.wordStore(&w, cpu: cpu, 2, value: r &- 1, mo: engine.MO_SEQ_CST)
+                    return engine.STEP_DONE
+                }
+                if engine.wordLoad(&w, cpu: cpu, 0, mo: engine.MO_SEQ_CST) == 0 {
+                    let r = engine.wordLoad(&w, cpu: cpu, 2, mo: engine.MO_SEQ_CST)
+                    engine.wordStore(&w, cpu: cpu, 2, value: r &- 1, mo: engine.MO_SEQ_CST)
+                    return engine.STEP_DONE
+                }
+                w.actors[0].pc = 2
+                return engine.STEP_CONT
+            } else if pc == 2 {
+                // Inside Gate after seeing mountAlive: invoke module FS op (MUST still be mapped!).
+                if engine.wordLoad(&w, cpu: cpu, 3, mo: engine.MO_SEQ_CST) == 0 {
+                    engine.wordStore(&w, cpu: cpu, 4, value: 1, mo: engine.MO_SEQ_CST)
+                }
+                w.actors[0].pc = 3
+                return engine.STEP_CONT
+            } else {
+                let r = engine.wordLoad(&w, cpu: cpu, 2, mo: engine.MO_SEQ_CST)
+                engine.wordStore(&w, cpu: cpu, 2, value: r &- 1, mo: engine.MO_SEQ_CST)
+                return engine.STEP_DONE
+            }
+        } else {
+            if pc == 0 {
+                engine.wordStore(&w, cpu: cpu, 0, value: 0, mo: engine.MO_SEQ_CST)
+                engine.wordStore(&w, cpu: cpu, 1, value: 1, mo: engine.MO_SEQ_CST)
+                if self.bugUnmapBeforeQuiesceDrain {
+                    engine.wordStore(&w, cpu: cpu, 3, value: 0, mo: engine.MO_SEQ_CST)
+                    return engine.STEP_DONE
+                }
+                w.actors[1].pc = 1
+                return engine.STEP_CONT
+            } else {
+                if engine.wordLoad(&w, cpu: cpu, 2, mo: engine.MO_SEQ_CST) != 0 {
+                    return engine.STEP_CONT
+                }
+                engine.wordStore(&w, cpu: cpu, 3, value: 0, mo: engine.MO_SEQ_CST)
+                return engine.STEP_DONE
+            }
+        }
+    }
+
+    public func checkInvariant(_ w: engine.WorldState, atEnd: Bool) -> Bool {
+        if engine.wordPeek(w, 4) != 0 { return false }
+        if atEnd && (engine.wordPeek(w, 0) != 0 || engine.wordPeek(w, 3) != 0 || engine.wordPeek(w, 2) != 0) {
+            return false
+        }
+        true
+    }
+}

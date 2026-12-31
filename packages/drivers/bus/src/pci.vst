@@ -21,20 +21,44 @@ import drivers.virtio_net
 import drivers.virtio_rng
 import drivers.xhci
 import foundation.errno
+import foundation.kapi
 import foundation.log
 import foundation.mmio
 import foundation.sync
 import foundation.types
 
 const PCI_MAX_DEVS: Int = 32
+const PCI_MAX_DYN_DRVS: Int = 16
+
+struct PciDynDriverSlot {
+    var inUse: Bool
+    var leaseId: UInt32
+    var drv: kapi.ModPciDriver
+    var claimedMask: UInt32
+
+    comptime static func empty() -> PciDynDriverSlot {
+        PciDynDriverSlot(
+            inUse: false,
+            leaseId: lease.LEASE_NONE,
+            drv: kapi.ModPciDriver.empty(),
+            claimedMask: 0
+        )
+    }
+}
 
 struct PciBusState {
     var busLeaseId: UInt32
     var devCount: Int
     var devs: [32]pci_types.PciDev
+    var dynDrvs: [16]PciDynDriverSlot
 
     comptime static func empty() -> PciBusState {
-        PciBusState(busLeaseId: lease.LEASE_NONE, devCount: 0, devs: [pci_types.PciDev.empty(); 32])
+        PciBusState(
+            busLeaseId: lease.LEASE_NONE,
+            devCount: 0,
+            devs: [pci_types.PciDev.empty(); 32],
+            dynDrvs: [PciDynDriverSlot.empty(); 16]
+        )
     }
 }
 
@@ -173,6 +197,92 @@ public func pciGetDevice(_ idx: Int) -> pci_types.PciDev? {
     gPciBus.withLock({ st =>
         if idx < st.devCount && st.devs[idx].inUse { st.devs[idx].clone() } else { nil }
     })
+}
+
+func pciRevokeDynDriverCb(_ ctx: UInt64) {
+    pciUnregisterDriver(ctx.toWrapping[UInt32]())
+}
+
+// Track K1: lease-gated dynamic PCI driver registration for loadable `.ko` drivers.
+public func pciRegisterDriver(leaseId: UInt32, drv: kapi.ModPciDriver) -> Int32 {
+    let slotId: UInt32 = gPciBus.withLock({ st =>
+        var i: Int = 0
+        while i < PCI_MAX_DYN_DRVS {
+            if !st.dynDrvs[i].inUse {
+                st.dynDrvs[i] = PciDynDriverSlot.empty()
+                st.dynDrvs[i].inUse = true
+                st.dynDrvs[i].leaseId = leaseId
+                st.dynDrvs[i].drv = drv
+                return (i &+ 1).toWrapping[UInt32]()
+            }
+            i = i &+ 1
+        }
+        0
+    })
+    if slotId == 0 {
+        return 0 &- errno.ENOMEM.code
+    }
+    let pubOk: Bool = do {
+        let _ = try lease.leaseGrantPublish(leaseId, onRevoke: pciRevokeDynDriverCb, ctx: slotId.to[UInt64]())
+        true
+    } catch _ {
+        false
+    }
+    if !pubOk {
+        gPciBus.withLock({ st => st.dynDrvs[(slotId &- 1).to[Int]()] = PciDynDriverSlot.empty() })
+        return 0 &- errno.ENOMEM.code
+    }
+
+    // Match already-enumerated PCI devices and invoke probeAttach if provided.
+    if let probeFn = drv.probeAttach {
+        let count = pciDeviceCount()
+        var mask: UInt32 = 0
+        var i: Int = 0
+        while i < count && i < 32 {
+            if let pd = pciGetDevice(i) {
+                let matched = if drv.matchClass {
+                    pd.classCode == drv.classCode
+                } else {
+                    pd.vendorId == drv.vendorId && pd.deviceId == drv.deviceId
+                }
+                if matched {
+                    let rc = probeFn(leaseId, pd.bus, pd.dev, pd.funcNum)
+                    if rc == 0 {
+                        mask = mask | (1 << i.toWrapping[UInt32]())
+                    }
+                }
+            }
+            i = i &+ 1
+        }
+        if mask != 0 {
+            gPciBus.withLock({ st =>
+                let idx = (slotId &- 1).to[Int]()
+                if st.dynDrvs[idx].inUse {
+                    st.dynDrvs[idx].claimedMask = mask
+                }
+            })
+        }
+    }
+    slotId.toWrapping[Int32]()
+}
+
+public func pciUnregisterDriver(_ drvId: UInt32) {
+    if drvId == 0 || drvId.to[Int]() > PCI_MAX_DYN_DRVS { return }
+    let (had, lid, detFn): (Bool, UInt32, (fn(UInt32) -> Unit)?) = gPciBus.withLock({ st =>
+        let idx = (drvId &- 1).to[Int]()
+        if !st.dynDrvs[idx].inUse {
+            return (false, lease.LEASE_NONE, nil)
+        }
+        let l = st.dynDrvs[idx].leaseId
+        let df = st.dynDrvs[idx].drv.detach
+        st.dynDrvs[idx] = PciDynDriverSlot.empty()
+        (true, l, df)
+    })
+    if had {
+        if let f = detFn {
+            f(lid)
+        }
+    }
 }
 
 public func pciProbeAll() using exec_sched.Sleepable throws(errno.Errno) {

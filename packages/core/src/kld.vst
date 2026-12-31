@@ -1,0 +1,1106 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Layer 3 Native Vestra ELF64 Kernel Module Linker (Track K1, docs/lld/module-linking.md).
+// Enforces build-time ABI-hash verification, strict W^X segment lockdown with icache sync,
+// reverse-dependency tracking, cross-module symbol resolution, and 10-step lease-based unload.
+
+module core.kld
+
+import arch.boot_info
+import core.exec_sched
+import core.lease
+import core.mem_kspace
+import foundation.errno
+import foundation.kapi
+import foundation.kld_abi_hash
+import foundation.log
+import foundation.sync
+import foundation.types
+import kldlib
+import lease_core
+import mmu
+import std.math
+import std.text
+
+public const MAX_KLD_FILES: Int = 32
+const KLD_MAX_FILE_BYTES: Int = 512 * 1024
+
+public struct KldStats {
+    public var loaded: UInt32
+    public var preloaded: UInt32
+    public var totalLoads: UInt64
+    public var totalUnloads: UInt64
+    public var abiRejections: UInt64
+    public var lastUnloadLedgerRem: Int64
+    public var abiHash: UInt64
+}
+
+public struct KldFileInfo {
+    public var id: Int32
+    public var refs: Int32
+    public var address: UInt64
+    public var size: UInt64
+    public var name: [64]UInt8
+    public var nameLen: Int
+    public var pathname: [128]UInt8
+    public var pathnameLen: Int
+    public var modVersion: UInt32
+    public var kind: UInt8
+    public var leaseId: UInt32
+    public var isPreloaded: Bool
+
+    public comptime static func empty() -> KldFileInfo {
+        KldFileInfo(
+            id: 0,
+            refs: 0,
+            address: 0,
+            size: 0,
+            name: [0; 64],
+            nameLen: 0,
+            pathname: [0; 128],
+            pathnameLen: 0,
+            modVersion: 0,
+            kind: 0,
+            leaseId: lease.LEASE_NONE,
+            isPreloaded: false
+        )
+    }
+}
+
+public struct KldHostHooks {
+    // readKoFile(nameOrPath, len, dst) -> byte length >= 0 or negative errno
+    public var readKoFile: (fn(Span[UInt8], Int, inout MutSpan[UInt8], inout [128]UInt8, inout Int) using exec_sched.Sleepable -> Int)?
+    // fsQuiesce(leaseId, force) -> 0 on ok, negative errno (e.g. -EBUSY) on busy
+    public var fsQuiesce: (fn(UInt32, Bool) using exec_sched.Sleepable -> Int32)?
+    public var kapi: kapi.Kapi
+
+    public comptime static func empty() -> KldHostHooks {
+        KldHostHooks(readKoFile: nil, fsQuiesce: nil, kapi: kapi.Kapi.empty())
+    }
+}
+
+struct KldSlot {
+    var state: kldlib.KldState
+    var id: Int32
+    var leaseId: UInt32
+    var baseVa: UInt64
+    var totalPages: UInt64
+    var imageSize: UInt64
+    var name: [48]UInt8
+    var nameLen: Int
+    var pathname: [128]UInt8
+    var pathnameLen: Int
+    var kind: UInt8
+    var modVersion: UInt32
+    var isPreloaded: Bool
+    var depCount: Int
+    var depIds: [8]Int32
+    var depRefs: Int32
+    var plan: kldlib.KldPlan
+    var dinfo: kldlib.KldDynInfo
+    var ops: kapi.ModuleOps
+
+    comptime static func empty() -> KldSlot {
+        KldSlot(
+            state: .empty,
+            id: 0,
+            leaseId: lease.LEASE_NONE,
+            baseVa: 0,
+            totalPages: 0,
+            imageSize: 0,
+            name: [0; 48],
+            nameLen: 0,
+            pathname: [0; 128],
+            pathnameLen: 0,
+            kind: 0,
+            modVersion: 0,
+            isPreloaded: false,
+            depCount: 0,
+            depIds: [0; 8],
+            depRefs: 0,
+            plan: kldlib.KldPlan.empty(),
+            dinfo: kldlib.KldDynInfo.empty(),
+            ops: kapi.ModuleOps.empty()
+        )
+    }
+}
+
+struct KldStateTable {
+    var initialized: Bool
+    var opLockId: UInt16
+    var slots: [32]KldSlot
+    var modPath: [256]UInt8
+    var modPathLen: Int
+    var preloadedCount: UInt32
+    var totalLoads: UInt64
+    var totalUnloads: UInt64
+    var abiRejections: UInt64
+    var lastUnloadLedgerRem: Int64
+    var hooks: KldHostHooks
+
+    comptime static func empty() -> KldStateTable {
+        KldStateTable(
+            initialized: false,
+            opLockId: 0,
+            slots: [KldSlot.empty(); 32],
+            modPath: [0; 256],
+            modPathLen: 0,
+            preloadedCount: 0,
+            totalLoads: 0,
+            totalUnloads: 0,
+            abiRejections: 0,
+            lastUnloadLedgerRem: 0,
+            hooks: KldHostHooks.empty()
+        )
+    }
+}
+
+static gKldLock: sync.RawSpinLock = sync.RawSpinLock.make(rank: sync.RANK_KLD)
+static gKld: sync.StaticCell[KldStateTable] = sync.StaticCell[KldStateTable].make(KldStateTable.empty())
+
+func copyBytesFixed48(_ src: Span[UInt8], len: Int) -> ([48]UInt8, Int) {
+    var out: [48]UInt8 = [0; 48]
+    let n = len.min(47)
+    var i: Int = 0
+    while i < n {
+        let b = src.get(i) ?? 0
+        if b == 0 { break }
+        out[i] = b
+        i = i &+ 1
+    }
+    (out, i)
+}
+
+func cstrLen48(_ a: [48]UInt8) -> Int {
+    var n: Int = 0
+    while n < 48 && a[n] != 0 { n = n &+ 1 }
+    n
+}
+
+func nameMatchesSlot(_ slotName: [48]UInt8, _ slotLen: Int, _ query: Span[UInt8], _ qLen: Int) -> Bool {
+    // Strip optional ".ko" suffix on query or slot name for FreeBSD kldfind/kldload parity.
+    var aLen = slotLen
+    if aLen > 3 && slotName[aLen &- 3] == b'.' && slotName[aLen &- 2] == b'k' && slotName[aLen &- 1] == b'o' {
+        aLen = aLen &- 3
+    }
+    var bLen = qLen
+    if bLen > 3 && (query.get(bLen &- 3) ?? 0) == b'.' && (query.get(bLen &- 2) ?? 0) == b'k' && (query.get(bLen &- 1) ?? 0) == b'o' {
+        bLen = bLen &- 3
+    }
+    if aLen != bLen { return false }
+    if let aSub = slotName.span().slice(from: 0, to: aLen) {
+        if let bSub = query.slice(from: 0, to: bLen) {
+            return text.equal(aSub, bSub)
+        }
+    }
+    false
+}
+
+public func kldInit(kernelAddr: UInt64, kernelSize: UInt64) {
+    let opLk = do {
+        try exec_sched.sleepLockCreate(rank: sync.RANK_SLEEP_DEFAULT)
+    } catch _ {
+        exec_sched.SleepLockHandle(id: 0)
+    }
+    gKldLock.lock()
+    defer { gKldLock.unlock() }
+    // Safety: gKldLock serializes one-time initialization of gKld.
+    with RawMemory {
+        var st = MutSpan.raw(gKld.ptr(), count: 1)
+        if st[0].initialized { return }
+        st[0].initialized = true
+        st[0].opLockId = opLk.id
+
+        // Slot 0 (fileid 1) is the built-in kernel image.
+        st[0].slots[0] = KldSlot.empty()
+        st[0].slots[0].state = .live
+        st[0].slots[0].id = 1
+        st[0].slots[0].baseVa = if kernelAddr != 0 { kernelAddr } else { 0xffff_ffff_8020_0000 }
+        st[0].slots[0].imageSize = if kernelSize != 0 { kernelSize } else { 0x40_0000 }
+        let (kn, kl) = copyBytesFixed48("kernel".bytes(), len: 6)
+        st[0].slots[0].name = kn
+        st[0].slots[0].nameLen = kl
+        var p: Int = 0
+        for b in "/boot/kernel/kernel".bytes() {
+            if p < 127 { st[0].slots[0].pathname[p] = b; p = p &+ 1 }
+        }
+        st[0].slots[0].pathnameLen = p
+
+        // Default FreeBSD module search path.
+        var mp: Int = 0
+        for b in "/boot/kernel;/boot/modules".bytes() {
+            if mp < 255 { st[0].modPath[mp] = b; mp = mp &+ 1 }
+        }
+        st[0].modPathLen = mp
+    }
+}
+
+public func kldRegisterHooks(_ hooks: sink KldHostHooks) {
+    gKldLock.lock()
+    defer { gKldLock.unlock() }
+    // Safety: gKldLock serializes hook publication during L5 init.
+    with RawMemory {
+        MutSpan.raw(gKld.ptr(), count: 1)[0].hooks = hooks
+    }
+}
+
+public func kldGetModulePath(_ out: inout MutSpan[UInt8]) -> Int {
+    gKldLock.lock()
+    defer { gKldLock.unlock() }
+    // Safety: gKldLock serializes modPath reads.
+    with RawMemory {
+        let st = Span.raw(gKld.ptr(), count: 1)
+        let n = st[0].modPathLen.min(out.count)
+        var i: Int = 0
+        while i < n {
+            out[i] = st[0].modPath[i]
+            i = i &+ 1
+        }
+        n
+    }
+}
+
+public func kldSetModulePath(_ src: Span[UInt8], len: Int) {
+    gKldLock.lock()
+    defer { gKldLock.unlock() }
+    // Safety: gKldLock serializes modPath updates.
+    with RawMemory {
+        var st = MutSpan.raw(gKld.ptr(), count: 1)
+        let n = len.min(255)
+        var i: Int = 0
+        while i < n {
+            let b = src.get(i) ?? 0
+            if b == 0 { break }
+            st[0].modPath[i] = b
+            i = i &+ 1
+        }
+        st[0].modPath[i] = 0
+        st[0].modPathLen = i
+    }
+}
+
+public func kldGetStats() -> KldStats {
+    gKldLock.lock()
+    defer { gKldLock.unlock() }
+    // Safety: gKldLock serializes stats snapshot.
+    with RawMemory {
+        let st = Span.raw(gKld.ptr(), count: 1)
+        var liveDyn: UInt32 = 0
+        var i: Int = 1
+        while i < MAX_KLD_FILES {
+            if st[0].slots[i].state == .live {
+                liveDyn = liveDyn &+ 1
+            }
+            i = i &+ 1
+        }
+        KldStats(
+            loaded: liveDyn,
+            preloaded: st[0].preloadedCount,
+            totalLoads: st[0].totalLoads,
+            totalUnloads: st[0].totalUnloads,
+            abiRejections: st[0].abiRejections,
+            lastUnloadLedgerRem: st[0].lastUnloadLedgerRem,
+            abiHash: kld_abi_hash.vbModuleAbiHash()
+        )
+    }
+}
+
+func acquireOpLock() using exec_sched.Sleepable -> exec_sched.SleepLockHandle {
+    let lid: UInt16 = gKldLock.withLock({
+        // Safety: reads immutable opLockId under gKldLock.
+        with RawMemory { Span.raw(gKld.ptr(), count: 1)[0].opLockId }
+    })
+    let h = exec_sched.SleepLockHandle(id: lid)
+    if lid != 0 {
+        exec_sched.sleepLockLock(h)
+    }
+    h
+}
+
+func releaseOpLock(_ h: exec_sched.SleepLockHandle) {
+    if h.id != 0 {
+        exec_sched.sleepLockUnlock(h)
+    }
+}
+
+// MARK: - Query APIs (kldnext, kldfind, kldstat, kldfirstmod, modnext, modfnext, modfind, modstat, kldsym)
+
+public func kldNext(_ fileid: Int32) -> Int32 {
+    gKldLock.lock()
+    defer { gKldLock.unlock() }
+    // Safety: gKldLock serializes slot table scan.
+    with RawMemory {
+        let st = Span.raw(gKld.ptr(), count: 1)
+        let start: Int = if fileid <= 0 { 0 } else { fileid.to[Int]() }
+        var i = start
+        while i < MAX_KLD_FILES {
+            if st[0].slots[i].state == .live {
+                return st[0].slots[i].id
+            }
+            i = i &+ 1
+        }
+        0
+    }
+}
+
+public func kldFind(_ name: Span[UInt8], len: Int) -> Int32 {
+    // Strip directory prefix if caller passed a path.
+    var start: Int = 0
+    var k: Int = 0
+    while k < len {
+        if (name.get(k) ?? 0) == b'/' { start = k &+ 1 }
+        k = k &+ 1
+    }
+    let baseLen = len &- start
+    let baseSpan = name.slice(from: start, to: len) ?? name
+
+    gKldLock.lock()
+    defer { gKldLock.unlock() }
+    // Safety: gKldLock serializes slot table lookup.
+    with RawMemory {
+        let st = Span.raw(gKld.ptr(), count: 1)
+        var i: Int = 0
+        while i < MAX_KLD_FILES {
+            if st[0].slots[i].state == .live {
+                if nameMatchesSlot(st[0].slots[i].name, st[0].slots[i].nameLen, baseSpan, baseLen) {
+                    return st[0].slots[i].id
+                }
+            }
+            i = i &+ 1
+        }
+        0
+    }
+}
+
+public func kldStat(_ fileid: Int32) -> KldFileInfo? {
+    if fileid < 1 || fileid.to[Int]() > MAX_KLD_FILES { return nil }
+    gKldLock.lock()
+    defer { gKldLock.unlock() }
+    // Safety: gKldLock serializes slot read.
+    with RawMemory {
+        let st = Span.raw(gKld.ptr(), count: 1)
+        let idx = (fileid &- 1).to[Int]()
+        if st[0].slots[idx].state != .live { return nil }
+        var info = KldFileInfo.empty()
+        info.id = st[0].slots[idx].id
+        info.refs = 1 &+ st[0].slots[idx].depRefs
+        info.address = st[0].slots[idx].baseVa
+        info.size = st[0].slots[idx].imageSize
+        var j: Int = 0
+        while j < st[0].slots[idx].nameLen && j < 63 {
+            info.name[j] = st[0].slots[idx].name[j]
+            j = j &+ 1
+        }
+        info.nameLen = j
+        var p: Int = 0
+        while p < st[0].slots[idx].pathnameLen && p < 127 {
+            info.pathname[p] = st[0].slots[idx].pathname[p]
+            p = p &+ 1
+        }
+        info.pathnameLen = p
+        info.modVersion = st[0].slots[idx].modVersion
+        info.kind = st[0].slots[idx].kind
+        info.leaseId = st[0].slots[idx].leaseId
+        info.isPreloaded = st[0].slots[idx].isPreloaded
+        info
+    }
+}
+
+// Each loaded file exposes one module record whose modid == fileid (fileid 1 = kernel).
+public func kldFirstMod(_ fileid: Int32) -> Int32 {
+    if let info = kldStat(fileid) { info.id } else { 0 }
+}
+
+public func modNext(_ modid: Int32) -> Int32 {
+    kldNext(modid)
+}
+
+public func modFNext(_ modid: Int32) -> Int32 {
+    let _ = modid
+    0
+}
+
+public func modFind(_ name: Span[UInt8], len: Int) -> Int32 {
+    let fid = kldFind(name, len: len)
+    if fid != 0 { return fid }
+    // Built-in kernel subsystems reported as part of fileid 1 so FreeBSD userland
+    // tools (gpart, geom, ifconfig, mount) recognize built-in GEOM/FS/net classes.
+    if let s = name.slice(from: 0, to: len) {
+        if text.equal(s, "g_part".bytes())
+            || text.equal(s, "g_disk".bytes())
+            || text.equal(s, "g_md".bytes())
+            || text.equal(s, "ufs".bytes())
+            || text.equal(s, "msdosfs".bytes())
+            || text.equal(s, "tmpfs".bytes())
+            || text.equal(s, "devfs".bytes())
+            || text.equal(s, "virtio_random".bytes()) {
+            return 1
+        }
+    }
+    0
+}
+
+func fnPtrToAddr(_ f: fn(UInt64) -> UInt64) -> UInt64 {
+    var box: [1](fn(UInt64) -> UInt64) = [f]
+    // Safety: reads the 64-bit code address of a valid function pointer value.
+    with RawMemory {
+        box.span().pointer.cast[UInt64]().load()
+    }
+}
+
+// Look up an exported symbol in a specific module (`fileid > 0`) or across all live modules (`fileid == 0`).
+// Returns (found, symValueVa, symSize).
+public func kldSymLookup(_ fileid: Int32, name: Span[UInt8], len: Int) -> (Bool, UInt64, UInt64) {
+    let target = name.slice(from: 0, to: len) ?? name
+    gKldLock.lock()
+    defer { gKldLock.unlock() }
+    // Safety: scans live module slots' export tables and mapped ELF .dynsym under gKldLock.
+    with RawMemory {
+        let st = Span.raw(gKld.ptr(), count: 1)
+        var i: Int = 1
+        while i < MAX_KLD_FILES {
+            if st[0].slots[i].state == .live && (fileid == 0 || st[0].slots[i].id == fileid) {
+                // 1. Check ModuleOps.exports[] first.
+                var e: Int = 0
+                while e < st[0].slots[i].ops.exportCount {
+                    let elen = st[0].slots[i].ops.exports[e].nameLen
+                    if let es = st[0].slots[i].ops.exports[e].name.span().slice(from: 0, to: elen) {
+                        if text.equal(es, target) {
+                            if let fnVal = st[0].slots[i].ops.exports[e].handler {
+                                return (true, fnPtrToAddr(fnVal), 8)
+                            }
+                        }
+                    }
+                    e = e &+ 1
+                }
+                // 2. Check mapped ELF64 .dynsym table.
+                let bva = st[0].slots[i].baseVa
+                let isz = st[0].slots[i].imageSize.to[Int]()
+                if bva != 0 && isz > 0 {
+                    let img = Span.raw(Ptr[UInt8].fromAddress(bva.toWrapping[UInt]()), count: isz)
+                    let (found, relOff, symSz) = kldlib.kldFindExportedSym(img, dinfo: st[0].slots[i].dinfo, plan: st[0].slots[i].plan, name: target)
+                    if found {
+                        return (true, bva &+ relOff, symSz)
+                    }
+                }
+            }
+            i = i &+ 1
+        }
+        (false, 0, 0)
+    }
+}
+
+// Zero-unsafe cross-module call helper exposed in Kapi: enters callee's lease Gate
+// so a concurrent unload of the callee can never race with an active cross-module call!
+public func kldCallExportedSym(name: Span[UInt8], len: Int, arg: UInt64) -> (Bool, UInt64) {
+    let target = name.slice(from: 0, to: len) ?? name
+    var calleeLease: UInt32 = lease.LEASE_NONE
+    var calleeFn: (fn(UInt64) -> UInt64)? = nil
+
+    gKldLock.withLock({
+        // Safety: finds live exporting module and snapshots its leaseId + handler under gKldLock.
+        with RawMemory {
+            let st = Span.raw(gKld.ptr(), count: 1)
+            var i: Int = 1
+            while i < MAX_KLD_FILES && calleeFn == nil {
+                if st[0].slots[i].state == .live {
+                    var e: Int = 0
+                    while e < st[0].slots[i].ops.exportCount {
+                        let elen = st[0].slots[i].ops.exports[e].nameLen
+                        if let es = st[0].slots[i].ops.exports[e].name.span().slice(from: 0, to: elen) {
+                            if text.equal(es, target) {
+                                calleeLease = st[0].slots[i].leaseId
+                                calleeFn = st[0].slots[i].ops.exports[e].handler
+                                break
+                            }
+                        }
+                        e = e &+ 1
+                    }
+                }
+                i = i &+ 1
+            }
+        }
+    })
+
+    if let f = calleeFn {
+        if let tok = try? lease.leaseEnter(calleeLease) {
+            defer { lease.leaseLeave(tok) }
+            return (true, f(arg))
+        }
+    }
+    (false, 0)
+}
+
+// MARK: - Internal Relocation Symbol Resolver
+
+struct KernelSymResolver {}
+
+extension KernelSymResolver: kldlib.KldSymResolver {
+    public func resolve(_ name: Span[UInt8]) -> UInt64? {
+        let (ok, addr, _) = kldSymLookup(0, name: name, len: name.count)
+        if ok { addr } else { nil }
+    }
+}
+
+// MARK: - Lease Callbacks for Loaded Modules
+
+func kldLeaseStop(_ leaseId: UInt32, _ drvCtx: UInt64, _ cause: lease_core.EndCause) {
+    let _ = cause
+    let slotIdx = drvCtx.to[Int]()
+    if slotIdx < 1 || slotIdx >= MAX_KLD_FILES { return }
+    let detachFn: (fn(UInt32) -> Unit)? = gKldLock.withLock({
+        // Safety: reads module detach callback under gKldLock.
+        with RawMemory { Span.raw(gKld.ptr(), count: 1)[0].slots[slotIdx].ops.detach }
+    })
+    if let f = detachFn {
+        f(leaseId)
+    }
+}
+
+func invokeKoEntry(_ entryVa: UInt64, _ kapiVal: kapi.Kapi, _ ops: inout kapi.ModuleOps) -> UInt64 {
+    var addrBox: [1]UInt64 = [entryVa]
+    // Safety: `entryVa` was validated to lie inside the RX text segment of a verified,
+    // ABI-hash-matched, relocated, icache-synced `.ko` image.
+    let entryFn: fn(kapi.Kapi, inout kapi.ModuleOps) -> UInt64 = with RawMemory {
+        addrBox.span().pointer.cast[fn(kapi.Kapi, inout kapi.ModuleOps) -> UInt64]().load()
+    }
+    entryFn(kapiVal, &ops)
+}
+
+// MARK: - Core Module Load Pipeline (called with gKldOpLock held!)
+
+func loadMappedImageLocked(
+    plan: sink kldlib.KldPlan,
+    srcBytes: Span[UInt8],
+    fromPreload: Bool,
+    pathname: Span[UInt8],
+    pathnameLen: Int
+) using exec_sched.Sleepable throws(errno.Errno) -> Int32 {
+    let totalPages = plan.totalPages
+    let entryOff = plan.entryOff
+    if totalPages == 0 || totalPages > 2048 {
+        throw errno.ENOEXEC
+    }
+    let imgSize = plan.imageSize.to[Int]()
+
+    // 1. Allocate contiguous RW kernel VA pages for the module image.
+    let baseVa = try mem_kspace.kmapMemory(pages: totalPages, prot: mmu.PROT_RW)
+    let baseAddr = baseVa.raw
+
+    // 2. Copy PT_LOAD segments into the RW mapping (.bss already zeroed by kmapMemory).
+    // Safety: `baseVa` is exclusively owned RW memory of `plan.totalPages * 4096` bytes.
+    with RawMemory {
+        var dst = MutSpan.raw(MutPtr[UInt8].fromAddress(baseAddr.toWrapping[UInt]()), count: imgSize)
+        if fromPreload {
+            let n = srcBytes.count.min(imgSize)
+            var i: Int = 0
+            while i < n {
+                dst[i] = srcBytes.get(i) ?? 0
+                i = i &+ 1
+            }
+        } else {
+            var s: Int = 0
+            while s < plan.segCount {
+                let seg = plan.segs[s]
+                let fsz = seg.filesz.to[Int]()
+                let foff = seg.offset.to[Int]()
+                let voff = seg.vaddr.to[Int]()
+                var i: Int = 0
+                while i < fsz && (voff &+ i) < imgSize {
+                    dst[voff &+ i] = srcBytes.get(foff &+ i) ?? 0
+                    i = i &+ 1
+                }
+                s = s &+ 1
+            }
+        }
+    }
+
+    // 3. Parse PT_DYNAMIC and locate `__vb_module_desc` BEFORE relocating or executing any code.
+    var parseErr = errno.OK
+    var dinfo = kldlib.KldDynInfo.empty()
+    var hdr = kapi.ModuleHeader.empty()
+    // Safety: reads freshly copied module image exclusively owned by this load call.
+    with RawMemory {
+        let ro = Span.raw(Ptr[UInt8].fromAddress(baseAddr.toWrapping[UInt]()), count: imgSize)
+        let dRes = do {
+            dinfo = try kldlib.kldParseDynamic(ro, plan: plan)
+            true
+        } catch let e {
+            parseErr = e
+            false
+        }
+        if dRes {
+            let (foundDesc, descOff, _) = kldlib.kldFindExportedSym(ro, dinfo: dinfo, plan: plan, name: "__vb_module_desc".bytes())
+            if !foundDesc {
+                parseErr = errno.ENOEXEC
+            } else {
+                let _ = do {
+                    hdr = try kldlib.kldParseModuleHeader(ro, at: descOff.to[Int]())
+                    true
+                } catch let e {
+                    parseErr = e
+                    false
+                }
+            }
+        }
+    }
+    if parseErr != errno.OK {
+        mem_kspace.kmapEnd(baseVa, pages: plan.totalPages, freeFrames: true)
+        throw parseErr
+    }
+
+    // 4. Strict build-time ABI-hash gate BEFORE any relocation or module code execution!
+    let expectedHash = kld_abi_hash.vbModuleAbiHash()
+    if hdr.abiHash != expectedHash {
+        gKldLock.withLock({
+            // Safety: increments abiRejections telemetry counter under gKldLock.
+            with RawMemory {
+                var st = MutSpan.raw(gKld.ptr(), count: 1)
+                st[0].abiRejections = st[0].abiRejections &+ 1
+            }
+        })
+        var lb = log.LogBuf.empty()
+        lb.appendStr("kld: ABI hash mismatch (got=")
+        lb.appendHex(hdr.abiHash)
+        lb.appendStr(" expected=")
+        lb.appendHex(expectedHash)
+        lb.appendStr(") -> ENOEXEC")
+        lb.flush()
+        mem_kspace.kmapEnd(baseVa, pages: plan.totalPages, freeFrames: true)
+        throw errno.ENOEXEC
+    }
+
+    // 5. Reject duplicate module names and verify all declared dependencies are live.
+    let modNameLen = cstrLen48(hdr.name)
+    if kldFind(hdr.name.span(), len: modNameLen) != 0 {
+        mem_kspace.kmapEnd(baseVa, pages: plan.totalPages, freeFrames: true)
+        throw errno.EEXIST
+    }
+
+    var depIds: [8]Int32 = [0; 8]
+    let depCnt = hdr.depCount.to[Int]()
+    var di: Int = 0
+    while di < depCnt {
+        let dLen = cstrLen48(hdr.deps[di])
+        var dfid = kldFind(hdr.deps[di].span(), len: dLen)
+        if dfid == 0 {
+            // Auto-load declared dependency if available on kern.module_path.
+            let autoRes = do {
+                dfid = try loadByNameLocked(hdr.deps[di].span(), len: dLen)
+                true
+            } catch _ { false }
+            if !autoRes || dfid == 0 {
+                mem_kspace.kmapEnd(baseVa, pages: plan.totalPages, freeFrames: true)
+                throw errno.ENOENT
+            }
+        }
+        depIds[di] = dfid
+        di = di &+ 1
+    }
+
+    // 6. Apply 3-ISA ELF64 relocations (DT_RELA + DT_JMPREL).
+    var relErr = errno.OK
+    let resolver = KernelSymResolver()
+    // Safety: applies relocations to exclusively owned RW module image.
+    with RawMemory {
+        var rw = MutSpan.raw(MutPtr[UInt8].fromAddress(baseAddr.toWrapping[UInt]()), count: imgSize)
+        let ro = Span.raw(Ptr[UInt8].fromAddress(baseAddr.toWrapping[UInt]()), count: imgSize)
+        let _ = do {
+            try kldlib.kldApplyRelocs(&rw, roMeta: ro, plan: plan, dinfo: dinfo, loadBase: baseAddr, resolver: resolver)
+            true
+        } catch let e {
+            relErr = e
+            false
+        }
+    }
+    if relErr != errno.OK {
+        mem_kspace.kmapEnd(baseVa, pages: plan.totalPages, freeFrames: true)
+        throw relErr
+    }
+
+    // 7. Lock down strict W^X page protections per PT_LOAD segment (RO, RX with icache sync, RW).
+    var si: Int = 0
+    while si < plan.segCount {
+        let seg = plan.segs[si]
+        let pStart = seg.vaddr.alignedDown(to: 4096) ?? 0
+        let pEnd = (seg.vaddr &+ seg.memsz).alignedUp(to: 4096) ?? pStart
+        let pCount = (pEnd &- pStart) / 4096
+        if pCount > 0 {
+            let prot: UInt8 = if (seg.flags & kldlib.PF_X) != 0 {
+                mmu.PROT_RX
+            } else if (seg.flags & kldlib.PF_W) != 0 {
+                mmu.PROT_RW
+            } else {
+                mmu.PROT_RO
+            }
+            if prot != mmu.PROT_RW {
+                let pOk: Bool = do {
+                    try mem_kspace.kmapProtect(types.KernVAddr(raw: baseAddr &+ pStart), pages: pCount, prot: prot)
+                    true
+                } catch _ { false }
+                if !pOk {
+                    mem_kspace.kmapEnd(baseVa, pages: plan.totalPages, freeFrames: true)
+                    throw errno.ENOMEM
+                }
+            }
+        }
+        si = si &+ 1
+    }
+
+    // 8. Reserve a module table slot in .loading state.
+    var slotIdx: Int = -1
+    var kapiSnap = kapi.Kapi.empty()
+    gKldLock.withLock({
+        // Safety: allocates a free slot in gKld.slots[1..31] under gKldLock.
+        with RawMemory {
+            var st = MutSpan.raw(gKld.ptr(), count: 1)
+            kapiSnap = copy st[0].hooks.kapi
+            var i: Int = 1
+            while i < MAX_KLD_FILES {
+                if st[0].slots[i].state == .empty {
+                    st[0].slots[i] = KldSlot.empty()
+                    st[0].slots[i].state = .loading
+                    st[0].slots[i].id = (i &+ 1).toWrapping[Int32]()
+                    st[0].slots[i].baseVa = baseAddr
+                    st[0].slots[i].totalPages = totalPages
+                    st[0].slots[i].imageSize = plan.imageSize
+                    st[0].slots[i].name = hdr.name
+                    st[0].slots[i].nameLen = modNameLen
+                    var pi: Int = 0
+                    let pn = pathnameLen.min(127)
+                    while pi < pn {
+                        st[0].slots[i].pathname[pi] = pathname.get(pi) ?? 0
+                        pi = pi &+ 1
+                    }
+                    st[0].slots[i].pathnameLen = pn
+                    st[0].slots[i].kind = hdr.kind
+                    st[0].slots[i].modVersion = hdr.modVersion
+                    st[0].slots[i].isPreloaded = fromPreload
+                    st[0].slots[i].depCount = depCnt
+                    st[0].slots[i].depIds = depIds
+                    st[0].slots[i].plan = copy plan
+                    st[0].slots[i].dinfo = copy dinfo
+                    slotIdx = i
+                    break
+                }
+                i = i &+ 1
+            }
+        }
+    })
+    if slotIdx < 0 {
+        mem_kspace.kmapEnd(baseVa, pages: totalPages, freeFrames: true)
+        throw errno.ENOMEM
+    }
+
+    // 9. Create module lease and invoke `e_entry` (`vb_ko_entry`) + `ops.attach(leaseId, kapi)`.
+    let lOps = lease.LeaseOps(stop: kldLeaseStop, failInflight: nil, destroy: nil, busIsolate: nil)
+    let lidOpt = try? lease.leaseCreate(
+        name: "kld-mod",
+        parentId: lease.LEASE_NONE,
+        ops: lOps,
+        drvCtx: slotIdx.to[UInt64](),
+        busCtx: 0
+    )
+    let lid = if let l = lidOpt { l } else {
+        gKldLock.withLock({
+            // Safety: clears failed slot under gKldLock.
+            with RawMemory { MutSpan.raw(gKld.ptr(), count: 1)[0].slots[slotIdx] = KldSlot.empty() }
+        })
+        mem_kspace.kmapEnd(baseVa, pages: totalPages, freeFrames: true)
+        throw errno.ENOMEM
+    }
+    lease.leaseMarkLive(lid)
+
+    var ops = kapi.ModuleOps.empty()
+    if entryOff == 0 {
+        let _ = lease.leaseEnd(lid, cause: .failed)
+        gKldLock.withLock({
+            // Safety: clears failed slot under gKldLock.
+            with RawMemory { MutSpan.raw(gKld.ptr(), count: 1)[0].slots[slotIdx] = KldSlot.empty() }
+        })
+        mem_kspace.kmapEnd(baseVa, pages: totalPages, freeFrames: true)
+        throw errno.ENOEXEC
+    }
+    let _ = invokeKoEntry(baseAddr &+ entryOff, kapiSnap, &ops)
+    let attachFn = ops.attach
+
+    gKldLock.withLock({
+        // Safety: stores leaseId and ops table before invoking attach.
+        with RawMemory {
+            var st = MutSpan.raw(gKld.ptr(), count: 1)
+            st[0].slots[slotIdx].leaseId = lid
+            st[0].slots[slotIdx].ops = copy ops
+        }
+    })
+
+    var attachRc: Int32 = 0
+    if let aFn = attachFn {
+        attachRc = aFn(lid, kapiSnap)
+    }
+    if attachRc != 0 {
+        let _ = lease.leaseEnd(lid, cause: .failed)
+        gKldLock.withLock({
+            // Safety: clears failed slot under gKldLock.
+            with RawMemory { MutSpan.raw(gKld.ptr(), count: 1)[0].slots[slotIdx] = KldSlot.empty() }
+        })
+        mem_kspace.kmapEnd(baseVa, pages: totalPages, freeFrames: true)
+        let errCode = if attachRc < 0 { 0 &- attachRc } else { attachRc }
+        throw errno.Errno(code: errCode)
+    }
+
+    // 10. Commit .live state and bump depRefs on every dependency.
+    let fileid = (slotIdx &+ 1).toWrapping[Int32]()
+    gKldLock.withLock({
+        // Safety: publishes .live state and updates dependency refcounts under gKldLock.
+        with RawMemory {
+            var st = MutSpan.raw(gKld.ptr(), count: 1)
+            st[0].slots[slotIdx].state = .live
+            var k: Int = 0
+            while k < depCnt {
+                let dIdx = (depIds[k] &- 1).to[Int]()
+                if dIdx >= 0 && dIdx < MAX_KLD_FILES && st[0].slots[dIdx].state == .live {
+                    st[0].slots[dIdx].depRefs = st[0].slots[dIdx].depRefs &+ 1
+                }
+                k = k &+ 1
+            }
+            st[0].totalLoads = st[0].totalLoads &+ 1
+            if fromPreload {
+                st[0].preloadedCount = st[0].preloadedCount &+ 1
+            }
+        }
+    })
+
+    var lb = log.LogBuf.empty()
+    lb.appendStr("kld: loaded ")
+    if let ns = hdr.name.span().slice(from: 0, to: modNameLen) {
+        lb.appendBytes(ns)
+    }
+    lb.appendStr(" id=")
+    lb.appendDec(fileid.to[UInt64]())
+    lb.appendStr(" base=")
+    lb.appendHex(baseAddr)
+    lb.appendStr(" pages=")
+    lb.appendDec(totalPages)
+    lb.flush()
+    fileid
+}
+
+func loadByNameLocked(_ name: Span[UInt8], len: Int) using exec_sched.Sleepable throws(errno.Errno) -> Int32 {
+    if len <= 0 || len > 127 { throw errno.EINVAL }
+    if kldFind(name, len: len) != 0 { throw errno.EEXIST }
+
+    let readFn = gKldLock.withLock({
+        // Safety: reads registered VFS file reader callback under gKldLock.
+        with RawMemory { Span.raw(gKld.ptr(), count: 1)[0].hooks.readKoFile }
+    })
+    let reader = if let f = readFn { f } else { throw errno.ENOSYS }
+
+    // Allocate temporary kernel staging buffer (512 KiB) for reading the `.ko` ELF from VFS.
+    let bufPages: UInt64 = (KLD_MAX_FILE_BYTES.to[UInt64]()) / 4096
+    let stageVa = try mem_kspace.kmapMemory(pages: bufPages, prot: mmu.PROT_RW)
+    defer { mem_kspace.kmapEnd(stageVa, pages: bufPages, freeFrames: true) }
+
+    var resolvedPath: [128]UInt8 = [0; 128]
+    var resolvedLen: Int = 0
+    // Safety: `stageVa` is an exclusively owned 512 KiB RW buffer freed by defer above.
+    let gotBytes: Int = with RawMemory {
+        var ms = MutSpan.raw(MutPtr[UInt8].fromAddress(stageVa.raw.toWrapping[UInt]()), count: KLD_MAX_FILE_BYTES)
+        reader(name, len, &ms, &resolvedPath, &resolvedLen)
+    }
+    if gotBytes < 0 {
+        throw errno.Errno(code: (0 &- gotBytes).toWrapping[Int32]())
+    }
+    if gotBytes < 64 {
+        throw errno.ENOEXEC
+    }
+
+    // Parse ELF64 ET_DYN plan from the staged file bytes.
+    // Safety: `stageVa` holds `gotBytes` valid ELF bytes for the duration of loadMappedImageLocked.
+    with RawMemory {
+        let ro = Span.raw(Ptr[UInt8].fromAddress(stageVa.raw.toWrapping[UInt]()), count: gotBytes)
+        let plan = try kldlib.kldParseElf(ro, expectedMachine: kldlib.kldActiveMachine())
+        try loadMappedImageLocked(
+            plan: plan,
+            srcBytes: ro,
+            fromPreload: false,
+            pathname: resolvedPath.span(),
+            pathnameLen: resolvedLen
+        )
+    }
+}
+
+// MARK: - Public Load / Unload / Preload APIs
+
+public func kldLoad(_ name: Span[UInt8], len: Int) using exec_sched.Sleepable throws(errno.Errno) -> Int32 {
+    let opLk = acquireOpLock()
+    defer { releaseOpLock(opLk) }
+    try loadByNameLocked(name, len: len)
+}
+
+public func kldUnload(_ fileid: Int32, force: Bool) using exec_sched.Sleepable throws(errno.Errno) {
+    if fileid == 1 {
+        throw errno.EBUSY
+    }
+    if fileid < 2 || fileid.to[Int]() > MAX_KLD_FILES {
+        throw errno.ENOENT
+    }
+    let idx = (fileid &- 1).to[Int]()
+    let opLk = acquireOpLock()
+    defer { releaseOpLock(opLk) }
+
+    var lid: UInt32 = lease.LEASE_NONE
+    var baseVa: UInt64 = 0
+    var totalPages: UInt64 = 0
+    var kind: UInt8 = 0
+    var depCount: Int = 0
+    var depIds: [8]Int32 = [0; 8]
+    var quiesceFn: (fn(UInt32, Bool) -> Int32)? = nil
+    var fsQuiesceFn: (fn(UInt32, Bool) using exec_sched.Sleepable -> Int32)? = nil
+    var preCheckErr = errno.OK
+
+    gKldLock.withLock({
+        // Safety: inspects slot state and reverse dependencies under gKldLock.
+        with RawMemory {
+            let st = Span.raw(gKld.ptr(), count: 1)
+            if st[0].slots[idx].state != .live {
+                preCheckErr = errno.ENOENT
+            } else if st[0].slots[idx].depRefs > 0 {
+                preCheckErr = errno.EBUSY
+            } else {
+                lid = st[0].slots[idx].leaseId
+                baseVa = st[0].slots[idx].baseVa
+                totalPages = st[0].slots[idx].totalPages
+                kind = st[0].slots[idx].kind
+                depCount = st[0].slots[idx].depCount
+                depIds = st[0].slots[idx].depIds
+                quiesceFn = st[0].slots[idx].ops.quiesce
+                fsQuiesceFn = st[0].hooks.fsQuiesce
+            }
+        }
+    })
+    if preCheckErr != errno.OK {
+        throw preCheckErr
+    }
+
+    // 1. Subsystem quiesce (checks active mounts for FS modules; force-unmounts if `force`).
+    if kind == kapi.MOD_KIND_FS {
+        if let fsq = fsQuiesceFn {
+            let rc = fsq(lid, force)
+            if rc != 0 && !force {
+                let code = if rc < 0 { 0 &- rc } else { rc }
+                throw errno.Errno(code: code)
+            }
+        }
+    }
+
+    // 2. Module-specific quiesce hook.
+    if let qFn = quiesceFn {
+        let rc = qFn(lid, force)
+        if rc != 0 && !force {
+            let code = if rc < 0 { 0 &- rc } else { rc }
+            throw errno.Errno(code: code)
+        }
+    }
+
+    // 3. Transition slot to .unloading (blocks new kldsym lookups and new dependents).
+    gKldLock.withLock({
+        // Safety: transitions slot to .unloading under gKldLock.
+        with RawMemory {
+            MutSpan.raw(gKld.ptr(), count: 1)[0].slots[idx].state = .unloading
+        }
+    })
+
+    // 4. Unified 10-step lease ending: closes Gate, calls ops.detach, drains in-flight users,
+    //    revokes all cdev/FS/PCI grants, and verifies ledger_rem == 0.
+    let report = lease.leaseEnd(lid, cause: .asked)
+    let rem = report.leakedGrants.to[Int64]()
+
+    // 5. Unmap and free module pages ONLY if the lease ledger drained to zero!
+    if rem == 0 && baseVa != 0 && totalPages > 0 {
+        mem_kspace.kmapEnd(types.KernVAddr(raw: baseVa), pages: totalPages, freeFrames: true)
+    }
+
+    // 6. Decrement depRefs on dependencies, clear slot, and record telemetry.
+    gKldLock.withLock({
+        // Safety: clears unloaded slot and updates dependency refcounts under gKldLock.
+        with RawMemory {
+            var st = MutSpan.raw(gKld.ptr(), count: 1)
+            var k: Int = 0
+            while k < depCount {
+                let dIdx = (depIds[k] &- 1).to[Int]()
+                if dIdx >= 0 && dIdx < MAX_KLD_FILES && st[0].slots[dIdx].depRefs > 0 {
+                    st[0].slots[dIdx].depRefs = st[0].slots[dIdx].depRefs &- 1
+                }
+                k = k &+ 1
+            }
+            st[0].slots[idx] = KldSlot.empty()
+            st[0].totalUnloads = st[0].totalUnloads &+ 1
+            st[0].lastUnloadLedgerRem = rem
+        }
+    })
+}
+
+// Attach all ELF64 `.ko` modules preloaded by stock FreeBSD `loader.efi`.
+public func kldAttachPreloaded(_ info: boot_info.BootInfo) using exec_sched.Sleepable {
+    if info.preloadCount <= 0 { return }
+    let opLk = acquireOpLock()
+    defer { releaseOpLock(opLk) }
+
+    var i: Int = 0
+    while i < info.preloadCount && i < boot_info.MAX_PRELOAD_MODS {
+        let pm = copy info.preloads[i]
+        if pm.addr != 0 && pm.size >= 64 && pm.size <= KLD_MAX_FILE_BYTES.to[UInt64]() {
+            var pathBuf: [128]UInt8 = [0; 128]
+            var pLen: Int = 0
+            if pm.nameLen == 0 || pm.name[0] != b'/' {
+                for b in "/boot/kernel/".bytes() {
+                    if pLen < 127 { pathBuf[pLen] = b; pLen = pLen &+ 1 }
+                }
+            }
+            var ni: Int = 0
+            while ni < pm.nameLen && pLen < 127 {
+                pathBuf[pLen] = pm.name[ni]
+                pLen = pLen &+ 1
+                ni = ni &+ 1
+            }
+            // Safety: `pm.addr..pm.addr+pm.size` and `pm.elfHdrVa` are mapped by memInit inside [dataStart, kernend).
+            let ok: Bool = with RawMemory {
+                let img = Span.raw(Ptr[UInt8].fromAddress(pm.addr.toWrapping[UInt]()), count: pm.size.to[Int]())
+                let hdr = if pm.elfHdrVa != 0 {
+                    Span.raw(Ptr[UInt8].fromAddress(pm.elfHdrVa.toWrapping[UInt]()), count: 64)
+                } else {
+                    img
+                }
+                do {
+                    let plan = try kldlib.kldParsePreloaded(
+                        img,
+                        elfHdrBytes: hdr,
+                        expectedMachine: kldlib.kldActiveMachine(),
+                        dynamicOff: pm.dynamicOff,
+                        hasDynamic: pm.hasDynamic
+                    )
+                    let _ = try loadMappedImageLocked(
+                        plan: plan,
+                        srcBytes: img,
+                        fromPreload: true,
+                        pathname: pathBuf.span(),
+                        pathnameLen: pLen
+                    )
+                    true
+                } catch _ {
+                    false
+                }
+            }
+            if !ok {
+                var lb = log.LogBuf.empty()
+                lb.appendStr("kld: failed to attach preloaded module ")
+                if let ns = pm.name.span().slice(from: 0, to: pm.nameLen) {
+                    lb.appendBytes(ns)
+                }
+                lb.flush()
+            }
+        }
+        i = i &+ 1
+    }
+}

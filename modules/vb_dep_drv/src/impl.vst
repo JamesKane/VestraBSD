@@ -1,0 +1,141 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Zero-unsafe dependent driver (`vb_dep_drv.ko`).
+// Declares a module dependency on `vb_sample_drv`, invokes its exported
+// `vb_sample_drv_ping` symbol via `Kapi.kldCallSym`, and exposes the result
+// through `/dev/vb_dep0`.
+
+module vb_dep_drv.impl
+forbid RawMemory, Mmio, Asm, Extern
+
+import foundation.errno
+import foundation.kapi
+import foundation.kld_abi_hash
+import foundation.sync
+
+struct DepState {
+    var pingResult: UInt64
+    var callFn: (fn(Span[UInt8], Int, UInt64) -> (Bool, UInt64))?
+
+    comptime static func initial() -> DepState {
+        DepState(pingResult: 0, callFn: nil)
+    }
+}
+
+static gDep: sync.SpinLock[DepState] = sync.SpinLock[DepState].make(DepState.initial())
+
+func formatDec(_ val: UInt64, _ dst: inout [32]UInt8, _ start: Int) -> Int {
+    if val == 0 {
+        dst[start] = b'0'
+        return start &+ 1
+    }
+    var tmp: [24]UInt8 = [0; 24]
+    var n: Int = 0
+    var v = val
+    while v > 0 && n < 24 {
+        tmp[n] = b'0' &+ (v % 10).toWrapping[UInt8]()
+        v = v / 10
+        n = n &+ 1
+    }
+    var p = start
+    while n > 0 && p < 31 {
+        n = n &- 1
+        dst[p] = tmp[n]
+        p = p &+ 1
+    }
+    p
+}
+
+func depRead(_ ctx: UInt64, _ off: UInt64, _ dst: inout MutSpan[UInt8], _ len: Int) -> Int {
+    let _ = ctx
+    let res = gDep.withLock({ st => st.pingResult })
+    var out: [32]UInt8 = [0; 32]
+    out[0] = b'p'; out[1] = b'i'; out[2] = b'n'; out[3] = b'g'; out[4] = b'='
+    let end = formatDec(res, &out, 5)
+    out[end] = b'\n'
+    let total = end &+ 1
+    let offI = off.to[Int]()
+    if offI >= total || len <= 0 { return 0 }
+    let avail = total &- offI
+    let n = if len < avail { len } else { avail }
+    let n2 = if n < dst.count { n } else { dst.count }
+    var i: Int = 0
+    while i < n2 {
+        dst[i] = out[offI &+ i]
+        i = i &+ 1
+    }
+    n2
+}
+
+func depIoctl(_ ctx: UInt64, _ cmd: UInt64, _ argBuf: inout MutSpan[UInt8], _ argLen: Int) -> Int32 {
+    let _ = ctx
+    // _IOR('V', 3, uint64_t) = 0x40085603 -> live cross-module call with arg=2000 -> 2042
+    if cmd == 0x4008_5603 && argLen >= 8 && argBuf.count >= 8 {
+        let cf = gDep.withLock({ st => st.callFn })
+        let sym = "vb_sample_drv_ping"
+        let (ok, val): (Bool, UInt64) = if let f = cf {
+            f(sym.bytes(), sym.bytes().count, 2000)
+        } else {
+            (false, 0)
+        }
+        if !ok { return 0 &- errno.ENOENT.code }
+        var b: Int = 0
+        while b < 8 {
+            argBuf[b] = ((val >> (b * 8).to[UInt64]()) & 0xff).toWrapping[UInt8]()
+            b = b &+ 1
+        }
+        return 0
+    }
+    0 &- errno.ENOTTY.code
+}
+
+func onAttach(_ leaseId: UInt32, _ kap: kapi.Kapi) -> Int32 {
+    let sym = "vb_sample_drv_ping"
+    let (ok, res): (Bool, UInt64) = if let callSym = kap.kldCallSym {
+        callSym(sym.bytes(), sym.bytes().count, 1000)
+    } else {
+        (false, 0)
+    }
+    if !ok || res != 1042 {
+        return 0 &- errno.ENOENT.code
+    }
+    gDep.withLock({ st =>
+        st.pingResult = res
+        st.callFn = kap.kldCallSym
+    })
+    if let reg = kap.devfsRegisterCdev {
+        let nm = "vb_dep0"
+        let ops = kapi.ModCdevOps(ctx: 0, read: depRead, write: nil, ioctl: depIoctl)
+        let id = reg(leaseId, nm.bytes(), nm.bytes().count, ops)
+        if id <= 0 { return id }
+    }
+    if let lg = kap.logLine {
+        let msg = "vb_dep_drv attached (/dev/vb_dep0, ping=1042)"
+        lg(msg.bytes(), msg.bytes().count)
+    }
+    0
+}
+
+func onDetach(_ leaseId: UInt32) {
+    let _ = leaseId
+    gDep.withLock({ st => st.callFn = nil })
+}
+
+public comptime func makeHeader() -> kapi.ModuleHeader {
+    kapi.ModuleHeader.make(
+        abiHash: kld_abi_hash.vbModuleAbiHash(),
+        modVersion: 1,
+        kind: kapi.MOD_KIND_DRIVER,
+        name: "vb_dep_drv",
+        dep0: "vb_sample_drv"
+    )
+}
+
+public func fillOps(_ kap: kapi.Kapi, _ out: inout kapi.ModuleOps) -> UInt64 {
+    let _ = kap.ticksNow
+    out.attach = onAttach
+    out.quiesce = nil
+    out.detach = onDetach
+    0
+}

@@ -14,12 +14,14 @@ import arch.console
 import arch.trap
 import arch.uaccess
 import contract_syscall.io_ops
+import contract_syscall.kld_ops
 import contract_syscall.m3_selftest
 import contract_syscall.m4_ops
 import contract_syscall.sysctl
 import core.epoch
 import core.exec_platform
 import core.exec_sched
+import core.kld
 import core.mem_vmobj
 import core.mem_vmspace
 import drivers.pci
@@ -622,7 +624,7 @@ func dispatchSyscall(_ req: SyscallReq, _ tf: inout trap.TrapFrame) using exec_s
         if n == 555 { try m4_ops.sysStatfs(pathPtr: a0, outPtr: a1); return .val(0) }
         if n == 556 { try m4_ops.sysFstatfs(fdNum: a0.toWrapping[Int](), outPtr: a1); return .val(0) }
         if n == 557 { return .val(try m4_ops.sysGetfsstat(bufPtr: a0, bufSize: a1.toWrapping[Int64]())) }
-        if n == 378 { return .val(0) } // nmount (remount / /dev already active)
+        if n == 378 { try kld_ops.sysNmount(iovPtr: a0, iovCnt: a1.toWrapping[UInt32](), flags: a2.toWrapping[Int32]()); return .val(0) }
         if n == 34 || n == 35 || n == 540 { return .val(0) } // chflags / fchflags / chflagsat
 
         // ---- Event notification: kqueue / select / pselect / ppoll / inotify ----
@@ -654,14 +656,19 @@ func dispatchSyscall(_ req: SyscallReq, _ tf: inout trap.TrapFrame) using exec_s
         if n == 105 { try m4_ops.sysSetsockopt(fdNum: a0.toWrapping[Int](), level: a1.toWrapping[Int32](), optname: a2.toWrapping[Int32](), valPtr: a3, valLen: a4.toWrapping[Int]()); return .val(0) }
         if n == 118 { try m4_ops.sysGetsockopt(fdNum: a0.toWrapping[Int](), level: a1.toWrapping[Int32](), optname: a2.toWrapping[Int32](), valPtr: a3, lenPtr: a4); return .val(0) }
 
-        // ---- Kernel linker reporting (kldstat / modfind / modstat) ----
-        if n == 306 { return .val(try m4_ops.sysKldFind(filePtr: a0)) }
-        if n == 307 { return .val(m4_ops.sysKldNext(fileid: a0.toWrapping[Int32]())) }
-        if n == 308 { try m4_ops.sysKldStat(fileid: a0.toWrapping[Int32](), statPtr: a1); return .val(0) }
-        if n == 309 { return .val(0) } // kldfirstmod
-        if n == 303 { return .val(try m4_ops.sysModFind(namePtr: a0)) }
-        if n == 300 || n == 302 { return .val(0) } // modnext / modfnext
-        if n == 304 || n == 305 { throw errno.ENOENT } // kldload / kldunload (Track K)
+        // ---- Kernel linker & loadable modules (Track K1: kld* / mod*) ----
+        if n == 300 { return .val(kld_ops.sysModNext(modid: a0.toWrapping[Int32]())) }
+        if n == 301 { try kld_ops.sysModStat(modid: a0.toWrapping[Int32](), statPtr: a1); return .val(0) }
+        if n == 302 { return .val(kld_ops.sysModFNext(modid: a0.toWrapping[Int32]())) }
+        if n == 303 { return .val(try kld_ops.sysModFind(namePtr: a0)) }
+        if n == 304 { return .val(try kld_ops.sysKldLoad(filePtr: a0)) }
+        if n == 305 { try kld_ops.sysKldUnload(fileid: a0.toWrapping[Int32](), flags: 0); return .val(0) }
+        if n == 306 { return .val(try kld_ops.sysKldFind(filePtr: a0)) }
+        if n == 307 { return .val(kld_ops.sysKldNext(fileid: a0.toWrapping[Int32]())) }
+        if n == 308 { try kld_ops.sysKldStat(fileid: a0.toWrapping[Int32](), statPtr: a1); return .val(0) }
+        if n == 309 { return .val(kld_ops.sysKldFirstMod(fileid: a0.toWrapping[Int32]())) }
+        if n == 337 { try kld_ops.sysKldSym(fileid: a0.toWrapping[Int32](), cmd: a1.toWrapping[Int32](), dataPtr: a2); return .val(0) }
+        if n == 444 { try kld_ops.sysKldUnload(fileid: a0.toWrapping[Int32](), flags: a1.toWrapping[Int32]()); return .val(0) }
 
         // ---- POSIX SHM_ANON & SysV IPC (SHM / SEM / MSG) ----
         if n == 571 { return .val(try m4_ops.sysShmOpen2(pathPtr: a0, flags: a1.toWrapping[UInt32]())) }
@@ -743,7 +750,7 @@ func dispatchSyscall(_ req: SyscallReq, _ tf: inout trap.TrapFrame) using exec_s
         }
         if n == 22 {
             // unmount
-            try vnode.vfsSyncAll()
+            try kld_ops.sysUnmount(pathPtr: a0, flags: a1.toWrapping[Int32]())
             return .val(0)
         }
         if n == 546 || n == 547 {
@@ -1025,6 +1032,11 @@ public func bootstrapSystem(_ info: boot_info.BootInfo, _ mg: machine.graph.Grap
             } catch _ { false }
         }
     }
+
+    // Track K1: Initialize native kernel module linker, wire L5 bridge, and attach loader.efi preloaded `.ko`s!
+    kld.kldInit(kernelAddr: info.kernelAddr.raw, kernelSize: info.kernelSize)
+    kld_ops.kldBridgeInit()
+    kld.kldAttachPreloaded(info)
 
     exec_platform.registerUserHandlers(
         onSyscall: onUserSyscall,

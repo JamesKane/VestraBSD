@@ -11,9 +11,12 @@ public const MODINFO_TYPE: UInt32 = 0x2
 public const MODINFO_ADDR: UInt32 = 0x3
 public const MODINFO_SIZE: UInt32 = 0x4
 public const MODINFO_METADATA: UInt32 = 0x8000
+public const MODINFOMD_ELFHDR: UInt32 = 0x2
+public const MODINFOMD_DYNAMIC: UInt32 = 0x5
 public const MODINFOMD_ENVP: UInt32 = 0x6
 public const MODINFOMD_HOWTO: UInt32 = 0x7
 public const MODINFOMD_KERNEND: UInt32 = 0x8
+public const MODINFOMD_SHDR: UInt32 = 0x9
 public const MODINFOMD_FW_HANDLE: UInt32 = 0xc
 public func MODINFOMD_EFI_MAP() -> UInt32 {
     comptime if cfg.arch == .x86_64 { 0x1004 }

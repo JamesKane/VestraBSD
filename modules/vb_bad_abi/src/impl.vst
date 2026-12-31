@@ -1,0 +1,26 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Negative-test `.ko` module with inverted ABI hash (`~vbModuleAbiHash()`).
+// Must be rejected with ENOEXEC before any relocation or execution occurs.
+
+module vb_bad_abi.impl
+forbid RawMemory, Mmio, Asm, Extern
+
+import foundation.kapi
+import foundation.kld_abi_hash
+
+public comptime func makeHeader() -> kapi.ModuleHeader {
+    kapi.ModuleHeader.make(
+        abiHash: ~kld_abi_hash.vbModuleAbiHash(),
+        modVersion: 1,
+        kind: kapi.MOD_KIND_MISC,
+        name: "vb_bad_abi"
+    )
+}
+
+public func fillOps(_ kap: kapi.Kapi, _ out: inout kapi.ModuleOps) -> UInt64 {
+    let _ = kap.ticksNow
+    out.attach = nil
+    0
+}

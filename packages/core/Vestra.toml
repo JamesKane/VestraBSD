@@ -20,6 +20,7 @@ maps       = { path = "../lib/maps" }
 lease_core = { path = "../lib/lease" }
 epoch_smr  = { path = "../lib/epoch" }
 schedlib   = { path = "../lib/sched" }
+kldlib     = { path = "../lib/kld" }
 machine    = { path = "../machine" }
 arch       = { path = "../arch" }
 
@@ -39,6 +40,7 @@ arch       = { path = "../arch" }
 "core.lease"         = ["src/lease.vst"]
 "core.dma"           = ["src/dma.vst"]
 "core.page_cache"    = ["src/page_cache.vst"]
+"core.kld"           = ["src/kld.vst"]
 "core.m1_selftest"   = ["src/selftest.vst"]
 
 [build]

@@ -10,9 +10,11 @@ forbid RawMemory, Mmio, Asm, Extern
 
 import archive
 import core.exec_sched
+import core.lease
 import core.mem_vmobj
 import core.page_cache
 import foundation.errno
+import foundation.kapi
 import foundation.log
 import foundation.sync
 import fs_ufs
@@ -45,6 +47,7 @@ public const FS_TMPFS: UInt8 = 0
 public const FS_DEVFS: UInt8 = 1
 public const FS_UFS: UInt8 = 2
 public const FS_MSDOS: UInt8 = 3
+public const FS_DYN: UInt8 = 4
 
 // Device node sub-kinds (devfs)
 public const DEV_NONE: UInt8 = 0
@@ -61,6 +64,7 @@ public const DEV_FD: UInt8 = 10
 public const DEV_BPF: UInt8 = 11
 public const DEV_PCI: UInt8 = 12
 public const DEV_UKBD: UInt8 = 13
+public const DEV_DYN_CDEV: UInt8 = 14
 
 // POSIX S_IF* file type bits
 public const S_IFMT: UInt32 = 0o170000
@@ -104,6 +108,8 @@ struct VnodeSlot {
     var msdosParentClus: UInt32
     var msdosDirOff: Int
     var geomProviderId: UInt32
+    var dynMountId: UInt32
+    var dynNodeId: UInt64
     var mountedVnodeId: UInt32
     var coveredDirId: UInt32
     var nlink: UInt32
@@ -132,6 +138,8 @@ struct VnodeSlot {
             msdosParentClus: 0,
             msdosDirOff: -1,
             geomProviderId: graph.GEOM_NONE,
+            dynMountId: 0,
+            dynNodeId: 0,
             mountedVnodeId: VNODE_NONE,
             coveredDirId: VNODE_NONE,
             nlink: 0,
@@ -267,10 +275,10 @@ func allocVnodeLocked(_ st: inout VfsState, fsKind: UInt8, kind: UInt8, mode: UI
         }
         i = i &+ 1
     }
-    // Reclaim an unused cached UFS/MSDOS vnode slot if table is full!
+    // Reclaim an unused cached UFS/MSDOS or dead dynamic vnode slot if table is full!
     i = 0
     while i < MAX_VNODES {
-        if (st.vnodes[i].fsKind == FS_UFS || st.vnodes[i].fsKind == FS_MSDOS)
+        if (st.vnodes[i].fsKind == FS_UFS || st.vnodes[i].fsKind == FS_MSDOS || st.vnodes[i].state == VN_DEAD)
             && st.vnodes[i].useCount == 0
             && st.vnodes[i].mountedVnodeId == VNODE_NONE
             && st.vnodes[i].coveredDirId == VNODE_NONE
@@ -360,6 +368,11 @@ func maybeReclaimLocked(_ st: inout VfsState, _ id: UInt32) -> UInt32 {
     if !validVn(id) { return mem_vmobj.VM_OBJ_NONE }
     let idx = (id &- 1).to[Int]()
     if st.vnodes[idx].state == VN_FREE { return mem_vmobj.VM_OBJ_NONE }
+    if st.vnodes[idx].state == VN_DEAD && st.vnodes[idx].useCount == 0 {
+        let oid = st.vnodes[idx].vmObjId
+        st.vnodes[idx] = VnodeSlot.empty()
+        return oid
+    }
     if st.vnodes[idx].fsKind == FS_TMPFS && st.vnodes[idx].nlink == 0 && st.vnodes[idx].useCount == 0 {
         let oid = st.vnodes[idx].vmObjId
         st.vnodes[idx] = VnodeSlot.empty()
@@ -682,6 +695,652 @@ public func vfsDevUnitOf(_ id: UInt32) -> UInt32 {
     })
 }
 
+public func vfsIsDynCdev(_ id: UInt32) -> Bool {
+    if !validVn(id) { return false }
+    gVfs.withLock({ st =>
+        let idx = (id &- 1).to[Int]()
+        st.vnodes[idx].state != VN_FREE && st.vnodes[idx].devKind == DEV_DYN_CDEV
+    })
+}
+
+// MARK: - Track K1 Lease-Gated Dynamic Cdev & Dynamic VFS Filesystem Registries
+
+const MAX_DYN_CDEVS: Int = 16
+const MAX_DYN_FS: Int = 8
+const MAX_DYN_MOUNTS: Int = 8
+
+struct DynCdevSlot {
+    var inUse: Bool
+    var leaseId: UInt32
+    var ops: kapi.ModCdevOps
+
+    comptime static func empty() -> DynCdevSlot {
+        DynCdevSlot(inUse: false, leaseId: lease.LEASE_NONE, ops: kapi.ModCdevOps.empty())
+    }
+}
+
+struct DynFsSlot {
+    var inUse: Bool
+    var leaseId: UInt32
+    var ops: kapi.ModFsOps
+    var activeMounts: Int32
+
+    comptime static func empty() -> DynFsSlot {
+        DynFsSlot(inUse: false, leaseId: lease.LEASE_NONE, ops: kapi.ModFsOps.empty(), activeMounts: 0)
+    }
+}
+
+struct DynMountSlot {
+    var inUse: Bool
+    var fsIdx: Int
+    var leaseId: UInt32
+    var mountHandle: UInt64
+    var rootVnodeId: UInt32
+    var coveredVnodeId: UInt32
+    var fsName: [24]UInt8
+    var fsNameLen: Int
+    var mountPath: [64]UInt8
+    var mountPathLen: Int
+
+    comptime static func empty() -> DynMountSlot {
+        DynMountSlot(
+            inUse: false,
+            fsIdx: -1,
+            leaseId: lease.LEASE_NONE,
+            mountHandle: 0,
+            rootVnodeId: VNODE_NONE,
+            coveredVnodeId: VNODE_NONE,
+            fsName: [0; 24],
+            fsNameLen: 0,
+            mountPath: [0; 64],
+            mountPathLen: 0
+        )
+    }
+}
+
+struct DynFsTable {
+    var fs: [8]DynFsSlot
+    var mounts: [8]DynMountSlot
+
+    comptime static func empty() -> DynFsTable {
+        DynFsTable(
+            fs: [DynFsSlot.empty(); 8],
+            mounts: [DynMountSlot.empty(); 8]
+        )
+    }
+}
+
+static gDynCdevs: sync.SpinLock[[16]DynCdevSlot] = sync.SpinLock[[16]DynCdevSlot].make([DynCdevSlot.empty(); 16])
+static gDynFs: sync.SpinLock[DynFsTable] = sync.SpinLock[DynFsTable].make(DynFsTable.empty())
+
+func bytesEqual24(_ a: [24]UInt8, _ aLen: Int, _ b: Span[UInt8], _ bLen: Int) -> Bool {
+    if aLen != bLen { return false }
+    var i: Int = 0
+    while i < aLen {
+        if a[i] != (b.get(i) ?? 0) { return false }
+        i = i &+ 1
+    }
+    true
+}
+
+func bytesEqual64(_ a: [64]UInt8, _ aLen: Int, _ b: Span[UInt8], _ bLen: Int) -> Bool {
+    if aLen != bLen { return false }
+    var i: Int = 0
+    while i < aLen {
+        if a[i] != (b.get(i) ?? 0) { return false }
+        i = i &+ 1
+    }
+    true
+}
+
+func dynCdevRevokeCb(_ ctx: UInt64) {
+    vfsUnregisterDynCdev(ctx.toWrapping[UInt32]())
+}
+
+public func vfsRegisterDynCdev(
+    leaseId: UInt32,
+    name: Span[UInt8],
+    nameLen: Int,
+    ops: kapi.ModCdevOps
+) -> Int32 {
+    vfsInit()
+    if nameLen <= 0 || nameLen > 47 {
+        return 0 &- errno.EINVAL.code
+    }
+    let cdevId: UInt32 = gDynCdevs.withLock({ slots =>
+        var i: Int = 0
+        while i < MAX_DYN_CDEVS {
+            if !slots[i].inUse {
+                slots[i] = DynCdevSlot(inUse: true, leaseId: leaseId, ops: ops)
+                return (i &+ 1).toWrapping[UInt32]()
+            }
+            i = i &+ 1
+        }
+        0
+    })
+    if cdevId == 0 {
+        return 0 &- errno.ENOMEM.code
+    }
+    let pubOk: Bool = do {
+        let _ = try lease.leaseGrantPublish(leaseId, onRevoke: dynCdevRevokeCb, ctx: cdevId.to[UInt64]())
+        true
+    } catch _ {
+        false
+    }
+    if !pubOk {
+        gDynCdevs.withLock({ slots => slots[(cdevId &- 1).to[Int]()] = DynCdevSlot.empty() })
+        return 0 &- errno.ENOMEM.code
+    }
+
+    let added: Bool = gVfs.withLock({ st =>
+        let devDir = st.devDirId
+        if !validVn(devDir) { return false }
+        if findChildLocked(st, parentId: devDir, buf: name, off: 0, len: nameLen) != nil {
+            return false
+        }
+        let nid = allocVnodeLocked(&st, fsKind: FS_DEVFS, kind: VCHR, mode: 0o666, devKind: DEV_DYN_CDEV, parentId: devDir)
+        if nid == VNODE_NONE { return false }
+        st.vnodes[(nid &- 1).to[Int]()].geomProviderId = cdevId
+        if !addDentLocked(&st, parentId: devDir, childId: nid, name: name, off: 0, len: nameLen) {
+            st.vnodes[(nid &- 1).to[Int]()] = VnodeSlot.empty()
+            return false
+        }
+        true
+    })
+    if !added {
+        gDynCdevs.withLock({ slots => slots[(cdevId &- 1).to[Int]()] = DynCdevSlot.empty() })
+        return 0 &- errno.EEXIST.code
+    }
+    namecache.ncPurgeAll()
+    cdevId.toWrapping[Int32]()
+}
+
+public func vfsUnregisterDynCdev(_ cdevId: UInt32) {
+    if cdevId == 0 || cdevId.to[Int]() > MAX_DYN_CDEVS { return }
+    gDynCdevs.withLock({ slots =>
+        slots[(cdevId &- 1).to[Int]()] = DynCdevSlot.empty()
+    })
+    gVfs.withLock({ st =>
+        var i: Int = 0
+        while i < MAX_DIR_ENTS {
+            if st.dents[i].inUse {
+                let cid = st.dents[i].childId
+                if validVn(cid)
+                    && st.vnodes[(cid &- 1).to[Int]()].devKind == DEV_DYN_CDEV
+                    && st.vnodes[(cid &- 1).to[Int]()].geomProviderId == cdevId
+                {
+                    st.dents[i] = DirEntSlot.empty()
+                    st.vnodes[(cid &- 1).to[Int]()].nlink = 0
+                    st.vnodes[(cid &- 1).to[Int]()].state = VN_DEAD
+                    let _ = maybeReclaimLocked(&st, cid)
+                }
+            }
+            i = i &+ 1
+        }
+    })
+    namecache.ncPurgeAll()
+}
+
+public func vfsDynCdevRead(
+    _ vnodeId: UInt32,
+    offset: UInt64,
+    dst: inout MutSpan[UInt8],
+    len: Int
+) throws(errno.Errno) -> Int {
+    let cdevId = vfsDevUnitOf(vnodeId)
+    if cdevId == 0 || cdevId.to[Int]() > MAX_DYN_CDEVS { throw errno.ENXIO }
+    let (ok, lid, ops): (Bool, UInt32, kapi.ModCdevOps) = gDynCdevs.withLock({ slots =>
+        let idx = (cdevId &- 1).to[Int]()
+        if !slots[idx].inUse { return (false, lease.LEASE_NONE, kapi.ModCdevOps.empty()) }
+        (true, slots[idx].leaseId, copy slots[idx].ops)
+    })
+    if !ok { throw errno.ENXIO }
+    let tok = try lease.leaseEnter(lid)
+    defer { lease.leaseLeave(tok) }
+    if let rfn = ops.read {
+        let rc = rfn(ops.ctx, offset, &dst, len)
+        if rc < 0 {
+            throw errno.Errno(code: (0 &- rc).toWrapping[Int32]())
+        }
+        return rc
+    }
+    0
+}
+
+public func vfsDynCdevWrite(
+    _ vnodeId: UInt32,
+    offset: UInt64,
+    src: Span[UInt8],
+    len: Int
+) throws(errno.Errno) -> Int {
+    let cdevId = vfsDevUnitOf(vnodeId)
+    if cdevId == 0 || cdevId.to[Int]() > MAX_DYN_CDEVS { throw errno.ENXIO }
+    let (ok, lid, ops): (Bool, UInt32, kapi.ModCdevOps) = gDynCdevs.withLock({ slots =>
+        let idx = (cdevId &- 1).to[Int]()
+        if !slots[idx].inUse { return (false, lease.LEASE_NONE, kapi.ModCdevOps.empty()) }
+        (true, slots[idx].leaseId, copy slots[idx].ops)
+    })
+    if !ok { throw errno.ENXIO }
+    let tok = try lease.leaseEnter(lid)
+    defer { lease.leaseLeave(tok) }
+    if let wfn = ops.write {
+        let rc = wfn(ops.ctx, offset, src, len)
+        if rc < 0 {
+            throw errno.Errno(code: (0 &- rc).toWrapping[Int32]())
+        }
+        return rc
+    }
+    len
+}
+
+public func vfsDynCdevIoctl(
+    _ vnodeId: UInt32,
+    cmd: UInt64,
+    argBuf: inout MutSpan[UInt8],
+    argLen: Int
+) throws(errno.Errno) -> Int32 {
+    let cdevId = vfsDevUnitOf(vnodeId)
+    if cdevId == 0 || cdevId.to[Int]() > MAX_DYN_CDEVS { throw errno.ENXIO }
+    let (ok, lid, ops): (Bool, UInt32, kapi.ModCdevOps) = gDynCdevs.withLock({ slots =>
+        let idx = (cdevId &- 1).to[Int]()
+        if !slots[idx].inUse { return (false, lease.LEASE_NONE, kapi.ModCdevOps.empty()) }
+        (true, slots[idx].leaseId, copy slots[idx].ops)
+    })
+    if !ok { throw errno.ENXIO }
+    let tok = try lease.leaseEnter(lid)
+    defer { lease.leaseLeave(tok) }
+    if let ifn = ops.ioctl {
+        let rc = ifn(ops.ctx, cmd, &argBuf, argLen)
+        if rc < 0 {
+            throw errno.Errno(code: 0 &- rc)
+        }
+        return rc
+    }
+    throw errno.ENOTTY
+}
+
+func dynFsRevokeCb(_ ctx: UInt64) {
+    vfsUnregisterDynFs(ctx.toWrapping[UInt32]())
+}
+
+public func vfsRegisterDynFs(leaseId: UInt32, ops: kapi.ModFsOps) -> Int32 {
+    if ops.fsNameLen <= 0 || ops.fsNameLen > 23 {
+        return 0 &- errno.EINVAL.code
+    }
+    let fsId: UInt32 = gDynFs.withLock({ tbl =>
+        var i: Int = 0
+        while i < MAX_DYN_FS {
+            if tbl.fs[i].inUse && bytesEqual24(tbl.fs[i].ops.fsName, tbl.fs[i].ops.fsNameLen, ops.fsName.span(), ops.fsNameLen) {
+                return 0
+            }
+            i = i &+ 1
+        }
+        i = 0
+        while i < MAX_DYN_FS {
+            if !tbl.fs[i].inUse {
+                tbl.fs[i] = DynFsSlot(inUse: true, leaseId: leaseId, ops: copy ops, activeMounts: 0)
+                return (i &+ 1).toWrapping[UInt32]()
+            }
+            i = i &+ 1
+        }
+        0
+    })
+    if fsId == 0 {
+        return 0 &- errno.EEXIST.code
+    }
+    let pubOk: Bool = do {
+        let _ = try lease.leaseGrantPublish(leaseId, onRevoke: dynFsRevokeCb, ctx: fsId.to[UInt64]())
+        true
+    } catch _ {
+        false
+    }
+    if !pubOk {
+        gDynFs.withLock({ tbl => tbl.fs[(fsId &- 1).to[Int]()] = DynFsSlot.empty() })
+        return 0 &- errno.ENOMEM.code
+    }
+    fsId.toWrapping[Int32]()
+}
+
+public func vfsUnregisterDynFs(_ fsId: UInt32) {
+    if fsId == 0 || fsId.to[Int]() > MAX_DYN_FS { return }
+    gDynFs.withLock({ tbl =>
+        tbl.fs[(fsId &- 1).to[Int]()] = DynFsSlot.empty()
+    })
+}
+
+func getDynMountOps(_ mId: UInt32) -> (Bool, UInt32, UInt64, kapi.ModFsOps) {
+    if mId == 0 || mId.to[Int]() > MAX_DYN_MOUNTS {
+        return (false, lease.LEASE_NONE, 0, kapi.ModFsOps.empty())
+    }
+    gDynFs.withLock({ tbl =>
+        let mi = (mId &- 1).to[Int]()
+        if !tbl.mounts[mi].inUse {
+            return (false, lease.LEASE_NONE, 0, kapi.ModFsOps.empty())
+        }
+        let fi = tbl.mounts[mi].fsIdx
+        if fi < 0 || fi >= MAX_DYN_FS || !tbl.fs[fi].inUse {
+            return (false, lease.LEASE_NONE, 0, kapi.ModFsOps.empty())
+        }
+        (true, tbl.mounts[mi].leaseId, tbl.mounts[mi].mountHandle, copy tbl.fs[fi].ops)
+    })
+}
+
+func dynMountIsLive(_ mId: UInt32) -> Bool {
+    if mId == 0 || mId.to[Int]() > MAX_DYN_MOUNTS { return false }
+    gDynFs.withLock({ tbl => tbl.mounts[(mId &- 1).to[Int]()].inUse })
+}
+
+func getOrCacheDynVnode(mId: UInt32, nodeId: UInt64, parentId: UInt32, ms: kapi.ModFsStat) throws(errno.Errno) -> UInt32 {
+    let vid: UInt32 = gVfs.withLock({ st =>
+        var i: Int = 0
+        while i < MAX_VNODES {
+            if st.vnodes[i].state != VN_FREE
+                && st.vnodes[i].state != VN_DEAD
+                && st.vnodes[i].fsKind == FS_DYN
+                && st.vnodes[i].dynMountId == mId
+                && st.vnodes[i].dynNodeId == nodeId
+            {
+                st.vnodes[i].sizeBytes = ms.size
+                st.vnodes[i].mode = ms.mode & 0o7777
+                st.vnodes[i].nlink = ms.nlink
+                return (i &+ 1).toWrapping[UInt32]()
+            }
+            i = i &+ 1
+        }
+        let k: UInt8 = if ms.isDir { VDIR } else { VREG }
+        let nid = allocVnodeLocked(&st, fsKind: FS_DYN, kind: k, mode: ms.mode & 0o7777, devKind: DEV_NONE, parentId: parentId)
+        if nid == VNODE_NONE { return VNODE_NONE }
+        let idx = (nid &- 1).to[Int]()
+        st.vnodes[idx].ino = if ms.ino != 0 { ms.ino } else { 0x8000_0000 &+ nodeId }
+        st.vnodes[idx].dynMountId = mId
+        st.vnodes[idx].dynNodeId = nodeId
+        st.vnodes[idx].sizeBytes = ms.size
+        st.vnodes[idx].nlink = if ms.nlink > 0 { ms.nlink } else { 1 }
+        nid
+    })
+    if vid == VNODE_NONE { throw errno.ENOMEM }
+    vid
+}
+
+public func vfsMountDynamic(
+    fsName: Span[UInt8],
+    fsNameLen: Int,
+    mountPath: Span[UInt8],
+    mountPathLen: Int
+) using exec_sched.Sleepable throws(errno.Errno) {
+    if fsNameLen <= 0 || fsNameLen > 23 || mountPathLen <= 0 || mountPathLen > 63 {
+        throw errno.EINVAL
+    }
+    let (fsIdx, lid, ops): (Int, UInt32, kapi.ModFsOps) = gDynFs.withLock({ tbl =>
+        var i: Int = 0
+        while i < MAX_DYN_FS {
+            if tbl.fs[i].inUse && bytesEqual24(tbl.fs[i].ops.fsName, tbl.fs[i].ops.fsNameLen, fsName, fsNameLen) {
+                return (i, tbl.fs[i].leaseId, copy tbl.fs[i].ops)
+            }
+            i = i &+ 1
+        }
+        (-1, lease.LEASE_NONE, kapi.ModFsOps.empty())
+    })
+    if fsIdx < 0 {
+        throw errno.ENODEV
+    }
+    let tok = try lease.leaseEnter(lid)
+    defer { lease.leaseLeave(tok) }
+
+    let root = vfsRootId()
+    let mpVid = try vfsLookup(startDir: root, path: mountPath, pathLen: mountPathLen, followLast: true)
+    let (mpKind, alreadyMounted): (UInt8, Bool) = gVfs.withLock({ st =>
+        let idx = (mpVid &- 1).to[Int]()
+        (st.vnodes[idx].kind, st.vnodes[idx].mountedVnodeId != VNODE_NONE || st.vnodes[idx].coveredDirId != VNODE_NONE)
+    })
+    if mpKind != VDIR { throw errno.ENOTDIR }
+    if alreadyMounted { throw errno.EBUSY }
+
+    let mountFn = if let mf = ops.mount { mf } else { throw errno.EOPNOTSUPP }
+    let mhRaw = mountFn(lid)
+    if mhRaw <= 0 {
+        if mhRaw < 0 { throw errno.Errno(code: (0 &- mhRaw).toWrapping[Int32]()) }
+        throw errno.EIO
+    }
+    let mh = mhRaw.toWrapping[UInt64]()
+
+    let mId: UInt32 = gDynFs.withLock({ tbl =>
+        if !tbl.fs[fsIdx].inUse { return 0 }
+        var i: Int = 0
+        while i < MAX_DYN_MOUNTS {
+            if !tbl.mounts[i].inUse {
+                tbl.mounts[i] = DynMountSlot.empty()
+                tbl.mounts[i].inUse = true
+                tbl.mounts[i].fsIdx = fsIdx
+                tbl.mounts[i].leaseId = lid
+                tbl.mounts[i].mountHandle = mh
+                tbl.mounts[i].coveredVnodeId = mpVid
+                var k: Int = 0
+                while k < fsNameLen {
+                    tbl.mounts[i].fsName[k] = fsName.get(k) ?? 0
+                    k = k &+ 1
+                }
+                tbl.mounts[i].fsNameLen = fsNameLen
+                k = 0
+                while k < mountPathLen {
+                    tbl.mounts[i].mountPath[k] = mountPath.get(k) ?? 0
+                    k = k &+ 1
+                }
+                tbl.mounts[i].mountPathLen = mountPathLen
+                tbl.fs[fsIdx].activeMounts = tbl.fs[fsIdx].activeMounts &+ 1
+                return (i &+ 1).toWrapping[UInt32]()
+            }
+            i = i &+ 1
+        }
+        0
+    })
+    if mId == 0 {
+        if let ufn = ops.unmount { let _ = ufn(mh, true) }
+        throw errno.ENOMEM
+    }
+
+    let mRoot: UInt32 = gVfs.withLock({ st =>
+        let nid = allocVnodeLocked(&st, fsKind: FS_DYN, kind: VDIR, mode: 0o755, devKind: DEV_NONE, parentId: mpVid)
+        if nid != VNODE_NONE {
+            let idx = (nid &- 1).to[Int]()
+            st.vnodes[idx].dynMountId = mId
+            st.vnodes[idx].dynNodeId = 0
+            st.vnodes[idx].coveredDirId = mpVid
+            st.vnodes[(mpVid &- 1).to[Int]()].mountedVnodeId = nid
+        }
+        nid
+    })
+    if mRoot == VNODE_NONE {
+        gDynFs.withLock({ tbl =>
+            tbl.mounts[(mId &- 1).to[Int]()] = DynMountSlot.empty()
+            if tbl.fs[fsIdx].activeMounts > 0 { tbl.fs[fsIdx].activeMounts = tbl.fs[fsIdx].activeMounts &- 1 }
+        })
+        if let ufn = ops.unmount { let _ = ufn(mh, true) }
+        throw errno.ENOMEM
+    }
+    gDynFs.withLock({ tbl => tbl.mounts[(mId &- 1).to[Int]()].rootVnodeId = mRoot })
+    namecache.ncPurgeAll()
+}
+
+func unmountDynById(_ mId: UInt32, force: Bool) throws(errno.Errno) {
+    if mId == 0 || mId.to[Int]() > MAX_DYN_MOUNTS { throw errno.ENOENT }
+    let (ok, fsIdx, lid, mh, covVid, ops): (Bool, Int, UInt32, UInt64, UInt32, kapi.ModFsOps) = gDynFs.withLock({ tbl =>
+        let mi = (mId &- 1).to[Int]()
+        if !tbl.mounts[mi].inUse {
+            return (false, -1, lease.LEASE_NONE, 0, VNODE_NONE, kapi.ModFsOps.empty())
+        }
+        let fi = tbl.mounts[mi].fsIdx
+        let o = if fi >= 0 && fi < MAX_DYN_FS { copy tbl.fs[fi].ops } else { kapi.ModFsOps.empty() }
+        (true, fi, tbl.mounts[mi].leaseId, tbl.mounts[mi].mountHandle, tbl.mounts[mi].coveredVnodeId, o)
+    })
+    if !ok { throw errno.ENOENT }
+
+    // Invoke module unmount under its lease gate (gate is open during both umount(2) and kldUnload fsQuiesce).
+    if let tok = try? lease.leaseEnter(lid) {
+        defer { lease.leaseLeave(tok) }
+        if let ufn = ops.unmount {
+            let rc = ufn(mh, force)
+            if rc < 0 && !force {
+                throw errno.Errno(code: 0 &- rc)
+            }
+        }
+    }
+
+    // Mark mount inactive and poison all cached vnodes of this mount so open FDs get ENXIO immediately.
+    gDynFs.withLock({ tbl =>
+        let mi = (mId &- 1).to[Int]()
+        if tbl.mounts[mi].inUse {
+            tbl.mounts[mi] = DynMountSlot.empty()
+            if fsIdx >= 0 && fsIdx < MAX_DYN_FS && tbl.fs[fsIdx].activeMounts > 0 {
+                tbl.fs[fsIdx].activeMounts = tbl.fs[fsIdx].activeMounts &- 1
+            }
+        }
+    })
+    gVfs.withLock({ st =>
+        if validVn(covVid) {
+            st.vnodes[(covVid &- 1).to[Int]()].mountedVnodeId = VNODE_NONE
+        }
+        var i: Int = 0
+        while i < MAX_VNODES {
+            if st.vnodes[i].state != VN_FREE && st.vnodes[i].fsKind == FS_DYN && st.vnodes[i].dynMountId == mId {
+                st.vnodes[i].state = VN_DEAD
+                st.vnodes[i].coveredDirId = VNODE_NONE
+                st.vnodes[i].mountedVnodeId = VNODE_NONE
+                if st.vnodes[i].useCount == 0 {
+                    st.vnodes[i] = VnodeSlot.empty()
+                }
+            }
+            i = i &+ 1
+        }
+    })
+    namecache.ncPurgeAll()
+}
+
+public func vfsUnmountDynamic(
+    mountPath: Span[UInt8],
+    mountPathLen: Int,
+    force: Bool
+) throws(errno.Errno) -> Bool {
+    // Strip trailing slashes unless root "/"
+    var plen = mountPathLen
+    while plen > 1 && (mountPath.get(plen &- 1) ?? 0) == b'/' {
+        plen = plen &- 1
+    }
+    let mId: UInt32 = gDynFs.withLock({ tbl =>
+        var i: Int = 0
+        while i < MAX_DYN_MOUNTS {
+            if tbl.mounts[i].inUse && bytesEqual64(tbl.mounts[i].mountPath, tbl.mounts[i].mountPathLen, mountPath, plen) {
+                return (i &+ 1).toWrapping[UInt32]()
+            }
+            i = i &+ 1
+        }
+        0
+    })
+    if mId == 0 { return false }
+    try unmountDynById(mId, force: force)
+    true
+}
+
+public func vfsQuiesceDynFsForLease(_ leaseId: UInt32, force: Bool) using exec_sched.Sleepable -> Int32 {
+    var activeIds: [8]UInt32 = [0; 8]
+    var cnt: Int = 0
+    gDynFs.withLock({ tbl =>
+        var i: Int = 0
+        while i < MAX_DYN_MOUNTS {
+            if tbl.mounts[i].inUse && tbl.mounts[i].leaseId == leaseId {
+                activeIds[cnt] = (i &+ 1).toWrapping[UInt32]()
+                cnt = cnt &+ 1
+            }
+            i = i &+ 1
+        }
+    })
+    if cnt == 0 { return 0 }
+    if !force {
+        return 0 &- errno.EBUSY.code
+    }
+    var k: Int = 0
+    while k < cnt {
+        let _ = do { try unmountDynById(activeIds[k], force: true); true } catch _ { false }
+        k = k &+ 1
+    }
+    0
+}
+
+public func vfsDynMountCount() -> Int {
+    gDynFs.withLock({ tbl =>
+        var cnt: Int = 0
+        var i: Int = 0
+        while i < MAX_DYN_MOUNTS {
+            if tbl.mounts[i].inUse { cnt = cnt &+ 1 }
+            i = i &+ 1
+        }
+        cnt
+    })
+}
+
+public func vfsGetDynMountAt(_ ordinal: Int) -> (Bool, [24]UInt8, Int, [64]UInt8, Int) {
+    gDynFs.withLock({ tbl =>
+        var seen: Int = 0
+        var i: Int = 0
+        while i < MAX_DYN_MOUNTS {
+            if tbl.mounts[i].inUse {
+                if seen == ordinal {
+                    return (true, tbl.mounts[i].fsName, tbl.mounts[i].fsNameLen, tbl.mounts[i].mountPath, tbl.mounts[i].mountPathLen)
+                }
+                seen = seen &+ 1
+            }
+            i = i &+ 1
+        }
+        (false, [0; 24], 0, [0; 64], 0)
+    })
+}
+
+public func vfsDynFsCount() -> Int {
+    gDynFs.withLock({ tbl =>
+        var cnt: Int = 0
+        var i: Int = 0
+        while i < MAX_DYN_FS {
+            if tbl.fs[i].inUse { cnt = cnt &+ 1 }
+            i = i &+ 1
+        }
+        cnt
+    })
+}
+
+public func vfsGetDynFsAt(_ ordinal: Int) -> (Bool, [24]UInt8, Int, UInt32) {
+    gDynFs.withLock({ tbl =>
+        var seen: Int = 0
+        var i: Int = 0
+        while i < MAX_DYN_FS {
+            if tbl.fs[i].inUse {
+                if seen == ordinal {
+                    return (true, tbl.fs[i].ops.fsName, tbl.fs[i].ops.fsNameLen, tbl.fs[i].activeMounts.toWrapping[UInt32]())
+                }
+                seen = seen &+ 1
+            }
+            i = i &+ 1
+        }
+        (false, [0; 24], 0, 0)
+    })
+}
+
+public func vfsFindDynMountForVnode(_ vid: UInt32) -> (Bool, [24]UInt8, Int, [64]UInt8, Int) {
+    if !validVn(vid) { return (false, [0; 24], 0, [0; 64], 0) }
+    let (fsK, mId): (UInt8, UInt32) = gVfs.withLock({ st =>
+        let idx = (vid &- 1).to[Int]()
+        if st.vnodes[idx].state == VN_FREE { return (0, 0) }
+        (st.vnodes[idx].fsKind, st.vnodes[idx].dynMountId)
+    })
+    if fsK != FS_DYN || mId == 0 || mId.to[Int]() > MAX_DYN_MOUNTS {
+        return (false, [0; 24], 0, [0; 64], 0)
+    }
+    gDynFs.withLock({ tbl =>
+        let mi = (mId &- 1).to[Int]()
+        if !tbl.mounts[mi].inUse { return (false, [0; 24], 0, [0; 64], 0) }
+        (true, tbl.mounts[mi].fsName, tbl.mounts[mi].fsNameLen, tbl.mounts[mi].mountPath, tbl.mounts[mi].mountPathLen)
+    })
+}
+
 public func vfsRootId() -> UInt32 {
     gVfs.withLock({ st => st.rootId })
 }
@@ -903,10 +1562,13 @@ func resolveComponent(
     }
 
     // 2. Miss: dispatch to directory's backing filesystem.
-    let (fsKind, ufsDirIno, msdosDirClus): (UInt8, UInt32, UInt32) = gVfs.withLock({ st =>
+    let (vnState, fsKind, ufsDirIno, msdosDirClus, dynMid): (UInt8, UInt8, UInt32, UInt32, UInt32) = gVfs.withLock({ st =>
         let idx = (curDir &- 1).to[Int]()
-        (st.vnodes[idx].fsKind, st.vnodes[idx].ufsIno, st.vnodes[idx].msdosClus)
+        (st.vnodes[idx].state, st.vnodes[idx].fsKind, st.vnodes[idx].ufsIno, st.vnodes[idx].msdosClus, st.vnodes[idx].dynMountId)
     })
+    if vnState == VN_DEAD || vnState == VN_FREE {
+        throw errno.ENXIO
+    }
 
     var child = VNODE_NONE
     if fsKind == FS_TMPFS || fsKind == FS_DEVFS {
@@ -934,6 +1596,33 @@ func resolveComponent(
         } else {
             throw errno.ENOENT
         }
+    } else if fsKind == FS_DYN {
+        let (ok, lid, mh, ops) = getDynMountOps(dynMid)
+        if !ok { throw errno.ENXIO }
+        let tok = try lease.leaseEnter(lid)
+        defer { lease.leaseLeave(tok) }
+        if !dynMountIsLive(dynMid) { throw errno.ENXIO }
+        let lfn = if let f = ops.lookup { f } else { throw errno.ENOENT }
+        var segBuf: [64]UInt8 = [0; 64]
+        var si: Int = 0
+        while si < segLen && si < 63 {
+            segBuf[si] = path.get(segStart &+ si) ?? 0
+            si = si &+ 1
+        }
+        let nRaw = lfn(mh, segBuf.span(), segLen)
+        if nRaw <= 0 {
+            if nRaw < 0 { throw errno.Errno(code: (0 &- nRaw).toWrapping[Int32]()) }
+            throw errno.ENOENT
+        }
+        let nodeId = nRaw.toWrapping[UInt64]()
+        var ms = kapi.ModFsStat.empty()
+        if let sfn = ops.stat {
+            let src = sfn(mh, nodeId, &ms)
+            if src < 0 { throw errno.Errno(code: 0 &- src) }
+        } else {
+            ms.ino = nodeId
+        }
+        child = try getOrCacheDynVnode(mId: dynMid, nodeId: nodeId, parentId: curDir, ms: ms)
     } else {
         throw errno.ENOENT
     }
@@ -959,7 +1648,10 @@ func resolveComponent(
         child = mounted
     }
 
-    namecache.ncEnter(parentId: curDir, name: path, nameOff: segStart, nameLen: segLen, targetId: child)
+    // Do not enter FS_DYN children into namecache so forced unmounts take effect immediately.
+    if fsKind != FS_DYN && mounted == VNODE_NONE {
+        namecache.ncEnter(parentId: curDir, name: path, nameOff: segStart, nameLen: segLen, targetId: child)
+    }
     child
 }
 
@@ -1136,10 +1828,38 @@ public func vfsCreateReg(
     var comp: [64]UInt8 = [0; 64]
     var compLen: Int = 0
     let parId = try splitParent(startDir: startDir, path: path, pathLen: pathLen, outName: &comp, outNameLen: &compLen)
-    let (fsKind, parUfsIno, parMsdosClus): (UInt8, UInt32, UInt32) = gVfs.withLock({ st =>
+    let (fsKind, parUfsIno, parMsdosClus, parDynMid): (UInt8, UInt32, UInt32, UInt32) = gVfs.withLock({ st =>
         let idx = (parId &- 1).to[Int]()
-        (st.vnodes[idx].fsKind, st.vnodes[idx].ufsIno, st.vnodes[idx].msdosClus)
+        (st.vnodes[idx].fsKind, st.vnodes[idx].ufsIno, st.vnodes[idx].msdosClus, st.vnodes[idx].dynMountId)
     })
+
+    if fsKind == FS_DYN {
+        let (ok, lid, mh, ops) = getDynMountOps(parDynMid)
+        if !ok { throw errno.ENXIO }
+        let tok = try lease.leaseEnter(lid)
+        defer { lease.leaseLeave(tok) }
+        if !dynMountIsLive(parDynMid) { throw errno.ENXIO }
+        if excl {
+            if let lfn = ops.lookup {
+                if lfn(mh, comp.span(), compLen) > 0 { throw errno.EEXIST }
+            }
+        }
+        let cfn = if let f = ops.create { f } else { throw errno.EROFS }
+        let nRaw = cfn(mh, comp.span(), compLen, mode)
+        if nRaw <= 0 {
+            if nRaw < 0 { throw errno.Errno(code: (0 &- nRaw).toWrapping[Int32]()) }
+            throw errno.ENOSPC
+        }
+        let nodeId = nRaw.toWrapping[UInt64]()
+        var ms = kapi.ModFsStat.empty()
+        if let sfn = ops.stat {
+            let _ = sfn(mh, nodeId, &ms)
+        } else {
+            ms.ino = nodeId
+            ms.mode = S_IFREG | (mode & 0o7777)
+        }
+        return try getOrCacheDynVnode(mId: parDynMid, nodeId: nodeId, parentId: parId, ms: ms)
+    }
 
     if fsKind == FS_UFS {
         if let exIno = try? ufs_fs.ufsLookup(dirIno: parUfsIno, name: comp.span(), nameOff: 0, nameLen: compLen) {
@@ -1278,10 +1998,42 @@ public func vfsUnlink(startDir: UInt32, path: Span[UInt8], pathLen: Int) using e
     var comp: [64]UInt8 = [0; 64]
     var compLen: Int = 0
     let parId = try splitParent(startDir: startDir, path: path, pathLen: pathLen, outName: &comp, outNameLen: &compLen)
-    let (fsKind, parUfsIno): (UInt8, UInt32) = gVfs.withLock({ st =>
+    let (fsKind, parUfsIno, parDynMid): (UInt8, UInt32, UInt32) = gVfs.withLock({ st =>
         let idx = (parId &- 1).to[Int]()
-        (st.vnodes[idx].fsKind, st.vnodes[idx].ufsIno)
+        (st.vnodes[idx].fsKind, st.vnodes[idx].ufsIno, st.vnodes[idx].dynMountId)
     })
+
+    if fsKind == FS_DYN {
+        let (ok, lid, mh, ops) = getDynMountOps(parDynMid)
+        if !ok { throw errno.ENXIO }
+        let tok = try lease.leaseEnter(lid)
+        defer { lease.leaseLeave(tok) }
+        if !dynMountIsLive(parDynMid) { throw errno.ENXIO }
+        var victimNode: UInt64 = 0
+        if let lfn = ops.lookup {
+            let r = lfn(mh, comp.span(), compLen)
+            if r > 0 { victimNode = r.toWrapping[UInt64]() }
+        }
+        let ufn = if let f = ops.unlink { f } else { throw errno.EROFS }
+        let rc = ufn(mh, comp.span(), compLen)
+        if rc < 0 { throw errno.Errno(code: 0 &- rc) }
+        if victimNode != 0 {
+            gVfs.withLock({ st =>
+                var i: Int = 0
+                while i < MAX_VNODES {
+                    if st.vnodes[i].state != VN_FREE && st.vnodes[i].fsKind == FS_DYN
+                        && st.vnodes[i].dynMountId == parDynMid && st.vnodes[i].dynNodeId == victimNode
+                    {
+                        st.vnodes[i].state = VN_DEAD
+                        if st.vnodes[i].useCount == 0 { st.vnodes[i] = VnodeSlot.empty() }
+                    }
+                    i = i &+ 1
+                }
+            })
+        }
+        namecache.ncPurgeAll()
+        return
+    }
 
     if fsKind == FS_UFS {
         let victimIno: UInt32 = do {
@@ -1502,11 +2254,40 @@ public func vfsRename(
 public func vfsStat(_ id: UInt32) using exec_sched.Sleepable throws(errno.Errno) -> VStat {
     if !validVn(id) { throw errno.ENOENT }
     let idx = (id &- 1).to[Int]()
-    let (fsKind, ufsIno, oid, ok): (UInt8, UInt32, UInt32, Bool) = gVfs.withLock({ st =>
-        if st.vnodes[idx].state == VN_FREE { return (0, 0, mem_vmobj.VM_OBJ_NONE, false) }
-        (st.vnodes[idx].fsKind, st.vnodes[idx].ufsIno, st.vnodes[idx].vmObjId, true)
+    let (vnState, fsKind, ufsIno, oid, dynMid, dynNid, ok): (UInt8, UInt8, UInt32, UInt32, UInt32, UInt64, Bool) = gVfs.withLock({ st =>
+        if st.vnodes[idx].state == VN_FREE { return (VN_FREE, 0, 0, mem_vmobj.VM_OBJ_NONE, 0, 0, false) }
+        (st.vnodes[idx].state, st.vnodes[idx].fsKind, st.vnodes[idx].ufsIno, st.vnodes[idx].vmObjId, st.vnodes[idx].dynMountId, st.vnodes[idx].dynNodeId, true)
     })
     if !ok { throw errno.ENOENT }
+    if vnState == VN_DEAD { throw errno.ENXIO }
+
+    if fsKind == FS_DYN {
+        let (mok, lid, mh, ops) = getDynMountOps(dynMid)
+        if !mok { throw errno.ENXIO }
+        let tok = try lease.leaseEnter(lid)
+        defer { lease.leaseLeave(tok) }
+        if !dynMountIsLive(dynMid) { throw errno.ENXIO }
+        if dynNid == 0 {
+            return VStat(ino: 2, kind: VDIR, devKind: DEV_NONE, mode: S_IFDIR | 0o755, nlink: 2, uid: 0, gid: 0, size: 0)
+        }
+        var ms = kapi.ModFsStat.empty()
+        if let sfn = ops.stat {
+            let rc = sfn(mh, dynNid, &ms)
+            if rc < 0 { throw errno.Errno(code: 0 &- rc) }
+        }
+        let k: UInt8 = if ms.isDir { VDIR } else { VREG }
+        let typeBits: UInt32 = if ms.isDir { S_IFDIR } else { S_IFREG }
+        return VStat(
+            ino: if ms.ino != 0 { ms.ino } else { 0x8000_0000 &+ dynNid },
+            kind: k,
+            devKind: DEV_NONE,
+            mode: typeBits | (ms.mode & 0o7777),
+            nlink: if ms.nlink > 0 { ms.nlink } else { 1 },
+            uid: 0,
+            gid: 0,
+            size: ms.size
+        )
+    }
 
     if fsKind == FS_UFS {
         let ust = try ufs_fs.ufsStat(ino: ufsIno)
@@ -1642,9 +2423,26 @@ public func vfsReadReg(
 ) using exec_sched.Sleepable -> Int {
     if !validVn(id) || len <= 0 { return 0 }
     let idx = (id &- 1).to[Int]()
-    let (fsKind, mClus, mSz): (UInt8, UInt32, UInt32) = gVfs.withLock({ st =>
-        (st.vnodes[idx].fsKind, st.vnodes[idx].msdosClus, st.vnodes[idx].msdosSize)
+    let (vnState, fsKind, mClus, mSz, dynMid, dynNid): (UInt8, UInt8, UInt32, UInt32, UInt32, UInt64) = gVfs.withLock({ st =>
+        (st.vnodes[idx].state, st.vnodes[idx].fsKind, st.vnodes[idx].msdosClus, st.vnodes[idx].msdosSize, st.vnodes[idx].dynMountId, st.vnodes[idx].dynNodeId)
     })
+    if vnState == VN_DEAD { return 0 &- errno.ENXIO.code.to[Int]() }
+    if fsKind == FS_DYN {
+        let (ok, lid, mh, ops) = getDynMountOps(dynMid)
+        if !ok { return 0 &- errno.ENXIO.code.to[Int]() }
+        return do {
+            let tok = try lease.leaseEnter(lid)
+            defer { lease.leaseLeave(tok) }
+            if !dynMountIsLive(dynMid) { return 0 &- errno.ENXIO.code.to[Int]() }
+            if let rfn = ops.read {
+                rfn(mh, dynNid, offset, &dst, len)
+            } else {
+                0
+            }
+        } catch let e {
+            0 &- e.code.to[Int]()
+        }
+    }
     if fsKind == FS_UFS {
         let oid = ensureUfsVmObj(id)
         if oid == mem_vmobj.VM_OBJ_NONE { return 0 }
@@ -1666,7 +2464,26 @@ public func vfsWriteReg(
 ) using exec_sched.Sleepable -> Int {
     if !validVn(id) || len <= 0 { return 0 }
     let idx = (id &- 1).to[Int]()
-    let fsKind: UInt8 = gVfs.withLock({ st => st.vnodes[idx].fsKind })
+    let (vnState, fsKind, dynMid, dynNid): (UInt8, UInt8, UInt32, UInt64) = gVfs.withLock({ st =>
+        (st.vnodes[idx].state, st.vnodes[idx].fsKind, st.vnodes[idx].dynMountId, st.vnodes[idx].dynNodeId)
+    })
+    if vnState == VN_DEAD { return 0 &- errno.ENXIO.code.to[Int]() }
+    if fsKind == FS_DYN {
+        let (ok, lid, mh, ops) = getDynMountOps(dynMid)
+        if !ok { return 0 &- errno.ENXIO.code.to[Int]() }
+        return do {
+            let tok = try lease.leaseEnter(lid)
+            defer { lease.leaseLeave(tok) }
+            if !dynMountIsLive(dynMid) { return 0 &- errno.ENXIO.code.to[Int]() }
+            if let wfn = ops.write {
+                wfn(mh, dynNid, offset, src, len)
+            } else {
+                0 &- errno.EROFS.code.to[Int]()
+            }
+        } catch let e {
+            0 &- e.code.to[Int]()
+        }
+    }
     if fsKind == FS_UFS {
         let oid = ensureUfsVmObj(id)
         if oid == mem_vmobj.VM_OBJ_NONE { return 0 }
@@ -1752,6 +2569,13 @@ public func vfsSyncAll() using exec_sched.Sleepable throws(errno.Errno) {
 }
 
 public func vfsUnmountAll() using exec_sched.Sleepable {
+    var m: UInt32 = 1
+    while m.to[Int]() <= MAX_DYN_MOUNTS {
+        if dynMountIsLive(m) {
+            let _ = do { try unmountDynById(m, force: true); true } catch _ { false }
+        }
+        m = m &+ 1
+    }
     let _ = do { try vfsSyncAll(); true } catch _ { false }
     if msdos_fs.msdosIsMounted() {
         msdos_fs.msdosUnmount()
@@ -1764,11 +2588,46 @@ public func vfsUnmountAll() using exec_sched.Sleepable {
 public func vfsReadDirEntry(_ dirId: UInt32, index: Int) using exec_sched.Sleepable -> VDirEntry? {
     if !validVn(dirId) || index < 0 { return nil }
     let dIdx = (dirId &- 1).to[Int]()
-    let (fsKind, kind, ufsIno): (UInt8, UInt8, UInt32) = gVfs.withLock({ st =>
-        if st.vnodes[dIdx].state == VN_FREE { return (0, 0, 0) }
-        (st.vnodes[dIdx].fsKind, st.vnodes[dIdx].kind, st.vnodes[dIdx].ufsIno)
+    let (vnState, fsKind, kind, ufsIno, dynMid): (UInt8, UInt8, UInt8, UInt32, UInt32) = gVfs.withLock({ st =>
+        if st.vnodes[dIdx].state == VN_FREE { return (VN_FREE, 0, 0, 0, 0) }
+        (st.vnodes[dIdx].state, st.vnodes[dIdx].fsKind, st.vnodes[dIdx].kind, st.vnodes[dIdx].ufsIno, st.vnodes[dIdx].dynMountId)
     })
-    if kind != VDIR { return nil }
+    if vnState == VN_DEAD || kind != VDIR { return nil }
+
+    if fsKind == FS_DYN {
+        if index == 0 {
+            var e = VDirEntry.empty()
+            e.ino = 2; e.kind = VDIR; e.name[0] = b'.'; e.nameLen = 1
+            return e
+        }
+        if index == 1 {
+            var e = VDirEntry.empty()
+            e.ino = 2; e.kind = VDIR; e.name[0] = b'.'; e.name[1] = b'.'; e.nameLen = 2
+            return e
+        }
+        let (ok, lid, mh, ops) = getDynMountOps(dynMid)
+        if !ok { return nil }
+        return do {
+            let tok = try lease.leaseEnter(lid)
+            defer { lease.leaseLeave(tok) }
+            if !dynMountIsLive(dynMid) { return nil }
+            if let rfn = ops.readdir {
+                var de = kapi.ModFsDirent.empty()
+                let rc = rfn(mh, index &- 2, &de)
+                if rc > 0 {
+                    var e = VDirEntry.empty()
+                    e.ino = if de.ino != 0 { de.ino } else { 0x8000_0000 &+ index.to[UInt64]() }
+                    e.kind = if de.isDir { VDIR } else { VREG }
+                    e.name = de.name
+                    e.nameLen = de.nameLen
+                    return e
+                }
+            }
+            nil
+        } catch _ {
+            nil
+        }
+    }
 
     if fsKind == FS_UFS {
         if let uEnt = (try? ufs_fs.ufsReaddir(dirIno: ufsIno, entryIndex: index)) ?? nil {

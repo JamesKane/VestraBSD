@@ -123,6 +123,15 @@ public func main() -> Int32 {
     if !checkClean("sched-steal-thermal", models.SchedStealThermalModel(bugStealWithoutLock: false), weak: false) { return 48 }
     if !checkBug("sched-steal-thermal/steal-without-lock", models.SchedStealThermalModel(bugStealWithoutLock: true), weak: false) { return 49 }
 
-    io.print("VB_CHECK_OK (21/21 clean models passed, 28/28 planted bugs caught)")
+    // Model 22 (Track K): KLD module unload vs active callers & reverse dependencies (clean + 2 planted bugs)
+    if !checkClean("kld-load-unload-race", models.KldLoadUnloadRaceModel(bugFreeBeforeDrain: false, bugIgnoreDepRefs: false), weak: true) { return 50 }
+    if !checkBug("kld-load-unload-race/free-before-drain", models.KldLoadUnloadRaceModel(bugFreeBeforeDrain: true, bugIgnoreDepRefs: false), weak: true) { return 51 }
+    if !checkBug("kld-load-unload-race/ignore-dep-refs", models.KldLoadUnloadRaceModel(bugFreeBeforeDrain: false, bugIgnoreDepRefs: true), weak: true) { return 52 }
+
+    // Model 23 (Track K): Dynamic VFS filesystem mount vs forced kldunload -f (clean + 1 planted bug)
+    if !checkClean("kld-fs-mount-unload", models.KldFsMountUnloadModel(bugUnmapBeforeQuiesceDrain: false), weak: true) { return 53 }
+    if !checkBug("kld-fs-mount-unload/unmap-before-drain", models.KldFsMountUnloadModel(bugUnmapBeforeQuiesceDrain: true), weak: true) { return 54 }
+
+    io.print("VB_CHECK_OK (23/23 clean models passed, 31/31 planted bugs caught)")
     0
 }

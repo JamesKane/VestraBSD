@@ -1,0 +1,364 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Track K1 host unit tests + 50,000-iteration malformed-ELF fuzzer for zero-unsafe `kldlib`
+// across amd64 (EM_X86_64), arm64 (EM_AARCH64), and riscv64 (EM_RISCV).
+
+module host_k
+
+import foundation.errno
+import foundation.kapi
+import kldlib
+import std.endian
+import std.io
+
+@extern("C") @symbol("vb_platform_irq_save") public func hostIrqSave() -> UInt64 { 0x200 }
+@extern("C") @symbol("vb_platform_irq_restore") public func hostIrqRestore(_ s: UInt64) { let _ = s }
+@extern("C") @symbol("vb_platform_cpu_relax") public func hostCpuRelax() {}
+@extern("C") @symbol("vb_platform_lock_check_acquire") public func hostLockAcq(_ r: UInt8) { let _ = r }
+@extern("C") @symbol("vb_platform_lock_check_release") public func hostLockRel(_ r: UInt8) { let _ = r }
+@extern("C") @symbol("vb_platform_post_irq_enable") public func hostPostIrq() {}
+@extern("C") @symbol("vb_platform_log_write") public func hostLogWrite(_ buf: Ptr[UInt8], _ len: UInt) {
+    let _ = buf
+    let _ = len
+}
+
+struct EmptyResolver {}
+extension EmptyResolver: kldlib.KldSymResolver {
+    public func resolve(_ name: Span[UInt8]) -> UInt64? {
+        let _ = name
+        nil
+    }
+}
+
+func fail(_ msg: Str) -> Int32 {
+    io.printError("FAIL [host_k]: ")
+    io.printError(msg)
+    1
+}
+
+func w16(_ b: inout [16384]UInt8, _ off: Int, _ v: UInt16) {
+    var sp = b.mutSpan()
+    let _ = endian.writeU16LE(&sp, at: off, v)
+}
+
+func w32(_ b: inout [16384]UInt8, _ off: Int, _ v: UInt32) {
+    var sp = b.mutSpan()
+    let _ = endian.writeU32LE(&sp, at: off, v)
+}
+
+func w64(_ b: inout [16384]UInt8, _ off: Int, _ v: UInt64) {
+    var sp = b.mutSpan()
+    let _ = endian.writeU64LE(&sp, at: off, v)
+}
+
+func writeStr(_ b: inout [16384]UInt8, _ off: Int, _ s: Str) {
+    var i: Int = 0
+    for c in s.bytes() {
+        b[off &+ i] = c
+        i = i &+ 1
+    }
+    b[off &+ i] = 0
+}
+
+// Builds a synthetic valid 3-segment W^X ELF64 ET_DYN module image (12 KiB = 3 pages):
+//   Page 0 (0x0000..0x1000, R):  ELF header, 4 Phdrs, .hash, .dynsym, .dynstr, .rela.dyn, .vb_module
+//   Page 1 (0x1000..0x2000, RX): .text (vb_ko_entry @ 0x1000)
+//   Page 2 (0x2000..0x3000, RW): .dynamic (0x2000), .got (0x2200 -> reloc target)
+func buildSyntheticKo(
+    _ out: inout [16384]UInt8,
+    machine: UInt16,
+    abiHash: UInt64,
+    badWx: Bool,
+    badType: UInt16
+) -> Int {
+    var z: Int = 0
+    while z < 12288 { out[z] = 0; z = z &+ 1 }
+
+    // ELF64 header (64 bytes)
+    out[0] = 0x7f; out[1] = b'E'; out[2] = b'L'; out[3] = b'F'
+    out[4] = 2 // ELFCLASS64
+    out[5] = 1 // ELFDATA2LSB
+    out[6] = 1 // EV_CURRENT
+    w16(&out, 16, badType)       // e_type (ET_DYN = 3)
+    w16(&out, 18, machine)       // e_machine
+    w32(&out, 20, 1)             // e_version
+    w64(&out, 24, 0x1000)        // e_entry = vb_ko_entry
+    w64(&out, 32, 64)            // e_phoff
+    w16(&out, 52, 64)            // e_ehsize
+    w16(&out, 54, 56)            // e_phentsize
+    w16(&out, 56, 4)             // e_phnum
+
+    // Phdr 0 (64): PT_LOAD rodata [0x0000..0x1000) PF_R
+    w32(&out, 64 &+ 0, kldlib.PT_LOAD)
+    w32(&out, 64 &+ 4, kldlib.PF_R)
+    w64(&out, 64 &+ 8, 0)
+    w64(&out, 64 &+ 16, 0)
+    w64(&out, 64 &+ 24, 0)
+    w64(&out, 64 &+ 32, 0x1000)
+    w64(&out, 64 &+ 40, 0x1000)
+    w64(&out, 64 &+ 48, 0x1000)
+
+    // Phdr 1 (120): PT_LOAD text [0x1000..0x2000) PF_R | PF_X (or bad PF_W | PF_X)
+    let textFlags: UInt32 = if badWx { kldlib.PF_R | kldlib.PF_W | kldlib.PF_X } else { kldlib.PF_R | kldlib.PF_X }
+    w32(&out, 120 &+ 0, kldlib.PT_LOAD)
+    w32(&out, 120 &+ 4, textFlags)
+    w64(&out, 120 &+ 8, 0x1000)
+    w64(&out, 120 &+ 16, 0x1000)
+    w64(&out, 120 &+ 24, 0x1000)
+    w64(&out, 120 &+ 32, 0x1000)
+    w64(&out, 120 &+ 40, 0x1000)
+    w64(&out, 120 &+ 48, 0x1000)
+
+    // Phdr 2 (176): PT_LOAD data [0x2000..0x3000) PF_R | PF_W
+    w32(&out, 176 &+ 0, kldlib.PT_LOAD)
+    w32(&out, 176 &+ 4, kldlib.PF_R | kldlib.PF_W)
+    w64(&out, 176 &+ 8, 0x2000)
+    w64(&out, 176 &+ 16, 0x2000)
+    w64(&out, 176 &+ 24, 0x2000)
+    w64(&out, 176 &+ 32, 0x0800)
+    w64(&out, 176 &+ 40, 0x1000)
+    w64(&out, 176 &+ 48, 0x1000)
+
+    // Phdr 3 (232): PT_DYNAMIC @ 0x2000 (size 256)
+    w32(&out, 232 &+ 0, kldlib.PT_DYNAMIC)
+    w32(&out, 232 &+ 4, kldlib.PF_R | kldlib.PF_W)
+    w64(&out, 232 &+ 8, 0x2000)
+    w64(&out, 232 &+ 16, 0x2000)
+    w64(&out, 232 &+ 24, 0x2000)
+    w64(&out, 232 &+ 32, 256)
+    w64(&out, 232 &+ 40, 256)
+    w64(&out, 232 &+ 48, 8)
+
+    // .hash @ 0x0200: nbucket=1, nchain=2, bucket[0]=1, chain[0]=0, chain[1]=0
+    w32(&out, 0x200, 1)
+    w32(&out, 0x204, 2)
+    w32(&out, 0x208, 1)
+    w32(&out, 0x20c, 0)
+    w32(&out, 0x210, 0)
+
+    // .dynstr @ 0x0300: "\0__vb_module_desc\0"
+    out[0x300] = 0
+    writeStr(&out, 0x301, "__vb_module_desc")
+
+    // .dynsym @ 0x0400: 2 entries (24B each); entry 1 = __vb_module_desc @ 0x0600
+    w32(&out, 0x400 &+ 24 &+ 0, 1)      // st_name = 1
+    out[0x400 &+ 24 &+ 4] = 0x11        // STB_GLOBAL | STT_OBJECT
+    w16(&out, 0x400 &+ 24 &+ 6, 1)      // st_shndx = 1 (defined)
+    w64(&out, 0x400 &+ 24 &+ 8, 0x0600) // st_value = 0x0600
+    w64(&out, 0x400 &+ 24 &+ 16, 456)   // st_size = sizeof(ModuleHeader)
+
+    // .rela.dyn @ 0x0500: 1 R_*_RELATIVE entry patching 0x2200 -> base + 0x1040
+    let relType: UInt64 = if machine == kldlib.EM_X86_64 {
+        kldlib.R_X86_64_RELATIVE.to[UInt64]()
+    } else if machine == kldlib.EM_AARCH64 {
+        kldlib.R_AARCH64_RELATIVE.to[UInt64]()
+    } else {
+        kldlib.R_RISCV_RELATIVE.to[UInt64]()
+    }
+    w64(&out, 0x500 &+ 0, 0x2200) // r_offset
+    w64(&out, 0x500 &+ 8, relType) // r_info (sym=0, type=RELATIVE)
+    w64(&out, 0x500 &+ 16, 0x1040) // r_addend
+
+    // .vb_module ModuleHeader @ 0x0600 (456 bytes)
+    w32(&out, 0x600 &+ 0, kapi.VB_MODULE_MAGIC)
+    w32(&out, 0x600 &+ 4, kapi.VB_MODULE_DESC_VERSION)
+    w64(&out, 0x600 &+ 8, abiHash)
+    w32(&out, 0x600 &+ 16, 1) // modVersion
+    out[0x600 &+ 20] = kapi.MOD_KIND_DRIVER
+    out[0x600 &+ 21] = 0
+    w16(&out, 0x600 &+ 22, 1) // depCount = 1
+    writeStr(&out, 0x600 &+ 24, "vb_synth_test")
+    writeStr(&out, 0x600 &+ 72, "vb_base_dep")
+
+    // .dynamic @ 0x2000
+    w64(&out, 0x2000 &+ 0, kldlib.DT_HASH);    w64(&out, 0x2000 &+ 8, 0x200)
+    w64(&out, 0x2000 &+ 16, kldlib.DT_STRTAB); w64(&out, 0x2000 &+ 24, 0x300)
+    w64(&out, 0x2000 &+ 32, kldlib.DT_STRSZ);  w64(&out, 0x2000 &+ 40, 64)
+    w64(&out, 0x2000 &+ 48, kldlib.DT_SYMTAB); w64(&out, 0x2000 &+ 56, 0x400)
+    w64(&out, 0x2000 &+ 64, 11);               w64(&out, 0x2000 &+ 72, 24) // DT_SYMENT
+    w64(&out, 0x2000 &+ 80, kldlib.DT_RELA);   w64(&out, 0x2000 &+ 88, 0x500)
+    w64(&out, 0x2000 &+ 96, kldlib.DT_RELASZ); w64(&out, 0x2000 &+ 104, 24)
+    w64(&out, 0x2000 &+ 112, kldlib.DT_RELAENT); w64(&out, 0x2000 &+ 120, 24)
+    w64(&out, 0x2000 &+ 128, kldlib.DT_NULL);  w64(&out, 0x2000 &+ 136, 0)
+
+    12288
+}
+
+func testIsaEndToEnd(machine: UInt16) -> Int32 {
+    var img: [16384]UInt8 = [0; 16384]
+    let hash: UInt64 = 0x1122_3344_5566_7788
+    let sz = buildSyntheticKo(&img, machine: machine, abiHash: hash, badWx: false, badType: kldlib.ET_DYN)
+    let sp = img.span().slice(from: 0, to: sz) ?? img.span()
+
+    let plan: kldlib.KldPlan = do {
+        try kldlib.kldParseElf(sp, expectedMachine: machine)
+    } catch _ {
+        return fail("kldParseElf rejected valid synthetic ELF64")
+    }
+    if plan.segCount != 3 || plan.totalPages != 3 || plan.entryOff != 0x1000 {
+        return fail("unexpected plan geometry")
+    }
+
+    let dinfo: kldlib.KldDynInfo = do {
+        try kldlib.kldParseDynamic(sp, plan: plan)
+    } catch _ {
+        return fail("kldParseDynamic rejected valid .dynamic")
+    }
+    if dinfo.symCount != 2 || dinfo.relaSz != 24 {
+        return fail("unexpected dynamic counts")
+    }
+
+    let descName = "__vb_module_desc"
+    let (symFound, descOff, _) = kldlib.kldFindExportedSym(sp, dinfo: dinfo, plan: plan, name: descName.bytes())
+    if !symFound || descOff != 0x0600 {
+        return fail("__vb_module_desc lookup failed")
+    }
+
+    let hdr: kapi.ModuleHeader = do {
+        try kldlib.kldParseModuleHeader(sp, at: descOff.to[Int]())
+    } catch _ {
+        return fail("kldParseModuleHeader rejected valid header")
+    }
+    if hdr.depCount != 1 || hdr.kind != kapi.MOD_KIND_DRIVER || hdr.abiHash != hash {
+        return fail("unexpected ModuleHeader fields")
+    }
+
+    // Verify corrupted magic returns ENOEXEC.
+    var badHdrImg = copy img
+    badHdrImg[0x600] = 0
+    let badHdrErr: errno.Errno = do {
+        let _ = try kldlib.kldParseModuleHeader(badHdrImg.span(), at: descOff.to[Int]())
+        errno.OK
+    } catch let e { e }
+    if badHdrErr != errno.ENOEXEC {
+        return fail("expected ENOEXEC on bad ModuleHeader magic")
+    }
+
+    // Verify relocations patch 0x2200 to baseVa + 0x1040.
+    let baseVa: UInt64 = 0xffff_8000_0040_0000
+    var mapped: [16384]UInt8 = copy img
+    let relOk: Bool = if let ms = mapped.mutSpan().slice(from: 0, to: sz) {
+        var mSpan = ms
+        do {
+            try kldlib.kldApplyRelocs(&mSpan, roMeta: sp, plan: plan, dinfo: dinfo, loadBase: baseVa, resolver: EmptyResolver())
+            true
+        } catch _ { false }
+    } else { false }
+    if !relOk {
+        return fail("kldApplyRelocs failed on valid RELATIVE reloc")
+    }
+    let patched = endian.readU64LE(mapped.span(), at: 0x2200) ?? 0
+    if patched != baseVa &+ 0x1040 {
+        return fail("relocation wrote wrong target value")
+    }
+
+    // Verify preloaded parsing path.
+    let hdrSlice = sp.slice(from: 0, to: 64) ?? sp
+    let prePlan: kldlib.KldPlan = do {
+        try kldlib.kldParsePreloaded(sp, elfHdrBytes: hdrSlice, expectedMachine: machine, dynamicOff: 0x2000, hasDynamic: true)
+    } catch _ {
+        return fail("kldParsePreloaded rejected valid preloaded image")
+    }
+    if prePlan.entryOff != 0x1000 || !prePlan.hasDynamic {
+        return fail("unexpected preloaded plan")
+    }
+
+    // Verify W^X violation is rejected with ENOEXEC.
+    let _ = buildSyntheticKo(&img, machine: machine, abiHash: hash, badWx: true, badType: kldlib.ET_DYN)
+    let wxSpan = img.span().slice(from: 0, to: sz) ?? img.span()
+    let wxErr: errno.Errno = do {
+        let _ = try kldlib.kldParseElf(wxSpan, expectedMachine: machine)
+        errno.OK
+    } catch let e { e }
+    if wxErr != errno.ENOEXEC {
+        return fail("W^X RWE segment was not rejected")
+    }
+
+    // Verify non-ET_DYN (ET_EXEC=2) is rejected with ENOEXEC.
+    let _ = buildSyntheticKo(&img, machine: machine, abiHash: hash, badWx: false, badType: 2)
+    let etSpan = img.span().slice(from: 0, to: sz) ?? img.span()
+    let etErr: errno.Errno = do {
+        let _ = try kldlib.kldParseElf(etSpan, expectedMachine: machine)
+        errno.OK
+    } catch let e { e }
+    if etErr != errno.ENOEXEC {
+        return fail("ET_EXEC image was not rejected")
+    }
+
+    // Verify wrong machine is rejected with ENOEXEC.
+    let _ = buildSyntheticKo(&img, machine: machine, abiHash: hash, badWx: false, badType: kldlib.ET_DYN)
+    let mSpan2 = img.span().slice(from: 0, to: sz) ?? img.span()
+    let wrongMach: UInt16 = if machine == kldlib.EM_X86_64 { kldlib.EM_AARCH64 } else { kldlib.EM_X86_64 }
+    let machErr: errno.Errno = do {
+        let _ = try kldlib.kldParseElf(mSpan2, expectedMachine: wrongMach)
+        errno.OK
+    } catch let e { e }
+    if machErr != errno.ENOEXEC {
+        return fail("wrong e_machine was not rejected")
+    }
+
+    0
+}
+
+func testFuzz50k() -> Int32 {
+    var seed: [16384]UInt8 = [0; 16384]
+    let hash: UInt64 = 0xdead_beef_cafe_babe
+    let machines: [3]UInt16 = [kldlib.EM_X86_64, kldlib.EM_AARCH64, kldlib.EM_RISCV]
+    let baseSz = buildSyntheticKo(&seed, machine: kldlib.EM_X86_64, abiHash: hash, badWx: false, badType: kldlib.ET_DYN)
+
+    var work: [16384]UInt8 = [0; 16384]
+    var rng: UInt64 = 0x5642_4b4c_445f_4655
+    var iter: Int = 0
+    while iter < 50000 {
+        // Refresh from valid seed every 16 iterations so mutations explore deep parser paths.
+        if (iter & 15) == 0 {
+            let m = machines[(iter >> 4) % 3]
+            let _ = buildSyntheticKo(&work, machine: m, abiHash: hash, badWx: false, badType: kldlib.ET_DYN)
+        }
+        // Apply 1..4 random byte corruptions across ELF header / phdrs / dynamic / relocs / desc.
+        var muts: Int = 0
+        while muts < 3 {
+            rng = rng ^ (rng << 13)
+            rng = rng ^ (rng >> 7)
+            rng = rng ^ (rng << 17)
+            let off = (rng % baseSz.to[UInt64]()).to[Int]()
+            work[off] = work[off] ^ ((rng >> 24) & 0xff).toWrapping[UInt8]()
+            muts = muts &+ 1
+        }
+
+        let m = machines[iter % 3]
+        let curSz = if (iter & 7) == 0 {
+            ((rng >> 8) % 512).to[Int]()
+        } else {
+            baseSz
+        }
+        let sp = work.span().slice(from: 0, to: curSz) ?? work.span()
+        if let plan = try? kldlib.kldParseElf(sp, expectedMachine: m) {
+            if let dinfo = try? kldlib.kldParseDynamic(sp, plan: plan) {
+                let desc = "__vb_module_desc"
+                let (sf, doff, _) = kldlib.kldFindExportedSym(sp, dinfo: dinfo, plan: plan, name: desc.bytes())
+                if sf {
+                    let _ = try? kldlib.kldParseModuleHeader(sp, at: doff.to[Int]())
+                }
+                var copyBuf = copy work
+                if let cms = copyBuf.mutSpan().slice(from: 0, to: curSz) {
+                    var cm = cms
+                    let _ = try? kldlib.kldApplyRelocs(&cm, roMeta: sp, plan: plan, dinfo: dinfo, loadBase: 0xffff_8000_0000_0000, resolver: EmptyResolver())
+                }
+            }
+        }
+        iter = iter &+ 1
+    }
+    0
+}
+
+public func main() -> Int32 {
+    if testIsaEndToEnd(machine: kldlib.EM_X86_64) != 0 { return 1 }
+    if testIsaEndToEnd(machine: kldlib.EM_AARCH64) != 0 { return 2 }
+    if testIsaEndToEnd(machine: kldlib.EM_RISCV) != 0 { return 3 }
+    if testFuzz50k() != 0 { return 4 }
+
+    io.print("VB_HOST_K_OK (kldlib 3-ISA ELF64 + relocs + ABI hash + 50,000 malformed-ELF fuzz iterations)")
+    0
+}

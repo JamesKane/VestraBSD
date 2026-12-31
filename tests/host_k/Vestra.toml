@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: BSD-2-Clause
+# Copyright (c) 2026, James R Kane
+#
+# Native host unit tests & 50,000-iteration malformed-ELF fuzzer for Track K1
+# zero-unsafe `packages/lib/kld` across amd64, arm64, and riscv64.
+
+[package]
+name = "host_k"
+targets = ["x86_64-linux", "aarch64-macos"]
+
+[dependencies]
+foundation = { path = "../../packages/foundation" }
+kldlib     = { path = "../../packages/lib/kld" }
+std        = { toolchain = true }
+
+[modules]
+"host_k" = ["src/main.vst"]
+
+[[image]]
+name = "test_k"
+kind = "program"
+main = "host_k.main"
+panic = "abort"

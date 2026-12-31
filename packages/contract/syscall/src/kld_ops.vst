@@ -1,0 +1,434 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Zero-unsafe Layer 6 FreeBSD Kernel Linker Syscalls (`kld*` / `mod*`),
+// dynamic `nmount(2)` / `unmount(2)` dispatch, and L5 KLD host bridge wiring
+// (Track K1, docs/lld/module-linking.md).
+
+module contract_syscall.kld_ops
+forbid RawMemory, Mmio, Asm, Extern
+
+import abi.m4
+import arch.uaccess
+import auth
+import core.exec_sched
+import core.kld
+import drivers.pci
+import foundation.errno
+import foundation.kapi
+import foundation.log
+import proc.table
+import std.math
+import std.text
+import vfs.vnode
+
+// MARK: - L5 KLD Host Bridge (VFS `.ko` loader + KAPI table wiring)
+
+func bridgeLogLine(_ s: Span[UInt8], _ len: Int) {
+    var lb = log.LogBuf.empty()
+    lb.appendStr("  [kld] ")
+    var i: Int = 0
+    let n = len.min(200)
+    while i < n {
+        let b = s.get(i) ?? 0
+        if b == 0 { break }
+        lb.appendByte(b)
+        i = i &+ 1
+    }
+    lb.flush()
+}
+
+func bridgeKldFindSym(_ name: Span[UInt8], _ len: Int) -> UInt64 {
+    let (found, val, _) = kld.kldSymLookup(0, name: name, len: len)
+    if found { val } else { 0 }
+}
+
+func hasKoSuffix(_ buf: Span[UInt8], _ len: Int) -> Bool {
+    len >= 3
+        && (buf.get(len &- 3) ?? 0) == b'.'
+        && (buf.get(len &- 2) ?? 0) == b'k'
+        && (buf.get(len &- 1) ?? 0) == b'o'
+}
+
+func tryReadVfsKoFile(
+    path: Span[UInt8],
+    pathLen: Int,
+    dst: inout MutSpan[UInt8]
+) using exec_sched.Sleepable -> Int {
+    let vid: UInt32 = do {
+        try vnode.vfsLookup(startDir: vnode.vfsRootId(), path: path, pathLen: pathLen, followLast: true)
+    } catch _ {
+        return 0 &- errno.ENOENT.code.to[Int]()
+    }
+    let st: vnode.VStat = do {
+        try vnode.vfsStat(vid)
+    } catch let e {
+        return 0 &- e.code.to[Int]()
+    }
+    if st.kind != vnode.VREG {
+        return 0 &- errno.ENOEXEC.code.to[Int]()
+    }
+    if st.size == 0 || st.size > dst.count.to[UInt64]() {
+        return 0 &- errno.EFBIG.code.to[Int]()
+    }
+    let total = st.size.to[Int]()
+    var off: Int = 0
+    var chunk: [1024]UInt8 = [0; 1024]
+    while off < total {
+        let step = (total &- off).min(1024)
+        var cSpan = chunk.mutSpan()
+        let got = vnode.vfsReadReg(vid, offset: off.to[UInt64](), dst: &cSpan, len: step)
+        if got <= 0 {
+            return 0 &- errno.EIO.code.to[Int]()
+        }
+        var k: Int = 0
+        while k < got {
+            dst[off &+ k] = chunk[k]
+            k = k &+ 1
+        }
+        off = off &+ got
+    }
+    off
+}
+
+func copyOutResolvedPath(_ src: Span[UInt8], _ len: Int, _ outPath: inout [128]UInt8, _ outLen: inout Int) {
+    let n = len.min(127)
+    var i: Int = 0
+    while i < n {
+        outPath[i] = src.get(i) ?? 0
+        i = i &+ 1
+    }
+    outPath[n] = 0
+    outLen = n
+}
+
+func bridgeReadKoFile(
+    _ nameOrPath: Span[UInt8],
+    _ nameLen: Int,
+    _ dst: inout MutSpan[UInt8],
+    _ outPath: inout [128]UInt8,
+    _ outPathLen: inout Int
+) using exec_sched.Sleepable -> Int {
+    if nameLen <= 0 || nameLen >= 120 {
+        return 0 &- errno.EINVAL.code.to[Int]()
+    }
+    var cand: [128]UInt8 = [0; 128]
+
+    // 1. Absolute path: try directly, then with ".ko" appended.
+    if (nameOrPath.get(0) ?? 0) == b'/' {
+        let r1 = tryReadVfsKoFile(path: nameOrPath, pathLen: nameLen, dst: &dst)
+        if r1 >= 0 {
+            copyOutResolvedPath(nameOrPath, nameLen, &outPath, &outPathLen)
+            return r1
+        }
+        if !hasKoSuffix(nameOrPath, nameLen) && nameLen &+ 3 < 127 {
+            var i: Int = 0
+            while i < nameLen { cand[i] = nameOrPath.get(i) ?? 0; i = i &+ 1 }
+            cand[nameLen] = b'.'; cand[nameLen &+ 1] = b'k'; cand[nameLen &+ 2] = b'o'
+            let clen = nameLen &+ 3
+            let r2 = tryReadVfsKoFile(path: cand.span(), pathLen: clen, dst: &dst)
+            if r2 >= 0 {
+                copyOutResolvedPath(cand.span(), clen, &outPath, &outPathLen)
+                return r2
+            }
+        }
+        return 0 &- errno.ENOENT.code.to[Int]()
+    }
+
+    // 2. Relative name: search each directory in `kern.module_path` (split on ';' or ':').
+    var mpath: [256]UInt8 = [0; 256]
+    var mpSpan = mpath.mutSpan()
+    let mpLen = kld.kldGetModulePath(&mpSpan)
+    var pos: Int = 0
+    while pos < mpLen {
+        let start = pos
+        while pos < mpLen && mpath[pos] != b';' && mpath[pos] != b':' {
+            pos = pos &+ 1
+        }
+        let dlen = pos &- start
+        if pos < mpLen { pos = pos &+ 1 }
+        if dlen <= 0 || dlen &+ 1 &+ nameLen >= 124 { continue }
+
+        var p: Int = 0
+        var i: Int = 0
+        while i < dlen { cand[p] = mpath[start &+ i]; p = p &+ 1; i = i &+ 1 }
+        if cand[p &- 1] != b'/' { cand[p] = b'/'; p = p &+ 1 }
+        i = 0
+        while i < nameLen { cand[p] = nameOrPath.get(i) ?? 0; p = p &+ 1; i = i &+ 1 }
+        cand[p] = 0
+
+        let r1 = tryReadVfsKoFile(path: cand.span(), pathLen: p, dst: &dst)
+        if r1 >= 0 {
+            copyOutResolvedPath(cand.span(), p, &outPath, &outPathLen)
+            return r1
+        }
+        if !hasKoSuffix(nameOrPath, nameLen) && p &+ 3 < 127 {
+            cand[p] = b'.'; cand[p &+ 1] = b'k'; cand[p &+ 2] = b'o'; cand[p &+ 3] = 0
+            let r2 = tryReadVfsKoFile(path: cand.span(), pathLen: p &+ 3, dst: &dst)
+            if r2 >= 0 {
+                copyOutResolvedPath(cand.span(), p &+ 3, &outPath, &outPathLen)
+                return r2
+            }
+        }
+    }
+    0 &- errno.ENOENT.code.to[Int]()
+}
+
+public func kldBridgeInit() {
+    let kap = kapi.Kapi(
+        logLine: bridgeLogLine,
+        devfsRegisterCdev: vnode.vfsRegisterDynCdev,
+        devfsUnregisterCdev: vnode.vfsUnregisterDynCdev,
+        vfsRegisterFs: vnode.vfsRegisterDynFs,
+        vfsUnregisterFs: vnode.vfsUnregisterDynFs,
+        pciRegisterDriver: pci.pciRegisterDriver,
+        pciUnregisterDriver: pci.pciUnregisterDriver,
+        kldFindSym: bridgeKldFindSym,
+        kldCallSym: kld.kldCallExportedSym,
+        ticksNow: exec_sched.ticksNow
+    )
+    kld.kldRegisterHooks(kld.KldHostHooks(
+        readKoFile: bridgeReadKoFile,
+        fsQuiesce: vnode.vfsQuiesceDynFsForLease,
+        kapi: kap
+    ))
+}
+
+// MARK: - FreeBSD 16 `kld*` and `mod*` Syscalls (300..309, 337, 444)
+
+public func sysKldLoad(filePtr: UInt64) using exec_sched.Sleepable throws(errno.Errno) -> UInt64 {
+    let _ = try auth.authorize(action: .kldLoad, cred: table.procGetCred(), targetUid: 0)
+    var fbuf: [128]UInt8 = [0; 128]
+    var fSpan = fbuf.mutSpan()
+    let flen = try uaccess.archCopyInStr(filePtr, dst: &fSpan, maxLen: 128)
+    let fid = try kld.kldLoad(fbuf.span(), len: flen)
+    fid.to[UInt64]()
+}
+
+public func sysKldUnload(fileid: Int32, flags: Int32) using exec_sched.Sleepable throws(errno.Errno) {
+    let _ = try auth.authorize(action: .kldLoad, cred: table.procGetCred(), targetUid: 0)
+    let force = (flags & m4.LINKER_UNLOAD_FORCE) != 0
+    try kld.kldUnload(fileid, force: force)
+}
+
+public func sysKldFind(filePtr: UInt64) throws(errno.Errno) -> UInt64 {
+    var nbuf: [64]UInt8 = [0; 64]
+    var nSpan = nbuf.mutSpan()
+    let nlen = try uaccess.archCopyInStr(filePtr, dst: &nSpan, maxLen: 64)
+    let fid = kld.kldFind(nbuf.span(), len: nlen)
+    if fid <= 0 { throw errno.ENOENT }
+    fid.to[UInt64]()
+}
+
+public func sysKldNext(fileid: Int32) -> UInt64 {
+    kld.kldNext(fileid).to[UInt64]()
+}
+
+public func sysKldStat(fileid: Int32, statPtr: UInt64) throws(errno.Errno) {
+    if statPtr == 0 { throw errno.EFAULT }
+    let ver = if let v = uaccess.archCopyInU32(statPtr) { v } else { throw errno.EFAULT }
+    let isV1 = ver == m4.SIZEOF_KLD_FILE_STAT_1.toWrapping[UInt32]()
+    let outSz = if isV1 { m4.SIZEOF_KLD_FILE_STAT_1 } else { m4.SIZEOF_KLD_FILE_STAT }
+    if !isV1 && ver != m4.SIZEOF_KLD_FILE_STAT.toWrapping[UInt32]() {
+        throw errno.EINVAL
+    }
+    let info = if let st = kld.kldStat(fileid) { st } else { throw errno.ENOENT }
+
+    var z: [256]UInt8 = [0; 256]
+    var off: Int = 0
+    while off < outSz {
+        let step = (outSz &- off).min(256)
+        if !uaccess.archCopyOut(statPtr &+ off.to[UInt64](), src: z.span(), len: step) { throw errno.EFAULT }
+        off = off &+ step
+    }
+    let _ = uaccess.archCopyOutU32(statPtr &+ m4.OFF_KLD_VERSION.to[UInt64](), ver)
+    if info.nameLen > 0 {
+        let _ = uaccess.archCopyOut(statPtr &+ m4.OFF_KLD_NAME.to[UInt64](), src: info.name.span(), len: (info.nameLen &+ 1).min(64))
+    }
+    let _ = uaccess.archCopyOutU32(statPtr &+ m4.OFF_KLD_REFS.to[UInt64](), info.refs.toWrapping[UInt32]())
+    let _ = uaccess.archCopyOutU32(statPtr &+ m4.OFF_KLD_ID.to[UInt64](), info.id.toWrapping[UInt32]())
+    let _ = uaccess.archCopyOutU64(statPtr &+ m4.OFF_KLD_ADDRESS.to[UInt64](), info.address)
+    let _ = uaccess.archCopyOutU64(statPtr &+ m4.OFF_KLD_SIZE.to[UInt64](), info.size)
+    if !isV1 && info.pathnameLen > 0 {
+        let _ = uaccess.archCopyOut(statPtr &+ m4.OFF_KLD_PATHNAME.to[UInt64](), src: info.pathname.span(), len: (info.pathnameLen &+ 1).min(128))
+    }
+}
+
+public func sysKldFirstMod(fileid: Int32) -> UInt64 {
+    kld.kldFirstMod(fileid).to[UInt64]()
+}
+
+public func sysKldSym(fileid: Int32, cmd: Int32, dataPtr: UInt64) throws(errno.Errno) {
+    if cmd != m4.KLDSYM_LOOKUP { throw errno.EINVAL }
+    if dataPtr == 0 { throw errno.EFAULT }
+    let ver = if let v = uaccess.archCopyInU32(dataPtr &+ m4.OFF_KLDSYM_VERSION.to[UInt64]()) { v } else { throw errno.EFAULT }
+    if ver != m4.SIZEOF_KLD_SYM_LOOKUP.toWrapping[UInt32]() { throw errno.EINVAL }
+    let symPtr = if let p = uaccess.archCopyInU64(dataPtr &+ m4.OFF_KLDSYM_SYMNAME.to[UInt64]()) { p } else { throw errno.EFAULT }
+    var sbuf: [64]UInt8 = [0; 64]
+    var sSpan = sbuf.mutSpan()
+    let slen = try uaccess.archCopyInStr(symPtr, dst: &sSpan, maxLen: 64)
+    let (found, val, sz) = kld.kldSymLookup(fileid, name: sbuf.span(), len: slen)
+    if found {
+        if !uaccess.archCopyOutU64(dataPtr &+ m4.OFF_KLDSYM_SYMVALUE.to[UInt64](), val)
+            || !uaccess.archCopyOutU64(dataPtr &+ m4.OFF_KLDSYM_SYMSIZE.to[UInt64](), sz)
+        {
+            throw errno.EFAULT
+        }
+        return
+    }
+    throw errno.ENOENT
+}
+
+public func sysModNext(modid: Int32) -> UInt64 {
+    kld.modNext(modid).to[UInt64]()
+}
+
+public func sysModFNext(modid: Int32) -> UInt64 {
+    kld.modFNext(modid).to[UInt64]()
+}
+
+func isBuiltinModName(_ buf: Span[UInt8], _ len: Int) -> Bool {
+    if let sub = buf.slice(from: 0, to: len) {
+        if text.startsWith(sub, "g_".bytes())
+            || text.startsWith(sub, "geom".bytes())
+            || text.startsWith(sub, "if_".bytes())
+            || text.equal(sub, "ufs".bytes())
+            || text.equal(sub, "devfs".bytes())
+            || text.equal(sub, "tmpfs".bytes())
+            || text.equal(sub, "msdosfs".bytes())
+            || text.equal(sub, "kernel".bytes())
+        {
+            return true
+        }
+    }
+    false
+}
+
+public func sysModFind(namePtr: UInt64) throws(errno.Errno) -> UInt64 {
+    var nbuf: [64]UInt8 = [0; 64]
+    var nSpan = nbuf.mutSpan()
+    let nlen = try uaccess.archCopyInStr(namePtr, dst: &nSpan, maxLen: 64)
+    let mid = kld.modFind(nbuf.span(), len: nlen)
+    if mid > 0 {
+        return mid.to[UInt64]()
+    }
+    if isBuiltinModName(nbuf.span(), nlen) {
+        return 1
+    }
+    throw errno.ENOENT
+}
+
+public func sysModStat(modid: Int32, statPtr: UInt64) throws(errno.Errno) {
+    if statPtr == 0 { throw errno.EFAULT }
+    let ver = if let v = uaccess.archCopyInU32(statPtr) { v } else { throw errno.EFAULT }
+    let isV1 = ver == m4.SIZEOF_MODULE_STAT_V1.toWrapping[UInt32]()
+    let outSz = if isV1 { m4.SIZEOF_MODULE_STAT_V1 } else { m4.SIZEOF_MODULE_STAT }
+    if !isV1 && ver != m4.SIZEOF_MODULE_STAT.toWrapping[UInt32]() {
+        throw errno.EINVAL
+    }
+    let info = if let st = kld.kldStat(modid) { st } else { throw errno.ENOENT }
+
+    var z: [256]UInt8 = [0; 256]
+    var off: Int = 0
+    while off < outSz {
+        let step = (outSz &- off).min(256)
+        if !uaccess.archCopyOut(statPtr &+ off.to[UInt64](), src: z.span(), len: step) { throw errno.EFAULT }
+        off = off &+ step
+    }
+    let _ = uaccess.archCopyOutU32(statPtr &+ m4.OFF_MOD_VERSION.to[UInt64](), ver)
+    let maxName = if isV1 { 32 } else { 64 }
+    if info.nameLen > 0 {
+        let _ = uaccess.archCopyOut(statPtr &+ m4.OFF_MOD_NAME.to[UInt64](), src: info.name.span(), len: (info.nameLen &+ 1).min(maxName))
+    }
+    let refsOff = if isV1 { m4.OFF_MOD_V1_REFS } else { m4.OFF_MOD_REFS }
+    let idOff = if isV1 { m4.OFF_MOD_V1_ID } else { m4.OFF_MOD_ID }
+    let dataOff = if isV1 { m4.OFF_MOD_V1_DATA } else { m4.OFF_MOD_DATA }
+    let _ = uaccess.archCopyOutU32(statPtr &+ refsOff.to[UInt64](), info.refs.toWrapping[UInt32]())
+    let _ = uaccess.archCopyOutU32(statPtr &+ idOff.to[UInt64](), info.id.toWrapping[UInt32]())
+    let _ = uaccess.archCopyOutU64(statPtr &+ dataOff.to[UInt64](), info.modVersion.to[UInt64]())
+}
+
+// MARK: - FreeBSD `nmount(2)` and `unmount(2)` Dynamic VFS Dispatch
+
+func bufEq(_ buf: Span[UInt8], _ len: Int, _ s: Str) -> Bool {
+    if let sub = buf.slice(from: 0, to: len) {
+        text.equal(sub, s.bytes())
+    } else {
+        false
+    }
+}
+
+public func sysNmount(iovPtr: UInt64, iovCnt: UInt32, flags: Int32) using exec_sched.Sleepable throws(errno.Errno) {
+    let _ = flags
+    if iovCnt == 0 { return }
+    if (iovCnt & 1) != 0 || iovCnt > 64 || iovPtr == 0 { throw errno.EINVAL }
+
+    var fsType: [32]UInt8 = [0; 32]
+    var fsTypeLen: Int = 0
+    var fsPath: [128]UInt8 = [0; 128]
+    var fsPathLen: Int = 0
+    var keyBuf: [32]UInt8 = [0; 32]
+
+    var i: UInt32 = 0
+    while i < iovCnt {
+        let kBase = if let p = uaccess.archCopyInU64(iovPtr &+ (i.to[UInt64]() * 16)) { p } else { throw errno.EFAULT }
+        let kLenRaw = if let l = uaccess.archCopyInU64(iovPtr &+ (i.to[UInt64]() * 16 &+ 8)) { l } else { throw errno.EFAULT }
+        let vBase = if let p = uaccess.archCopyInU64(iovPtr &+ ((i &+ 1).to[UInt64]() * 16)) { p } else { throw errno.EFAULT }
+        let vLenRaw = if let l = uaccess.archCopyInU64(iovPtr &+ ((i &+ 1).to[UInt64]() * 16 &+ 8)) { l } else { throw errno.EFAULT }
+
+        if kBase != 0 && kLenRaw > 0 {
+            let kl = kLenRaw.to[Int]().min(31)
+            var kSpan = keyBuf.mutSpan()
+            if !uaccess.archCopyIn(kBase, dst: &kSpan, len: kl) { throw errno.EFAULT }
+            var cleanK = kl
+            while cleanK > 0 && keyBuf[cleanK &- 1] == 0 { cleanK = cleanK &- 1 }
+
+            if bufEq(keyBuf.span(), cleanK, "fstype") && vBase != 0 && vLenRaw > 0 {
+                let vl = vLenRaw.to[Int]().min(31)
+                var fSpan = fsType.mutSpan()
+                if !uaccess.archCopyIn(vBase, dst: &fSpan, len: vl) { throw errno.EFAULT }
+                var cleanV = vl
+                while cleanV > 0 && fsType[cleanV &- 1] == 0 { cleanV = cleanV &- 1 }
+                fsType[cleanV] = 0
+                fsTypeLen = cleanV
+            } else if bufEq(keyBuf.span(), cleanK, "fspath") && vBase != 0 && vLenRaw > 0 {
+                let vl = vLenRaw.to[Int]().min(127)
+                var pSpan = fsPath.mutSpan()
+                if !uaccess.archCopyIn(vBase, dst: &pSpan, len: vl) { throw errno.EFAULT }
+                var cleanV = vl
+                while cleanV > 0 && fsPath[cleanV &- 1] == 0 { cleanV = cleanV &- 1 }
+                fsPath[cleanV] = 0
+                fsPathLen = cleanV
+            }
+        }
+        i = i &+ 2
+    }
+
+    // Built-in static filesystems (remount / or /dev) succeed as in M4/M5.
+    if fsTypeLen == 0
+        || bufEq(fsType.span(), fsTypeLen, "ufs")
+        || bufEq(fsType.span(), fsTypeLen, "devfs")
+        || bufEq(fsType.span(), fsTypeLen, "tmpfs")
+        || bufEq(fsType.span(), fsTypeLen, "msdosfs")
+    {
+        return
+    }
+    let _ = try auth.authorize(action: .vfsMount, cred: table.procGetCred(), targetUid: 0)
+    try vnode.vfsMountDynamic(
+        fsName: fsType.span(),
+        fsNameLen: fsTypeLen,
+        mountPath: fsPath.span(),
+        mountPathLen: fsPathLen
+    )
+}
+
+public func sysUnmount(pathPtr: UInt64, flags: Int32) using exec_sched.Sleepable throws(errno.Errno) {
+    var pbuf: [128]UInt8 = [0; 128]
+    var pSpan = pbuf.mutSpan()
+    let plen = try uaccess.archCopyInStr(pathPtr, dst: &pSpan, maxLen: 128)
+    let force = (flags & 0x0008_0000) != 0 // MNT_FORCE
+    if try vnode.vfsUnmountDynamic(mountPath: pbuf.span(), mountPathLen: plen, force: force) {
+        return
+    }
+    try vnode.vfsSyncAll()
+}

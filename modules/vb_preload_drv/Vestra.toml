@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: BSD-2-Clause
+# Copyright (c) 2026, James R Kane
+#
+# Reference zero-unsafe preloaded `.ko` driver (`vb_preload_drv.ko`).
+# Loaded by FreeBSD `loader.efi` via `vb_preload_drv_load="YES"` in loader.conf.
+
+[package]
+name = "vb_preload_drv"
+targets = ["vestrabsd-amd64", "vestrabsd-arm64", "vestrabsd-riscv64"]
+
+[dependencies]
+foundation = { path = "../../packages/foundation" }
+vb_ko_rt   = { path = "../vb_ko_rt" }
+
+[modules]
+"vb_preload_drv.impl"  = ["src/impl.vst"]
+"vb_preload_drv.entry" = ["src/entry.vst"]
+
+[[image]]
+name  = "vb_preload_drv"
+kind  = "program"
+entry = "vb_ko_entry"
+pie   = true
+
+[build]
+nofp = true

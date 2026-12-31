@@ -1215,11 +1215,65 @@ func copyOutStatfs(userAddr: UInt64, fsType: Str, mntFrom: Str, mntOn: Str, fsId
     if !uaccess.archCopyOut(userAddr &+ m4.OFF_SFS_MNTONNAME.to[UInt64](), src: sbuf.span(), len: 64) { throw errno.EFAULT }
 }
 
+func copyOutStatfsBytes(
+    userAddr: UInt64,
+    fsType: Span[UInt8],
+    fsTypeLen: Int,
+    mntFrom: Span[UInt8],
+    mntFromLen: Int,
+    mntOn: Span[UInt8],
+    mntOnLen: Int,
+    fsId: UInt32
+) throws(errno.Errno) {
+    if userAddr == 0 { throw errno.EFAULT }
+    var zero: [256]UInt8 = [0; 256]
+    var off: Int = 0
+    while off < m4.SIZEOF_STATFS {
+        let step = if m4.SIZEOF_STATFS &- off < 256 { m4.SIZEOF_STATFS &- off } else { 256 }
+        if !uaccess.archCopyOut(userAddr &+ off.to[UInt64](), src: zero.span(), len: step) { throw errno.EFAULT }
+        off = off &+ step
+    }
+    var hdr: [256]UInt8 = [0; 256]
+    putU32(&hdr, m4.OFF_SFS_VERSION, 0x2014_0518)
+    putU32(&hdr, m4.OFF_SFS_TYPE, fsId)
+    putU64(&hdr, m4.OFF_SFS_FLAGS, 0x0000_1000)
+    putU64(&hdr, m4.OFF_SFS_BSIZE, 4096)
+    putU64(&hdr, m4.OFF_SFS_IOSIZE, 32768)
+    putU64(&hdr, m4.OFF_SFS_BLOCKS, 4096)
+    putU64(&hdr, m4.OFF_SFS_BFREE, 2048)
+    putU64(&hdr, m4.OFF_SFS_BAVAIL, 2048)
+    putU64(&hdr, m4.OFF_SFS_FILES, 1024)
+    putU64(&hdr, m4.OFF_SFS_FFREE, 512)
+    if !uaccess.archCopyOut(userAddr, src: hdr.span(), len: 128) { throw errno.EFAULT }
+
+    var sbuf: [128]UInt8 = [0; 128]
+    var i: Int = 0
+    let tlen = if fsTypeLen < 15 { fsTypeLen } else { 15 }
+    while i < tlen { sbuf[i] = fsType.get(i) ?? 0; i = i &+ 1 }
+    sbuf[i] = 0
+    if !uaccess.archCopyOut(userAddr &+ m4.OFF_SFS_FSTYPENAME.to[UInt64](), src: sbuf.span(), len: 16) { throw errno.EFAULT }
+    i = 0
+    let flen = if mntFromLen < 63 { mntFromLen } else { 63 }
+    while i < flen { sbuf[i] = mntFrom.get(i) ?? 0; i = i &+ 1 }
+    sbuf[i] = 0
+    if !uaccess.archCopyOut(userAddr &+ m4.OFF_SFS_MNTFROMNAME.to[UInt64](), src: sbuf.span(), len: 64) { throw errno.EFAULT }
+    i = 0
+    let olen = if mntOnLen < 63 { mntOnLen } else { 63 }
+    while i < olen { sbuf[i] = mntOn.get(i) ?? 0; i = i &+ 1 }
+    sbuf[i] = 0
+    if !uaccess.archCopyOut(userAddr &+ m4.OFF_SFS_MNTONNAME.to[UInt64](), src: sbuf.span(), len: 64) { throw errno.EFAULT }
+}
+
 public func sysStatfs(pathPtr: UInt64, outPtr: UInt64) using exec_sched.Sleepable throws(errno.Errno) {
     var pbuf: [256]UInt8 = [0; 256]
     var pSpan = pbuf.mutSpan()
     let plen = try uaccess.archCopyInStr(pathPtr, dst: &pSpan, maxLen: 256)
-    let _ = try vnode.vfsLookup(startDir: table.procGetCwd(), path: pbuf.span(), pathLen: plen, followLast: true)
+    let vid = try vnode.vfsLookup(startDir: table.procGetCwd(), path: pbuf.span(), pathLen: plen, followLast: true)
+    let (isDyn, fsn, fsnLen, mp, mpLen) = vnode.vfsFindDynMountForVnode(vid)
+    if isDyn {
+        try copyOutStatfsBytes(userAddr: outPtr, fsType: fsn.span(), fsTypeLen: fsnLen, mntFrom: fsn.span(), mntFromLen: fsnLen, mntOn: mp.span(), mntOnLen: mpLen, fsId: 10)
+        return
+    }
     let isDev = plen >= 4 && pbuf[0] == b'/' && pbuf[1] == b'd' && pbuf[2] == b'e' && pbuf[3] == b'v'
     if isDev {
         try copyOutStatfs(userAddr: outPtr, fsType: "devfs", mntFrom: "devfs", mntOn: "/dev", fsId: 2)
@@ -1231,7 +1285,16 @@ public func sysStatfs(pathPtr: UInt64, outPtr: UInt64) using exec_sched.Sleepabl
 }
 
 public func sysFstatfs(fdNum: Int, outPtr: UInt64) throws(errno.Errno) {
-    let _ = try table.procFdLookup(fdNum, requiring: 0)
+    let fid = try table.procFdLookup(fdNum, requiring: 0)
+    if let f = fd.fileGet(fid) {
+        if f.kind == fd.FILE_VNODE {
+            let (isDyn, fsn, fsnLen, mp, mpLen) = vnode.vfsFindDynMountForVnode(f.vnodeId)
+            if isDyn {
+                try copyOutStatfsBytes(userAddr: outPtr, fsType: fsn.span(), fsTypeLen: fsnLen, mntFrom: fsn.span(), mntFromLen: fsnLen, mntOn: mp.span(), mntOnLen: mpLen, fsId: 10)
+                return
+            }
+        }
+    }
     if vnode.vfsIsUfsRoot() {
         try copyOutStatfs(userAddr: outPtr, fsType: "ufs", mntFrom: "/dev/gpt/rootfs", mntOn: "/", fsId: 1)
     } else {
@@ -1240,7 +1303,9 @@ public func sysFstatfs(fdNum: Int, outPtr: UInt64) throws(errno.Errno) {
 }
 
 public func sysGetfsstat(bufPtr: UInt64, bufSize: Int64) throws(errno.Errno) -> UInt64 {
-    let totalMounts: Int = if vnode.vfsHasMsdosMount() { 3 } else { 2 }
+    let dynCnt = vnode.vfsDynMountCount()
+    let baseMounts: Int = if vnode.vfsHasMsdosMount() { 3 } else { 2 }
+    let totalMounts = baseMounts &+ dynCnt
     if bufPtr == 0 { return totalMounts.to[UInt64]() }
     let cap = (bufSize / m4.SIZEOF_STATFS.to[Int64]()).to[Int]()
     var emitted: Int = 0
@@ -1260,54 +1325,25 @@ public func sysGetfsstat(bufPtr: UInt64, bufSize: Int64) throws(errno.Errno) -> 
         try copyOutStatfs(userAddr: bufPtr &+ (emitted * m4.SIZEOF_STATFS).to[UInt64](), fsType: "msdosfs", mntFrom: "/dev/vtbd0p1", mntOn: "/boot/efi", fsId: 4)
         emitted = emitted &+ 1
     }
+    var di: Int = 0
+    while di < dynCnt && emitted < cap {
+        let (ok, fsn, fsnLen, mp, mpLen) = vnode.vfsGetDynMountAt(di)
+        if ok {
+            try copyOutStatfsBytes(
+                userAddr: bufPtr &+ (emitted * m4.SIZEOF_STATFS).to[UInt64](),
+                fsType: fsn.span(),
+                fsTypeLen: fsnLen,
+                mntFrom: fsn.span(),
+                mntFromLen: fsnLen,
+                mntOn: mp.span(),
+                mntOnLen: mpLen,
+                fsId: (10 &+ di).toWrapping[UInt32]()
+            )
+            emitted = emitted &+ 1
+        }
+        di = di &+ 1
+    }
     emitted.to[UInt64]()
-}
-
-// Built-in kernel kldstat / modstat reporting (fileid 1 = kernel; Track K adds loadable .ko modules)
-public func sysKldNext(fileid: Int32) -> UInt64 {
-    if fileid == 0 { 1 } else { 0 }
-}
-
-public func sysKldFind(filePtr: UInt64) throws(errno.Errno) -> UInt64 {
-    var nbuf: [64]UInt8 = [0; 64]
-    var nSpan = nbuf.mutSpan()
-    let nlen = try uaccess.archCopyInStr(filePtr, dst: &nSpan, maxLen: 64)
-    if nlen == 6 && nbuf[0] == b'k' && nbuf[1] == b'e' && nbuf[2] == b'r' && nbuf[3] == b'n' && nbuf[4] == b'e' && nbuf[5] == b'l' {
-        return 1
-    }
-    throw errno.ENOENT
-}
-
-public func sysKldStat(fileid: Int32, statPtr: UInt64) throws(errno.Errno) {
-    if fileid != 1 { throw errno.ENOENT }
-    if statPtr == 0 { throw errno.EFAULT }
-    let ver = uaccess.archCopyInU32(statPtr) ?? m4.SIZEOF_KLD_FILE_STAT.toWrapping[UInt32]()
-    var z: [256]UInt8 = [0; 256]
-    var off: Int = 0
-    while off < m4.SIZEOF_KLD_FILE_STAT {
-        let step = if m4.SIZEOF_KLD_FILE_STAT &- off < 256 { m4.SIZEOF_KLD_FILE_STAT &- off } else { 256 }
-        if !uaccess.archCopyOut(statPtr &+ off.to[UInt64](), src: z.span(), len: step) { throw errno.EFAULT }
-        off = off &+ step
-    }
-    let _ = uaccess.archCopyOutU32(statPtr &+ m4.OFF_KLD_VERSION.to[UInt64](), ver)
-    var sbuf: [256]UInt8 = [0; 256]
-    writeStrInto(&sbuf, 0, "kernel")
-    let _ = uaccess.archCopyOut(statPtr &+ m4.OFF_KLD_NAME.to[UInt64](), src: sbuf.span(), len: 7)
-    let _ = uaccess.archCopyOutU32(statPtr &+ m4.OFF_KLD_REFS.to[UInt64](), 1)
-    let _ = uaccess.archCopyOutU32(statPtr &+ m4.OFF_KLD_ID.to[UInt64](), 1)
-    let _ = uaccess.archCopyOutU64(statPtr &+ m4.OFF_KLD_ADDRESS.to[UInt64](), 0xffff_ffff_8020_0000)
-    let _ = uaccess.archCopyOutU64(statPtr &+ m4.OFF_KLD_SIZE.to[UInt64](), 0x40_0000)
-    writeStrInto(&sbuf, 0, "/boot/kernel/kernel")
-    let _ = uaccess.archCopyOut(statPtr &+ m4.OFF_KLD_PATHNAME.to[UInt64](), src: sbuf.span(), len: 20)
-}
-
-public func sysModFind(namePtr: UInt64) throws(errno.Errno) -> UInt64 {
-    var nbuf: [64]UInt8 = [0; 64]
-    var nSpan = nbuf.mutSpan()
-    let nlen = try uaccess.archCopyInStr(namePtr, dst: &nSpan, maxLen: 64)
-    // Report built-in GEOM / filesystem modules so gpart/geom/ifconfig recognize them as loaded!
-    if nlen >= 2 { return 1 }
-    throw errno.ENOENT
 }
 
 // MARK: - POSIX SHM_ANON, SysV IPC, flock, ptrace, pdfork, Capsicum, thr_*, umtx, signals

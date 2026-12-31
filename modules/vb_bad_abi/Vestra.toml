@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: BSD-2-Clause
+# Copyright (c) 2026, James R Kane
+#
+# Negative-test `.ko` module (`vb_bad_abi.ko`) carrying an intentionally
+# mismatched ABI hash to verify strict ENOEXEC rejection before relocation.
+
+[package]
+name = "vb_bad_abi"
+targets = ["vestrabsd-amd64", "vestrabsd-arm64", "vestrabsd-riscv64"]
+
+[dependencies]
+foundation = { path = "../../packages/foundation" }
+vb_ko_rt   = { path = "../vb_ko_rt" }
+
+[modules]
+"vb_bad_abi.impl"  = ["src/impl.vst"]
+"vb_bad_abi.entry" = ["src/entry.vst"]
+
+[[image]]
+name  = "vb_bad_abi"
+kind  = "program"
+entry = "vb_ko_entry"
+pie   = true
+
+[build]
+nofp = true

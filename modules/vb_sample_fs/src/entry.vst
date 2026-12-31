@@ -1,0 +1,18 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Layer 7 `.ko` ELF entry shim for `vb_sample_fs.ko`.
+
+module vb_sample_fs.entry
+
+import foundation.kapi
+import vb_ko_rt
+import vb_sample_fs.impl
+
+@section(".vb_module")
+public static gModuleDesc: kapi.ModuleHeader = impl.makeHeader()
+
+@symbol("vb_ko_entry")
+public func vbKoEntry(_ kap: kapi.Kapi, _ out: inout kapi.ModuleOps) -> UInt64 {
+    impl.fillOps(kap, &out)
+}

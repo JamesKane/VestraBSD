@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: BSD-2-Clause
+# Copyright (c) 2026, James R Kane
+#
+# Layer 7 tiny freestanding `.ko` module runtime (panic handler, memops, and
+# self-contained SpinLock platform hooks so `.ko` modules have zero undefined
+# symbols across amd64, arm64, and riscv64).
+
+[package]
+name = "vb_ko_rt"
+targets = ["vestrabsd-amd64", "vestrabsd-arm64", "vestrabsd-riscv64"]
+
+[dependencies]
+platform = { path = "../../packages/platform" }
+
+[modules]
+"vb_ko_rt" = ["src/rt.vst"]
+
+[build]
+nofp = true

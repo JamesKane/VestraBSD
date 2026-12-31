@@ -1,0 +1,723 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Zero-unsafe ELF64 ET_DYN module parser, strict W^X segment planner,
+// .dynamic/.dynsym/.dynstr validator, pure-data ModuleHeader parser,
+// 3-ISA relocation engine, and KldState machine (Track K1, docs/lld/module-linking.md).
+
+module kldlib
+forbid RawMemory, Mmio, Asm, Extern
+
+import foundation.errno
+import foundation.kapi
+import std.endian
+import std.math
+import std.text
+
+public const EM_X86_64: UInt16 = 62
+public const EM_AARCH64: UInt16 = 183
+public const EM_RISCV: UInt16 = 243
+
+public const ET_DYN: UInt16 = 3
+
+public const PT_LOAD: UInt32 = 1
+public const PT_DYNAMIC: UInt32 = 2
+
+public const PF_X: UInt32 = 1
+public const PF_W: UInt32 = 2
+public const PF_R: UInt32 = 4
+
+// ELF64 Dynamic tags
+public const DT_NULL: UInt64 = 0
+public const DT_PLTRELSZ: UInt64 = 2
+public const DT_HASH: UInt64 = 4
+public const DT_STRTAB: UInt64 = 5
+public const DT_SYMTAB: UInt64 = 6
+public const DT_RELA: UInt64 = 7
+public const DT_RELASZ: UInt64 = 8
+public const DT_RELAENT: UInt64 = 9
+public const DT_STRSZ: UInt64 = 10
+public const DT_PLTREL: UInt64 = 20
+public const DT_JMPREL: UInt64 = 23
+
+// Symbol bindings
+public const STB_LOCAL: UInt8 = 0
+public const STB_GLOBAL: UInt8 = 1
+public const STB_WEAK: UInt8 = 2
+
+// amd64 relocations
+public const R_X86_64_NONE: UInt32 = 0
+public const R_X86_64_64: UInt32 = 1
+public const R_X86_64_GLOB_DAT: UInt32 = 6
+public const R_X86_64_JUMP_SLOT: UInt32 = 7
+public const R_X86_64_RELATIVE: UInt32 = 8
+
+// arm64 relocations
+public const R_AARCH64_NONE: UInt32 = 0
+public const R_AARCH64_ABS64: UInt32 = 257
+public const R_AARCH64_GLOB_DAT: UInt32 = 1025
+public const R_AARCH64_JUMP_SLOT: UInt32 = 1026
+public const R_AARCH64_RELATIVE: UInt32 = 1027
+
+// riscv64 relocations
+public const R_RISCV_NONE: UInt32 = 0
+public const R_RISCV_64: UInt32 = 2
+public const R_RISCV_RELATIVE: UInt32 = 3
+public const R_RISCV_JUMP_SLOT: UInt32 = 5
+
+public const KLD_MAX_SEGS: Int = 8
+public const KLD_MAX_IMAGE_BYTES: UInt64 = 32 * 1024 * 1024
+public const KLD_MAX_SYMS: Int = 65536
+public const KLD_MAX_RELOCS: Int = 65536
+
+public func kldActiveMachine() -> UInt16 {
+    comptime if cfg.arch == .x86_64 {
+        EM_X86_64
+    } else if cfg.arch == .aarch64 {
+        EM_AARCH64
+    } else {
+        EM_RISCV
+    }
+}
+
+public enum KldState: UInt8 {
+    case empty = 0
+    case loading = 1
+    case live = 2
+    case unloading = 3
+}
+
+derive(Eq) for KldState
+
+public func kldCanTransition(from: KldState, to: KldState) -> Bool {
+    match from {
+        case .empty: to == .loading
+        case .loading: to == .live || to == .empty
+        case .live: to == .unloading
+        case .unloading: to == .empty
+    }
+}
+
+public struct KldSegment {
+    public var vaddr: UInt64
+    public var offset: UInt64
+    public var filesz: UInt64
+    public var memsz: UInt64
+    public var flags: UInt32
+
+    public comptime static func empty() -> KldSegment {
+        KldSegment(vaddr: 0, offset: 0, filesz: 0, memsz: 0, flags: 0)
+    }
+}
+
+public struct KldPlan {
+    public var machine: UInt16
+    public var entryOff: UInt64
+    public var minVaddr: UInt64
+    public var imageSize: UInt64
+    public var totalPages: UInt64
+    public var hasDynamic: Bool
+    public var dynOff: UInt64
+    public var dynSize: UInt64
+    public var segCount: Int
+    public var segs: [8]KldSegment
+
+    public comptime static func empty() -> KldPlan {
+        KldPlan(
+            machine: 0,
+            entryOff: 0,
+            minVaddr: 0,
+            imageSize: 0,
+            totalPages: 0,
+            hasDynamic: false,
+            dynOff: 0,
+            dynSize: 0,
+            segCount: 0,
+            segs: [KldSegment.empty(); 8]
+        )
+    }
+}
+
+public struct KldDynInfo {
+    public var hasSymtab: Bool
+    public var hasStrtab: Bool
+    public var hasHash: Bool
+    public var symtabOff: UInt64
+    public var strtabOff: UInt64
+    public var strsz: UInt64
+    public var symCount: Int
+    public var relaOff: UInt64
+    public var relaSz: UInt64
+    public var relaEnt: UInt64
+    public var jmprelOff: UInt64
+    public var pltrelSz: UInt64
+    public var pltrelType: UInt64
+
+    public comptime static func empty() -> KldDynInfo {
+        KldDynInfo(
+            hasSymtab: false,
+            hasStrtab: false,
+            hasHash: false,
+            symtabOff: 0,
+            strtabOff: 0,
+            strsz: 0,
+            symCount: 0,
+            relaOff: 0,
+            relaSz: 0,
+            relaEnt: 24,
+            jmprelOff: 0,
+            pltrelSz: 0,
+            pltrelType: DT_RELA
+        )
+    }
+}
+
+public protocol KldSymResolver {
+    func resolve(_ name: Span[UInt8]) -> UInt64?
+}
+
+func validateEhdr(_ hdr: Span[UInt8], expectedMachine: UInt16) throws(errno.Errno) -> (UInt64, UInt64, Int, Int) {
+    if hdr.count < 64 {
+        throw errno.ENOEXEC
+    }
+    if (hdr.get(0) ?? 0) != 0x7f
+        || (hdr.get(1) ?? 0) != b'E'
+        || (hdr.get(2) ?? 0) != b'L'
+        || (hdr.get(3) ?? 0) != b'F' {
+        throw errno.ENOEXEC
+    }
+    // ELFCLASS64 (2), ELFDATA2LSB (1), EV_CURRENT (1)
+    if (hdr.get(4) ?? 0) != 2 || (hdr.get(5) ?? 0) != 1 || (hdr.get(6) ?? 0) != 1 {
+        throw errno.ENOEXEC
+    }
+    let eType = endian.readU16LE(hdr, at: 16) ?? 0
+    let eMachine = endian.readU16LE(hdr, at: 18) ?? 0
+    let eEntry = endian.readU64LE(hdr, at: 24) ?? 0
+    let ePhoff = endian.readU64LE(hdr, at: 32) ?? 0
+    let ePhentsize = (endian.readU16LE(hdr, at: 54) ?? 0).to[Int]()
+    let ePhnum = (endian.readU16LE(hdr, at: 56) ?? 0).to[Int]()
+
+    if eType != ET_DYN || eMachine != expectedMachine {
+        throw errno.ENOEXEC
+    }
+    if ePhnum <= 0 || ePhnum > 64 || ePhentsize < 56 || ePhentsize > 128 {
+        throw errno.ENOEXEC
+    }
+    (eEntry, ePhoff, ePhentsize, ePhnum)
+}
+
+func parsePhdrsIntoPlan(
+    _ buf: Span[UInt8],
+    eEntry: UInt64,
+    ePhoff: UInt64,
+    ePhentsize: Int,
+    ePhnum: Int,
+    expectedMachine: UInt16,
+    checkFileOffsets: Bool
+) throws(errno.Errno) -> KldPlan {
+    let phBytes = ePhentsize.to[UInt64]() * ePhnum.to[UInt64]()
+    let (phEnd, phOvf) = ePhoff.addingChecked(phBytes)
+    if phOvf || phEnd > buf.count.to[UInt64]() {
+        throw errno.ENOEXEC
+    }
+
+    var plan = KldPlan.empty()
+    plan.machine = expectedMachine
+
+    var haveLoad = false
+    var minVa: UInt64 = UInt64.max
+    var maxVa: UInt64 = 0
+
+    var i: Int = 0
+    while i < ePhnum {
+        let off = ePhoff.to[Int]() &+ i * ePhentsize
+        let pType = endian.readU32LE(buf, at: off) ?? 0
+        let pFlags = endian.readU32LE(buf, at: off &+ 4) ?? 0
+        let pOffset = endian.readU64LE(buf, at: off &+ 8) ?? 0
+        let pVaddr = endian.readU64LE(buf, at: off &+ 16) ?? 0
+        let pFilesz = endian.readU64LE(buf, at: off &+ 32) ?? 0
+        let pMemsz = endian.readU64LE(buf, at: off &+ 40) ?? 0
+
+        if pType == PT_LOAD {
+            if pMemsz == 0 {
+                i = i &+ 1
+                continue
+            }
+            // Strict W^X: refuse any segment that is both writable and executable!
+            if (pFlags & (PF_W | PF_X)) == (PF_W | PF_X) {
+                throw errno.ENOEXEC
+            }
+            if pFilesz > pMemsz {
+                throw errno.ENOEXEC
+            }
+            if checkFileOffsets {
+                let (fEnd, fOvf) = pOffset.addingChecked(pFilesz)
+                if fOvf || fEnd > buf.count.to[UInt64]() {
+                    throw errno.ENOEXEC
+                }
+            }
+            let (vEnd, vOvf) = pVaddr.addingChecked(pMemsz)
+            if vOvf || plan.segCount >= KLD_MAX_SEGS {
+                throw errno.ENOEXEC
+            }
+
+            // Reject overlapping PT_LOAD virtual page ranges
+            let segPageStart = pVaddr.alignedDown(to: 4096) ?? 0
+            let segPageEnd = if let e = vEnd.alignedUp(to: 4096) { e } else { throw errno.ENOEXEC }
+            var k: Int = 0
+            while k < plan.segCount {
+                let oStart = plan.segs[k].vaddr.alignedDown(to: 4096) ?? 0
+                let oEnd = (plan.segs[k].vaddr &+ plan.segs[k].memsz).alignedUp(to: 4096) ?? 0
+                if segPageStart < oEnd && oStart < segPageEnd {
+                    throw errno.ENOEXEC
+                }
+                k = k &+ 1
+            }
+
+            plan.segs[plan.segCount] = KldSegment(
+                vaddr: pVaddr,
+                offset: pOffset,
+                filesz: pFilesz,
+                memsz: pMemsz,
+                flags: pFlags
+            )
+            plan.segCount = plan.segCount &+ 1
+            if !haveLoad || segPageStart < minVa {
+                minVa = segPageStart
+                haveLoad = true
+            }
+            if segPageEnd > maxVa {
+                maxVa = segPageEnd
+            }
+        } else if pType == PT_DYNAMIC {
+            if pMemsz > 0 {
+                plan.hasDynamic = true
+                plan.dynOff = pVaddr
+                plan.dynSize = pMemsz
+            }
+        }
+        i = i &+ 1
+    }
+
+    if !haveLoad || maxVa <= minVa {
+        throw errno.ENOEXEC
+    }
+    let span = maxVa &- minVa
+    if span == 0 || span > KLD_MAX_IMAGE_BYTES {
+        throw errno.ENOEXEC
+    }
+
+    // Rebase segment vaddrs and dynamic/entry offsets relative to `minVa`.
+    var s: Int = 0
+    while s < plan.segCount {
+        plan.segs[s].vaddr = plan.segs[s].vaddr &- minVa
+        s = s &+ 1
+    }
+    if plan.hasDynamic {
+        if plan.dynOff < minVa { throw errno.ENOEXEC }
+        plan.dynOff = plan.dynOff &- minVa
+        let (dEnd, dOvf) = plan.dynOff.addingChecked(plan.dynSize)
+        if dOvf || dEnd > span { throw errno.ENOEXEC }
+    }
+    if eEntry != 0 {
+        if eEntry < minVa || eEntry >= maxVa { throw errno.ENOEXEC }
+        plan.entryOff = eEntry &- minVa
+    }
+    plan.minVaddr = minVa
+    plan.imageSize = span
+    plan.totalPages = span.dividedRoundingUp(by: 4096) ?? 0
+    plan
+}
+
+// Parse an ELF64 ET_DYN `.ko` file read from VFS into a validated W^X segment plan.
+public func kldParseElf(_ fileBytes: Span[UInt8], expectedMachine: UInt16) throws(errno.Errno) -> KldPlan {
+    let (eEntry, ePhoff, ePhentsize, ePhnum) = try validateEhdr(fileBytes, expectedMachine: expectedMachine)
+    try parsePhdrsIntoPlan(
+        fileBytes,
+        eEntry: eEntry,
+        ePhoff: ePhoff,
+        ePhentsize: ePhentsize,
+        ePhnum: ePhnum,
+        expectedMachine: expectedMachine,
+        checkFileOffsets: true
+    )
+}
+
+// Parse a loader.efi-preloaded ELF64 ET_DYN module image already expanded in memory.
+public func kldParsePreloaded(
+    _ imageBytes: Span[UInt8],
+    elfHdrBytes: Span[UInt8],
+    expectedMachine: UInt16,
+    dynamicOff: UInt64,
+    hasDynamic: Bool
+) throws(errno.Errno) -> KldPlan {
+    let hdr = if elfHdrBytes.count >= 64 { elfHdrBytes } else { imageBytes }
+    let (eEntry, ePhoff, ePhentsize, ePhnum) = try validateEhdr(hdr, expectedMachine: expectedMachine)
+    // FreeBSD loader.efi places the ELF header + PHDRs at offset 0 of the loaded RO segment
+    // (`rodata PT_LOAD FILEHDR PHDRS`), so PHDRs are readable directly inside `imageBytes`.
+    let phBytes = ePhentsize.to[UInt64]() * ePhnum.to[UInt64]()
+    let (phEnd, phOvf) = ePhoff.addingChecked(phBytes)
+    if !phOvf && phEnd <= imageBytes.count.to[UInt64]() {
+        var plan = try parsePhdrsIntoPlan(
+            imageBytes,
+            eEntry: eEntry,
+            ePhoff: ePhoff,
+            ePhentsize: ePhentsize,
+            ePhnum: ePhnum,
+            expectedMachine: expectedMachine,
+            checkFileOffsets: false
+        )
+        if !plan.hasDynamic && hasDynamic && dynamicOff < imageBytes.count.to[UInt64]() {
+            plan.hasDynamic = true
+            plan.dynOff = dynamicOff
+            plan.dynSize = imageBytes.count.to[UInt64]() &- dynamicOff
+        }
+        return plan
+    }
+    throw errno.ENOEXEC
+}
+
+// Validate PT_DYNAMIC, DT_HASH, DT_SYMTAB, DT_STRTAB, DT_RELA, and DT_JMPREL inside a loaded image.
+public func kldParseDynamic(_ image: Span[UInt8], plan: KldPlan) throws(errno.Errno) -> KldDynInfo {
+    var dinfo = KldDynInfo.empty()
+    if !plan.hasDynamic {
+        return dinfo
+    }
+    let imgLen = image.count.to[UInt64]()
+    if plan.dynOff >= imgLen {
+        throw errno.ENOEXEC
+    }
+    let dynEnd = (plan.dynOff &+ plan.dynSize).min(imgLen)
+    var hashOff: UInt64 = 0
+
+    var pos = plan.dynOff
+    var entries: Int = 0
+    while pos &+ 16 <= dynEnd && entries < 256 {
+        let tag = endian.readU64LE(image, at: pos.to[Int]()) ?? 0
+        let val = endian.readU64LE(image, at: (pos &+ 8).to[Int]()) ?? 0
+        if tag == DT_NULL {
+            break
+        }
+        if tag == DT_SYMTAB {
+            if val < plan.minVaddr { throw errno.ENOEXEC }
+            dinfo.symtabOff = val &- plan.minVaddr
+            dinfo.hasSymtab = true
+        } else if tag == DT_STRTAB {
+            if val < plan.minVaddr { throw errno.ENOEXEC }
+            dinfo.strtabOff = val &- plan.minVaddr
+            dinfo.hasStrtab = true
+        } else if tag == DT_STRSZ {
+            dinfo.strsz = val
+        } else if tag == DT_HASH {
+            if val < plan.minVaddr { throw errno.ENOEXEC }
+            hashOff = val &- plan.minVaddr
+            dinfo.hasHash = true
+        } else if tag == DT_RELA {
+            if val < plan.minVaddr { throw errno.ENOEXEC }
+            dinfo.relaOff = val &- plan.minVaddr
+        } else if tag == DT_RELASZ {
+            dinfo.relaSz = val
+        } else if tag == DT_RELAENT {
+            dinfo.relaEnt = val
+        } else if tag == DT_JMPREL {
+            if val < plan.minVaddr { throw errno.ENOEXEC }
+            dinfo.jmprelOff = val &- plan.minVaddr
+        } else if tag == DT_PLTRELSZ {
+            dinfo.pltrelSz = val
+        } else if tag == DT_PLTREL {
+            dinfo.pltrelType = val
+        }
+        pos = pos &+ 16
+        entries = entries &+ 1
+    }
+
+    if dinfo.hasStrtab {
+        let (sEnd, sOvf) = dinfo.strtabOff.addingChecked(dinfo.strsz)
+        if sOvf || sEnd > imgLen {
+            throw errno.ENOEXEC
+        }
+    }
+
+    if dinfo.hasHash {
+        let (hEnd, hOvf) = hashOff.addingChecked(8)
+        if hOvf || hEnd > imgLen {
+            throw errno.ENOEXEC
+        }
+        let nchain = (endian.readU32LE(image, at: (hashOff &+ 4).to[Int]()) ?? 0).to[Int]()
+        if nchain > KLD_MAX_SYMS {
+            throw errno.ENOEXEC
+        }
+        dinfo.symCount = nchain
+    }
+
+    if dinfo.hasSymtab && dinfo.symCount > 0 {
+        let symBytes = dinfo.symCount.to[UInt64]() * 24
+        let (symEnd, symOvf) = dinfo.symtabOff.addingChecked(symBytes)
+        if symOvf || symEnd > imgLen {
+            throw errno.ENOEXEC
+        }
+    }
+
+    if dinfo.relaSz > 0 {
+        if dinfo.relaEnt != 24 || (dinfo.relaSz % 24) != 0 {
+            throw errno.ENOEXEC
+        }
+        let (rEnd, rOvf) = dinfo.relaOff.addingChecked(dinfo.relaSz)
+        if rOvf || rEnd > imgLen || (dinfo.relaSz / 24) > KLD_MAX_RELOCS.to[UInt64]() {
+            throw errno.ENOEXEC
+        }
+    }
+
+    if dinfo.pltrelSz > 0 {
+        if dinfo.pltrelType != DT_RELA || (dinfo.pltrelSz % 24) != 0 {
+            throw errno.ENOEXEC
+        }
+        let (pEnd, pOvf) = dinfo.jmprelOff.addingChecked(dinfo.pltrelSz)
+        if pOvf || pEnd > imgLen || (dinfo.pltrelSz / 24) > KLD_MAX_RELOCS.to[UInt64]() {
+            throw errno.ENOEXEC
+        }
+    }
+
+    dinfo
+}
+
+// Read NUL-terminated symbol name slice from `.dynstr`.
+func dynStrSlice(_ image: Span[UInt8], dinfo: KldDynInfo, nameOff: UInt32) -> Span[UInt8]? {
+    if !dinfo.hasStrtab || nameOff.to[UInt64]() >= dinfo.strsz {
+        return nil
+    }
+    let start = (dinfo.strtabOff &+ nameOff.to[UInt64]()).to[Int]()
+    let limit = (dinfo.strtabOff &+ dinfo.strsz).to[Int]()
+    var end = start
+    while end < limit && (image.get(end) ?? 0) != 0 {
+        end = end &+ 1
+    }
+    image.slice(from: start, to: end)
+}
+
+// Look up a defined exported symbol in `.dynsym` (returns (found, offsetFromMinVa, size)).
+public func kldFindExportedSym(
+    _ image: Span[UInt8],
+    dinfo: KldDynInfo,
+    plan: KldPlan,
+    name: Span[UInt8]
+) -> (Bool, UInt64, UInt64) {
+    if !dinfo.hasSymtab || !dinfo.hasStrtab || dinfo.symCount <= 0 {
+        return (false, 0, 0)
+    }
+    var i: Int = 1
+    while i < dinfo.symCount {
+        let sOff = dinfo.symtabOff.to[Int]() &+ i * 24
+        let stName = endian.readU32LE(image, at: sOff) ?? 0
+        let stInfo = image.get(sOff &+ 4) ?? 0
+        let stShndx = endian.readU16LE(image, at: sOff &+ 6) ?? 0
+        let stValue = endian.readU64LE(image, at: sOff &+ 8) ?? 0
+        let stSize = endian.readU64LE(image, at: sOff &+ 16) ?? 0
+        let bind = stInfo >> 4
+        if stShndx != 0 && (bind == STB_GLOBAL || bind == STB_WEAK) {
+            if let sName = dynStrSlice(image, dinfo: dinfo, nameOff: stName) {
+                if text.equal(sName, name) {
+                    if stValue >= plan.minVaddr {
+                        let rel = stValue &- plan.minVaddr
+                        if rel < image.count.to[UInt64]() {
+                            return (true, rel, stSize)
+                        }
+                    }
+                    return (false, 0, 0)
+                }
+            }
+        }
+        i = i &+ 1
+    }
+    (false, 0, 0)
+}
+
+// Parse pure-data `@repr(C) ModuleHeader` from image bytes BEFORE relocating or executing any code.
+public func kldParseModuleHeader(_ image: Span[UInt8], at offset: Int) throws(errno.Errno) -> kapi.ModuleHeader {
+    // Fixed @repr(C) layout:
+    //   0: magic (4), 4: descVersion (4), 8: abiHash (8), 16: modVersion (4),
+    //   20: kind (1), 21: flags (1), 22: depCount (2), 24: name[48], 72: deps[8][48] -> total 456 bytes
+    let hdrSize: Int = 456
+    if offset < 0 || offset > image.count || image.count &- offset < hdrSize {
+        throw errno.ENOEXEC
+    }
+    var h = kapi.ModuleHeader.empty()
+    h.magic = endian.readU32LE(image, at: offset) ?? 0
+    h.descVersion = endian.readU32LE(image, at: offset &+ 4) ?? 0
+    h.abiHash = endian.readU64LE(image, at: offset &+ 8) ?? 0
+    h.modVersion = endian.readU32LE(image, at: offset &+ 16) ?? 0
+    h.kind = image.get(offset &+ 20) ?? 0
+    h.flags = image.get(offset &+ 21) ?? 0
+    h.depCount = endian.readU16LE(image, at: offset &+ 22) ?? 0
+
+    if h.magic != kapi.VB_MODULE_MAGIC || h.descVersion != kapi.VB_MODULE_DESC_VERSION {
+        throw errno.ENOEXEC
+    }
+    if h.flags != 0 || h.depCount.to[Int]() > kapi.VB_MODULE_MAX_DEPS || h.kind > kapi.MOD_KIND_MAC {
+        throw errno.ENOEXEC
+    }
+
+    var hasNul = false
+    var ni: Int = 0
+    while ni < 48 {
+        let b = image.get(offset &+ 24 &+ ni) ?? 0
+        h.name[ni] = b
+        if b == 0 { hasNul = true }
+        ni = ni &+ 1
+    }
+    if !hasNul || h.name[0] == 0 {
+        throw errno.ENOEXEC
+    }
+
+    var d: Int = 0
+    while d < h.depCount.to[Int]() {
+        var dNul = false
+        var di: Int = 0
+        while di < 48 {
+            let b = image.get(offset &+ 72 &+ d * 48 &+ di) ?? 0
+            h.deps[d][di] = b
+            if b == 0 { dNul = true }
+            di = di &+ 1
+        }
+        if !dNul || h.deps[d][0] == 0 {
+            throw errno.ENOEXEC
+        }
+        d = d &+ 1
+    }
+    h
+}
+
+func resolveRelocSym[R: KldSymResolver](
+    _ image: Span[UInt8],
+    plan: KldPlan,
+    dinfo: KldDynInfo,
+    loadBase: UInt64,
+    symIdx: UInt32,
+    resolver: R
+) throws(errno.Errno) -> UInt64 {
+    if symIdx == 0 {
+        return 0
+    }
+    if !dinfo.hasSymtab || symIdx.to[Int]() >= dinfo.symCount {
+        throw errno.ENOEXEC
+    }
+    let sOff = dinfo.symtabOff.to[Int]() &+ symIdx.to[Int]() * 24
+    let stName = endian.readU32LE(image, at: sOff) ?? 0
+    let stInfo = image.get(sOff &+ 4) ?? 0
+    let stShndx = endian.readU16LE(image, at: sOff &+ 6) ?? 0
+    let stValue = endian.readU64LE(image, at: sOff &+ 8) ?? 0
+    let bind = stInfo >> 4
+
+    if stShndx != 0 {
+        let rel = if stValue >= plan.minVaddr { stValue &- plan.minVaddr } else { stValue }
+        return loadBase &+ rel
+    }
+    if let sName = dynStrSlice(image, dinfo: dinfo, nameOff: stName) {
+        if let resolved = resolver.resolve(sName) {
+            return resolved
+        }
+    }
+    if bind == STB_WEAK {
+        return 0
+    }
+    throw errno.ENOENT
+}
+
+func applyRelaTable[R: KldSymResolver](
+    _ image: inout MutSpan[UInt8],
+    roImage: Span[UInt8],
+    plan: KldPlan,
+    dinfo: KldDynInfo,
+    tableOff: UInt64,
+    tableSz: UInt64,
+    loadBase: UInt64,
+    resolver: R
+) throws(errno.Errno) {
+    if tableSz == 0 { return }
+    let imgLen = image.count.to[UInt64]()
+    let count = (tableSz / 24).to[Int]()
+    var i: Int = 0
+    while i < count {
+        let rPos = tableOff.to[Int]() &+ i * 24
+        let rOffset = endian.readU64LE(roImage, at: rPos) ?? 0
+        let rInfo = endian.readU64LE(roImage, at: rPos &+ 8) ?? 0
+        let rAddend = endian.readU64LE(roImage, at: rPos &+ 16) ?? 0
+        let rType = (rInfo & 0xffff_ffff).toWrapping[UInt32]()
+        let rSym = (rInfo >> 32).toWrapping[UInt32]()
+
+        if rOffset < plan.minVaddr {
+            throw errno.ENOEXEC
+        }
+        let targetOff = rOffset &- plan.minVaddr
+
+        var isNone = false
+        var val: UInt64 = 0
+
+        if plan.machine == EM_X86_64 {
+            if rType == R_X86_64_NONE {
+                isNone = true
+            } else if rType == R_X86_64_RELATIVE {
+                val = loadBase &+ rAddend
+            } else if rType == R_X86_64_64 {
+                let s = try resolveRelocSym(roImage, plan: plan, dinfo: dinfo, loadBase: loadBase, symIdx: rSym, resolver: resolver)
+                val = s &+ rAddend
+            } else if rType == R_X86_64_GLOB_DAT || rType == R_X86_64_JUMP_SLOT {
+                val = try resolveRelocSym(roImage, plan: plan, dinfo: dinfo, loadBase: loadBase, symIdx: rSym, resolver: resolver)
+            } else {
+                throw errno.ENOEXEC
+            }
+        } else if plan.machine == EM_AARCH64 {
+            if rType == R_AARCH64_NONE {
+                isNone = true
+            } else if rType == R_AARCH64_RELATIVE {
+                val = loadBase &+ rAddend
+            } else if rType == R_AARCH64_ABS64 || rType == R_AARCH64_GLOB_DAT || rType == R_AARCH64_JUMP_SLOT {
+                let s = try resolveRelocSym(roImage, plan: plan, dinfo: dinfo, loadBase: loadBase, symIdx: rSym, resolver: resolver)
+                val = s &+ rAddend
+            } else {
+                throw errno.ENOEXEC
+            }
+        } else if plan.machine == EM_RISCV {
+            if rType == R_RISCV_NONE {
+                isNone = true
+            } else if rType == R_RISCV_RELATIVE {
+                val = loadBase &+ rAddend
+            } else if rType == R_RISCV_64 {
+                let s = try resolveRelocSym(roImage, plan: plan, dinfo: dinfo, loadBase: loadBase, symIdx: rSym, resolver: resolver)
+                val = s &+ rAddend
+            } else if rType == R_RISCV_JUMP_SLOT {
+                val = try resolveRelocSym(roImage, plan: plan, dinfo: dinfo, loadBase: loadBase, symIdx: rSym, resolver: resolver)
+            } else {
+                throw errno.ENOEXEC
+            }
+        } else {
+            throw errno.ENOEXEC
+        }
+
+        if !isNone {
+            let (wEnd, wOvf) = targetOff.addingChecked(8)
+            if wOvf || wEnd > imgLen {
+                throw errno.ENOEXEC
+            }
+            if !endian.writeU64LE(&image, at: targetOff.to[Int](), val) {
+                throw errno.ENOEXEC
+            }
+        }
+        i = i &+ 1
+    }
+}
+
+// Apply all DT_RELA and DT_JMPREL relocations to a mutable module image.
+// Caller supplies a read-only view `roImage` of the same relocated/initial metadata sections
+// (or a copy of the RO segment) so exclusivity (`§5.4`) is satisfied with zero unsafe code!
+public func kldApplyRelocs[R: KldSymResolver](
+    _ image: inout MutSpan[UInt8],
+    roMeta: Span[UInt8],
+    plan: KldPlan,
+    dinfo: KldDynInfo,
+    loadBase: UInt64,
+    resolver: R
+) throws(errno.Errno) {
+    try applyRelaTable(&image, roImage: roMeta, plan: plan, dinfo: dinfo, tableOff: dinfo.relaOff, tableSz: dinfo.relaSz, loadBase: loadBase, resolver: resolver)
+    try applyRelaTable(&image, roImage: roMeta, plan: plan, dinfo: dinfo, tableOff: dinfo.jmprelOff, tableSz: dinfo.pltrelSz, loadBase: loadBase, resolver: resolver)
+}

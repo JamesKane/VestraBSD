@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: BSD-2-Clause
+# Copyright (c) 2026, James R Kane
+#
+# Reference zero-unsafe dynamic VFS filesystem `.ko` module (`vb_sample_fs.ko`).
+# Registers the `vbfs` in-memory filesystem with full mount/unmount, create,
+# read, write, stat, readdir, unlink, and forced-unload quiesce semantics.
+
+[package]
+name = "vb_sample_fs"
+targets = ["vestrabsd-amd64", "vestrabsd-arm64", "vestrabsd-riscv64"]
+
+[dependencies]
+foundation = { path = "../../packages/foundation" }
+vb_ko_rt   = { path = "../vb_ko_rt" }
+
+[modules]
+"vb_sample_fs.impl"  = ["src/impl.vst"]
+"vb_sample_fs.entry" = ["src/entry.vst"]
+
+[[image]]
+name  = "vb_sample_fs"
+kind  = "program"
+entry = "vb_ko_entry"
+pie   = true
+
+[build]
+nofp = true

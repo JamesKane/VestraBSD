@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: BSD-2-Clause
+# Copyright (c) 2026, James R Kane
+#
+# Reference zero-unsafe dynamic `.ko` character driver (`vb_sample_drv.ko`).
+# Publishes `/dev/vb_kmod0` (R/W/ioctl under concurrent load) and exports
+# `vb_sample_drv_ping` for cross-module calls.
+
+[package]
+name = "vb_sample_drv"
+targets = ["vestrabsd-amd64", "vestrabsd-arm64", "vestrabsd-riscv64"]
+
+[dependencies]
+foundation = { path = "../../packages/foundation" }
+vb_ko_rt   = { path = "../vb_ko_rt" }
+
+[modules]
+"vb_sample_drv.impl"  = ["src/impl.vst"]
+"vb_sample_drv.entry" = ["src/entry.vst"]
+
+[[image]]
+name  = "vb_sample_drv"
+kind  = "program"
+entry = "vb_ko_entry"
+pie   = true
+
+[build]
+nofp = true

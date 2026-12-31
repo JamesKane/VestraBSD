@@ -1,0 +1,270 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Zero-unsafe Native Vestra Kernel Module Interface (Track K1, docs/lld/module-linking.md).
+// Shared between the core kernel linker (L3), dynamic subsystem registries (L4/L5),
+// and strictly zero-unsafe loadable `.ko` modules (L7).
+
+module foundation.kapi
+forbid RawMemory, Mmio, Asm, Extern
+
+public const VB_MODULE_MAGIC: UInt32 = 0x5642_4b4d // "VBKM"
+public const VB_MODULE_DESC_VERSION: UInt32 = 1
+public const VB_MODULE_MAX_DEPS: Int = 8
+public const VB_MODULE_NAME_MAX: Int = 48
+public const VB_MODULE_MAX_EXPORTS: Int = 8
+
+public const MOD_KIND_MISC: UInt8 = 0
+public const MOD_KIND_DRIVER: UInt8 = 1
+public const MOD_KIND_FS: UInt8 = 2
+public const MOD_KIND_GEOM: UInt8 = 3
+public const MOD_KIND_PROTO: UInt8 = 4
+public const MOD_KIND_MAC: UInt8 = 5
+
+// Pure-data ELF `.vb_module` header validated BEFORE relocating or executing any `.ko` code.
+// Layout is fixed (@repr(C)) and contains zero pointers so ABI-hash checking is side-effect free.
+@repr(C)
+public struct ModuleHeader {
+    public var magic: UInt32
+    public var descVersion: UInt32
+    public var abiHash: UInt64
+    public var modVersion: UInt32
+    public var kind: UInt8
+    public var flags: UInt8
+    public var depCount: UInt16
+    public var name: [48]UInt8
+    public var deps: [8][48]UInt8
+
+    public comptime static func empty() -> ModuleHeader {
+        ModuleHeader(
+            magic: 0,
+            descVersion: 0,
+            abiHash: 0,
+            modVersion: 0,
+            kind: MOD_KIND_MISC,
+            flags: 0,
+            depCount: 0,
+            name: [0; 48],
+            deps: [[0; 48]; 8]
+        )
+    }
+
+    public comptime static func make(
+        abiHash: UInt64,
+        modVersion: UInt32,
+        kind: UInt8,
+        name: Str,
+        dep0: Str = "",
+        dep1: Str = ""
+    ) -> ModuleHeader {
+        var h = ModuleHeader.empty()
+        h.magic = VB_MODULE_MAGIC
+        h.descVersion = VB_MODULE_DESC_VERSION
+        h.abiHash = abiHash
+        h.modVersion = modVersion
+        h.kind = kind
+        var ni: Int = 0
+        for b in name.bytes() {
+            if ni < 47 { h.name[ni] = b; ni = ni &+ 1 }
+        }
+        var dc: UInt16 = 0
+        var d0i: Int = 0
+        for b in dep0.bytes() {
+            if d0i < 47 { h.deps[0][d0i] = b; d0i = d0i &+ 1 }
+        }
+        if d0i > 0 { dc = dc &+ 1 }
+        var d1i: Int = 0
+        for b in dep1.bytes() {
+            if d1i < 47 { h.deps[1][d1i] = b; d1i = d1i &+ 1 }
+        }
+        if d1i > 0 { dc = dc &+ 1 }
+        h.depCount = dc
+        h
+    }
+}
+
+// Lease-gated dynamic character device ops registered by loadable driver `.ko` modules.
+public struct ModCdevOps {
+    public var ctx: UInt64
+    // read(ctx, offset, dst, len) -> >= 0 bytes read, or negative errno code
+    public var read: (fn(UInt64, UInt64, inout MutSpan[UInt8], Int) -> Int)?
+    // write(ctx, offset, src, len) -> >= 0 bytes written, or negative errno code
+    public var write: (fn(UInt64, UInt64, Span[UInt8], Int) -> Int)?
+    // ioctl(ctx, cmd, argBuf, argLen) -> 0 on success, or negative errno code
+    public var ioctl: (fn(UInt64, UInt64, inout MutSpan[UInt8], Int) -> Int32)?
+
+    public comptime static func empty() -> ModCdevOps {
+        ModCdevOps(ctx: 0, read: nil, write: nil, ioctl: nil)
+    }
+}
+
+// Stat metadata returned by dynamic VFS filesystem `.ko` modules.
+public struct ModFsStat {
+    public var ino: UInt64
+    public var size: UInt64
+    public var mode: UInt32
+    public var nlink: UInt32
+    public var isDir: Bool
+
+    public comptime static func empty() -> ModFsStat {
+        ModFsStat(ino: 0, size: 0, mode: 0o100644, nlink: 1, isDir: false)
+    }
+}
+
+// Directory entry returned by dynamic VFS filesystem `.ko` modules.
+public struct ModFsDirent {
+    public var ino: UInt64
+    public var isDir: Bool
+    public var name: [64]UInt8
+    public var nameLen: Int
+
+    public comptime static func empty() -> ModFsDirent {
+        ModFsDirent(ino: 0, isDir: false, name: [0; 64], nameLen: 0)
+    }
+}
+
+// Lease-gated dynamic VFS filesystem ops registered by loadable FS `.ko` modules.
+public struct ModFsOps {
+    public var fsName: [24]UInt8
+    public var fsNameLen: Int
+    // mount(leaseId) -> >= 1 mountHandle, or negative errno
+    public var mount: (fn(UInt32) -> Int64)?
+    // unmount(mountHandle, force) -> 0 or negative errno
+    public var unmount: (fn(UInt64, Bool) -> Int32)?
+    // lookup(mountHandle, nameBytes, nameLen) -> >= 1 nodeId, or negative errno
+    public var lookup: (fn(UInt64, Span[UInt8], Int) -> Int64)?
+    // create(mountHandle, nameBytes, nameLen, mode) -> >= 1 nodeId, or negative errno
+    public var create: (fn(UInt64, Span[UInt8], Int, UInt32) -> Int64)?
+    // unlink(mountHandle, nameBytes, nameLen) -> 0 or negative errno
+    public var unlink: (fn(UInt64, Span[UInt8], Int) -> Int32)?
+    // stat(mountHandle, nodeId, out) -> 0 or negative errno
+    public var stat: (fn(UInt64, UInt64, inout ModFsStat) -> Int32)?
+    // read(mountHandle, nodeId, offset, dst, len) -> >= 0 bytes read, or negative errno
+    public var read: (fn(UInt64, UInt64, UInt64, inout MutSpan[UInt8], Int) -> Int)?
+    // write(mountHandle, nodeId, offset, src, len) -> >= 0 bytes written, or negative errno
+    public var write: (fn(UInt64, UInt64, UInt64, Span[UInt8], Int) -> Int)?
+    // readdir(mountHandle, index, out) -> 1 entry, 0 EOF, or negative errno
+    public var readdir: (fn(UInt64, Int, inout ModFsDirent) -> Int32)?
+
+    public comptime static func empty() -> ModFsOps {
+        ModFsOps(
+            fsName: [0; 24],
+            fsNameLen: 0,
+            mount: nil,
+            unmount: nil,
+            lookup: nil,
+            create: nil,
+            unlink: nil,
+            stat: nil,
+            read: nil,
+            write: nil,
+            readdir: nil
+        )
+    }
+
+    public static func withName(_ s: Str) -> ModFsOps {
+        var o = ModFsOps.empty()
+        var i: Int = 0
+        for b in s.bytes() {
+            if i < 23 { o.fsName[i] = b; i = i &+ 1 }
+        }
+        o.fsNameLen = i
+        o
+    }
+}
+
+// Dynamic PCI driver descriptor for loadable PCI/GPU `.ko` drivers.
+public struct ModPciDriver {
+    public var vendorId: UInt16
+    public var deviceId: UInt16
+    public var classCode: UInt8
+    public var matchClass: Bool
+    // probeAttach(childLeaseId, bus, dev, funcNum) -> 0 on match, negative errno otherwise
+    public var probeAttach: (fn(UInt32, UInt8, UInt8, UInt8) -> Int32)?
+    public var detach: (fn(UInt32) -> Unit)?
+
+    public comptime static func empty() -> ModPciDriver {
+        ModPciDriver(vendorId: 0, deviceId: 0, classCode: 0, matchClass: false, probeAttach: nil, detach: nil)
+    }
+}
+
+// Named symbol exported by a loaded `.ko` for `kldsym(2)` and zero-unsafe cross-module calls.
+public struct ModExportSym {
+    public var name: [48]UInt8
+    public var nameLen: Int
+    public var handler: (fn(UInt64) -> UInt64)?
+
+    public comptime static func empty() -> ModExportSym {
+        ModExportSym(name: [0; 48], nameLen: 0, handler: nil)
+    }
+
+    public static func make(_ s: Str, _ f: fn(UInt64) -> UInt64) -> ModExportSym {
+        var e = ModExportSym.empty()
+        var i: Int = 0
+        for b in s.bytes() {
+            if i < 47 { e.name[i] = b; i = i &+ 1 }
+        }
+        e.nameLen = i
+        e.handler = f
+        e
+    }
+}
+
+// Zero-unsafe kernel API table passed to every native `.ko` module at entry/attach.
+public struct Kapi {
+    public var logLine: (fn(Span[UInt8], Int) -> Unit)?
+    // devfsRegisterCdev(leaseId, nameBytes, nameLen, ops) -> >= 1 cdevId or negative errno
+    public var devfsRegisterCdev: (fn(UInt32, Span[UInt8], Int, ModCdevOps) -> Int32)?
+    public var devfsUnregisterCdev: (fn(UInt32) -> Unit)?
+    // vfsRegisterFs(leaseId, ops) -> >= 1 fsRegId or negative errno
+    public var vfsRegisterFs: (fn(UInt32, ModFsOps) -> Int32)?
+    public var vfsUnregisterFs: (fn(UInt32) -> Unit)?
+    // pciRegisterDriver(leaseId, drv) -> >= 1 drvId or negative errno
+    public var pciRegisterDriver: (fn(UInt32, ModPciDriver) -> Int32)?
+    public var pciUnregisterDriver: (fn(UInt32) -> Unit)?
+    // Cross-module symbol lookup & zero-unsafe invocation
+    public var kldFindSym: (fn(Span[UInt8], Int) -> UInt64)?
+    public var kldCallSym: (fn(Span[UInt8], Int, UInt64) -> (Bool, UInt64))?
+    public var ticksNow: (fn() -> UInt64)?
+
+    public comptime static func empty() -> Kapi {
+        Kapi(
+            logLine: nil,
+            devfsRegisterCdev: nil,
+            devfsUnregisterCdev: nil,
+            vfsRegisterFs: nil,
+            vfsUnregisterFs: nil,
+            pciRegisterDriver: nil,
+            pciUnregisterDriver: nil,
+            kldFindSym: nil,
+            kldCallSym: nil,
+            ticksNow: nil
+        )
+    }
+}
+
+// Runtime ops table populated by `vb_ko_entry(_ kapi: Kapi, _ out: inout ModuleOps)`.
+public struct ModuleOps {
+    public var attach: (fn(UInt32, Kapi) -> Int32)?
+    public var quiesce: (fn(UInt32, Bool) -> Int32)?
+    public var detach: (fn(UInt32) -> Unit)?
+    public var exportCount: Int
+    public var exports: [8]ModExportSym
+
+    public comptime static func empty() -> ModuleOps {
+        ModuleOps(
+            attach: nil,
+            quiesce: nil,
+            detach: nil,
+            exportCount: 0,
+            exports: [ModExportSym.empty(); 8]
+        )
+    }
+
+    public inout func addExport(_ sym: ModExportSym) {
+        if self.exportCount < VB_MODULE_MAX_EXPORTS {
+            self.exports[self.exportCount] = sym
+            self.exportCount = self.exportCount &+ 1
+        }
+    }
+}

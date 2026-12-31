@@ -17,12 +17,12 @@ packages/arch/src/console.vst	riscv64:unsafe	9
 packages/arch/src/mmu_ops.vst	amd64:asm	3
 packages/arch/src/mmu_ops.vst	amd64:linkage	1
 packages/arch/src/mmu_ops.vst	amd64:unsafe	4
-packages/arch/src/mmu_ops.vst	arm64:asm	7
+packages/arch/src/mmu_ops.vst	arm64:asm	9
 packages/arch/src/mmu_ops.vst	arm64:linkage	1
-packages/arch/src/mmu_ops.vst	arm64:unsafe	8
-packages/arch/src/mmu_ops.vst	riscv64:asm	3
+packages/arch/src/mmu_ops.vst	arm64:unsafe	10
+packages/arch/src/mmu_ops.vst	riscv64:asm	5
 packages/arch/src/mmu_ops.vst	riscv64:linkage	1
-packages/arch/src/mmu_ops.vst	riscv64:unsafe	4
+packages/arch/src/mmu_ops.vst	riscv64:unsafe	6
 packages/arch/src/percpu.vst	amd64:asm	3
 packages/arch/src/percpu.vst	amd64:linkage	3
 packages/arch/src/percpu.vst	amd64:unsafe	11
@@ -92,6 +92,9 @@ packages/core/src/exec_sched.vst	arm64:linkage	12
 packages/core/src/exec_sched.vst	arm64:unsafe	90
 packages/core/src/exec_sched.vst	riscv64:linkage	12
 packages/core/src/exec_sched.vst	riscv64:unsafe	90
+packages/core/src/kld.vst	amd64:unsafe	31
+packages/core/src/kld.vst	arm64:unsafe	31
+packages/core/src/kld.vst	riscv64:unsafe	31
 packages/core/src/lease.vst	amd64:unsafe	28
 packages/core/src/lease.vst	arm64:unsafe	28
 packages/core/src/lease.vst	riscv64:unsafe	28

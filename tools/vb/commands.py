@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
 from abi import run_abi
-from build_kernel import build_kernel_isa
+from build_kernel import MODULE_NAMES, build_kernel_isa, build_modules_isa
 from dump import run_dump
 from env import (
     ALL_ISAS,
@@ -29,6 +29,7 @@ from env import (
     save_env_file,
 )
 from metal_harness import metalimg_one_isa, metaltest_one_isa, run_bench
+from mod_harness import modtest_one_isa
 from net_harness import nettest_one_isa
 from qemu_harness import (
     boot_one_isa,
@@ -385,7 +386,7 @@ def cmd_vestrac(ws: WorkspaceEnv, args: Sequence[str]) -> int:
 
 def _find_vst_files(root: Path) -> List[Path]:
     out: List[Path] = []
-    for base in ("packages", "tests", "check", "tools"):
+    for base in ("packages", "modules", "tests", "check", "tools"):
         d = root / base
         if d.is_dir():
             out.extend(sorted(d.rglob("*.vst")))
@@ -452,7 +453,7 @@ def _check_markdown_links(root: Path) -> List[str]:
 def _check_spdx(root: Path) -> List[str]:
     errors: List[str] = []
     targets: List[Path] = [root / "vb"]
-    for folder in ("packages", "tools", "check"):
+    for folder in ("packages", "modules", "tools", "check"):
         d = root / folder
         if d.is_dir():
             for ext in ("*.vst", "*.py", "*.c", "*.h", "*.S", "*.sh"):
@@ -615,6 +616,27 @@ def cmd_check(ws: WorkspaceEnv, args: Sequence[str]) -> int:
                 return 1
             print("  [OK] vestrac audit (--unsafe --asm --linkage) matches unsafe-audit.tsv across 3 ISAs")
 
+        # Verify all reference `.ko` module implementations have zero unsafe discharges.
+        mod_root = ws.root / "modules"
+        if mod_root.is_dir():
+            for mod_name in MODULE_NAMES:
+                mod_pkg = mod_root / mod_name
+                if not (mod_pkg / "Vestra.toml").is_file():
+                    continue
+                rc, out = run_capture(
+                    [str(ws.vestrac.path), "audit", "--unsafe", "--asm", "--linkage", "--target", "vestrabsd-amd64", "--package", str(mod_pkg)],
+                    cwd=ws.root,
+                    env=env,
+                )
+                if rc != 0:
+                    print(f"error: vestrac audit failed for modules/{mod_name}:\n{out}", file=sys.stderr)
+                    return 1
+                for raw in out.splitlines():
+                    if "impl.vst:" in raw:
+                        print(f"error: zero-unsafe violation in modules/{mod_name}/src/impl.vst:\n{raw}", file=sys.stderr)
+                        return 1
+            print(f"  [OK] {len(MODULE_NAMES)} loadable .ko module impl(s) audited with 0 unsafe discharges")
+
     print("==> check passed")
     return 0
 
@@ -741,8 +763,10 @@ def cmd_build(ws: WorkspaceEnv, args: Sequence[str]) -> int:
     if cmd_check(ws, []) != 0:
         return 1
     for isa in isas:
-        print(f"==> building kernel for {isa}")
+        print(f"==> building kernel + modules for {isa}")
         if build_kernel_isa(ws, isa) is None:
+            return 1
+        if build_modules_isa(ws, isa) is None:
             return 1
     return 0
 
@@ -853,6 +877,20 @@ def cmd_metaltest(ws: WorkspaceEnv, args: Sequence[str]) -> int:
     return 0
 
 
+def cmd_modtest(ws: WorkspaceEnv, args: Sequence[str]) -> int:
+    isas = _parse_isas(args)
+    if isas is None:
+        return 1
+    if cmd_check(ws, []) != 0:
+        return 1
+    for isa in isas:
+        rc = modtest_one_isa(ws, isa)
+        if rc != 0:
+            return rc
+    print("==> modtest passed")
+    return 0
+
+
 def cmd_bench(ws: WorkspaceEnv, args: Sequence[str]) -> int:
     isas = _parse_isas(args)
     if isas is None:
@@ -926,6 +964,7 @@ def cmd_test(ws: WorkspaceEnv, _args: Sequence[str]) -> int:
         ("native Vestra M4 unit tests (tests/host_m4)", Path("tests/host_m4")),
         ("native Vestra M5 net/TCP + 100k fuzz (tests/host_m5)", Path("tests/host_m5")),
         ("native Vestra M6 AML/50k-fuzz/sched (tests/host_m6)", Path("tests/host_m6")),
+        ("native Vestra Track K ELF64/50k-fuzz (tests/host_k)", Path("tests/host_k")),
         ("zero-unsafe stateless model checker (check/)", Path("check")),
     ):
         pkg_dir = ws.root / pkg_rel

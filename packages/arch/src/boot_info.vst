@@ -11,6 +11,35 @@ import foundation.log
 import foundation.types
 import platform
 import std.endian
+import std.text
+
+public const MAX_PRELOAD_MODS: Int = 16
+
+public struct PreloadedMod {
+    public var name: [48]UInt8
+    public var nameLen: Int
+    public var addr: UInt64
+    public var size: UInt64
+    public var elfHdrVa: UInt64
+    public var dynamicOff: UInt64
+    public var hasDynamic: Bool
+    public var shdrVa: UInt64
+    public var shdrSize: UInt64
+
+    public comptime static func empty() -> PreloadedMod {
+        PreloadedMod(
+            name: [0; 48],
+            nameLen: 0,
+            addr: 0,
+            size: 0,
+            elfHdrVa: 0,
+            dynamicOff: 0,
+            hasDynamic: false,
+            shdrVa: 0,
+            shdrSize: 0
+        )
+    }
+}
 
 public struct BootInfo {
     public var physBase: types.PhysAddr
@@ -41,6 +70,8 @@ public struct BootInfo {
     public var hasMfsRoot: Bool
     public var mfsRootAddr: UInt64
     public var mfsRootSize: UInt64
+    public var preloadCount: Int
+    public var preloads: [16]PreloadedMod
 
     public comptime static func empty() -> BootInfo {
         BootInfo(
@@ -71,7 +102,9 @@ public struct BootInfo {
             bootHartId: 0,
             hasMfsRoot: false,
             mfsRootAddr: 0,
-            mfsRootSize: 0
+            mfsRootSize: 0,
+            preloadCount: 0,
+            preloads: [PreloadedMod.empty(); 16]
         )
     }
 }
@@ -133,7 +166,9 @@ public func parseBootInfo(
         bootHartId: 0,
         hasMfsRoot: false,
         mfsRootAddr: 0,
-        mfsRootSize: 0
+        mfsRootSize: 0,
+        preloadCount: 0,
+        preloads: [PreloadedMod.empty(); 16]
     )
 
     if metadataVa == 0 || (metadataVa & 7) != 0 {
@@ -149,6 +184,11 @@ public func parseBootInfo(
         var consumed: Int = 0
         var inKernel = false
         var inMfsRoot = false
+        var curPreload: Int = -1
+        var curName: [48]UInt8 = [0; 48]
+        var curNameLen: Int = 0
+        var curAddr: UInt64 = 0
+        var curSize: UInt64 = 0
         var rec: UInt32 = 0
 
         while rec < maxRecords {
@@ -167,51 +207,84 @@ public func parseBootInfo(
                 throw errno.EINVAL
             }
             let payload = Span.raw(basePtr.byteOffset(by: consumed &+ 8), count: lenInt)
+            let payloadVa = metadataVa &+ (consumed &+ 8).to[UInt64]()
             info.recordCount = info.recordCount &+ 1
 
             if recType == loader.MODINFO_NAME {
                 info.moduleCount = info.moduleCount &+ 1
                 inKernel = (info.moduleCount == 1)
                 inMfsRoot = false
+                curPreload = -1
+                curAddr = 0
+                curSize = 0
+                curName = [0; 48]
+                curNameLen = 0
+                var ni: Int = 0
+                while ni < lenInt && ni < 47 {
+                    let ch = payload.get(ni) ?? 0
+                    if ch == 0 { break }
+                    curName[ni] = ch
+                    ni = ni &+ 1
+                }
+                curNameLen = ni
             } else if recType == loader.MODINFO_TYPE {
-                // Match "mfs_root" or "md_image"
-                let isMfs = lenInt >= 8
-                    && (payload.get(0) ?? 0) == b'm'
-                    && (payload.get(1) ?? 0) == b'f'
-                    && (payload.get(2) ?? 0) == b's'
-                    && (payload.get(3) ?? 0) == b'_'
-                    && (payload.get(4) ?? 0) == b'r'
-                    && (payload.get(5) ?? 0) == b'o'
-                    && (payload.get(6) ?? 0) == b'o'
-                    && (payload.get(7) ?? 0) == b't'
-                let isMd = lenInt >= 8
-                    && (payload.get(0) ?? 0) == b'm'
-                    && (payload.get(1) ?? 0) == b'd'
-                    && (payload.get(2) ?? 0) == b'_'
-                    && (payload.get(3) ?? 0) == b'i'
-                    && (payload.get(4) ?? 0) == b'm'
-                    && (payload.get(5) ?? 0) == b'a'
-                    && (payload.get(6) ?? 0) == b'g'
-                    && (payload.get(7) ?? 0) == b'e'
-                inMfsRoot = isMfs || isMd
+                // Trim trailing NUL byte for comparison
+                var tlen = lenInt
+                while tlen > 0 && (payload.get(tlen &- 1) ?? 0) == 0 {
+                    tlen = tlen &- 1
+                }
+                let tSpan = payload.slice(from: 0, to: tlen) ?? payload
+                if !inKernel {
+                    if text.equal(tSpan, "mfs_root".bytes()) || text.equal(tSpan, "md_image".bytes()) {
+                        inMfsRoot = true
+                        info.hasMfsRoot = true
+                        if curAddr != 0 { info.mfsRootAddr = curAddr }
+                        if curSize != 0 { info.mfsRootSize = curSize }
+                    } else if (text.equal(tSpan, "elf module".bytes()) || text.equal(tSpan, "elf64 module".bytes())) && info.preloadCount < MAX_PRELOAD_MODS {
+                        let idx = info.preloadCount
+                        info.preloadCount = idx &+ 1
+                        curPreload = idx
+                        info.preloads[idx] = PreloadedMod.empty()
+                        info.preloads[idx].name = curName
+                        info.preloads[idx].nameLen = curNameLen
+                        info.preloads[idx].addr = curAddr
+                        info.preloads[idx].size = curSize
+                    }
+                }
             } else if recType == loader.MODINFO_ADDR && lenInt == 8 {
                 let a = normalizeLoaderVa(readU64LE(payload, at: 0))
+                curAddr = a
                 if inKernel {
                     info.kernelAddr = types.KernVAddr(raw: a)
                 } else if inMfsRoot {
                     info.hasMfsRoot = true
                     info.mfsRootAddr = a
+                } else if curPreload >= 0 {
+                    info.preloads[curPreload].addr = a
                 }
             } else if recType == loader.MODINFO_SIZE && lenInt == 8 {
                 let sz = readU64LE(payload, at: 0)
+                curSize = sz
                 if inKernel {
                     info.kernelSize = sz
                 } else if inMfsRoot {
                     info.mfsRootSize = sz
+                } else if curPreload >= 0 {
+                    info.preloads[curPreload].size = sz
                 }
             } else if (recType & loader.MODINFO_METADATA) != 0 {
                 let md = recType & ~loader.MODINFO_METADATA
-                if md == loader.MODINFOMD_ENVP && lenInt == 8 {
+                if curPreload >= 0 {
+                    if md == loader.MODINFOMD_ELFHDR && lenInt >= 64 {
+                        info.preloads[curPreload].elfHdrVa = payloadVa
+                    } else if md == loader.MODINFOMD_DYNAMIC && lenInt == 8 {
+                        info.preloads[curPreload].dynamicOff = readU64LE(payload, at: 0)
+                        info.preloads[curPreload].hasDynamic = true
+                    } else if md == loader.MODINFOMD_SHDR && lenInt > 0 {
+                        info.preloads[curPreload].shdrVa = payloadVa
+                        info.preloads[curPreload].shdrSize = lenInt.to[UInt64]()
+                    }
+                } else if md == loader.MODINFOMD_ENVP && lenInt == 8 {
                     info.envp = types.KernVAddr(raw: normalizeLoaderVa(readU64LE(payload, at: 0)))
                 } else if md == loader.MODINFOMD_HOWTO && lenInt == 4 {
                     info.boothowto = readU32LE(payload, at: 0)

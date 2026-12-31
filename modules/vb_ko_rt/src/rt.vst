@@ -1,0 +1,127 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Layer 7 freestanding `.ko` runtime: `@panic_handler`, LLVM freestanding
+// memops (`memcpy`/`memmove`/`memset`/`memcmp`), and self-contained thread-
+// context SpinLock hooks for native Vestra `.ko` modules.
+
+module vb_ko_rt
+
+@panic_handler
+@nopanic
+public func koPanic(_ file: StrConst, _ line: UInt32) -> Never {
+    let _ = file
+    let _ = line
+    while true {}
+}
+
+// Modules execute callbacks in kernel thread context; Atomic[UInt32] CAS in
+// `foundation.sync.SpinLock` provides full SMP mutual exclusion without needing
+// cross-DSO platform IRQ imports.
+@extern("C")
+@symbol("vb_platform_irq_save")
+public func koIrqSave() -> UInt64 {
+    0
+}
+
+@extern("C")
+@symbol("vb_platform_irq_restore")
+public func koIrqRestore(_ saved: UInt64) {
+    let _ = saved
+}
+
+@extern("C")
+@symbol("vb_platform_cpu_relax")
+public func koCpuRelax() {}
+
+@extern("C")
+@symbol("vb_platform_lock_check_acquire")
+public func koLockCheckAcquire(_ rank: UInt8) {
+    let _ = rank
+}
+
+@extern("C")
+@symbol("vb_platform_lock_check_release")
+public func koLockCheckRelease(_ rank: UInt8) {
+    let _ = rank
+}
+
+@extern("C")
+@symbol("vb_platform_post_irq_enable")
+public func koPostIrqEnable() {}
+
+@extern("C")
+@symbol("memcpy")
+public func koMemcpy(_ dst: UInt, _ src: UInt, _ n: UInt) -> UInt {
+    // Safety: freestanding compiler-rt memcpy over caller-validated non-overlapping buffers.
+    with RawMemory {
+        let d = MutPtr[UInt8].fromAddress(dst)
+        let s = Ptr[UInt8].fromAddress(src)
+        var i: UInt = 0
+        while i < n {
+            d.byteOffset(by: i.toWrapping[Int]()).store(s.byteOffset(by: i.toWrapping[Int]()).load())
+            i = i &+ 1
+        }
+    }
+    dst
+}
+
+@extern("C")
+@symbol("memmove")
+public func koMemmove(_ dst: UInt, _ src: UInt, _ n: UInt) -> UInt {
+    // Safety: freestanding compiler-rt memmove handling overlapping buffers.
+    with RawMemory {
+        let d = MutPtr[UInt8].fromAddress(dst)
+        let s = Ptr[UInt8].fromAddress(src)
+        if dst < src || dst >= src &+ n {
+            var i: UInt = 0
+            while i < n {
+                d.byteOffset(by: i.toWrapping[Int]()).store(s.byteOffset(by: i.toWrapping[Int]()).load())
+                i = i &+ 1
+            }
+        } else {
+            var i = n
+            while i > 0 {
+                i = i &- 1
+                d.byteOffset(by: i.toWrapping[Int]()).store(s.byteOffset(by: i.toWrapping[Int]()).load())
+            }
+        }
+    }
+    dst
+}
+
+@extern("C")
+@symbol("memset")
+public func koMemset(_ dst: UInt, _ val: Int32, _ n: UInt) -> UInt {
+    // Safety: freestanding compiler-rt memset over caller-validated buffer.
+    with RawMemory {
+        let d = MutPtr[UInt8].fromAddress(dst)
+        let b = (val & 0xff).toWrapping[UInt8]()
+        var i: UInt = 0
+        while i < n {
+            d.byteOffset(by: i.toWrapping[Int]()).store(b)
+            i = i &+ 1
+        }
+    }
+    dst
+}
+
+@extern("C")
+@symbol("memcmp")
+public func koMemcmp(_ a: UInt, _ b: UInt, _ n: UInt) -> Int32 {
+    // Safety: freestanding compiler-rt memcmp over caller-validated buffers.
+    with RawMemory {
+        let pa = Ptr[UInt8].fromAddress(a)
+        let pb = Ptr[UInt8].fromAddress(b)
+        var i: UInt = 0
+        while i < n {
+            let va = pa.byteOffset(by: i.toWrapping[Int]()).load()
+            let vb = pb.byteOffset(by: i.toWrapping[Int]()).load()
+            if va != vb {
+                return va.to[Int32]() &- vb.to[Int32]()
+            }
+            i = i &+ 1
+        }
+    }
+    0
+}

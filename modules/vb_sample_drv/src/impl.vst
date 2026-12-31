@@ -1,0 +1,150 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Zero-unsafe dynamic sample driver (`vb_sample_drv.ko`).
+// Publishes `/dev/vb_kmod0` (thread-safe R/W + ioctls) and exports
+// `vb_sample_drv_ping` for cross-module symbol calls from `vb_dep_drv.ko`.
+
+module vb_sample_drv.impl
+forbid RawMemory, Mmio, Asm, Extern
+
+import foundation.errno
+import foundation.kapi
+import foundation.kld_abi_hash
+import foundation.sync
+
+struct SampleDrvState {
+    var buf: [128]UInt8
+    var len: Int
+    var writeCount: UInt32
+    var ioctlCount: UInt32
+    var pingCount: UInt64
+
+    comptime static func initial() -> SampleDrvState {
+        SampleDrvState(
+            buf: [
+                b'v', b'b', b'_', b'k', b'm', b'o', b'd', b'0', b':', b'r', b'e', b'a', b'd', b'y', b'\n', 0,
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+            ],
+            len: 15,
+            writeCount: 0,
+            ioctlCount: 0,
+            pingCount: 0
+        )
+    }
+}
+
+static gDrv: sync.SpinLock[SampleDrvState] = sync.SpinLock[SampleDrvState].make(SampleDrvState.initial())
+
+func drvRead(_ ctx: UInt64, _ off: UInt64, _ dst: inout MutSpan[UInt8], _ len: Int) -> Int {
+    let _ = ctx
+    gDrv.withLock({ st =>
+        let offI = off.to[Int]()
+        if offI >= st.len || len <= 0 { return 0 }
+        let avail = st.len &- offI
+        let n = if len < avail { len } else { avail }
+        let n2 = if n < dst.count { n } else { dst.count }
+        var i: Int = 0
+        while i < n2 {
+            dst[i] = st.buf[offI &+ i]
+            i = i &+ 1
+        }
+        n2
+    })
+}
+
+func drvWrite(_ ctx: UInt64, _ off: UInt64, _ src: Span[UInt8], _ len: Int) -> Int {
+    let _ = ctx
+    let _ = off
+    if len <= 0 { return 0 }
+    gDrv.withLock({ st =>
+        let n = if len < 127 { len } else { 127 }
+        var i: Int = 0
+        while i < n {
+            st.buf[i] = src.get(i) ?? 0
+            i = i &+ 1
+        }
+        st.buf[n] = 0
+        st.len = n
+        st.writeCount = st.writeCount &+ 1
+        n
+    })
+}
+
+func drvIoctl(_ ctx: UInt64, _ cmd: UInt64, _ argBuf: inout MutSpan[UInt8], _ argLen: Int) -> Int32 {
+    let _ = ctx
+    // _IOR('V', 1, uint32_t) = 0x40045601 -> returns writeCount
+    if cmd == 0x4004_5601 && argLen >= 4 && argBuf.count >= 4 {
+        let wc = gDrv.withLock({ st =>
+            st.ioctlCount = st.ioctlCount &+ 1
+            st.writeCount
+        })
+        argBuf[0] = (wc & 0xff).toWrapping[UInt8]()
+        argBuf[1] = ((wc >> 8) & 0xff).toWrapping[UInt8]()
+        argBuf[2] = ((wc >> 16) & 0xff).toWrapping[UInt8]()
+        argBuf[3] = ((wc >> 24) & 0xff).toWrapping[UInt8]()
+        return 0
+    }
+    // _IOWR('V', 2, uint32_t) = 0xc0045602 -> adds 100 to input uint32_t
+    if cmd == 0xc004_5602 && argLen >= 4 && argBuf.count >= 4 {
+        let v = argBuf[0].to[UInt32]()
+            | (argBuf[1].to[UInt32]() << 8)
+            | (argBuf[2].to[UInt32]() << 16)
+            | (argBuf[3].to[UInt32]() << 24)
+        let out = v &+ 100
+        gDrv.withLock({ st => st.ioctlCount = st.ioctlCount &+ 1 })
+        argBuf[0] = (out & 0xff).toWrapping[UInt8]()
+        argBuf[1] = ((out >> 8) & 0xff).toWrapping[UInt8]()
+        argBuf[2] = ((out >> 16) & 0xff).toWrapping[UInt8]()
+        argBuf[3] = ((out >> 24) & 0xff).toWrapping[UInt8]()
+        return 0
+    }
+    0 &- errno.ENOTTY.code
+}
+
+func exportedPing(_ arg: UInt64) -> UInt64 {
+    gDrv.withLock({ st => st.pingCount = st.pingCount &+ 1 })
+    arg &+ 42
+}
+
+func onAttach(_ leaseId: UInt32, _ kap: kapi.Kapi) -> Int32 {
+    if let reg = kap.devfsRegisterCdev {
+        let nm = "vb_kmod0"
+        let ops = kapi.ModCdevOps(ctx: 0, read: drvRead, write: drvWrite, ioctl: drvIoctl)
+        let id = reg(leaseId, nm.bytes(), nm.bytes().count, ops)
+        if id <= 0 { return id }
+    }
+    if let lg = kap.logLine {
+        let msg = "vb_sample_drv attached (/dev/vb_kmod0, export vb_sample_drv_ping)"
+        lg(msg.bytes(), msg.bytes().count)
+    }
+    0
+}
+
+func onDetach(_ leaseId: UInt32) {
+    let _ = leaseId
+}
+
+public comptime func makeHeader() -> kapi.ModuleHeader {
+    kapi.ModuleHeader.make(
+        abiHash: kld_abi_hash.vbModuleAbiHash(),
+        modVersion: 1,
+        kind: kapi.MOD_KIND_DRIVER,
+        name: "vb_sample_drv"
+    )
+}
+
+public func fillOps(_ kap: kapi.Kapi, _ out: inout kapi.ModuleOps) -> UInt64 {
+    let _ = kap.ticksNow
+    out.attach = onAttach
+    out.quiesce = nil
+    out.detach = onDetach
+    out.addExport(kapi.ModExportSym.make("vb_sample_drv_ping", exportedPing))
+    0
+}

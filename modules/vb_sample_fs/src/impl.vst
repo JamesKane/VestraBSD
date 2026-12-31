@@ -1,0 +1,313 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Zero-unsafe loadable in-memory filesystem (`vb_sample_fs.ko`, fstype `vbfs`).
+// Supports mount, unmount, forced unmount under concurrent 4-thread I/O,
+// lookup, create, unlink, stat, read, write, and readdir.
+
+module vb_sample_fs.impl
+forbid RawMemory, Mmio, Asm, Extern
+
+import foundation.errno
+import foundation.kapi
+import foundation.kld_abi_hash
+import foundation.sync
+
+const MAX_MOUNTS: Int = 4
+const MAX_FILES: Int = 16
+const MAX_FILE_BYTES: Int = 1024
+
+struct VbfsFile {
+    var inUse: Bool
+    var ino: UInt64
+    var mode: UInt32
+    var size: Int
+    var name: [48]UInt8
+    var nameLen: Int
+    var data: [1024]UInt8
+
+    comptime static func empty() -> VbfsFile {
+        VbfsFile(
+            inUse: false,
+            ino: 0,
+            mode: 0o644,
+            size: 0,
+            name: [0; 48],
+            nameLen: 0,
+            data: [0; 1024]
+        )
+    }
+}
+
+struct VbfsMount {
+    var inUse: Bool
+    var nextIno: UInt64
+    var files: [16]VbfsFile
+
+    comptime static func empty() -> VbfsMount {
+        VbfsMount(inUse: false, nextIno: 100, files: [VbfsFile.empty(); 16])
+    }
+}
+
+struct VbfsState {
+    var mounts: [4]VbfsMount
+
+    comptime static func empty() -> VbfsState {
+        VbfsState(mounts: [VbfsMount.empty(); 4])
+    }
+}
+
+static gFs: sync.SpinLock[VbfsState] = sync.SpinLock[VbfsState].make(VbfsState.empty())
+
+func nameEq48(_ a: [48]UInt8, _ aLen: Int, _ b: Span[UInt8], _ bLen: Int) -> Bool {
+    if aLen != bLen { return false }
+    var i: Int = 0
+    while i < aLen {
+        if a[i] != (b.get(i) ?? 0) { return false }
+        i = i &+ 1
+    }
+    true
+}
+
+func vbfsMount(_ leaseId: UInt32) -> Int64 {
+    let _ = leaseId
+    gFs.withLock({ st =>
+        var i: Int = 0
+        while i < MAX_MOUNTS {
+            if !st.mounts[i].inUse {
+                st.mounts[i] = VbfsMount.empty()
+                st.mounts[i].inUse = true
+                return (i &+ 1).to[Int64]()
+            }
+            i = i &+ 1
+        }
+        0 &- errno.ENOMEM.code.to[Int64]()
+    })
+}
+
+func vbfsUnmount(_ mh: UInt64, _ force: Bool) -> Int32 {
+    let _ = force
+    if mh == 0 || mh > MAX_MOUNTS.to[UInt64]() { return 0 &- errno.ENOENT.code }
+    let mi = (mh &- 1).to[Int]()
+    gFs.withLock({ st =>
+        if !st.mounts[mi].inUse { return 0 &- errno.ENOENT.code }
+        st.mounts[mi] = VbfsMount.empty()
+        0
+    })
+}
+
+func vbfsLookup(_ mh: UInt64, _ name: Span[UInt8], _ nameLen: Int) -> Int64 {
+    if mh == 0 || mh > MAX_MOUNTS.to[UInt64]() { return 0 &- errno.ENXIO.code.to[Int64]() }
+    let mi = (mh &- 1).to[Int]()
+    gFs.withLock({ st =>
+        if !st.mounts[mi].inUse { return 0 &- errno.ENXIO.code.to[Int64]() }
+        var i: Int = 0
+        while i < MAX_FILES {
+            if st.mounts[mi].files[i].inUse && nameEq48(st.mounts[mi].files[i].name, st.mounts[mi].files[i].nameLen, name, nameLen) {
+                return (i &+ 1).to[Int64]()
+            }
+            i = i &+ 1
+        }
+        0 &- errno.ENOENT.code.to[Int64]()
+    })
+}
+
+func vbfsCreate(_ mh: UInt64, _ name: Span[UInt8], _ nameLen: Int, _ mode: UInt32) -> Int64 {
+    if mh == 0 || mh > MAX_MOUNTS.to[UInt64]() { return 0 &- errno.ENXIO.code.to[Int64]() }
+    if nameLen <= 0 || nameLen > 47 { return 0 &- errno.ENAMETOOLONG.code.to[Int64]() }
+    let mi = (mh &- 1).to[Int]()
+    gFs.withLock({ st =>
+        if !st.mounts[mi].inUse { return 0 &- errno.ENXIO.code.to[Int64]() }
+        var i: Int = 0
+        while i < MAX_FILES {
+            if st.mounts[mi].files[i].inUse && nameEq48(st.mounts[mi].files[i].name, st.mounts[mi].files[i].nameLen, name, nameLen) {
+                return (i &+ 1).to[Int64]()
+            }
+            i = i &+ 1
+        }
+        i = 0
+        while i < MAX_FILES {
+            if !st.mounts[mi].files[i].inUse {
+                let ino = st.mounts[mi].nextIno
+                st.mounts[mi].nextIno = ino &+ 1
+                st.mounts[mi].files[i] = VbfsFile.empty()
+                st.mounts[mi].files[i].inUse = true
+                st.mounts[mi].files[i].ino = ino
+                st.mounts[mi].files[i].mode = mode & 0o7777
+                st.mounts[mi].files[i].nameLen = nameLen
+                var k: Int = 0
+                while k < nameLen {
+                    st.mounts[mi].files[i].name[k] = name.get(k) ?? 0
+                    k = k &+ 1
+                }
+                return (i &+ 1).to[Int64]()
+            }
+            i = i &+ 1
+        }
+        0 &- errno.ENOSPC.code.to[Int64]()
+    })
+}
+
+func vbfsUnlink(_ mh: UInt64, _ name: Span[UInt8], _ nameLen: Int) -> Int32 {
+    if mh == 0 || mh > MAX_MOUNTS.to[UInt64]() { return 0 &- errno.ENXIO.code }
+    let mi = (mh &- 1).to[Int]()
+    gFs.withLock({ st =>
+        if !st.mounts[mi].inUse { return 0 &- errno.ENXIO.code }
+        var i: Int = 0
+        while i < MAX_FILES {
+            if st.mounts[mi].files[i].inUse && nameEq48(st.mounts[mi].files[i].name, st.mounts[mi].files[i].nameLen, name, nameLen) {
+                st.mounts[mi].files[i] = VbfsFile.empty()
+                return 0
+            }
+            i = i &+ 1
+        }
+        0 &- errno.ENOENT.code
+    })
+}
+
+func vbfsStat(_ mh: UInt64, _ nodeId: UInt64, _ out: inout kapi.ModFsStat) -> Int32 {
+    if mh == 0 || mh > MAX_MOUNTS.to[UInt64]() { return 0 &- errno.ENXIO.code }
+    if nodeId == 0 || nodeId > MAX_FILES.to[UInt64]() { return 0 &- errno.ENOENT.code }
+    let mi = (mh &- 1).to[Int]()
+    let fi = (nodeId &- 1).to[Int]()
+    let (ok, ino, sz, mode): (Bool, UInt64, UInt64, UInt32) = gFs.withLock({ st =>
+        if !st.mounts[mi].inUse || !st.mounts[mi].files[fi].inUse {
+            return (false, 0, 0, 0)
+        }
+        (true, st.mounts[mi].files[fi].ino, st.mounts[mi].files[fi].size.to[UInt64](), st.mounts[mi].files[fi].mode)
+    })
+    if !ok { return 0 &- errno.ENXIO.code }
+    out.ino = ino
+    out.size = sz
+    out.mode = mode
+    out.nlink = 1
+    out.isDir = false
+    0
+}
+
+func vbfsRead(_ mh: UInt64, _ nodeId: UInt64, _ off: UInt64, _ dst: inout MutSpan[UInt8], _ len: Int) -> Int {
+    if mh == 0 || mh > MAX_MOUNTS.to[UInt64]() { return 0 &- errno.ENXIO.code.to[Int]() }
+    if nodeId == 0 || nodeId > MAX_FILES.to[UInt64]() { return 0 &- errno.ENOENT.code.to[Int]() }
+    let mi = (mh &- 1).to[Int]()
+    let fi = (nodeId &- 1).to[Int]()
+    gFs.withLock({ st =>
+        if !st.mounts[mi].inUse || !st.mounts[mi].files[fi].inUse {
+            return 0 &- errno.ENXIO.code.to[Int]()
+        }
+        let offI = off.to[Int]()
+        let fsz = st.mounts[mi].files[fi].size
+        if offI >= fsz || len <= 0 { return 0 }
+        let avail = fsz &- offI
+        let n = if len < avail { len } else { avail }
+        let n2 = if n < dst.count { n } else { dst.count }
+        var i: Int = 0
+        while i < n2 {
+            dst[i] = st.mounts[mi].files[fi].data[offI &+ i]
+            i = i &+ 1
+        }
+        n2
+    })
+}
+
+func vbfsWrite(_ mh: UInt64, _ nodeId: UInt64, _ off: UInt64, _ src: Span[UInt8], _ len: Int) -> Int {
+    if mh == 0 || mh > MAX_MOUNTS.to[UInt64]() { return 0 &- errno.ENXIO.code.to[Int]() }
+    if nodeId == 0 || nodeId > MAX_FILES.to[UInt64]() { return 0 &- errno.ENOENT.code.to[Int]() }
+    let mi = (mh &- 1).to[Int]()
+    let fi = (nodeId &- 1).to[Int]()
+    gFs.withLock({ st =>
+        if !st.mounts[mi].inUse || !st.mounts[mi].files[fi].inUse {
+            return 0 &- errno.ENXIO.code.to[Int]()
+        }
+        let offI = off.to[Int]()
+        if offI >= MAX_FILE_BYTES { return 0 &- errno.ENOSPC.code.to[Int]() }
+        let cap = MAX_FILE_BYTES &- offI
+        let n = if len < cap { len } else { cap }
+        var i: Int = 0
+        while i < n {
+            st.mounts[mi].files[fi].data[offI &+ i] = src.get(i) ?? 0
+            i = i &+ 1
+        }
+        if offI &+ n > st.mounts[mi].files[fi].size {
+            st.mounts[mi].files[fi].size = offI &+ n
+        }
+        n
+    })
+}
+
+func vbfsReaddir(_ mh: UInt64, _ index: Int, _ out: inout kapi.ModFsDirent) -> Int32 {
+    if mh == 0 || mh > MAX_MOUNTS.to[UInt64]() { return 0 &- errno.ENXIO.code }
+    let mi = (mh &- 1).to[Int]()
+    gFs.withLock({ st =>
+        if !st.mounts[mi].inUse { return 0 &- errno.ENXIO.code }
+        var seen: Int = 0
+        var i: Int = 0
+        while i < MAX_FILES {
+            if st.mounts[mi].files[i].inUse {
+                if seen == index {
+                    out.ino = st.mounts[mi].files[i].ino
+                    out.isDir = false
+                    out.nameLen = st.mounts[mi].files[i].nameLen
+                    var k: Int = 0
+                    while k < out.nameLen && k < 48 {
+                        out.name[k] = st.mounts[mi].files[i].name[k]
+                        k = k &+ 1
+                    }
+                    return 1
+                }
+                seen = seen &+ 1
+            }
+            i = i &+ 1
+        }
+        0
+    })
+}
+
+func onAttach(_ leaseId: UInt32, _ kap: kapi.Kapi) -> Int32 {
+    if let reg = kap.vfsRegisterFs {
+        var ops = kapi.ModFsOps.withName("vbfs")
+        ops.mount = vbfsMount
+        ops.unmount = vbfsUnmount
+        ops.lookup = vbfsLookup
+        ops.create = vbfsCreate
+        ops.unlink = vbfsUnlink
+        ops.stat = vbfsStat
+        ops.read = vbfsRead
+        ops.write = vbfsWrite
+        ops.readdir = vbfsReaddir
+        let id = reg(leaseId, ops)
+        if id <= 0 { return id }
+    }
+    if let lg = kap.logLine {
+        let msg = "vb_sample_fs attached (fstype=vbfs)"
+        lg(msg.bytes(), msg.bytes().count)
+    }
+    0
+}
+
+func onDetach(_ leaseId: UInt32) {
+    let _ = leaseId
+    gFs.withLock({ st =>
+        var i: Int = 0
+        while i < MAX_MOUNTS {
+            st.mounts[i] = VbfsMount.empty()
+            i = i &+ 1
+        }
+    })
+}
+
+public comptime func makeHeader() -> kapi.ModuleHeader {
+    kapi.ModuleHeader.make(
+        abiHash: kld_abi_hash.vbModuleAbiHash(),
+        modVersion: 1,
+        kind: kapi.MOD_KIND_FS,
+        name: "vb_sample_fs"
+    )
+}
+
+public func fillOps(_ kap: kapi.Kapi, _ out: inout kapi.ModuleOps) -> UInt64 {
+    let _ = kap.ticksNow
+    out.attach = onAttach
+    out.quiesce = nil
+    out.detach = onDetach
+    0
+}

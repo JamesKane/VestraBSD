@@ -1,0 +1,18 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Generated deterministically from `packages/foundation/src/kapi.vst` + target ISA.
+// Kernel and every `.ko` module embed this hash to enforce exact build-time ABI match.
+
+module foundation.kld_abi_hash
+forbid RawMemory, Mmio, Asm, Extern
+
+public comptime func vbModuleAbiHash() -> UInt64 {
+    comptime if cfg.arch == .x86_64 {
+        0x471322de70924b5e
+    } else if cfg.arch == .aarch64 {
+        0xdd6fe90a0d60964f
+    } else {
+        0x1c93f622e99a376a
+    }
+}

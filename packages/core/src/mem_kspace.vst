@@ -545,6 +545,53 @@ public func kmapDevice(pa: types.PhysAddr, size: UInt64, memtype: UInt8) throws(
     types.KernVAddr(raw: baseVa &+ pageOff)
 }
 
+public func kmapProtect(_ va: types.KernVAddr, pages: UInt64, prot: UInt8) throws(errno.Errno) {
+    let dynBase = address_map.dynamicBase()
+    if pages == 0 || va.raw < dynBase || (va.raw & 4095) != 0 {
+        throw errno.EINVAL
+    }
+    let baseVa = va.raw
+    if prot == mmu.PROT_RX {
+        mmu_ops.archIcacheSync(types.KernVAddr(raw: baseVa), len: pages * 4096)
+    }
+    let lay = activeLayout()
+    let rootPa = memKernelRoot()
+    var ops = KernelPtOps()
+
+    let ok: Bool = gKspaceLock.withLock({
+        var i: UInt64 = 0
+        while i < pages {
+            let curVa = types.KernVAddr(raw: baseVa &+ i * 4096)
+            if let res = walker.ptLookup(lay, ops, rootPa: rootPa, va: curVa) {
+                if res.decoded.kind == mmu.PTE_LEAF {
+                    let mapped: Bool = do {
+                        try walker.ptMap(
+                            lay, &ops, rootPa: rootPa,
+                            va: curVa,
+                            pa: res.decoded.pa, size: 4096,
+                            prot: prot, memtype: mmu.MEM_NORMAL, user: false, global: true
+                        )
+                        true
+                    } catch _ {
+                        false
+                    }
+                    if !mapped { return false }
+                } else {
+                    return false
+                }
+            } else {
+                return false
+            }
+            i = i &+ 1
+        }
+        true
+    })
+    if !ok {
+        throw errno.ENOMEM
+    }
+    mem_shootdown.tlbShootdown(types.KernVAddr(raw: baseVa), pages: pages)
+}
+
 public func kmapEnd(_ va: types.KernVAddr, pages: UInt64, freeFrames: Bool) {
     let dynBase = address_map.dynamicBase()
     if pages == 0 || va.raw < dynBase {
@@ -557,31 +604,40 @@ public func kmapEnd(_ va: types.KernVAddr, pages: UInt64, freeFrames: Bool) {
     let rootPa = memKernelRoot()
     var ops = KernelPtOps()
 
-    var toFree: [64]UInt64 = [0; 64]
-    var nFree: Int = 0
+    // Unmap and free backing frames in 64-page batches so arbitrarily large `.ko` modules
+    // (> 256 KiB) release 100% of their physical frames cleanly.
+    var off: UInt64 = 0
+    while off < pages {
+        let rem = pages &- off
+        let batch: UInt64 = if rem > 64 { 64 } else { rem }
+        let batchVa = baseVa &+ off * 4096
+        var toFree: [64]UInt64 = [0; 64]
+        var nFree: Int = 0
 
-    gKspaceLock.withLock({
-        if freeFrames {
-            var i: UInt64 = 0
-            while i < pages {
-                if let res = walker.ptLookup(lay, ops, rootPa: rootPa, va: types.KernVAddr(raw: baseVa &+ i * 4096)) {
-                    if res.decoded.kind == mmu.PTE_LEAF && nFree < 64 {
-                        toFree[nFree] = res.decoded.pa.raw
-                        nFree = nFree &+ 1
+        gKspaceLock.withLock({
+            if freeFrames {
+                var i: UInt64 = 0
+                while i < batch {
+                    if let res = walker.ptLookup(lay, ops, rootPa: rootPa, va: types.KernVAddr(raw: batchVa &+ i * 4096)) {
+                        if res.decoded.kind == mmu.PTE_LEAF && nFree < 64 {
+                            toFree[nFree] = res.decoded.pa.raw
+                            nFree = nFree &+ 1
+                        }
                     }
+                    i = i &+ 1
                 }
-                i = i &+ 1
             }
+            walker.ptUnmap(lay, &ops, rootPa: rootPa, va: types.KernVAddr(raw: batchVa), size: batch * 4096)
+        })
+
+        mem_shootdown.tlbShootdown(types.KernVAddr(raw: batchVa), pages: batch)
+
+        var fi: Int = 0
+        while fi < nFree {
+            mem_frames.frameFree(types.PhysAddr(raw: toFree[fi]), expectedUse: mem_frames.USE_KMAP)
+            fi = fi &+ 1
         }
-        walker.ptUnmap(lay, &ops, rootPa: rootPa, va: types.KernVAddr(raw: baseVa), size: pages * 4096)
-    })
-
-    mem_shootdown.tlbShootdown(types.KernVAddr(raw: baseVa), pages: pages)
-
-    var fi: Int = 0
-    while fi < nFree {
-        mem_frames.frameFree(types.PhysAddr(raw: toFree[fi]), expectedUse: mem_frames.USE_KMAP)
-        fi = fi &+ 1
+        off = off &+ batch
     }
     dynFreeSlots(slot, order)
 }

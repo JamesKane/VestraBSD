@@ -13,10 +13,12 @@ import abi.m4
 import arch.address_map
 import arch.boot_info
 import arch.uaccess
+import auth
 import contract_syscall.m5_net_ops
 import core.debug
 import core.exec_platform
 import core.exec_sched
+import core.kld
 import core.mem_frames
 import core.mem_iommu
 import core.mem_vmspace
@@ -107,6 +109,14 @@ const KERN_SCHED_STEALS: Int32 = 219
 const KERN_SCHED_MIGRATIONS: Int32 = 220
 const KERN_VB_NVME_UNBIND: Int32 = 221
 const KERN_VB_XHCI_UNBIND: Int32 = 222
+const KERN_VB_FOREIGN_MODS: Int32 = 223
+const KERN_VB_MOD_LOADED: Int32 = 224
+const KERN_VB_MOD_PRELOADED: Int32 = 225
+const KERN_VB_MOD_TOTAL_LOADS: Int32 = 226
+const KERN_VB_MOD_TOTAL_UNLOADS: Int32 = 227
+const KERN_VB_MOD_ABI_REJECTIONS: Int32 = 228
+const KERN_VB_MOD_LAST_LEDGER_REM: Int32 = 229
+const KERN_VB_MOD_ABI_HASH: Int32 = 230
 
 // KERN_PROC sub-OIDs
 const KERN_PROC_ALL: Int32 = 0
@@ -696,7 +706,8 @@ func handleKernFile(oldp: UInt64, oldlenp: UInt64) throws(errno.Errno) {
 }
 
 func handleVfsConflist(oldp: UInt64, oldlenp: UInt64) throws(errno.Errno) {
-    let nFs: Int = 4
+    let dynCnt = vnode.vfsDynFsCount()
+    let nFs: Int = 4 &+ dynCnt
     let need = (nFs * m4.SIZEOF_XVFSCONF).to[UInt64]()
     if oldlenp == 0 { return }
     let avail = if let v = uaccess.archCopyInU64(oldlenp) { v } else { throw errno.EFAULT }
@@ -715,6 +726,21 @@ func handleVfsConflist(oldp: UInt64, oldlenp: UInt64) throws(errno.Errno) {
         let _ = uaccess.archCopyOutU32(dst &+ m4.OFF_XVFS_TYPENUM.to[UInt64](), (i &+ 1).toWrapping[UInt32]())
         let _ = uaccess.archCopyOutU32(dst &+ m4.OFF_XVFS_REFCOUNT.to[UInt64](), 1)
         i = i &+ 1
+    }
+    var di: Int = 0
+    while di < dynCnt {
+        let (ok, fsn, fsnLen, refs) = vnode.vfsGetDynFsAt(di)
+        if ok {
+            let dst = oldp &+ ((4 &+ di) * m4.SIZEOF_XVFSCONF).to[UInt64]()
+            try zeroUserRange(userAddr: dst, len: m4.SIZEOF_XVFSCONF)
+            var nb: [16]UInt8 = [0; 16]
+            var k: Int = 0
+            while k < fsnLen && k < 15 { nb[k] = fsn[k]; k = k &+ 1 }
+            let _ = uaccess.archCopyOut(dst &+ m4.OFF_XVFS_NAME.to[UInt64](), src: nb.span(), len: 16)
+            let _ = uaccess.archCopyOutU32(dst &+ m4.OFF_XVFS_TYPENUM.to[UInt64](), (5 &+ di).toWrapping[UInt32]())
+            let _ = uaccess.archCopyOutU32(dst &+ m4.OFF_XVFS_REFCOUNT.to[UInt64](), refs)
+        }
+        di = di &+ 1
     }
 }
 
@@ -779,6 +805,14 @@ func nameToOid(_ name: Span[UInt8], _ len: Int, out: inout [4]Int32) -> Int {
     if nameEquals(name, len, "kern.sched.migrations") { out[0] = CTL_KERN; out[1] = KERN_SCHED_MIGRATIONS; return 2 }
     if nameEquals(name, len, "kern.vestrabsd.nvme_unbind") { out[0] = CTL_KERN; out[1] = KERN_VB_NVME_UNBIND; return 2 }
     if nameEquals(name, len, "kern.vestrabsd.xhci_unbind") { out[0] = CTL_KERN; out[1] = KERN_VB_XHCI_UNBIND; return 2 }
+    if nameEquals(name, len, "kern.vb.foreign_modules") { out[0] = CTL_KERN; out[1] = KERN_VB_FOREIGN_MODS; return 2 }
+    if nameEquals(name, len, "kern.vb.modules.loaded") { out[0] = CTL_KERN; out[1] = KERN_VB_MOD_LOADED; return 2 }
+    if nameEquals(name, len, "kern.vb.modules.preloaded") { out[0] = CTL_KERN; out[1] = KERN_VB_MOD_PRELOADED; return 2 }
+    if nameEquals(name, len, "kern.vb.modules.total_loads") { out[0] = CTL_KERN; out[1] = KERN_VB_MOD_TOTAL_LOADS; return 2 }
+    if nameEquals(name, len, "kern.vb.modules.total_unloads") { out[0] = CTL_KERN; out[1] = KERN_VB_MOD_TOTAL_UNLOADS; return 2 }
+    if nameEquals(name, len, "kern.vb.modules.abi_rejections") { out[0] = CTL_KERN; out[1] = KERN_VB_MOD_ABI_REJECTIONS; return 2 }
+    if nameEquals(name, len, "kern.vb.modules.last_unload_ledger_rem") { out[0] = CTL_KERN; out[1] = KERN_VB_MOD_LAST_LEDGER_REM; return 2 }
+    if nameEquals(name, len, "kern.vb.modules.abi_hash") { out[0] = CTL_KERN; out[1] = KERN_VB_MOD_ABI_HASH; return 2 }
     if nameEquals(name, len, "kern.proc.all") { out[0] = CTL_KERN; out[1] = KERN_PROC; out[2] = KERN_PROC_ALL; return 3 }
     if nameEquals(name, len, "kern.proc.proc") { out[0] = CTL_KERN; out[1] = KERN_PROC; out[2] = KERN_PROC_PROC; return 3 }
     if nameEquals(name, len, "kern.proc.pid") { out[0] = CTL_KERN; out[1] = KERN_PROC; out[2] = KERN_PROC_PID; return 3 }
@@ -889,6 +923,15 @@ func dispatchMib(
                 if t1 == KERN_SCHED_MIGRATIONS { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "kern.sched.migrations"); return }
                 if t1 == KERN_VB_NVME_UNBIND { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "kern.vestrabsd.nvme_unbind"); return }
                 if t1 == KERN_VB_XHCI_UNBIND { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "kern.vestrabsd.xhci_unbind"); return }
+                if t1 == KERN_MODULE_PATH { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "kern.module_path"); return }
+                if t1 == KERN_VB_FOREIGN_MODS { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "kern.vb.foreign_modules"); return }
+                if t1 == KERN_VB_MOD_LOADED { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "kern.vb.modules.loaded"); return }
+                if t1 == KERN_VB_MOD_PRELOADED { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "kern.vb.modules.preloaded"); return }
+                if t1 == KERN_VB_MOD_TOTAL_LOADS { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "kern.vb.modules.total_loads"); return }
+                if t1 == KERN_VB_MOD_TOTAL_UNLOADS { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "kern.vb.modules.total_unloads"); return }
+                if t1 == KERN_VB_MOD_ABI_REJECTIONS { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "kern.vb.modules.abi_rejections"); return }
+                if t1 == KERN_VB_MOD_LAST_LEDGER_REM { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "kern.vb.modules.last_unload_ledger_rem"); return }
+                if t1 == KERN_VB_MOD_ABI_HASH { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "kern.vb.modules.abi_hash"); return }
                 if t1 == KERN_GEOM && namelen >= 5 && mib[4] == KERN_GEOM_CONFXML {
                     try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "kern.geom.confxml"); return
                 }
@@ -979,20 +1022,20 @@ func dispatchMib(
             let t1 = mib[3]
             var isStr = false
             var isU64 = false
-            if t0 == CTL_KERN && (t1 == KERN_OSTYPE || t1 == KERN_OSRELEASE || t1 == KERN_VERSION || t1 == KERN_HOSTNAME || t1 == KERN_GEOM || t1 == KERN_BOOTFILE || t1 == KERN_CONSOLE || t1 == KERN_HOSTUUID || t1 == KERN_VM_GUEST || t1 == KERN_MODULE_PATH || t1 == KERN_MSGBUF || t1 == KERN_SCHED_NAME) {
+            if t0 == CTL_KERN && (t1 == KERN_OSTYPE || t1 == KERN_OSRELEASE || t1 == KERN_VERSION || t1 == KERN_HOSTNAME || t1 == KERN_GEOM || t1 == KERN_BOOTFILE || t1 == KERN_CONSOLE || t1 == KERN_HOSTUUID || t1 == KERN_VM_GUEST || t1 == KERN_MODULE_PATH || t1 == KERN_MSGBUF || t1 == KERN_SCHED_NAME || t1 == KERN_VB_FOREIGN_MODS) {
                 isStr = true
             } else if t0 == CTL_HW && (t1 == HW_MACHINE || t1 == HW_MACHINE_ARCH || t1 == HW_MODEL || t1 == HW_IOMMU_BACKEND) {
                 isStr = true
             } else if t0 == CTL_USER {
                 isStr = true
-            } else if (t0 == CTL_KERN && (t1 == KERN_USRSTACK || t1 == KERN_PS_STRINGS || t1 == KERN_HOSTID || t1 == KERN_SCHED_STEALS || t1 == KERN_SCHED_MIGRATIONS))
+            } else if (t0 == CTL_KERN && (t1 == KERN_USRSTACK || t1 == KERN_PS_STRINGS || t1 == KERN_HOSTID || t1 == KERN_SCHED_STEALS || t1 == KERN_SCHED_MIGRATIONS || t1 == KERN_VB_MOD_TOTAL_LOADS || t1 == KERN_VB_MOD_TOTAL_UNLOADS || t1 == KERN_VB_MOD_ABI_REJECTIONS || t1 == KERN_VB_MOD_LAST_LEDGER_REM || t1 == KERN_VB_MOD_ABI_HASH))
                 || (t0 == CTL_HW && (t1 == HW_PHYSMEM || t1 == HW_USERMEM || t1 == HW_AVAILPAGES || t1 == HW_IOMMU_MAPPED_PAGES || t1 == HW_IOMMU_UNMAPPED_PAGES || t1 == HW_IOMMU_IOTLB_FLUSHES || t1 == HW_USB_KBD_KEYS))
                 || (t0 == CTL_VFS && t1 == VFS_BUFSPACE)
             {
                 isU64 = true
             }
             var fbuf: [8]UInt8 = [0; 8]
-            let isWr = (t0 == CTL_KERN && (t1 == KERN_HOSTNAME || t1 == KERN_HOSTID || t1 == KERN_VB_NVME_UNBIND || t1 == KERN_VB_XHCI_UNBIND))
+            let isWr = (t0 == CTL_KERN && (t1 == KERN_HOSTNAME || t1 == KERN_HOSTID || t1 == KERN_MODULE_PATH || t1 == KERN_VB_NVME_UNBIND || t1 == KERN_VB_XHCI_UNBIND))
                 || (t0 == CTL_NET && (t1 == NET_TCP_CC_ALGO || t1 == NET_VTNET_UNBIND))
             let flags: UInt32 = 0x8000_0000 | (if isWr { 0x4000_0000 } else { 0 })
             let kind: UInt32 = (if isStr { 3 } else if isU64 { 4 } else { 2 }) | flags
@@ -1037,7 +1080,38 @@ func dispatchMib(
         if sub == KERN_BOOTFILE { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "/boot/kernel/kernel"); return }
         if sub == KERN_CONSOLE { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "ttyu0,/ttyu0,"); return }
         if sub == KERN_VM_GUEST { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "kvm"); return }
-        if sub == KERN_MODULE_PATH { try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "/boot/kernel;/boot/modules"); return }
+        if sub == KERN_MODULE_PATH {
+            if newp != 0 && newlen > 0 && newlen < 256 {
+                let _ = try auth.authorize(action: .sysctlWrite, cred: table.procGetCred(), targetUid: 0)
+                var npBuf: [256]UInt8 = [0; 256]
+                var npSpan = npBuf.mutSpan()
+                let nlen = newlen.to[Int]()
+                if !uaccess.archCopyIn(newp, dst: &npSpan, len: nlen) { throw errno.EFAULT }
+                var cleanLen = nlen
+                while cleanLen > 0 && npBuf[cleanLen &- 1] == 0 { cleanLen = cleanLen &- 1 }
+                kld.kldSetModulePath(npBuf.span(), len: cleanLen)
+            }
+            var mpBuf: [256]UInt8 = [0; 256]
+            var mpSpan = mpBuf.mutSpan()
+            let mpl = kld.kldGetModulePath(&mpSpan)
+            try writeOutBytes(oldp: oldp, oldlenp: oldlenp, data: mpBuf.span(), dataLen: mpl &+ 1)
+            return
+        }
+        if sub == KERN_VB_FOREIGN_MODS {
+            try writeOutStr(oldp: oldp, oldlenp: oldlenp, s: "")
+            return
+        }
+        if sub >= KERN_VB_MOD_LOADED && sub <= KERN_VB_MOD_ABI_HASH {
+            let ks = kld.kldGetStats()
+            if sub == KERN_VB_MOD_LOADED { try writeOutU32(oldp: oldp, oldlenp: oldlenp, val: ks.loaded); return }
+            if sub == KERN_VB_MOD_PRELOADED { try writeOutU32(oldp: oldp, oldlenp: oldlenp, val: ks.preloaded); return }
+            if sub == KERN_VB_MOD_TOTAL_LOADS { try writeOutU64(oldp: oldp, oldlenp: oldlenp, val: ks.totalLoads); return }
+            if sub == KERN_VB_MOD_TOTAL_UNLOADS { try writeOutU64(oldp: oldp, oldlenp: oldlenp, val: ks.totalUnloads); return }
+            if sub == KERN_VB_MOD_ABI_REJECTIONS { try writeOutU64(oldp: oldp, oldlenp: oldlenp, val: ks.abiRejections); return }
+            if sub == KERN_VB_MOD_LAST_LEDGER_REM { try writeOutU64(oldp: oldp, oldlenp: oldlenp, val: ks.lastUnloadLedgerRem.toWrapping[UInt64]()); return }
+            try writeOutU64(oldp: oldp, oldlenp: oldlenp, val: ks.abiHash)
+            return
+        }
         if sub == KERN_SECURELVL {
             let sl = gSysctl.withLock({ st => st.securelevel })
             try writeOutU32(oldp: oldp, oldlenp: oldlenp, val: sl.toWrapping[UInt32]())

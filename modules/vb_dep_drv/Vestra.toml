@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: BSD-2-Clause
+# Copyright (c) 2026, James R Kane
+#
+# Reference zero-unsafe dependent `.ko` driver (`vb_dep_drv.ko`).
+# Depends on `vb_sample_drv`, invokes `vb_sample_drv_ping` across module
+# boundary via KAPI, and exercises reverse-dependency EBUSY protection.
+
+[package]
+name = "vb_dep_drv"
+targets = ["vestrabsd-amd64", "vestrabsd-arm64", "vestrabsd-riscv64"]
+
+[dependencies]
+foundation = { path = "../../packages/foundation" }
+vb_ko_rt   = { path = "../vb_ko_rt" }
+
+[modules]
+"vb_dep_drv.impl"  = ["src/impl.vst"]
+"vb_dep_drv.entry" = ["src/entry.vst"]
+
+[[image]]
+name  = "vb_dep_drv"
+kind  = "program"
+entry = "vb_ko_entry"
+pie   = true
+
+[build]
+nofp = true

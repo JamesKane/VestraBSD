@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
 import subprocess
 import sys
@@ -11,6 +12,14 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 from env import ALL_ISAS, WorkspaceEnv, child_env, run_capture
+
+MODULE_NAMES: Tuple[str, ...] = (
+    "vb_preload_drv",
+    "vb_sample_drv",
+    "vb_dep_drv",
+    "vb_sample_fs",
+    "vb_bad_abi",
+)
 
 ISA_SPEC: Dict[str, Tuple[str, str, List[str]]] = {
     "amd64": (
@@ -87,7 +96,168 @@ def check_linked_elf(ws: WorkspaceEnv, kernel_path: Path, isa: str) -> bool:
     return True
 
 
+def generate_kld_abi_hash(ws: WorkspaceEnv) -> None:
+    """Deterministically compute per-ISA 64-bit KAPI ABI hashes from foundation/kapi.vst."""
+    kapi_file = ws.root / "packages" / "foundation" / "src" / "kapi.vst"
+    out_file = ws.root / "packages" / "foundation" / "src" / "kld_abi_hash.vst"
+    if not kapi_file.is_file():
+        return
+    kapi_bytes = kapi_file.read_bytes()
+
+    def _hash_isa(isa: str) -> str:
+        h = hashlib.sha256(f"vestrabsd-kapi-v1:{isa}:".encode() + kapi_bytes).digest()
+        val = int.from_bytes(h[:8], "little")
+        return f"0x{val:016x}"
+
+    h_amd64 = _hash_isa("amd64")
+    h_arm64 = _hash_isa("arm64")
+    h_riscv64 = _hash_isa("riscv64")
+    content = (
+        "// SPDX-License-Identifier: BSD-2-Clause\n"
+        "// Copyright (c) 2026, James R Kane\n"
+        "//\n"
+        "// Generated deterministically from `packages/foundation/src/kapi.vst` + target ISA.\n"
+        "// Kernel and every `.ko` module embed this hash to enforce exact build-time ABI match.\n"
+        "\n"
+        "module foundation.kld_abi_hash\n"
+        "forbid RawMemory, Mmio, Asm, Extern\n"
+        "\n"
+        "public comptime func vbModuleAbiHash() -> UInt64 {\n"
+        "    comptime if cfg.arch == .x86_64 {\n"
+        f"        {h_amd64}\n"
+        "    } else if cfg.arch == .aarch64 {\n"
+        f"        {h_arm64}\n"
+        "    } else {\n"
+        f"        {h_riscv64}\n"
+        "    }\n"
+        "}\n"
+    )
+    if not out_file.is_file() or out_file.read_text() != content:
+        out_file.write_text(content)
+
+
+def check_module_elf(ws: WorkspaceEnv, ko_path: Path, isa: str) -> bool:
+    if not ws.llvm_nm.found:
+        print("error: llvm-nm not found for CheckModule verification", file=sys.stderr)
+        return False
+
+    rc, undef_out = run_capture([str(ws.llvm_nm.path), "-u", str(ko_path)])
+    if rc != 0:
+        print(f"error: llvm-nm -u failed on {ko_path}:\n{undef_out}", file=sys.stderr)
+        return False
+    undefs = [line.strip() for line in undef_out.splitlines() if line.strip()]
+    if undefs:
+        print(f"error: module {ko_path.name} ({isa}) has undefined symbols: {', '.join(undefs)}", file=sys.stderr)
+        return False
+
+    rc, syms_out = run_capture([str(ws.llvm_nm.path), "--just-symbol-name", str(ko_path)])
+    if rc != 0:
+        return False
+    syms = [line.strip() for line in syms_out.splitlines() if line.strip()]
+    bad = sorted({s for s in syms if FORBIDDEN_SYM_RE.match(s)})
+    if bad:
+        print(f"error: module {ko_path.name} ({isa}) contains forbidden symbols: {', '.join(bad)}", file=sys.stderr)
+        return False
+
+    readelf = ws.llvm_nm.path.parent / "llvm-readelf"
+    if not readelf.is_file():
+        readelf = Path("/usr/bin/llvm-readelf")
+    if not readelf.is_file():
+        readelf = Path("readelf")
+
+    rc, elf_info = run_capture([str(readelf), "-l", "-S", "-d", "--dyn-syms", str(ko_path)])
+    if rc != 0:
+        print(f"error: readelf failed on {ko_path}:\n{elf_info}", file=sys.stderr)
+        return False
+
+    if re.search(r"\.init_array|\.ctors", elf_info):
+        print(f"error: module {ko_path.name} contains forbidden constructor section", file=sys.stderr)
+        return False
+    if "DYNAMIC" not in elf_info or "(HASH)" not in elf_info:
+        print(f"error: module {ko_path.name} lacks PT_DYNAMIC or DT_HASH", file=sys.stderr)
+        return False
+    if "__vb_module_desc" not in elf_info:
+        print(f"error: module {ko_path.name} missing exported __vb_module_desc in .dynsym", file=sys.stderr)
+        return False
+    if re.search(r"LOAD.*\bRWE\b", elf_info):
+        print(f"error: module {ko_path.name} violates W^X (found RWE segment)", file=sys.stderr)
+        return False
+
+    return True
+
+
+def build_modules_isa(ws: WorkspaceEnv, isa: str, release: bool = True) -> Optional[Dict[str, Path]]:
+    if isa not in ISA_SPEC:
+        print(f"error: unknown ISA '{isa}'", file=sys.stderr)
+        return None
+    if not ws.vestrac.found or not ws.lld.found:
+        print("error: vestrac and ld.lld are required to build kernel modules", file=sys.stderr)
+        return None
+
+    generate_kld_abi_hash(ws)
+    out_dir = ws.root / "build" / isa / "modules"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    ld_script = ws.root / "ld" / "module.ld"
+    env = child_env(ws)
+
+    built: Dict[str, Path] = {}
+    for mod_name in MODULE_NAMES:
+        mod_pkg = ws.root / "modules" / mod_name
+        if not (mod_pkg / "Vestra.toml").is_file():
+            continue
+        obj_path = out_dir / f"{mod_name}.o"
+        ko_path = out_dir / f"{mod_name}.ko"
+        v_cmd = [
+            str(ws.vestrac.path),
+            "build",
+            "--emit-object",
+            "--package",
+            str(mod_pkg),
+            "--target",
+            f"vestrabsd-{isa}",
+            "-o",
+            str(obj_path),
+        ]
+        if release:
+            v_cmd.insert(3, "--release")
+        rc = _run(v_cmd, cwd=ws.root, env=env)
+        if rc != 0:
+            print(f"error: vestrac failed compiling modules/{mod_name} for {isa}", file=sys.stderr)
+            return None
+
+        ld_cmd = [
+            str(ws.lld.path),
+            "-shared",
+            "-Bsymbolic",
+            "-z",
+            "now",
+            "-z",
+            "defs",
+            "--hash-style=sysv",
+            "-z",
+            "max-page-size=0x1000",
+            "--build-id=sha1",
+            "-T",
+            str(ld_script),
+            str(obj_path),
+            "-o",
+            str(ko_path),
+        ]
+        rc = _run(ld_cmd, cwd=ws.root, env=env)
+        if rc != 0:
+            print(f"error: ld.lld failed linking {mod_name}.ko for {isa}", file=sys.stderr)
+            return None
+
+        if not check_module_elf(ws, ko_path, isa):
+            return None
+        built[mod_name] = ko_path
+
+    print(f"  [OK] CheckModule ({isa}): built & verified {len(built)} zero-unsafe W^X .ko modules")
+    return built
+
+
 def build_kernel_isa(ws: WorkspaceEnv, isa: str, release: bool = True) -> Optional[Path]:
+    generate_kld_abi_hash(ws)
     if isa not in ISA_SPEC:
         print(f"error: unknown ISA '{isa}'", file=sys.stderr)
         return None
