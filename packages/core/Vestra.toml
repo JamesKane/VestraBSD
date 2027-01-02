@@ -48,6 +48,7 @@ arch       = { path = "../arch" }
 "core.power_islands" = ["src/power_islands.vst"]
 "core.power_thermal" = ["src/power_thermal.vst"]
 "core.power_cpu"     = ["src/power_cpu.vst"]
+"core.sysctl_reg"    = ["src/sysctl_reg.vst"]
 "core.m1_selftest"   = ["src/selftest.vst"]
 
 [build]

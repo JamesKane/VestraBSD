@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: BSD-2-Clause
+# Copyright (c) 2026, James R Kane
+#
+# Native host unit tests & 50,000-iteration fuzzer for Track G5
+# (`radeon_lib` + `radeon_lib.sim`: IP Discovery, VFCT/AtomBIOS, 4-level/2-level
+# GPUVM, Near/Far VRAM allocator, PM4/SDMA5/SI-DMA packets, IH 5.2.1, UAPI
+# codecs, MMR allow-lists, SI PowerPlay DPM planner, and RadeonSim).
+
+[package]
+name = "host_g5"
+targets = ["x86_64-linux", "aarch64-macos"]
+
+[dependencies]
+foundation = { path = "../../packages/foundation" }
+radeon_lib = { path = "../../packages/lib/radeon" }
+std        = { toolchain = true }
+
+[modules]
+"host_g5" = ["src/main.vst"]
+
+[[image]]
+name = "test_g5"
+kind = "program"
+main = "host_g5.main"
+panic = "abort"

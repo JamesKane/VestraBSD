@@ -15,6 +15,7 @@ import core.exec_sched
 import core.kld
 import drivers.panthor
 import drivers.pci
+import drivers.radeon
 import foundation.errno
 import foundation.kapi
 import foundation.log
@@ -189,6 +190,18 @@ func bridgeKldCallSym(_ name: Span[UInt8], _ len: Int, _ arg: UInt64) -> (Bool, 
         if text.equal(sub, "vb_panthor_detach".bytes()) {
             return (true, 0)
         }
+        if text.equal(sub, "vb_radeon_attach".bytes()) {
+            let rc: UInt64 = do {
+                try radeon.radeonAttach(parentLeaseId: arg.toWrapping[UInt32]())
+                0
+            } catch let e {
+                e.code.to[UInt64]()
+            }
+            return (true, rc)
+        }
+        if text.equal(sub, "vb_radeon_detach".bytes()) {
+            return (true, 0)
+        }
     }
     kld.kldCallExportedSym(name: name, len: len, arg: arg)
 }
@@ -231,6 +244,9 @@ public func sysKldUnload(fileid: Int32, flags: Int32) using exec_sched.Sleepable
         if let ns = info.name.span().slice(from: 0, to: info.nameLen) {
             if text.equal(ns, "panthor".bytes()) && panthor.panthorIsActive() {
                 let _ = try? panthor.panthorUnbind()
+            }
+            if text.equal(ns, "amdgpu".bytes()) && radeon.radeonIsActive() {
+                let _ = try? radeon.radeonUnbind()
             }
         }
     }

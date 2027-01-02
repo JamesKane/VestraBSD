@@ -22,8 +22,8 @@ import svc_accel.accel_svc
 import vfs.fd
 import vfs.vnode
 
-func putBuf32(_ b: inout [256]UInt8, off: Int, v: UInt32) {
-    if off &+ 3 < 256 {
+func putBuf32(_ b: inout [512]UInt8, off: Int, v: UInt32) {
+    if off &+ 3 < 512 {
         b[off] = (v & 0xff).toWrapping[UInt8]()
         b[off &+ 1] = ((v >> 8) & 0xff).toWrapping[UInt8]()
         b[off &+ 2] = ((v >> 16) & 0xff).toWrapping[UInt8]()
@@ -31,7 +31,7 @@ func putBuf32(_ b: inout [256]UInt8, off: Int, v: UInt32) {
     }
 }
 
-func putBuf64(_ b: inout [256]UInt8, off: Int, v: UInt64) {
+func putBuf64(_ b: inout [512]UInt8, off: Int, v: UInt64) {
     putBuf32(&b, off: off, v: (v & 0xffff_ffff).toWrapping[UInt32]())
     putBuf32(&b, off: off &+ 4, v: (v >> 32).toWrapping[UInt32]())
 }
@@ -158,6 +158,15 @@ func uCopyOutCb(_ ua: UInt64, _ src: Span[UInt8], _ len: Int) -> Bool {
     uaccess.archCopyOut(ua, src: src, len: len)
 }
 
+func installSyncFileFdCb(_ fid: UInt32) -> (errno.Errno?, Int32) {
+    do {
+        let fdNum = try installSyncFileFd(fenceId: fid)
+        (nil, fdNum)
+    } catch let e {
+        (e, -1)
+    }
+}
+
 // MARK: - DRM ('d') Ioctl Dispatch with Struct Versioning
 
 public func handleDrmIoctl(
@@ -175,11 +184,11 @@ public func handleDrmIoctl(
     let userLen = ((com >> 16) & 0x1fff).to[Int]()
     let isIn = (com & 0x8000_0000) != 0
     let isOut = (com & 0x4000_0000) != 0
-    let copyLen = if userLen > 256 { 256 } else { userLen }
+    let copyLen = if userLen > 512 { 512 } else { userLen }
 
     // DRM struct versioning: zero-extend shorter caller structs on copy-in;
     // bound copy-out to `copyLen` bytes.
-    var buf: [256]UInt8 = [0; 256]
+    var buf: [512]UInt8 = [0; 512]
     if isIn && copyLen > 0 {
         var inSp = buf.mutSpan()
         if !uaccess.archCopyIn(dataPtr, dst: &inSp, len: copyLen) {
@@ -377,6 +386,7 @@ public func handleDrmIoctl(
             count: cnt,
             useTimeline: false,
             waitAll: (flags & 1) != 0,
+            waitForSubmit: (flags & 2) != 0,
             timeoutAbsNs: timeoutNs
         )
         putBuf32(&buf, off: 24, v: first)
@@ -402,6 +412,7 @@ public func handleDrmIoctl(
             count: cnt,
             useTimeline: true,
             waitAll: (flags & 1) != 0,
+            waitForSubmit: (flags & 2) != 0,
             timeoutAbsNs: timeoutNs
         )
         putBuf32(&buf, off: 32, v: first)
@@ -517,7 +528,8 @@ public func handleDrmIoctl(
                 gemInsert: accel_svc.drmClientInsertGemCb,
                 gemLookup: accel_svc.drmClientLookupGemCb,
                 syncobjGetFence: accel_svc.drmSyncobjGetFenceCb,
-                syncobjSetFence: accel_svc.drmSyncobjSetFenceCb
+                syncobjSetFence: accel_svc.drmSyncobjSetFenceCb,
+                installSyncFileFd: installSyncFileFdCb
             )
             var argSp = buf.mutSpan()
             if let err = privFn(dev.drvCtx, icx, nr, &argSp, copyLen) {
@@ -672,7 +684,7 @@ public func handleMediaIoctl(
 
     if nr == drm.MEDIA_NR_QUERY_CAPS {
         let (freqKhz, budgetMw, qosTier) = power_thermal.thermalGetEngineState(kind: .vpu)
-        var buf: [256]UInt8 = [0; 256]
+        var buf: [512]UInt8 = [0; 512]
         putBuf32(&buf, off: 0, v: 1)
         putBuf32(&buf, off: 4, v: dev.codecMask)
         putBuf32(&buf, off: 8, v: dev.formatMask)
@@ -694,7 +706,7 @@ public func handleMediaIoctl(
 
     if nr == drm.MEDIA_NR_SUBMIT_DECODE {
         let decFn = if let f = dev.decode { f } else { throw errno.ENXIO }
-        var buf: [256]UInt8 = [0; 256]
+        var buf: [512]UInt8 = [0; 512]
         var bSp = buf.mutSpan()
         if !uaccess.archCopyIn(dataPtr, dst: &bSp, len: 56) {
             throw errno.EFAULT
@@ -766,7 +778,7 @@ public func handleNpuIoctl(
 
     if nr == drm.NPU_NR_QUERY_CAPS {
         let (freqKhz, budgetMw, qosTier) = power_thermal.thermalGetEngineState(kind: .npu)
-        var buf: [256]UInt8 = [0; 256]
+        var buf: [512]UInt8 = [0; 512]
         putBuf32(&buf, off: 0, v: 1)
         putBuf32(&buf, off: 4, v: dev.topsX10)
         putBuf32(&buf, off: 8, v: freqKhz)
@@ -785,7 +797,7 @@ public func handleNpuIoctl(
 
     if nr == drm.NPU_NR_SUBMIT_JOB {
         let subFn = if let f = dev.submit { f } else { throw errno.ENXIO }
-        var buf: [256]UInt8 = [0; 256]
+        var buf: [512]UInt8 = [0; 512]
         var bSp = buf.mutSpan()
         if !uaccess.archCopyIn(dataPtr, dst: &bSp, len: 32) {
             throw errno.EFAULT

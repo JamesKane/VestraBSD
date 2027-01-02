@@ -4,7 +4,10 @@
 // Layer 4 Zero-Unsafe DRM & Accelerator Device Registry, Minor Allocator,
 // vt(4) Master Hand-Over, Seamless UEFI GOP Hand-Over, Telemetry, and
 // Forced Mid-Stream Unbind Coordinator (Track G1-G2, docs/lld/drm-core.md,
-// docs/lld/drm-buffers.md).
+// docs/lld/drm-buffers.md). Owns the dynamic `hw.dri.*` sysctl subtree
+// (Track G5, docs/lld/radeon.md §4): aggregate counters plus per-device
+// `hw.dri.<slot>.{name,busid,modesetting}` registered through `core.sysctl_reg`
+// on `accelDrmRegister` and removed on `accelDrmUnregister`.
 
 module drivers.accel_core
 forbid RawMemory, Mmio, Asm, Extern
@@ -14,6 +17,7 @@ import core.accel_buf
 import core.accel_fence
 import core.exec_sched
 import core.lease
+import core.sysctl_reg
 import foundation.errno
 import foundation.log
 import foundation.sync
@@ -47,6 +51,8 @@ public struct DrmIoctlCtx {
     public var syncobjGetFence: (fn(UInt32, UInt32, Bool, UInt64) -> (Bool, UInt32))?
     // syncobjSetFence(clientId, handle, timeline, point, fenceId) -> errOpt
     public var syncobjSetFence: (fn(UInt32, UInt32, Bool, UInt64, UInt32) -> errno.Errno?)?
+    // installSyncFileFd(fenceId) -> (errOpt, fdNum)
+    public var installSyncFileFd: (fn(UInt32) -> (errno.Errno?, Int32))?
 
     public comptime static func empty() -> DrmIoctlCtx {
         DrmIoctlCtx(
@@ -58,7 +64,8 @@ public struct DrmIoctlCtx {
             gemInsert: nil,
             gemLookup: nil,
             syncobjGetFence: nil,
-            syncobjSetFence: nil
+            syncobjSetFence: nil,
+            installSyncFileFd: nil
         )
     }
 }
@@ -314,6 +321,7 @@ struct AccelRegState {
     var npuDevs: [4]NpuDevDesc
     var nextCardMinor: UInt32
     var nextRenderMinor: UInt32
+    var sysctlInited: Bool
     var fwfbHandedOver: Bool
     var vtMasterActive: Bool
     var lastUnbindLedgerRem: UInt32
@@ -336,6 +344,7 @@ struct AccelRegState {
             npuDevs: [NpuDevDesc.empty(); 4],
             nextCardMinor: 0,
             nextRenderMinor: 128,
+            sysctlInited: false,
             fwfbHandedOver: false,
             vtMasterActive: true,
             lastUnbindLedgerRem: 0,
@@ -517,50 +526,52 @@ public func accelRegisterFwfbRetire(_ fnPtr: fn() using exec_sched.Sleepable -> 
     gAccel.withLock({ st => st.fwfbRetireFn = fnPtr })
 }
 
+func cardMinorUsedLocked(_ st: inout AccelRegState, _ m: UInt32) -> Bool {
+    var j: Int = 0
+    while j < ACCEL_MAX_DRM {
+        if st.devs[j].active && st.devs[j].hasCard && st.devs[j].cardMinor == m {
+            return true
+        }
+        j = j &+ 1
+    }
+    false
+}
+
+func renderMinorUsedLocked(_ st: inout AccelRegState, _ m: UInt32) -> Bool {
+    var j: Int = 0
+    while j < ACCEL_MAX_DRM {
+        if st.devs[j].active && st.devs[j].hasRender && st.devs[j].renderMinor == m {
+            return true
+        }
+        j = j &+ 1
+    }
+    false
+}
+
+// Lowest free `/dev/dri/card<N>` minor; never hands out a minor still in use.
 func allocCardMinorLocked(_ st: inout AccelRegState) -> UInt32 {
     var m: UInt32 = 0
-    while m < 64 {
-        var used = false
-        var j: Int = 0
-        while j < ACCEL_MAX_DRM {
-            if st.devs[j].active && st.devs[j].hasCard && st.devs[j].cardMinor == m {
-                used = true
-                break
-            }
-            j = j &+ 1
-        }
-        if !used {
+    while m < 128 {
+        if !cardMinorUsedLocked(&st, m) {
             if m >= st.nextCardMinor { st.nextCardMinor = m &+ 1 }
             return m
         }
         m = m &+ 1
     }
-    let out = st.nextCardMinor
-    st.nextCardMinor = out &+ 1
-    out
+    DRM_MINOR_NONE
 }
 
+// Lowest free `/dev/dri/renderD<N>` minor (128..255); never hands out a minor still in use.
 func allocRenderMinorLocked(_ st: inout AccelRegState) -> UInt32 {
     var m: UInt32 = 128
-    while m < 192 {
-        var used = false
-        var j: Int = 0
-        while j < ACCEL_MAX_DRM {
-            if st.devs[j].active && st.devs[j].hasRender && st.devs[j].renderMinor == m {
-                used = true
-                break
-            }
-            j = j &+ 1
-        }
-        if !used {
+    while m < 256 {
+        if !renderMinorUsedLocked(&st, m) {
             if m >= st.nextRenderMinor { st.nextRenderMinor = m &+ 1 }
             return m
         }
         m = m &+ 1
     }
-    let out = st.nextRenderMinor
-    st.nextRenderMinor = out &+ 1
-    out
+    DRM_MINOR_NONE
 }
 
 public func accelDrmRegister(_ devIn: DrmDevDesc) throws(errno.Errno) -> UInt32 {
@@ -571,18 +582,26 @@ public func accelDrmRegister(_ devIn: DrmDevDesc) throws(errno.Errno) -> UInt32 
                 var d = devIn.clone()
                 d.active = true
                 d.slotIdx = i.toWrapping[UInt32]()
+                // A requested minor that is already taken falls back to the lowest free one,
+                // so two devices never publish the same /dev/dri node.
                 if d.hasCard {
-                    if d.cardMinor == DRM_MINOR_NONE {
+                    if d.cardMinor == DRM_MINOR_NONE || cardMinorUsedLocked(&st, d.cardMinor) {
                         d.cardMinor = allocCardMinorLocked(&st)
                     } else if d.cardMinor >= st.nextCardMinor {
                         st.nextCardMinor = d.cardMinor &+ 1
                     }
+                    if d.cardMinor == DRM_MINOR_NONE {
+                        return (-2, false, DRM_MINOR_NONE, false, DRM_MINOR_NONE, nil)
+                    }
                 }
                 if d.hasRender {
-                    if d.renderMinor == DRM_MINOR_NONE {
+                    if d.renderMinor == DRM_MINOR_NONE || renderMinorUsedLocked(&st, d.renderMinor) {
                         d.renderMinor = allocRenderMinorLocked(&st)
                     } else if d.renderMinor >= st.nextRenderMinor {
                         st.nextRenderMinor = d.renderMinor &+ 1
+                    }
+                    if d.renderMinor == DRM_MINOR_NONE {
+                        return (-2, false, DRM_MINOR_NONE, false, DRM_MINOR_NONE, nil)
                     }
                 }
                 let hc = d.hasCard
@@ -602,11 +621,15 @@ public func accelDrmRegister(_ devIn: DrmDevDesc) throws(errno.Errno) -> UInt32 
     if let hook = pubHook {
         hook(hasCard, cMinor, hasRender, rMinor)
     }
-    slot.toWrapping[UInt32]()
+    let slotU = slot.toWrapping[UInt32]()
+    accelDriRegisterSlot(slotU, leaseId: devIn.leaseId)
+    slotU
 }
 
 public func accelDrmUnregister(_ slotIdx: UInt32) {
     if slotIdx.to[Int]() >= ACCEL_MAX_DRM { return }
+    // Remove hw.dri.<slot>.* (draining in-flight handlers) before the slot can be reused.
+    let _ = sysctl_reg.sysctlUnregisterOwner(accelDriSlotOwner(slotIdx))
     let (had, hasCard, cMinor, hasRender, rMinor, unpubHook): (Bool, Bool, UInt32, Bool, UInt32, (fn(Bool, UInt32, Bool, UInt32) -> Unit)?) = gAccel.withLock({ st =>
         let idx = slotIdx.to[Int]()
         if !st.devs[idx].active {
@@ -833,6 +856,138 @@ public func accelGetTelemetry() -> AccelTelemetry {
         }
     })
     out
+}
+
+// MARK: - Dynamic `hw.dri.*` Sysctls (core.sysctl_reg)
+
+const DRI_OWNER_AGG: UInt64 = 0x4452_4900_0000_0100
+const DRI_OWNER_SLOT_BASE: UInt64 = 0x4452_4900_0000_0000
+
+const DRI_LEAF_NAME: UInt32 = 0
+const DRI_LEAF_BUSID: UInt32 = 1
+const DRI_LEAF_MODESETTING: UInt32 = 2
+
+const DRI_AGG_COUNT: UInt32 = 0
+const DRI_AGG_VT_MASTER: UInt32 = 1
+const DRI_AGG_ACTIVE_DMABUFS: UInt32 = 2
+const DRI_AGG_ACTIVE_FENCES: UInt32 = 3
+const DRI_AGG_HANDOFFS: UInt32 = 4
+const DRI_AGG_CPU_COPY_BYTES: UInt32 = 5
+const DRI_AGG_DISP_FLIPS: UInt32 = 6
+const DRI_AGG_GPU_FRAMES: UInt32 = 7
+const DRI_AGG_FWFB_HANDOVER: UInt32 = 8
+const DRI_AGG_UNBIND_REM: UInt32 = 9
+const DRI_AGG_ENGINES: UInt32 = 10
+const DRI_AGG_VPU_FRAMES: UInt32 = 11
+const DRI_AGG_NPU_JOBS: UInt32 = 12
+
+func accelDriSlotOwner(_ slot: UInt32) -> UInt64 {
+    DRI_OWNER_SLOT_BASE &+ slot.to[UInt64]()
+}
+
+func driSlotSysctl(
+    _ ctx: UInt64,
+    _ arg: UInt32,
+    _ out: inout MutSpan[UInt8],
+    _ input: Span[UInt8]
+) using exec_sched.Sleepable -> (errno.Errno?, Int) {
+    let _ = input
+    let d = if let dev = accelDrmGetSlot(ctx.toWrapping[Int]()) { dev } else { return (errno.ENXIO, 0) }
+    if arg == DRI_LEAF_NAME {
+        return sysctl_reg.sysctlOutBytes(&out, d.name.span().slice(from: 0, to: d.nameLen) ?? d.name.span())
+    }
+    if arg == DRI_LEAF_BUSID {
+        return sysctl_reg.sysctlOutBytes(&out, d.busid.span().slice(from: 0, to: d.busidLen) ?? d.busid.span())
+    }
+    if arg == DRI_LEAF_MODESETTING {
+        return sysctl_reg.sysctlOutI32(&out, if d.hasCard { 1 } else { 0 })
+    }
+    (errno.ENOENT, 0)
+}
+
+func accelDriRegisterSlot(_ slot: UInt32, leaseId: UInt32) {
+    let owner = accelDriSlotOwner(slot)
+    let _ = try? sysctl_reg.sysctlRegisterUnit(
+        prefix: "hw.dri", unit: slot, leaf: "name", descr: "DRM device driver name",
+        kind: sysctl_reg.SYSCTL_TYPE_STRING, flags: sysctl_reg.SYSCTL_RD,
+        handler: driSlotSysctl, ctx: slot.to[UInt64](), arg: DRI_LEAF_NAME, owner: owner, leaseId: leaseId
+    )
+    let _ = try? sysctl_reg.sysctlRegisterUnit(
+        prefix: "hw.dri", unit: slot, leaf: "busid", descr: "DRM device bus identifier",
+        kind: sysctl_reg.SYSCTL_TYPE_STRING, flags: sysctl_reg.SYSCTL_RD,
+        handler: driSlotSysctl, ctx: slot.to[UInt64](), arg: DRI_LEAF_BUSID, owner: owner, leaseId: leaseId
+    )
+    let _ = try? sysctl_reg.sysctlRegisterUnit(
+        prefix: "hw.dri", unit: slot, leaf: "modesetting", descr: "DRM device KMS modesetting enabled",
+        kind: sysctl_reg.SYSCTL_TYPE_INT, flags: sysctl_reg.SYSCTL_RD,
+        handler: driSlotSysctl, ctx: slot.to[UInt64](), arg: DRI_LEAF_MODESETTING, owner: owner, leaseId: leaseId
+    )
+}
+
+func driAggSysctl(
+    _ ctx: UInt64,
+    _ arg: UInt32,
+    _ out: inout MutSpan[UInt8],
+    _ input: Span[UInt8]
+) using exec_sched.Sleepable -> (errno.Errno?, Int) {
+    let _ = ctx; let _ = input
+    if arg == DRI_AGG_ENGINES {
+        var ebuf: [256]UInt8 = [0; 256]
+        var eSp = ebuf.mutSpan()
+        let elen = accelFormatEngines(out: &eSp)
+        return sysctl_reg.sysctlOutBytes(&out, ebuf.span().slice(from: 0, to: elen) ?? ebuf.span())
+    }
+    let tel = accelGetTelemetry()
+    if arg == DRI_AGG_COUNT { return sysctl_reg.sysctlOutU32(&out, tel.drmCount) }
+    if arg == DRI_AGG_VT_MASTER { return sysctl_reg.sysctlOutU32(&out, if tel.vtMasterActive { 1 } else { 0 }) }
+    if arg == DRI_AGG_ACTIVE_DMABUFS { return sysctl_reg.sysctlOutU32(&out, tel.activeDmabufs) }
+    if arg == DRI_AGG_ACTIVE_FENCES { return sysctl_reg.sysctlOutU32(&out, tel.activeFences) }
+    if arg == DRI_AGG_HANDOFFS { return sysctl_reg.sysctlOutU64(&out, tel.zeroCopyHandoffs) }
+    if arg == DRI_AGG_CPU_COPY_BYTES { return sysctl_reg.sysctlOutU64(&out, tel.cpuCopyBytes) }
+    if arg == DRI_AGG_DISP_FLIPS { return sysctl_reg.sysctlOutU64(&out, tel.dispFlips) }
+    if arg == DRI_AGG_GPU_FRAMES { return sysctl_reg.sysctlOutU64(&out, tel.gpuFrames) }
+    if arg == DRI_AGG_FWFB_HANDOVER { return sysctl_reg.sysctlOutU32(&out, if tel.fwfbHandedOver { 1 } else { 0 }) }
+    if arg == DRI_AGG_UNBIND_REM { return sysctl_reg.sysctlOutU32(&out, tel.lastUnbindLedgerRem) }
+    if arg == DRI_AGG_VPU_FRAMES { return sysctl_reg.sysctlOutU64(&out, tel.vpuFrames) }
+    if arg == DRI_AGG_NPU_JOBS { return sysctl_reg.sysctlOutU64(&out, tel.npuJobs) }
+    (errno.ENOENT, 0)
+}
+
+func driAggRegister(_ leaf: Str, _ descr: Str, _ kind: UInt32, _ arg: UInt32) {
+    var nb = sysctl_reg.SysctlName.empty()
+    nb.appendStr("hw.dri.")
+    nb.appendStr(leaf)
+    if let nm = nb.buf.span().slice(from: 0, to: nb.len) {
+        let _ = try? sysctl_reg.sysctlRegister(
+            name: nm, descr: descr, kind: kind, flags: sysctl_reg.SYSCTL_RD,
+            handler: driAggSysctl, ctx: 0, arg: arg, owner: DRI_OWNER_AGG, leaseId: lease.LEASE_NONE
+        )
+    }
+}
+
+// Registers the aggregate `hw.dri.*` counters once at boot (idempotent).
+public func accelSysctlInit() {
+    let first = gAccel.withLock({ st =>
+        let f = !st.sysctlInited
+        st.sysctlInited = true
+        f
+    })
+    if !first { return }
+    let u32 = sysctl_reg.SYSCTL_TYPE_UINT
+    let u64 = sysctl_reg.SYSCTL_TYPE_U64
+    driAggRegister("count", "Number of native DRM devices", u32, DRI_AGG_COUNT)
+    driAggRegister("vt_master", "vt(4) holds DRM master on the console card", u32, DRI_AGG_VT_MASTER)
+    driAggRegister("active_dmabufs", "Live dma-buf objects", u32, DRI_AGG_ACTIVE_DMABUFS)
+    driAggRegister("active_fences", "Live dma-fence objects", u32, DRI_AGG_ACTIVE_FENCES)
+    driAggRegister("zero_copy_handoffs", "Zero-copy buffer hand-offs between engines", u64, DRI_AGG_HANDOFFS)
+    driAggRegister("cpu_copy_bytes", "Bytes copied by the CPU between engines", u64, DRI_AGG_CPU_COPY_BYTES)
+    driAggRegister("disp_flips", "Display atomic commits", u64, DRI_AGG_DISP_FLIPS)
+    driAggRegister("gpu_frames", "GPU jobs completed", u64, DRI_AGG_GPU_FRAMES)
+    driAggRegister("fwfb_handed_over", "Firmware framebuffer handed over to a native driver", u32, DRI_AGG_FWFB_HANDOVER)
+    driAggRegister("last_unbind_ledger_rem", "Lease grants left by the last forced unbind", u32, DRI_AGG_UNBIND_REM)
+    driAggRegister("engines", "Registered DRM engines and their minors", sysctl_reg.SYSCTL_TYPE_STRING, DRI_AGG_ENGINES)
+    driAggRegister("vpu_frames", "Video frames decoded", u64, DRI_AGG_VPU_FRAMES)
+    driAggRegister("npu_jobs", "NPU jobs completed", u64, DRI_AGG_NPU_JOBS)
 }
 
 func appendU32Dec(_ out: inout MutSpan[UInt8], _ pos: inout Int, _ v: UInt32) {

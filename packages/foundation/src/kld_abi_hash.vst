@@ -169,7 +169,7 @@ public comptime func kldComputeAbiHash(_ fp: KldAbiFingerprint) -> UInt64 {
 public comptime func vbModuleAbiFingerprint() -> KldAbiFingerprint {
     comptime if cfg.arch == .x86_64 {
         KldAbiFingerprint(
-            compilerVersion: "vestrac 0.5.0-phase5:a264ad02a695",
+            compilerVersion: "vestrac 0.5.0-phase5:a18464b10658",
             target: "vestrabsd-amd64;base=x86_64-freestanding;os=freestanding;guard=16384;tls=false",
             processorBaseline: "x86-64",
             stackFactor: 1,
@@ -180,7 +180,7 @@ public comptime func vbModuleAbiFingerprint() -> KldAbiFingerprint {
         )
     } else if cfg.arch == .aarch64 {
         KldAbiFingerprint(
-            compilerVersion: "vestrac 0.5.0-phase5:a264ad02a695",
+            compilerVersion: "vestrac 0.5.0-phase5:a18464b10658",
             target: "vestrabsd-arm64;base=aarch64-freestanding;os=freestanding;guard=16384;tls=false",
             processorBaseline: "armv8.2-a",
             stackFactor: 1,
@@ -191,7 +191,7 @@ public comptime func vbModuleAbiFingerprint() -> KldAbiFingerprint {
         )
     } else {
         KldAbiFingerprint(
-            compilerVersion: "vestrac 0.5.0-phase5:a264ad02a695",
+            compilerVersion: "vestrac 0.5.0-phase5:a18464b10658",
             target: "vestrabsd-riscv64;base=riscv64-freestanding;os=freestanding;guard=16384;tls=false",
             processorBaseline: "rv64gc-lp64d",
             stackFactor: 1,

@@ -1,0 +1,2202 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Layer 2 Pure Zero-Unsafe Radeon RDNA2 (Raphael, Navi 22) & Southern Islands
+// (Tahiti XT / FirePro D700) Hardware Engine (Track G5, docs/lld/radeon.md §3).
+// Ported from ModernBSD `lib/src/radeon.c` (3af2ef1): same constants, register
+// offsets, byte layouts, bounds checks, and policies.
+// Compiled identically for kernel, host tests, 50k fuzz, and check/ models.
+// Zero unsafe capabilities; zero floating-point operations; zero allocation.
+//
+// Covers:
+//   - PCI ID & part classification, amdgpu 3.64 UAPI struct encoders (DeviceInfo,
+//     HwIpInfo, memory_info, vram_gtt, firmware, MMR_ALLOW lists)
+//   - IP Discovery 10 KiB binary table parser & synthetic table builder
+//   - ACPI VFCT two-pass bus-matching extractor & AtomBIOS VBIOS parser
+//   - RDNA2 4-level 48-bit GPUVM (8 MiB fragments + 2 MiB large PDEs)
+//   - Southern Islands 2-level 256 GiB GPUVM (8 MiB fragments, shadow compare)
+//   - Near/Far coalescing VRAM allocator with Reach placement rules
+//   - PM4 (RDNA2 + SI) & SDMA 5.2 & SI DMA 1.0 packet builders + IH 5.2.1 codec
+//   - Southern Islands PowerPlay DPM policy (D700 thermal & Mac Pro plimit)
+
+module radeon_lib
+forbid RawMemory, Mmio, Asm, Extern
+
+import foundation.errno
+
+// MARK: - PCI Vendor/Device IDs & Parts
+
+public const PCI_VENDOR_AMD: UInt16  = 0x1002
+public const PCI_DEV_RAPHAEL: UInt16 = 0x164e // Radeon 610M (RDNA2 APU, X870E)
+public const PCI_DEV_NAVI22: UInt16  = 0x73df // RX 6700/6750 XT (RDNA2 dGPU, Z690)
+public const PCI_DEV_TAHITI: UInt16  = 0x6798 // FirePro D700 / HD 7970 (SI GCN 1.0)
+
+public enum Part: UInt8 {
+    case raphael = 0
+    case navi22  = 1
+    case tahiti  = 2
+}
+derive(Eq) for Part
+
+public func matchPci(vendor: UInt16, device: UInt16) -> Part? {
+    if vendor != PCI_VENDOR_AMD { return nil }
+    if device == PCI_DEV_RAPHAEL { return Part.raphael }
+    if device == PCI_DEV_NAVI22 || device == 0x73d5 || device == 0x73d3 { return Part.navi22 }
+    if device == PCI_DEV_TAHITI || device == 0x679a || device == 0x679e { return Part.tahiti }
+    nil
+}
+
+public func partName(_ part: Part) -> StrConst {
+    match part {
+        case .raphael: "Radeon 610M (Raphael, RDNA2 GC 10.3.6)"
+        case .navi22:  "Radeon RX 6750 XT (Navi 22, RDNA2 GC 10.3.2)"
+        case .tahiti:  "FirePro D700 (Tahiti XT, Southern Islands GCN 1.0)"
+    }
+}
+
+public func isRdna2(_ part: Part) -> Bool {
+    part == Part.raphael || part == Part.navi22
+}
+
+// MARK: - amdgpu 3.64 UAPI Constants
+
+public const AMDGPU_CMD_GEM_CREATE: UInt8       = 0x00
+public const AMDGPU_CMD_GEM_MMAP: UInt8         = 0x01
+public const AMDGPU_CMD_CTX: UInt8              = 0x02
+public const AMDGPU_CMD_BO_LIST: UInt8          = 0x03
+public const AMDGPU_CMD_CS: UInt8               = 0x04
+public const AMDGPU_CMD_INFO: UInt8             = 0x05
+public const AMDGPU_CMD_GEM_METADATA: UInt8     = 0x06
+public const AMDGPU_CMD_GEM_WAIT_IDLE: UInt8    = 0x07
+public const AMDGPU_CMD_GEM_VA: UInt8           = 0x08
+public const AMDGPU_CMD_WAIT_CS: UInt8          = 0x09
+public const AMDGPU_CMD_GEM_OP: UInt8           = 0x10
+public const AMDGPU_CMD_GEM_USERPTR: UInt8      = 0x11
+public const AMDGPU_CMD_WAIT_FENCES: UInt8      = 0x12
+public const AMDGPU_CMD_VM: UInt8               = 0x13
+public const AMDGPU_CMD_FENCE_TO_HANDLE: UInt8  = 0x14
+public const AMDGPU_CMD_USERQ: UInt8            = 0x16
+public const AMDGPU_CMD_USERQ_SIGNAL: UInt8     = 0x17
+public const AMDGPU_CMD_USERQ_WAIT: UInt8       = 0x18
+
+public const AMDGPU_DOMAIN_CPU: UInt64  = 0x1
+public const AMDGPU_DOMAIN_GTT: UInt64  = 0x2
+public const AMDGPU_DOMAIN_VRAM: UInt64 = 0x4
+
+public const AMDGPU_GEM_CPU_ACCESS_REQUIRED: UInt64 = 1 << 0
+public const AMDGPU_GEM_NO_CPU_ACCESS: UInt64       = 1 << 1
+public const AMDGPU_GEM_CPU_GTT_USWC: UInt64        = 1 << 2
+public const AMDGPU_GEM_VM_ALWAYS_VALID: UInt64     = 1 << 6
+
+public const AMDGPU_IP_GFX: UInt32     = 0
+public const AMDGPU_IP_COMPUTE: UInt32 = 1
+public const AMDGPU_IP_DMA: UInt32     = 2
+
+public const AMDGPU_CTX_OP_ALLOC: UInt32             = 1
+public const AMDGPU_CTX_OP_FREE: UInt32              = 2
+public const AMDGPU_CTX_OP_QUERY: UInt32             = 3
+public const AMDGPU_CTX_OP_QUERY2: UInt32            = 4
+public const AMDGPU_CTX_OP_GET_STABLE_PSTATE: UInt32 = 5
+public const AMDGPU_CTX_OP_SET_STABLE_PSTATE: UInt32 = 6
+
+public const AMDGPU_CTX_STATE_RESET: UInt64     = 1 << 0
+public const AMDGPU_CTX_STATE_VRAM_LOST: UInt64 = 1 << 1
+public const AMDGPU_CTX_STATE_GUILTY: UInt64    = 1 << 2
+
+public const AMDGPU_BO_LIST_CREATE: UInt32  = 0
+public const AMDGPU_BO_LIST_DESTROY: UInt32 = 1
+public const AMDGPU_BO_LIST_UPDATE: UInt32  = 2
+
+public const AMDGPU_CHUNK_IB: UInt32                    = 0x01
+public const AMDGPU_CHUNK_FENCE: UInt32                 = 0x02
+public const AMDGPU_CHUNK_DEPENDENCIES: UInt32          = 0x03
+public const AMDGPU_CHUNK_SYNCOBJ_IN: UInt32            = 0x04
+public const AMDGPU_CHUNK_SYNCOBJ_OUT: UInt32           = 0x05
+public const AMDGPU_CHUNK_BO_HANDLES: UInt32            = 0x06
+public const AMDGPU_CHUNK_SCHED_DEPS: UInt32            = 0x07
+public const AMDGPU_CHUNK_SYNCOBJ_TIMELINE_WAIT: UInt32 = 0x08
+public const AMDGPU_CHUNK_SYNCOBJ_TIMELINE_SIGNAL: UInt32 = 0x09
+
+public const AMDGPU_VA_MAP: UInt32     = 1
+public const AMDGPU_VA_UNMAP: UInt32   = 2
+public const AMDGPU_VA_CLEAR: UInt32   = 3
+public const AMDGPU_VA_REPLACE: UInt32 = 4
+
+public const AMDGPU_INFO_ACCEL_WORKING: UInt32          = 0x00
+public const AMDGPU_INFO_CRTC_FROM_ID: UInt32           = 0x01
+public const AMDGPU_INFO_HW_IP_INFO: UInt32             = 0x02
+public const AMDGPU_INFO_HW_IP_COUNT: UInt32            = 0x03
+public const AMDGPU_INFO_TIMESTAMP: UInt32              = 0x05
+public const AMDGPU_INFO_FW_VERSION: UInt32             = 0x0e
+public const AMDGPU_INFO_NUM_BYTES_MOVED: UInt32        = 0x0f
+public const AMDGPU_INFO_VRAM_USAGE: UInt32             = 0x10
+public const AMDGPU_INFO_GTT_USAGE: UInt32              = 0x11
+public const AMDGPU_INFO_GDS_CONFIG: UInt32             = 0x13
+public const AMDGPU_INFO_VRAM_GTT: UInt32               = 0x14
+public const AMDGPU_INFO_READ_MMR_REG: UInt32           = 0x15
+public const AMDGPU_INFO_DEV_INFO: UInt32               = 0x16
+public const AMDGPU_INFO_VIS_VRAM_USAGE: UInt32         = 0x17
+public const AMDGPU_INFO_NUM_EVICTIONS: UInt32          = 0x18
+public const AMDGPU_INFO_MEMORY: UInt32                 = 0x19
+public const AMDGPU_INFO_VBIOS: UInt32                  = 0x1b
+public const AMDGPU_INFO_SENSOR: UInt32                 = 0x1d
+public const AMDGPU_INFO_NUM_VRAM_CPU_PAGE_FAULTS: UInt32 = 0x1e
+public const AMDGPU_INFO_VRAM_LOST_COUNTER: UInt32      = 0x1f
+public const AMDGPU_INFO_MAX_IBS: UInt32                = 0x22
+
+public const DEVICE_INFO_SIZE: Int = 440
+public const HW_IP_INFO_SIZE: Int  = 40
+public const MEMORY_INFO_SIZE: Int = 96
+public const VRAM_GTT_SIZE: Int    = 24
+public const FIRMWARE_INFO_SIZE: Int = 8
+
+// MARK: - Little-Endian & Checksum Helpers (bounds-safe: out-of-range reads give 0)
+
+func byteAt(_ s: Span[UInt8], _ off: Int) -> UInt8 {
+    if off < 0 { return 0 }
+    s.get(off) ?? 0
+}
+
+func rdLe16(_ s: Span[UInt8], _ off: Int) -> UInt16 {
+    byteAt(s, off).to[UInt16]() | (byteAt(s, off &+ 1).to[UInt16]() << 8)
+}
+
+func rdLe32(_ s: Span[UInt8], _ off: Int) -> UInt32 {
+    byteAt(s, off).to[UInt32]()
+        | (byteAt(s, off &+ 1).to[UInt32]() << 8)
+        | (byteAt(s, off &+ 2).to[UInt32]() << 16)
+        | (byteAt(s, off &+ 3).to[UInt32]() << 24)
+}
+
+func wrLe16(_ out: inout MutSpan[UInt8], _ off: Int, _ v: UInt16) {
+    if off >= 0 && off &+ 2 <= out.count {
+        out[off] = (v & 0xff).toWrapping[UInt8]()
+        out[off &+ 1] = ((v >> 8) & 0xff).toWrapping[UInt8]()
+    }
+}
+
+func wrLe32(_ out: inout MutSpan[UInt8], _ off: Int, _ v: UInt32) {
+    if off >= 0 && off &+ 4 <= out.count {
+        out[off] = (v & 0xff).toWrapping[UInt8]()
+        out[off &+ 1] = ((v >> 8) & 0xff).toWrapping[UInt8]()
+        out[off &+ 2] = ((v >> 16) & 0xff).toWrapping[UInt8]()
+        out[off &+ 3] = ((v >> 24) & 0xff).toWrapping[UInt8]()
+    }
+}
+
+func wrLe64(_ out: inout MutSpan[UInt8], _ off: Int, _ v: UInt64) {
+    wrLe32(&out, off, (v & 0xffff_ffff).toWrapping[UInt32]())
+    wrLe32(&out, off &+ 4, (v >> 32).toWrapping[UInt32]())
+}
+
+func wrByte(_ out: inout MutSpan[UInt8], _ off: Int, _ v: UInt8) {
+    if off >= 0 && off < out.count { out[off] = v }
+}
+
+// 16-bit byte-sum over `n` bytes at `off` (IP Discovery table checksum).
+func sum16(_ s: Span[UInt8], _ off: Int, _ n: Int) -> UInt16 {
+    var acc: UInt32 = 0
+    var i: Int = 0
+    while i < n {
+        acc = (acc &+ byteAt(s, off &+ i).to[UInt32]()) & 0xffff
+        i = i &+ 1
+    }
+    acc.toWrapping[UInt16]()
+}
+
+func zeroFill(_ out: inout MutSpan[UInt8], _ n: Int) {
+    var i: Int = 0
+    while i < n && i < out.count {
+        out[i] = 0
+        i = i &+ 1
+    }
+}
+
+// MARK: - amdgpu 3.64 Device Info (drm_amdgpu_info_device, 440 bytes)
+
+public struct DeviceInfo {
+    public var deviceId: UInt32
+    public var chipRev: UInt32
+    public var externalRev: UInt32
+    public var pciRev: UInt32
+    public var family: UInt32
+    public var numShaderEngines: UInt32
+    public var numShaderArraysPerEngine: UInt32
+    public var gpuCounterFreq: UInt32
+    public var maxEngineClock: UInt64
+    public var maxMemoryClock: UInt64
+    public var cuActiveNumber: UInt32
+    public var cuBitmap: [4][4]UInt32
+    public var enabledRbPipesMask: UInt32
+    public var numRbPipes: UInt32
+    public var numHwGfxContexts: UInt32
+    public var pcieGen: UInt32
+    public var idsFlags: UInt64
+    public var virtualAddressOffset: UInt64
+    public var virtualAddressMax: UInt64
+    public var virtualAddressAlignment: UInt32
+    public var pteFragmentSize: UInt32
+    public var gartPageSize: UInt32
+    public var ceRamSize: UInt32
+    public var vramType: UInt32
+    public var vramBitWidth: UInt32
+    public var waveFrontSize: UInt32
+    public var numShaderVisibleVgprs: UInt32
+    public var numCuPerSh: UInt32
+    public var numTccBlocks: UInt32
+    public var gsVgtTableDepth: UInt32
+    public var gsPrimBufferDepth: UInt32
+    public var maxGsWavesPerVgt: UInt32
+    public var pcieNumLanes: UInt32
+    public var highVaOffset: UInt64
+    public var highVaMax: UInt64
+    public var paScTileSteeringOverride: UInt32
+    public var tccDisabledMask: UInt32
+    public var minEngineClock: UInt64
+    public var minMemoryClock: UInt64
+
+    public comptime static func empty() -> DeviceInfo {
+        DeviceInfo(
+            deviceId: 0,
+            chipRev: 0,
+            externalRev: 0,
+            pciRev: 0,
+            family: 0,
+            numShaderEngines: 0,
+            numShaderArraysPerEngine: 0,
+            gpuCounterFreq: 0,
+            maxEngineClock: 0,
+            maxMemoryClock: 0,
+            cuActiveNumber: 0,
+            cuBitmap: [[0; 4]; 4],
+            enabledRbPipesMask: 0,
+            numRbPipes: 0,
+            numHwGfxContexts: 0,
+            pcieGen: 0,
+            idsFlags: 0,
+            virtualAddressOffset: 0,
+            virtualAddressMax: 0,
+            virtualAddressAlignment: 0,
+            pteFragmentSize: 0,
+            gartPageSize: 0,
+            ceRamSize: 0,
+            vramType: 0,
+            vramBitWidth: 0,
+            waveFrontSize: 0,
+            numShaderVisibleVgprs: 0,
+            numCuPerSh: 0,
+            numTccBlocks: 0,
+            gsVgtTableDepth: 0,
+            gsPrimBufferDepth: 0,
+            maxGsWavesPerVgt: 0,
+            pcieNumLanes: 0,
+            highVaOffset: 0,
+            highVaMax: 0,
+            paScTileSteeringOverride: 0,
+            tccDisabledMask: 0,
+            minEngineClock: 0,
+            minMemoryClock: 0
+        )
+    }
+}
+
+public struct HwIpInfo {
+    public var versionMajor: UInt32
+    public var versionMinor: UInt32
+    public var capabilities: UInt64
+    public var ibStartAlignment: UInt32
+    public var ibSizeAlignment: UInt32
+    public var availableRings: UInt32
+    public var ipDiscoveryVersion: UInt32
+
+    public comptime static func empty() -> HwIpInfo {
+        HwIpInfo(
+            versionMajor: 0,
+            versionMinor: 0,
+            capabilities: 0,
+            ibStartAlignment: 0,
+            ibSizeAlignment: 0,
+            availableRings: 0,
+            ipDiscoveryVersion: 0
+        )
+    }
+}
+
+public struct Heap {
+    public var total: UInt64
+    public var usable: UInt64
+    public var usage: UInt64
+    public var maxAllocation: UInt64
+}
+
+public func defaultDeviceInfo(_ part: Part) -> DeviceInfo {
+    var o = DeviceInfo.empty()
+    if part == Part.raphael {
+        o.deviceId = PCI_DEV_RAPHAEL.to[UInt32]()
+        o.chipRev = 1
+        o.externalRev = 2
+        o.pciRev = 0xc2
+        o.family = 149
+        o.numShaderEngines = 1
+        o.numShaderArraysPerEngine = 1
+        o.gpuCounterFreq = 100_000
+        o.maxEngineClock = 2_200_000
+        o.minEngineClock = 400_000
+        o.maxMemoryClock = 3_300_000
+        o.minMemoryClock = 3_300_000
+        o.cuActiveNumber = 2
+        o.cuBitmap[0][0] = 0x3
+        o.enabledRbPipesMask = 1
+        o.numRbPipes = 1
+        o.numHwGfxContexts = 8
+        o.pcieGen = 4
+        o.pcieNumLanes = 16
+        o.idsFlags = 0x11 // APU + gang submit
+        o.virtualAddressOffset = 0x10000
+        o.virtualAddressMax = 0x8000_0000_0000
+        o.virtualAddressAlignment = 4096
+        o.pteFragmentSize = 2 << 20
+        o.gartPageSize = 4096
+        o.ceRamSize = 65536
+        o.vramType = 10 // DDR5
+        o.vramBitWidth = 128
+        o.waveFrontSize = 32
+        o.numShaderVisibleVgprs = 1024
+        o.numCuPerSh = 2
+        o.numTccBlocks = 2
+        o.gsVgtTableDepth = 32
+        o.gsPrimBufferDepth = 1792
+        o.maxGsWavesPerVgt = 32
+        o.highVaOffset = 0xffff_8000_0000_0000
+        o.highVaMax = 0xffff_ffff_ffbf_0000
+    } else if part == Part.navi22 {
+        o.deviceId = PCI_DEV_NAVI22.to[UInt32]()
+        o.chipRev = 0
+        o.externalRev = 0x32
+        o.pciRev = 0xc0
+        o.family = 143
+        o.numShaderEngines = 2
+        o.numShaderArraysPerEngine = 2
+        o.gpuCounterFreq = 100_000
+        o.maxEngineClock = 2_600_000
+        o.minEngineClock = 500_000
+        o.maxMemoryClock = 1_124_000
+        o.minMemoryClock = 96_000
+        o.cuActiveNumber = 40
+        o.cuBitmap[0][0] = 0x3ff
+        o.cuBitmap[0][1] = 0x3ff
+        o.cuBitmap[1][0] = 0x3ff
+        o.cuBitmap[1][1] = 0x3ff
+        o.enabledRbPipesMask = 0xff
+        o.numRbPipes = 8
+        o.numHwGfxContexts = 8
+        o.pcieGen = 4
+        o.pcieNumLanes = 16
+        o.idsFlags = 0
+        o.virtualAddressOffset = 0x10000
+        o.virtualAddressMax = 0x8000_0000_0000
+        o.virtualAddressAlignment = 4096
+        o.pteFragmentSize = 4096 << LARGEST_FRAG // 8 MiB
+        o.gartPageSize = 4096
+        o.ceRamSize = 65536
+        o.vramType = 9 // GDDR6
+        o.vramBitWidth = 192
+        o.waveFrontSize = 32
+        o.numShaderVisibleVgprs = 1024
+        o.numCuPerSh = 10
+        o.numTccBlocks = 12
+        o.gsVgtTableDepth = 32
+        o.gsPrimBufferDepth = 1792
+        o.maxGsWavesPerVgt = 32
+        o.highVaOffset = 0xffff_8000_0000_0000
+        o.highVaMax = 0xffff_ffff_ffbf_0000
+    } else {
+        o.deviceId = PCI_DEV_TAHITI.to[UInt32]()
+        o.chipRev = 0
+        o.externalRev = 1
+        o.pciRev = 0x00
+        o.family = 110 // SI
+        o.numShaderEngines = 2
+        o.numShaderArraysPerEngine = 2
+        o.gpuCounterFreq = 27_000
+        o.maxEngineClock = 850_000
+        o.minEngineClock = 300_000
+        o.maxMemoryClock = 1_370_000
+        o.minMemoryClock = 150_000
+        o.cuActiveNumber = 32
+        o.cuBitmap[0][0] = 0xff
+        o.cuBitmap[0][1] = 0xff
+        o.cuBitmap[1][0] = 0xff
+        o.cuBitmap[1][1] = 0xff
+        o.enabledRbPipesMask = 0xff
+        o.numRbPipes = 8
+        o.numHwGfxContexts = 8
+        o.pcieGen = 3
+        o.pcieNumLanes = 16
+        o.idsFlags = 0
+        o.virtualAddressOffset = 0x10000
+        o.virtualAddressMax = (SI_VM_SPACE_PAGES * PAGE) - ((4 << 20) + 8192)
+        o.virtualAddressAlignment = 4096
+        o.pteFragmentSize = 4096 << LARGEST_FRAG // 8 MiB
+        o.gartPageSize = 4096
+        o.ceRamSize = 0x8000
+        o.vramType = 5 // GDDR5
+        o.vramBitWidth = 384
+        o.waveFrontSize = 64
+        o.numShaderVisibleVgprs = 256
+        o.numCuPerSh = 8
+        o.numTccBlocks = 12
+        o.maxGsWavesPerVgt = 32
+    }
+    o
+}
+
+public func encodeDeviceInfo(_ d: DeviceInfo) -> [440]UInt8 {
+    var b: [440]UInt8 = [0; 440]
+    var o = b.mutSpan()
+    wrLe32(&o, 0, d.deviceId)
+    wrLe32(&o, 4, d.chipRev)
+    wrLe32(&o, 8, d.externalRev)
+    wrLe32(&o, 12, d.pciRev)
+    wrLe32(&o, 16, d.family)
+    wrLe32(&o, 20, d.numShaderEngines)
+    wrLe32(&o, 24, d.numShaderArraysPerEngine)
+    wrLe32(&o, 28, d.gpuCounterFreq)
+    wrLe64(&o, 32, d.maxEngineClock)
+    wrLe64(&o, 40, d.maxMemoryClock)
+    wrLe32(&o, 48, d.cuActiveNumber)
+    var i: Int = 0
+    while i < 4 {
+        var j: Int = 0
+        while j < 4 {
+            wrLe32(&o, 56 &+ 16 &* i &+ 4 &* j, d.cuBitmap[i][j])
+            j = j &+ 1
+        }
+        i = i &+ 1
+    }
+    wrLe32(&o, 120, d.enabledRbPipesMask)
+    wrLe32(&o, 124, d.numRbPipes)
+    wrLe32(&o, 128, d.numHwGfxContexts)
+    wrLe32(&o, 132, d.pcieGen)
+    wrLe64(&o, 136, d.idsFlags)
+    wrLe64(&o, 144, d.virtualAddressOffset)
+    wrLe64(&o, 152, d.virtualAddressMax)
+    wrLe32(&o, 160, d.virtualAddressAlignment)
+    wrLe32(&o, 164, d.pteFragmentSize)
+    wrLe32(&o, 168, d.gartPageSize)
+    wrLe32(&o, 172, d.ceRamSize)
+    wrLe32(&o, 176, d.vramType)
+    wrLe32(&o, 180, d.vramBitWidth)
+    wrLe32(&o, 240, d.waveFrontSize)
+    wrLe32(&o, 244, d.numShaderVisibleVgprs)
+    wrLe32(&o, 248, d.numCuPerSh)
+    wrLe32(&o, 252, d.numTccBlocks)
+    wrLe32(&o, 256, d.gsVgtTableDepth)
+    wrLe32(&o, 260, d.gsPrimBufferDepth)
+    wrLe32(&o, 264, d.maxGsWavesPerVgt)
+    wrLe32(&o, 268, d.pcieNumLanes)
+    wrLe64(&o, 336, d.highVaOffset)
+    wrLe64(&o, 344, d.highVaMax)
+    wrLe32(&o, 352, d.paScTileSteeringOverride)
+    wrLe64(&o, 360, d.tccDisabledMask.to[UInt64]())
+    wrLe64(&o, 368, d.minEngineClock)
+    wrLe64(&o, 376, d.minMemoryClock)
+    b
+}
+
+public func encodeHwIp(_ ip: HwIpInfo) -> [40]UInt8 {
+    var b: [40]UInt8 = [0; 40]
+    var o = b.mutSpan()
+    wrLe32(&o, 0, ip.versionMajor)
+    wrLe32(&o, 4, ip.versionMinor)
+    wrLe64(&o, 8, ip.capabilities)
+    wrLe32(&o, 16, ip.ibStartAlignment)
+    wrLe32(&o, 20, ip.ibSizeAlignment)
+    wrLe32(&o, 24, ip.availableRings)
+    wrLe32(&o, 28, ip.ipDiscoveryVersion)
+    b
+}
+
+func wrHeap(_ o: inout MutSpan[UInt8], _ base: Int, _ h: Heap) {
+    wrLe64(&o, base, h.total)
+    wrLe64(&o, base &+ 8, h.usable)
+    wrLe64(&o, base &+ 16, h.usage)
+    wrLe64(&o, base &+ 24, h.maxAllocation)
+}
+
+public func encodeMemoryInfo(vram: Heap, visible: Heap, gtt: Heap) -> [96]UInt8 {
+    var b: [96]UInt8 = [0; 96]
+    var o = b.mutSpan()
+    wrHeap(&o, 0, vram)
+    wrHeap(&o, 32, visible)
+    wrHeap(&o, 64, gtt)
+    b
+}
+
+public func encodeVramGtt(vram: UInt64, visible: UInt64, gtt: UInt64) -> [24]UInt8 {
+    var b: [24]UInt8 = [0; 24]
+    var o = b.mutSpan()
+    wrLe64(&o, 0, vram)
+    wrLe64(&o, 8, visible)
+    wrLe64(&o, 16, gtt)
+    b
+}
+
+// drm_amdgpu_info_firmware { __u32 ver; __u32 feature; } (8 bytes).
+public const FW_VERSION_DEFAULT: UInt32 = 0x1c
+public const FW_FEATURE_DEFAULT: UInt32 = 38
+
+public func encodeFirmware(version: UInt32, feature: UInt32) -> [8]UInt8 {
+    var b: [8]UInt8 = [0; 8]
+    var o = b.mutSpan()
+    wrLe32(&o, 0, version)
+    wrLe32(&o, 4, feature)
+    b
+}
+
+func hwIp(_ maj: UInt32, _ min: UInt32, _ start: UInt32, _ size: UInt32, _ rings: UInt32, _ disc: UInt32) -> HwIpInfo {
+    HwIpInfo(
+        versionMajor: maj,
+        versionMinor: min,
+        capabilities: 0,
+        ibStartAlignment: start,
+        ibSizeAlignment: size,
+        availableRings: rings,
+        ipDiscoveryVersion: disc
+    )
+}
+
+public func hwIpForPart(_ part: Part, ipType: UInt32) -> HwIpInfo? {
+    if part == Part.tahiti {
+        if ipType == AMDGPU_IP_GFX { return hwIp(6, 0, 32, 32, 0x1, 0) }
+        if ipType == AMDGPU_IP_COMPUTE { return hwIp(6, 0, 32, 32, 0x3, 0) }
+        if ipType == AMDGPU_IP_DMA { return hwIp(1, 0, 256, 4, 0x3, 0) }
+        return nil
+    }
+    let gcDisc: UInt32 = if part == Part.raphael { 0x000a_0306 } else { 0x000a_0302 }
+    let dmaDisc: UInt32 = if part == Part.raphael { 0x0005_0206 } else { 0x0005_0202 }
+    if ipType == AMDGPU_IP_GFX { return hwIp(10, 0, 32, 32, 0x1, gcDisc) }
+    if ipType == AMDGPU_IP_COMPUTE { return hwIp(10, 0, 32, 32, 0xf, gcDisc) }
+    if ipType == AMDGPU_IP_DMA { return hwIp(5, 2, 256, 4, 0x1, dmaDisc) }
+    nil
+}
+
+// MARK: - READ_MMR_REG allow-lists (per part)
+
+public const MMR_GB_ADDR_CONFIG: UInt32 = 0x263e
+public const MMR_GRBM_STATUS: UInt32    = 0x2004
+
+const SI_LIVE_REGS: [12]UInt32 = [
+    0x2004, 0x2002, 0x2005, 0x2006, 0x394, 0x393,
+    0x340d, 0x360d, 0x21a0, 0x219d, 0x219e, 0x219c,
+]
+
+const RDNA2_LIVE_REGS: [18]UInt32 = [
+    0x2004, 0x2002, 0x2005, 0x2006, 0x200e, 0x200f,
+    0x1285, 0x1885, 0x21a0, 0x219d, 0x219e, 0x219c,
+    0x2087, 0x2088, 0x2089, 0x2084, 0x2085, 0x2086,
+]
+
+// Registers answered from probed/configured driver values (GB_ADDR_CONFIG, etc.).
+public func mmrKeptValue(_ part: Part, reg: UInt32) -> UInt32? {
+    if reg == MMR_GB_ADDR_CONFIG {
+        return if part == Part.raphael { 0x42 } else if part == Part.navi22 { 0x344 } else { 0x1201_1003 }
+    }
+    if part == Part.tahiti {
+        if reg == 0x9d8 { return 0x0000_0055 }
+        if reg == 0xa0d4 { return 0x2a00_126a }
+        if reg >= 0x2644 && reg < 0x2664 { return 0 }
+    }
+    nil
+}
+
+// Registers whose value is read live from the hardware (status / CP state).
+public func mmrIsLive(_ part: Part, reg: UInt32) -> Bool {
+    if part == Part.tahiti {
+        for r in SI_LIVE_REGS.span() {
+            if r == reg { return true }
+        }
+        return false
+    }
+    for r in RDNA2_LIVE_REGS.span() {
+        if r == reg { return true }
+    }
+    false
+}
+
+// Faithful `mb_radeon_mmr_allowed`: `nil` = not allowed; kept registers yield
+// their configured value, live registers yield 0 (the driver reads them).
+public func mmrAllowed(_ part: Part, reg: UInt32) -> UInt32? {
+    if let v = mmrKeptValue(part, reg: reg) { return v }
+    if mmrIsLive(part, reg: reg) { return 0 }
+    nil
+}
+
+// MARK: - Register Protocol (real MMIO adapter in the kernel, `RadeonSim` in tests)
+
+public protocol RadeonRegs {
+    inout func read32(_ reg: UInt32) -> UInt32
+    inout func write32(_ reg: UInt32, _ v: UInt32)
+}
+
+// READ_MMR_REG through the allow-list: kept values from the table, live values
+// from the device (real MMIO or simulator), `nil` for anything not allowed.
+public func mmrRead[R: RadeonRegs](_ r: inout R, part: Part, reg: UInt32) -> UInt32? {
+    if let v = mmrKeptValue(part, reg: reg) { return v }
+    if mmrIsLive(part, reg: reg) { return r.read32(reg) }
+    nil
+}
+
+// MARK: - IP Discovery Binary Table Parser
+
+public const DISC_SIG: UInt32       = 0x2821_1407
+public const DISC_REGION_SIZE: Int  = 10 * 1024
+public const DISC_MAX_IPS: Int      = 32
+public const DISC_MAX_HARVEST: Int  = 16
+public const DISC_SYNTH_SIZE: Int   = 0x160
+
+public const HW_MP1: UInt16    = 1
+public const HW_THM: UInt16    = 3
+public const HW_GC: UInt16     = 11
+public const HW_MMHUB: UInt16  = 34
+public const HW_OSSSYS: UInt16 = 40
+public const HW_HDP: UInt16    = 41
+public const HW_SDMA0: UInt16  = 42
+public const HW_SDMA1: UInt16  = 43
+public const HW_NBIF: UInt16   = 108
+public const HW_MP0: UInt16    = 255
+public const HW_DMU: UInt16    = 271
+
+const DISC_IP_SIG: UInt32   = 0x5344_5049 // "IPDS"
+const DISC_HARV_SIG: UInt32 = 0x5652_4148 // "HARV"
+const DISC_GC_ID: UInt32    = 0x4347
+
+public struct IpBlock {
+    public var hwId: UInt16
+    public var instance: UInt8
+    public var major: UInt8
+    public var minor: UInt8
+    public var revision: UInt8
+    public var baseCount: UInt8
+    public var bases: [5]UInt64
+
+    public comptime static func empty() -> IpBlock {
+        IpBlock(hwId: 0, instance: 0, major: 0, minor: 0, revision: 0, baseCount: 0, bases: [0; 5])
+    }
+}
+
+public struct Harvest {
+    public var hwId: UInt16
+    public var instance: UInt8
+
+    public comptime static func empty() -> Harvest { Harvest(hwId: 0, instance: 0) }
+}
+
+public struct GcInfo {
+    public var present: Bool
+    public var shaderEngines: UInt32
+    public var wgp0PerSa: UInt32
+    public var wgp1PerSa: UInt32
+    public var rbsPerSe: UInt32
+    public var l2Channels: UInt32
+    public var waveSize: UInt32
+    public var shaderArraysPerSe: UInt32
+
+    public comptime static func empty() -> GcInfo {
+        GcInfo(
+            present: false,
+            shaderEngines: 0,
+            wgp0PerSa: 0,
+            wgp1PerSa: 0,
+            rbsPerSe: 0,
+            l2Channels: 0,
+            waveSize: 0,
+            shaderArraysPerSe: 0
+        )
+    }
+}
+
+public struct Discovery {
+    public var verMajor: UInt16
+    public var verMinor: UInt16
+    public var dieCount: UInt16
+    public var ipCount: Int
+    public var ips: [32]IpBlock
+    public var harvestCount: Int
+    public var harvest: [16]Harvest
+    public var gc: GcInfo
+
+    public comptime static func empty() -> Discovery {
+        Discovery(
+            verMajor: 0,
+            verMinor: 0,
+            dieCount: 0,
+            ipCount: 0,
+            ips: [IpBlock.empty(); 32],
+            harvestCount: 0,
+            harvest: [Harvest.empty(); 16],
+            gc: GcInfo.empty()
+        )
+    }
+}
+
+// Parses an untrusted IP Discovery binary (from the top 10 KiB of VRAM). Every
+// offset and count is bounds-checked against the span; `out` is reset first.
+public func discoveryParse(_ data: Span[UInt8], _ out: inout Discovery) throws(errno.Errno) {
+    out = Discovery.empty()
+    let len = data.count
+    if len < 0x40 { throw errno.EINVAL }
+    if rdLe32(data, 0x00) != DISC_SIG { throw errno.ENOEXEC }
+    let binSize = rdLe16(data, 0x0a).to[Int]()
+    if binSize < 0x40 || binSize > len || binSize > DISC_REGION_SIZE { throw errno.EINVAL }
+    let hdrCk = rdLe16(data, 0x08)
+    // Header checksum covers the first 0x40 bytes excluding the checksum itself at [8..10).
+    let hdrLen = 0x40
+    let calc = sum16(data, 0, 0x08).to[UInt32]() &+ sum16(data, 0x0a, hdrLen &- 0x0a).to[UInt32]()
+    if (calc & 0xffff) != hdrCk.to[UInt32]() { throw errno.EINVAL }
+    out.verMajor = rdLe16(data, 0x04)
+    out.verMinor = rdLe16(data, 0x06)
+
+    // Table list at 0x10: up to 4 entries (IP=0, GC=1, HARVEST=2, VCN=3), 8 bytes each:
+    // offset(u16), checksum(u16), size(u16), padding(u16).
+    let ipOff = rdLe16(data, 0x10).to[Int]()
+    let ipCk = rdLe16(data, 0x12)
+    let ipSz = rdLe16(data, 0x14).to[Int]()
+    let ipEnd = ipOff + ipSz
+    if ipSz < 16 || ipEnd > binSize { throw errno.EINVAL }
+    if sum16(data, ipOff, ipSz) != ipCk { throw errno.EINVAL }
+    if rdLe32(data, ipOff) != DISC_IP_SIG { throw errno.ENOEXEC }
+    let numDies = rdLe16(data, ipOff + 0x0a)
+    if numDies == 0 || numDies > 16 { throw errno.EINVAL }
+    out.dieCount = numDies
+
+    var cur = ipOff + 0x10
+    var d: Int = 0
+    while d < numDies.to[Int]() {
+        let dieHdrEnd = cur + 4
+        if dieHdrEnd > ipEnd { throw errno.EINVAL }
+        let numIps = rdLe16(data, cur + 2).to[Int]()
+        cur = dieHdrEnd
+        var i: Int = 0
+        while i < numIps {
+            let entEnd = cur + 8
+            if entEnd > ipEnd { throw errno.EINVAL }
+            let hwId = rdLe16(data, cur)
+            let inst = byteAt(data, cur + 2)
+            let nbases = byteAt(data, cur + 3)
+            let major = byteAt(data, cur + 4)
+            let minor = byteAt(data, cur + 5)
+            let rev = byteAt(data, cur + 6)
+            cur = entEnd
+            let basesEnd = cur + nbases.to[Int]() * 4
+            if nbases > 8 || basesEnd > ipEnd { throw errno.EINVAL }
+            let n = out.ipCount
+            if d == 0 && n < DISC_MAX_IPS {
+                var blk = IpBlock.empty()
+                blk.hwId = hwId
+                blk.instance = inst
+                blk.major = major
+                blk.minor = minor
+                blk.revision = rev
+                blk.baseCount = if nbases > 5 { 5 } else { nbases }
+                var b: Int = 0
+                while b < blk.baseCount.to[Int]() {
+                    blk.bases[b] = rdLe32(data, cur + b * 4).to[UInt64]()
+                    b = b + 1
+                }
+                out.ips[n] = blk
+                out.ipCount = n + 1
+            }
+            cur = basesEnd
+            i = i + 1
+        }
+        d = d + 1
+    }
+
+    // Optional GC info table (slot 1 at 0x18).
+    let gcOff = rdLe16(data, 0x18).to[Int]()
+    let gcCk = rdLe16(data, 0x1a)
+    let gcSz = rdLe16(data, 0x1c).to[Int]()
+    if gcOff != 0 && gcSz >= 0x30 {
+        if gcOff + gcSz > binSize || sum16(data, gcOff, gcSz) != gcCk { throw errno.EINVAL }
+        if rdLe32(data, gcOff) != DISC_GC_ID { throw errno.EINVAL }
+        out.gc.present = true
+        out.gc.shaderEngines = rdLe32(data, gcOff + 0x08)
+        out.gc.wgp0PerSa = rdLe32(data, gcOff + 0x0c)
+        out.gc.wgp1PerSa = rdLe32(data, gcOff + 0x10)
+        out.gc.rbsPerSe = rdLe32(data, gcOff + 0x14)
+        out.gc.l2Channels = rdLe32(data, gcOff + 0x18)
+        out.gc.waveSize = rdLe32(data, gcOff + 0x20)
+        out.gc.shaderArraysPerSe = rdLe32(data, gcOff + 0x2c)
+    }
+
+    // Optional Harvest table (slot 2 at 0x20).
+    let hvOff = rdLe16(data, 0x20).to[Int]()
+    let hvCk = rdLe16(data, 0x22)
+    let hvSz = rdLe16(data, 0x24).to[Int]()
+    if hvOff != 0 && hvSz >= 12 {
+        if hvOff + hvSz > binSize || sum16(data, hvOff, hvSz) != hvCk { throw errno.EINVAL }
+        if rdLe32(data, hvOff) != DISC_HARV_SIG { throw errno.EINVAL }
+        let maxEnt = (hvSz - 8) / 4
+        var i: Int = 0
+        while i < maxEnt && out.harvestCount < DISC_MAX_HARVEST {
+            let id = rdLe16(data, hvOff + 8 + i * 4)
+            let inst = byteAt(data, hvOff + 8 + i * 4 + 2)
+            if id == 0 { break }
+            let n = out.harvestCount
+            out.harvest[n] = Harvest(hwId: id, instance: inst)
+            out.harvestCount = n + 1
+            i = i + 1
+        }
+    }
+}
+
+struct DiscBlk {
+    var id: UInt16
+    var maj: UInt8
+    var min: UInt8
+    var rev: UInt8
+    var base: UInt32
+}
+
+// Builds a valid synthetic IP Discovery binary for an RDNA2 part (0x160 bytes).
+public func discoveryBuildSynth(_ part: Part, _ out: inout MutSpan[UInt8]) -> Int {
+    let total = DISC_SYNTH_SIZE
+    if out.count < total { return 0 }
+    zeroFill(&out, total)
+    wrLe32(&out, 0x00, DISC_SIG)
+    wrLe16(&out, 0x04, 1)
+    wrLe16(&out, 0x06, 0)
+    wrLe16(&out, 0x0a, total.toWrapping[UInt16]())
+
+    // IP table at 0x40 (size 0xb0).
+    let ipOff = 0x40
+    let ipSz = 0xb0
+    wrLe32(&out, ipOff + 0x00, DISC_IP_SIG)
+    wrLe16(&out, ipOff + 0x0a, 1) // 1 die
+    wrLe16(&out, ipOff + 0x10, 0) // die 0
+    wrLe16(&out, ipOff + 0x12, 7) // 7 IP blocks
+
+    let r = part == Part.raphael
+    let gcRev: UInt8 = if r { 6 } else { 2 }
+    let sdmaRev: UInt8 = if r { 6 } else { 2 }
+    let dmuMin: UInt8 = if r { 1 } else { 0 }
+    let dmuRev: UInt8 = if r { 5 } else { 0 }
+    let pspMaj: UInt8 = if r { 13 } else { 11 }
+    let pspRev: UInt8 = if r { 5 } else { 11 }
+
+    let blocks: [7]DiscBlk = [
+        DiscBlk(id: HW_GC, maj: 10, min: 3, rev: gcRev, base: 0x0000_1260),
+        DiscBlk(id: HW_SDMA0, maj: 5, min: 2, rev: sdmaRev, base: 0x0000_1260),
+        DiscBlk(id: HW_DMU, maj: 3, min: dmuMin, rev: dmuRev, base: 0x0000_0012),
+        DiscBlk(id: HW_MP0, maj: pspMaj, min: 0, rev: pspRev, base: 0x0001_6000),
+        DiscBlk(id: HW_MP1, maj: pspMaj, min: 0, rev: pspRev, base: 0x0001_6000),
+        DiscBlk(id: HW_OSSSYS, maj: 5, min: 2, rev: 1, base: 0x0000_10a0),
+        DiscBlk(id: HW_NBIF, maj: 7, min: 3, rev: 0, base: 0x0000_0000),
+    ]
+    var pos = ipOff + 0x14
+    for blk in blocks.span() {
+        wrLe16(&out, pos, blk.id)
+        wrByte(&out, pos + 2, 0)
+        wrByte(&out, pos + 3, 1)
+        wrByte(&out, pos + 4, blk.maj)
+        wrByte(&out, pos + 5, blk.min)
+        wrByte(&out, pos + 6, blk.rev)
+        wrLe32(&out, pos + 8, blk.base)
+        pos = pos + 12
+    }
+
+    // GC info table at 0xf0 (size 0x40).
+    let gcOff = 0xf0
+    let gcSz = 0x40
+    wrLe32(&out, gcOff + 0x00, DISC_GC_ID)
+    wrLe32(&out, gcOff + 0x08, if r { 1 } else { 2 })
+    wrLe32(&out, gcOff + 0x0c, if r { 1 } else { 5 })
+    wrLe32(&out, gcOff + 0x10, 0)
+    wrLe32(&out, gcOff + 0x14, if r { 1 } else { 4 })
+    wrLe32(&out, gcOff + 0x18, if r { 2 } else { 12 })
+    wrLe32(&out, gcOff + 0x20, 32)
+    wrLe32(&out, gcOff + 0x2c, if r { 1 } else { 2 })
+
+    // Harvest table at 0x130 (size 0x20).
+    let hvOff = 0x130
+    let hvSz = 0x20
+    wrLe32(&out, hvOff, DISC_HARV_SIG)
+
+    // Slot directory + checksums.
+    let ipSum = sum16(out, ipOff, ipSz)
+    wrLe16(&out, 0x10, ipOff.toWrapping[UInt16]())
+    wrLe16(&out, 0x12, ipSum)
+    wrLe16(&out, 0x14, ipSz.toWrapping[UInt16]())
+
+    let gcSum = sum16(out, gcOff, gcSz)
+    wrLe16(&out, 0x18, gcOff.toWrapping[UInt16]())
+    wrLe16(&out, 0x1a, gcSum)
+    wrLe16(&out, 0x1c, gcSz.toWrapping[UInt16]())
+
+    let hvSum = sum16(out, hvOff, hvSz)
+    wrLe16(&out, 0x20, hvOff.toWrapping[UInt16]())
+    wrLe16(&out, 0x22, hvSum)
+    wrLe16(&out, 0x24, hvSz.toWrapping[UInt16]())
+
+    let hck = sum16(out, 0, 0x08).to[UInt32]() &+ sum16(out, 0x0a, 0x40 - 0x0a).to[UInt32]()
+    wrLe16(&out, 0x08, (hck & 0xffff).toWrapping[UInt16]())
+    total
+}
+
+public func discoveryFind(_ disc: Discovery, hwId: UInt16, instance: UInt8) -> IpBlock? {
+    var i: Int = 0
+    while i < disc.ipCount && i < DISC_MAX_IPS {
+        if disc.ips[i].hwId == hwId && disc.ips[i].instance == instance {
+            return disc.ips[i]
+        }
+        i = i + 1
+    }
+    nil
+}
+
+// MARK: - ACPI VFCT & AtomBIOS VBIOS Parser
+
+public struct PciBdf {
+    public var vendor: UInt16
+    public var device: UInt16
+    public var bus: UInt32
+    public var dev: UInt32
+    public var function: UInt32
+}
+
+public struct VfctMatch {
+    public var imageOff: Int
+    public var imageLen: Int
+    public var exactBusMatch: Bool
+}
+
+public struct Vbios {
+    public var cmdListOff: Int
+    public var dataListOff: Int
+    public var cmdCount: UInt16
+    public var dataCount: UInt16
+    public var hasBootClocks: Bool
+    public var bootEngine10khz: UInt32
+    public var bootMemory10khz: UInt32
+    public var firmwareInfoOff: Int
+    public var firmwareInfoMajor: UInt8
+    public var firmwareInfoMinor: UInt8
+
+    public comptime static func empty() -> Vbios {
+        Vbios(
+            cmdListOff: 0,
+            dataListOff: 0,
+            cmdCount: 0,
+            dataCount: 0,
+            hasBootClocks: false,
+            bootEngine10khz: 0,
+            bootMemory10khz: 0,
+            firmwareInfoOff: 0,
+            firmwareInfoMajor: 0,
+            firmwareInfoMinor: 0
+        )
+    }
+}
+
+public const VFCT_HEADER_SIZE: Int = 0x38
+public const VFCT_IMAGE_HDR_SIZE: Int = 28
+public const VBIOS_SYNTH_SIZE: Int = 0x200
+public const VBIOS_MEM_MODULE_OFF: Int = 0x58
+
+// Two-pass bus matching: an exact PCI bus match wins (Mac Pro 6,1 D700s on buses
+// 2 and 6 share vendor/device/dev/func); otherwise the first vendor/device/dev/func
+// match is returned with `exactBusMatch == false`.
+public func vfctFind(_ vfct: Span[UInt8], target: PciBdf) throws(errno.Errno) -> VfctMatch {
+    let len = vfct.count
+    if len < VFCT_HEADER_SIZE { throw errno.EINVAL }
+    let tblLen = rdLe32(vfct, 4).to[Int]()
+    if tblLen < VFCT_HEADER_SIZE || tblLen > len { throw errno.EINVAL }
+    var at = rdLe32(vfct, 0x34).to[Int]()
+    var haveOther = false
+    var other = VfctMatch(imageOff: 0, imageLen: 0, exactBusMatch: false)
+
+    while at <= tblLen && (tblLen - at) >= VFCT_IMAGE_HDR_SIZE {
+        let bus = rdLe32(vfct, at + 0x00)
+        let dev = rdLe32(vfct, at + 0x04)
+        let fun = rdLe32(vfct, at + 0x08)
+        let ven = rdLe16(vfct, at + 0x0c)
+        let did = rdLe16(vfct, at + 0x0e)
+        let ilen = rdLe32(vfct, at + 0x18).to[Int]()
+        let imgOff = at + VFCT_IMAGE_HDR_SIZE
+        let end = imgOff + ilen
+        if end > tblLen {
+            if haveOther { return other }
+            throw errno.EINVAL
+        }
+        if ilen != 0 && ven == target.vendor && did == target.device && dev == target.dev && fun == target.function {
+            if bus == target.bus {
+                return VfctMatch(imageOff: imgOff, imageLen: ilen, exactBusMatch: true)
+            }
+            if !haveOther {
+                haveOther = true
+                other = VfctMatch(imageOff: imgOff, imageLen: ilen, exactBusMatch: false)
+            }
+        }
+        at = end
+    }
+    if haveOther { return other }
+    throw errno.ENOENT
+}
+
+const ATOM_SIG_LE: UInt32 = 0x4d4f_5441 // "ATOM"
+const MOTA_SIG_LE: UInt32 = 0x4154_4f4d // "MOTA"
+
+public func vbiosParse(_ rom: Span[UInt8]) throws(errno.Errno) -> Vbios {
+    let len = rom.count
+    if len < 0x4a || byteAt(rom, 0) != 0x55 || byteAt(rom, 1) != 0xaa { throw errno.ENOEXEC }
+    let hdr = rdLe16(rom, 0x48).to[Int]()
+    if hdr + 0x22 > len { throw errno.ENOEXEC }
+    let sig = rdLe32(rom, hdr + 4)
+    if sig != ATOM_SIG_LE && sig != MOTA_SIG_LE { throw errno.ENOEXEC }
+    let clist = rdLe16(rom, hdr + 0x1e).to[Int]()
+    let dlist = rdLe16(rom, hdr + 0x20).to[Int]()
+    if clist + 4 > len || dlist + 4 > len { throw errno.ENOEXEC }
+    let csz = rdLe16(rom, clist).to[Int]()
+    let dsz = rdLe16(rom, dlist).to[Int]()
+    if csz < 4 || dsz < 4 || clist + csz > len || dlist + dsz > len { throw errno.ENOEXEC }
+    var vb = Vbios.empty()
+    vb.cmdListOff = clist
+    vb.dataListOff = dlist
+    vb.cmdCount = ((csz - 4) / 2).toWrapping[UInt16]()
+    vb.dataCount = ((dsz - 4) / 2).toWrapping[UInt16]()
+
+    // Data table 4 = FirmwareInfo (boot clocks at +0x08 and +0x0c; rev 2.2 mem module at +0x58).
+    if vb.dataCount > 4 {
+        let fwOff = rdLe16(rom, dlist + 4 + 8).to[Int]()
+        if fwOff != 0 && fwOff + 0x10 <= len {
+            vb.firmwareInfoOff = fwOff
+            vb.firmwareInfoMajor = byteAt(rom, fwOff + 2)
+            vb.firmwareInfoMinor = byteAt(rom, fwOff + 3)
+            vb.hasBootClocks = true
+            vb.bootEngine10khz = rdLe32(rom, fwOff + 0x08)
+            vb.bootMemory10khz = rdLe32(rom, fwOff + 0x0c)
+        }
+    }
+    vb
+}
+
+// Southern Islands BIOS_SCRATCH_4 memory-module patch: writes `moduleId` into
+// FirmwareInfo rev 2.2 (+0x58) of the shadowed VBIOS before ASIC_Init.
+public func vbiosPatchMemModule(_ rom: inout MutSpan[UInt8], moduleId: UInt8) -> Bool {
+    let vb = if let v = try? vbiosParse(rom) { v } else { return false }
+    if vb.firmwareInfoOff == 0 { return false }
+    if vb.firmwareInfoMajor == 2 && vb.firmwareInfoMinor == 2 && vb.firmwareInfoOff + 0x59 <= rom.count {
+        rom[vb.firmwareInfoOff + VBIOS_MEM_MODULE_OFF] = moduleId
+        return true
+    }
+    false
+}
+
+public func vbiosBuildSynth(_ part: Part, _ out: inout MutSpan[UInt8]) -> Int {
+    let total = VBIOS_SYNTH_SIZE
+    if out.count < total { return 0 }
+    zeroFill(&out, total)
+    out[0] = 0x55
+    out[1] = 0xaa
+    wrLe16(&out, 0x48, 0x60) // ATOM header at 0x60
+    wrLe32(&out, 0x64, ATOM_SIG_LE)
+    wrLe16(&out, 0x60 + 0x1e, 0xa0) // cmd list at 0xa0
+    wrLe16(&out, 0x60 + 0x20, 0xc0) // data list at 0xc0
+
+    wrLe16(&out, 0xa0, 8)           // 2 command tables
+    wrLe16(&out, 0xc0, 16)          // 6 data tables
+    wrLe16(&out, 0xc4 + 8, 0x100)   // data table 4 = FirmwareInfo at 0x100
+
+    wrLe16(&out, 0x100, 0x60)
+    out[0x102] = 2
+    out[0x103] = 2
+    let eclk: UInt32 = if part == Part.tahiti { 45_000 } else { 60_000 }
+    let mclk: UInt32 = if part == Part.tahiti { 15_000 } else { 9_600 }
+    wrLe32(&out, 0x108, eclk)
+    wrLe32(&out, 0x10c, mclk)
+    out[0x158] = 0 // module 0 before BIOS_SCRATCH_4 patch
+    total
+}
+
+// MARK: - GPU Virtual Memory: RDNA2 4-Level & SI 2-Level
+
+public const PAGE: UInt64            = 4096
+public const PTE_VALID: UInt64       = 1 << 0
+public const PTE_SYSTEM: UInt64      = 1 << 1
+public const PTE_SNOOPED: UInt64     = 1 << 2
+public const PTE_EXECUTABLE: UInt64  = 1 << 4
+public const PTE_READABLE: UInt64    = 1 << 5
+public const PTE_WRITEABLE: UInt64   = 1 << 6
+public const PTE_FRAG_SHIFT: UInt64  = 7
+public const PTE_MTYPE_SHIFT: UInt64 = 48
+public const PTE_PRT: UInt64         = 1 << 51
+public const PDE_IS_PTE: UInt64      = 1 << 54
+public const PTE_ADDR_MASK: UInt64   = 0x0000_ffff_ffff_f000
+public const LARGEST_FRAG: UInt32    = 11 // 8 MiB runs (1 << 11 pages)
+public const VA48_MASK: UInt64       = 0x0000_ffff_ffff_ffff
+public const VA48_LIMIT: UInt64      = 1 << 48
+public const LARGE_PDE_BYTES: UInt64 = 2 << 20
+
+// Southern Islands 2-level GPUVM (256 GiB, 512 KiB directory + 8 KiB page tables).
+public const SI_VM_SPACE_PAGES: UInt64 = 1 << 26 // 256 GiB
+public const SI_DIR_BYTES: UInt64      = (SI_VM_SPACE_PAGES >> 10) * 8
+public const SI_TBL_BYTES: UInt64      = 1024 * 8
+public const SI_ADDR_MASK: UInt64      = 0x0000_00ff_ffff_f000
+public const SI_VA_LIMIT: UInt64       = SI_VM_SPACE_PAGES * PAGE
+
+public enum Mtype: UInt8 {
+    case nc = 0
+    case wc = 1
+    case cc = 2
+    case uc = 3
+}
+derive(Eq) for Mtype
+
+public struct VmFlags {
+    public var readable: Bool
+    public var writeable: Bool
+    public var executable: Bool
+    public var system: Bool
+    public var snooped: Bool
+    public var mtype: Mtype
+}
+
+public struct VmWalk {
+    public var addr: UInt64
+    public var pte: UInt64
+}
+
+// Page-table storage: kernel binds VRAM/GTT-backed tables, tests bind flat arrays.
+public protocol RadeonTables {
+    inout func allocTable(_ bytes: Int) -> UInt64?
+    func readDesc(_ tableAddr: UInt64, _ idx: Int) -> UInt64
+    inout func writeDesc(_ tableAddr: UInt64, _ idx: Int, _ desc: UInt64)
+}
+
+public func vm4MakePte(addr: UInt64, flags: VmFlags, frag: UInt32) -> UInt64 {
+    var d = (addr & PTE_ADDR_MASK) | PTE_VALID
+        | ((frag & 0x1f).to[UInt64]() << PTE_FRAG_SHIFT)
+        | ((flags.mtype.rawValue & 3).to[UInt64]() << PTE_MTYPE_SHIFT)
+    if flags.readable { d = d | PTE_READABLE }
+    if flags.writeable { d = d | PTE_WRITEABLE }
+    if flags.executable { d = d | PTE_EXECUTABLE }
+    if flags.system { d = d | PTE_SYSTEM }
+    if flags.snooped { d = d | PTE_SNOOPED }
+    d
+}
+
+public func vm4MakePde(tableAddr: UInt64, system: Bool) -> UInt64 {
+    (tableAddr & PTE_ADDR_MASK) | PTE_VALID | (if system { PTE_SYSTEM } else { 0 })
+}
+
+// Largest fragment `f <= maxFrag` such that 2^f pages starting at `idx` are VA-
+// and address-aligned to 2^f pages and physically contiguous.
+func vmCalcFrag(_ va: UInt64, _ addrs: Span[UInt64], _ idx: Int, _ maxFrag: UInt32) -> UInt32 {
+    let count = addrs.count
+    let first = addrs.get(idx) ?? 0
+    var f = maxFrag
+    while f > 0 {
+        let run: Int = 1 << f.to[Int]()
+        let bytes = run.to[UInt64]() * PAGE
+        if idx + run <= count
+            && ((va &+ idx.to[UInt64]() &* PAGE) % bytes) == 0
+            && (first % bytes) == 0 {
+            var contig = true
+            var k: Int = 1
+            while k < run {
+                if (addrs.get(idx + k) ?? 0) != first &+ k.to[UInt64]() &* PAGE {
+                    contig = false
+                    break
+                }
+                k = k + 1
+            }
+            if contig { return f }
+        }
+        f = f - 1
+    }
+    0
+}
+
+func vmLevelIdx(_ va: UInt64, _ lvl: UInt64) -> Int {
+    ((va >> (12 + 9 * lvl)) & 0x1ff).to[Int]()
+}
+
+public func vm4MapPages[T: RadeonTables](
+    _ t: inout T,
+    root: UInt64,
+    va: UInt64,
+    addrs: Span[UInt64],
+    flags: VmFlags,
+    allowLargePde: Bool,
+    tablesInSystem: Bool
+) throws(errno.Errno) {
+    let pageCount = addrs.count
+    if pageCount == 0 || (va & 0xfff) != 0 { throw errno.EINVAL }
+    let vaMasked = va & VA48_MASK
+    let (bytes, o1) = pageCount.to[UInt64]().multiplyingChecked(PAGE)
+    let (end, o2) = vaMasked.addingChecked(bytes)
+    if o1 || o2 || end > VA48_LIMIT { throw errno.EINVAL }
+
+    let large = allowLargePde && !flags.system
+    var i: Int = 0
+    while i < pageCount {
+        let curVa = vaMasked + i.to[UInt64]() * PAGE
+        let maxF: UInt32 = if large { LARGEST_FRAG } else { 9 }
+        let frag = vmCalcFrag(vaMasked, addrs, i, maxF)
+        let run: Int = 1 << frag.to[Int]()
+
+        // 2 MiB+ contiguous aligned VRAM run -> single PDE_IS_PTE entry per 2 MiB block.
+        if large && frag >= 9 {
+            var off: Int = 0
+            while off < run {
+                let bva = curVa + off.to[UInt64]() * PAGE
+                var table = root
+                var lvl: UInt64 = 3
+                while lvl >= 2 {
+                    let idx = vmLevelIdx(bva, lvl)
+                    var d = t.readDesc(table, idx)
+                    if (d & PTE_VALID) == 0 {
+                        let nt = if let a = t.allocTable(4096) { a } else { throw errno.ENOMEM }
+                        d = vm4MakePde(tableAddr: nt, system: tablesInSystem)
+                        t.writeDesc(table, idx, d)
+                    }
+                    table = d & PTE_ADDR_MASK
+                    lvl = lvl - 1
+                }
+                let l1 = ((bva >> 21) & 0x1ff).to[Int]()
+                let pte = vm4MakePte(addr: addrs[i + off], flags: flags, frag: frag) | PDE_IS_PTE
+                t.writeDesc(table, l1, pte)
+                off = off + 512
+            }
+            i = i + run
+            continue
+        }
+
+        let pteFrag: UInt32 = if frag > 9 { 9 } else { frag }
+        var k: Int = 0
+        while k < run {
+            let pva = curVa + k.to[UInt64]() * PAGE
+            var table = root
+            var lvl: UInt64 = 3
+            while lvl >= 1 {
+                let idx = vmLevelIdx(pva, lvl)
+                var d = t.readDesc(table, idx)
+                if (d & PTE_VALID) == 0 || (d & PDE_IS_PTE) != 0 {
+                    let nt = if let a = t.allocTable(4096) { a } else { throw errno.ENOMEM }
+                    d = vm4MakePde(tableAddr: nt, system: tablesInSystem)
+                    t.writeDesc(table, idx, d)
+                }
+                table = d & PTE_ADDR_MASK
+                lvl = lvl - 1
+            }
+            let l0 = ((pva >> 12) & 0x1ff).to[Int]()
+            t.writeDesc(table, l0, vm4MakePte(addr: addrs[i + k], flags: flags, frag: pteFrag))
+            k = k + 1
+        }
+        i = i + run
+    }
+}
+
+public func vm4Unmap[T: RadeonTables](_ t: inout T, root: UInt64, va: UInt64, bytes: UInt64) throws(errno.Errno) {
+    if bytes == 0 || (va & 0xfff) != 0 || (bytes & 0xfff) != 0 { throw errno.EINVAL }
+    let vaMasked = va & VA48_MASK
+    let (end, ovf) = vaMasked.addingChecked(bytes)
+    if ovf || end > VA48_LIMIT { throw errno.EINVAL }
+    var cur = vaMasked
+    while cur < end {
+        var table = root
+        var present = true
+        var skipped = false
+        var lvl: UInt64 = 3
+        while lvl >= 1 {
+            let idx = vmLevelIdx(cur, lvl)
+            let d = t.readDesc(table, idx)
+            if (d & PTE_VALID) == 0 {
+                present = false
+                break
+            }
+            if lvl == 1 && (d & PDE_IS_PTE) != 0 {
+                t.writeDesc(table, idx, 0)
+                let step = LARGE_PDE_BYTES - (cur & (LARGE_PDE_BYTES - 1))
+                cur = if cur + step <= end { cur + step } else { end }
+                skipped = true
+                break
+            }
+            table = d & PTE_ADDR_MASK
+            lvl = lvl - 1
+        }
+        if skipped { continue }
+        if present {
+            t.writeDesc(table, ((cur >> 12) & 0x1ff).to[Int](), 0)
+        }
+        cur = cur + PAGE
+    }
+}
+
+public func vm4Walk[T: RadeonTables](_ t: T, root: UInt64, va: UInt64) -> VmWalk? {
+    let vaMasked = va & VA48_MASK
+    var table = root
+    var lvl: UInt64 = 3
+    while lvl >= 1 {
+        let d = t.readDesc(table, vmLevelIdx(vaMasked, lvl))
+        if (d & PTE_VALID) == 0 { return nil }
+        if lvl == 1 && (d & PDE_IS_PTE) != 0 {
+            return VmWalk(addr: (d & PTE_ADDR_MASK) + (vaMasked & (LARGE_PDE_BYTES - 1)), pte: d)
+        }
+        table = d & PTE_ADDR_MASK
+        lvl = lvl - 1
+    }
+    let pte = t.readDesc(table, ((vaMasked >> 12) & 0x1ff).to[Int]())
+    if (pte & PTE_VALID) == 0 { return nil }
+    VmWalk(addr: (pte & PTE_ADDR_MASK) | (vaMasked & 0xfff), pte: pte)
+}
+
+// Southern Islands 2-level GPUVM (video offset vs. bus address is the caller's
+// choice of `addrs`; `system` selects snooped GART pages).
+
+public func vm2MakePte(addr: UInt64, flags: VmFlags, frag: UInt32) -> UInt64 {
+    var d = (addr & SI_ADDR_MASK) | PTE_VALID | ((frag & 0x1f).to[UInt64]() << PTE_FRAG_SHIFT)
+    if flags.system {
+        d = d | PTE_SYSTEM
+        if flags.snooped { d = d | PTE_SNOOPED }
+    }
+    if flags.readable { d = d | PTE_READABLE }
+    if flags.writeable { d = d | PTE_WRITEABLE }
+    d
+}
+
+public func vm2MakePde(tableAddr: UInt64) -> UInt64 {
+    (tableAddr & SI_ADDR_MASK) | PTE_VALID
+}
+
+public func vm2MapPages[T: RadeonTables](
+    _ t: inout T,
+    dir: UInt64,
+    va: UInt64,
+    addrs: Span[UInt64],
+    flags: VmFlags
+) throws(errno.Errno) {
+    let pageCount = addrs.count
+    if pageCount == 0 || (va & 0xfff) != 0 { throw errno.EINVAL }
+    let (bytes, o1) = pageCount.to[UInt64]().multiplyingChecked(PAGE)
+    let (end, o2) = va.addingChecked(bytes)
+    if o1 || o2 || end > SI_VA_LIMIT { throw errno.EINVAL }
+    var i: Int = 0
+    while i < pageCount {
+        let frag = vmCalcFrag(va, addrs, i, LARGEST_FRAG)
+        let run: Int = 1 << frag.to[Int]()
+        var k: Int = 0
+        while k < run {
+            let pageNum = (va / PAGE) + (i + k).to[UInt64]()
+            let blk = (pageNum >> 10).to[Int]()
+            let idx = (pageNum & 0x3ff).to[Int]()
+            var pde = t.readDesc(dir, blk)
+            if (pde & PTE_VALID) == 0 {
+                let pt = if let a = t.allocTable(SI_TBL_BYTES.to[Int]()) { a } else { throw errno.ENOMEM }
+                pde = vm2MakePde(tableAddr: pt)
+                t.writeDesc(dir, blk, pde)
+            }
+            t.writeDesc(pde & SI_ADDR_MASK, idx, vm2MakePte(addr: addrs[i + k], flags: flags, frag: frag))
+            k = k + 1
+        }
+        i = i + run
+    }
+}
+
+public func vm2Unmap[T: RadeonTables](_ t: inout T, dir: UInt64, va: UInt64, bytes: UInt64) throws(errno.Errno) {
+    if bytes == 0 || (va & 0xfff) != 0 || (bytes & 0xfff) != 0 { throw errno.EINVAL }
+    let (end, ovf) = va.addingChecked(bytes)
+    if ovf || end > SI_VA_LIMIT { throw errno.EINVAL }
+    var cur = va
+    while cur < end {
+        let pageNum = cur / PAGE
+        let pde = t.readDesc(dir, (pageNum >> 10).to[Int]())
+        if (pde & PTE_VALID) != 0 {
+            t.writeDesc(pde & SI_ADDR_MASK, (pageNum & 0x3ff).to[Int](), 0)
+        }
+        cur = cur + PAGE
+    }
+}
+
+public func vm2Walk[T: RadeonTables](_ t: T, dir: UInt64, va: UInt64) -> VmWalk? {
+    if va >= SI_VA_LIMIT { return nil }
+    let pageNum = va / PAGE
+    let pde = t.readDesc(dir, (pageNum >> 10).to[Int]())
+    if (pde & PTE_VALID) == 0 { return nil }
+    let pte = t.readDesc(pde & SI_ADDR_MASK, (pageNum & 0x3ff).to[Int]())
+    if (pte & PTE_VALID) == 0 { return nil }
+    VmWalk(addr: (pte & SI_ADDR_MASK) | (va & 0xfff), pte: pte)
+}
+
+// Shadow compare for VRAM survival across a Southern Islands PCI-config reset:
+// every page of [va, va + addrs.count * PAGE) must still walk to the recorded
+// address with a valid PTE.
+public func vm2ShadowMatches[T: RadeonTables](_ t: T, dir: UInt64, va: UInt64, addrs: Span[UInt64]) -> Bool {
+    var i: Int = 0
+    while i < addrs.count {
+        let w = if let x = vm2Walk(t, dir: dir, va: va &+ i.to[UInt64]() &* PAGE) { x } else { return false }
+        if (w.addr & SI_ADDR_MASK) != (addrs[i] & SI_ADDR_MASK) { return false }
+        i = i + 1
+    }
+    true
+}
+
+// MARK: - Near/Far Contiguous VRAM Allocator
+
+public const VRAM_MAX_RUNS: Int = 64
+public const VRAM_FAR_MAX_ALIGN: UInt64 = 8 << 20
+
+public enum Reach: UInt8 {
+    case never          = 0
+    case needed         = 1
+    case unsaidMovable  = 2
+    case unsaidShared   = 3
+}
+derive(Eq) for Reach
+
+public struct VramRun {
+    public var firstPage: UInt64
+    public var pages: UInt64
+
+    public comptime static func empty() -> VramRun { VramRun(firstPage: 0, pages: 0) }
+}
+
+public struct VramPool {
+    public var freeRuns: [64]VramRun
+    public var runCount: Int
+    public var totalBytes: UInt64
+    public var usedBytes: UInt64
+
+    public comptime static func empty() -> VramPool {
+        VramPool(freeRuns: [VramRun.empty(); 64], runCount: 0, totalBytes: 0, usedBytes: 0)
+    }
+}
+
+public struct Vram {
+    public var nearPool: VramPool
+    public var farPool: VramPool
+
+    public comptime static func empty() -> Vram {
+        Vram(nearPool: VramPool.empty(), farPool: VramPool.empty())
+    }
+}
+
+public struct VramAlloc {
+    public var offset: UInt64
+    public var bytes: UInt64
+    public var isFar: Bool
+}
+
+func vramPoolInit(_ p: inout VramPool, _ start: UInt64, _ end: UInt64) {
+    p = VramPool.empty()
+    if end > start {
+        let fp = (start &+ PAGE &- 1) / PAGE
+        let lp = end / PAGE
+        if lp > fp {
+            p.freeRuns[0] = VramRun(firstPage: fp, pages: lp - fp)
+            p.runCount = 1
+            p.totalBytes = (lp - fp) * PAGE
+        }
+    }
+}
+
+public func vramInit(_ v: inout Vram, nearStart: UInt64, nearEnd: UInt64, farStart: UInt64, farEnd: UInt64) {
+    vramPoolInit(&v.nearPool, nearStart, nearEnd)
+    vramPoolInit(&v.farPool, farStart, farEnd)
+}
+
+func vramPoolAlloc(_ p: inout VramPool, _ bytes: UInt64, _ align: UInt64) -> (UInt64, UInt64)? {
+    if bytes == 0 || p.totalBytes == 0 || bytes > (p.totalBytes / 4) { return nil }
+    let pages = (bytes + PAGE - 1) / PAGE
+    var step: UInt64 = if align <= PAGE { 1 } else { (align / PAGE) + (if (align % PAGE) != 0 { 1 } else { 0 }) }
+    if step == 0 { step = 1 }
+
+    var i: Int = 0
+    while i < p.runCount && i < VRAM_MAX_RUNS {
+        let start = p.freeRuns[i].firstPage
+        let len = p.freeRuns[i].pages
+        let rem = start % step
+        let skip: UInt64 = if rem == 0 { 0 } else { step - rem }
+        if skip > len || (len - skip) < pages {
+            i = i + 1
+            continue
+        }
+        let first = start + skip
+        let after = len - skip - pages
+        if skip == 0 && after == 0 {
+            var k = i + 1
+            while k < p.runCount {
+                p.freeRuns[k - 1] = p.freeRuns[k]
+                k = k + 1
+            }
+            p.runCount = p.runCount - 1
+        } else if skip == 0 {
+            p.freeRuns[i] = VramRun(firstPage: first + pages, pages: after)
+        } else if after == 0 {
+            p.freeRuns[i] = VramRun(firstPage: start, pages: skip)
+        } else {
+            if p.runCount >= VRAM_MAX_RUNS { return nil }
+            var k = p.runCount
+            while k > i + 1 {
+                p.freeRuns[k] = p.freeRuns[k - 1]
+                k = k - 1
+            }
+            p.freeRuns[i] = VramRun(firstPage: start, pages: skip)
+            p.freeRuns[i + 1] = VramRun(firstPage: first + pages, pages: after)
+            p.runCount = p.runCount + 1
+        }
+        let outLen = pages * PAGE
+        p.usedBytes = p.usedBytes &+ outLen
+        return (first * PAGE, outLen)
+    }
+    nil
+}
+
+func vramPoolFree(_ p: inout VramPool, _ offset: UInt64, _ bytes: UInt64) {
+    if bytes == 0 || (offset & 0xfff) != 0 { return }
+    let first = offset / PAGE
+    let pages = (bytes / PAGE) + (if (bytes % PAGE) != 0 { 1 } else { 0 })
+    let freed = pages &* PAGE
+    p.usedBytes = if p.usedBytes >= freed { p.usedBytes - freed } else { 0 }
+
+    var at: Int = 0
+    while at < p.runCount && p.freeRuns[at].firstPage < first {
+        at = at + 1
+    }
+    // Try direct coalesce before inserting.
+    if at > 0 && p.freeRuns[at - 1].firstPage &+ p.freeRuns[at - 1].pages == first {
+        p.freeRuns[at - 1].pages = p.freeRuns[at - 1].pages &+ pages
+        if at < p.runCount && p.freeRuns[at - 1].firstPage &+ p.freeRuns[at - 1].pages == p.freeRuns[at].firstPage {
+            p.freeRuns[at - 1].pages = p.freeRuns[at - 1].pages &+ p.freeRuns[at].pages
+            var k = at + 1
+            while k < p.runCount {
+                p.freeRuns[k - 1] = p.freeRuns[k]
+                k = k + 1
+            }
+            p.runCount = p.runCount - 1
+        }
+        return
+    }
+    if at < p.runCount && first &+ pages == p.freeRuns[at].firstPage {
+        p.freeRuns[at].firstPage = first
+        p.freeRuns[at].pages = p.freeRuns[at].pages &+ pages
+        return
+    }
+    if p.runCount >= VRAM_MAX_RUNS { return }
+    var k = p.runCount
+    while k > at {
+        p.freeRuns[k] = p.freeRuns[k - 1]
+        k = k - 1
+    }
+    p.freeRuns[at] = VramRun(firstPage: first, pages: pages)
+    p.runCount = p.runCount + 1
+}
+
+func clampPow2Align(_ bytes: UInt64) -> UInt64 {
+    let v: UInt64 = if bytes > VRAM_FAR_MAX_ALIGN { VRAM_FAR_MAX_ALIGN } else if bytes < PAGE { PAGE } else { bytes }
+    var p = PAGE
+    while (p << 1) <= v {
+        p = p << 1
+    }
+    p
+}
+
+// Reach placement: `never` and large `unsaidMovable` try far first; `needed`
+// never goes far; small `unsaidShared` stays near. Each pool caps a single
+// allocation at 1/4 of its size; far allocations are power-of-two aligned up to
+// 8 MiB so they can use the largest GPUVM fragments.
+public func vramTake(_ v: inout Vram, bytes: UInt64, align: UInt64, reach: Reach) -> VramAlloc? {
+    if bytes == 0 { return nil }
+    let nearTotal = v.nearPool.totalBytes
+    let large = nearTotal > 0 && bytes > (nearTotal / 16)
+    let tryFarFirst = reach == Reach.never || (reach == Reach.unsaidMovable && large)
+    let allowFar = reach != Reach.needed && !(reach == Reach.unsaidShared && !large)
+
+    var farAlign = clampPow2Align(bytes)
+    if align > farAlign { farAlign = align }
+
+    if tryFarFirst {
+        if let (off, len) = vramPoolAlloc(&v.farPool, bytes, farAlign) {
+            return VramAlloc(offset: off, bytes: len, isFar: true)
+        }
+        if let (off, len) = vramPoolAlloc(&v.nearPool, bytes, align) {
+            return VramAlloc(offset: off, bytes: len, isFar: false)
+        }
+        return nil
+    }
+    if let (off, len) = vramPoolAlloc(&v.nearPool, bytes, align) {
+        return VramAlloc(offset: off, bytes: len, isFar: false)
+    }
+    if allowFar {
+        if let (off, len) = vramPoolAlloc(&v.farPool, bytes, farAlign) {
+            return VramAlloc(offset: off, bytes: len, isFar: true)
+        }
+    }
+    nil
+}
+
+public func vramGive(_ v: inout Vram, _ a: VramAlloc) {
+    if a.bytes == 0 { return }
+    if a.isFar {
+        vramPoolFree(&v.farPool, a.offset, a.bytes)
+    } else {
+        vramPoolFree(&v.nearPool, a.offset, a.bytes)
+    }
+}
+
+// GEM_CREATE flags -> Reach (driver policy shared by kernel and tests).
+public func reachForGemFlags(_ flags: UInt64) -> Reach {
+    if (flags & AMDGPU_GEM_NO_CPU_ACCESS) != 0 { return Reach.never }
+    if (flags & AMDGPU_GEM_CPU_ACCESS_REQUIRED) != 0 { return Reach.needed }
+    if (flags & AMDGPU_GEM_VM_ALWAYS_VALID) != 0 { return Reach.unsaidMovable }
+    Reach.unsaidShared
+}
+
+// GEM_MMAP: a far-VRAM buffer created with NO_CPU_ACCESS cannot be CPU-mapped.
+public func cpuMapCheck(inVram: Bool, isFar: Bool, gemFlags: UInt64) throws(errno.Errno) {
+    if inVram && isFar && (gemFlags & AMDGPU_GEM_NO_CPU_ACCESS) != 0 { throw errno.EPERM }
+}
+
+// MARK: - PM4 / SDMA 5.2 / SI DMA 1.0 Packet Builders
+
+public const PM4_NOP: UInt8              = 0x10
+public const PM4_CONTEXT_CONTROL: UInt8  = 0x28
+public const PM4_WRITE_DATA: UInt8       = 0x37
+public const PM4_WAIT_REG_MEM: UInt8     = 0x3c
+public const PM4_INDIRECT_BUFFER: UInt8  = 0x3f
+public const PM4_PFP_SYNC_ME: UInt8      = 0x42
+public const PM4_SURFACE_SYNC: UInt8     = 0x43
+public const PM4_EVENT_WRITE_EOP: UInt8  = 0x47
+public const PM4_RELEASE_MEM: UInt8      = 0x49
+public const PM4_ACQUIRE_MEM: UInt8      = 0x58
+public const PM4_SWITCH_BUFFER: UInt8    = 0x8b
+public const PM4_FILLER: UInt32          = 0x8000_0000
+
+public const SDMA5_OP_NOP: UInt32         = 0
+public const SDMA5_OP_COPY: UInt32        = 1
+public const SDMA5_OP_WRITE: UInt32       = 2
+public const SDMA5_OP_INDIRECT: UInt32    = 4
+public const SDMA5_OP_FENCE: UInt32       = 5
+public const SDMA5_OP_TRAP: UInt32        = 6
+public const SDMA5_OP_POLL_REGMEM: UInt32 = 8
+public const SDMA5_OP_CONST_FILL: UInt32  = 11
+
+public const SIDMA_OP_WRITE: UInt32 = 2
+public const SIDMA_OP_COPY: UInt32  = 3
+public const SIDMA_OP_NOP: UInt32   = 15
+
+// WAIT_REG_MEM / POLL_REGMEM compare functions.
+public const WAIT_FN_ALWAYS: UInt32 = 0
+public const WAIT_FN_LT: UInt32     = 1
+public const WAIT_FN_LE: UInt32     = 2
+public const WAIT_FN_EQ: UInt32     = 3
+public const WAIT_FN_NE: UInt32     = 4
+public const WAIT_FN_GE: UInt32     = 5
+public const WAIT_FN_GT: UInt32     = 6
+
+// CACHE_FLUSH_AND_INV_TS_EVENT with EVENT_INDEX 5 (end-of-pipe timestamp).
+public const EOP_EVENT: UInt32 = 0x14 | (5 << 8)
+
+public func pm4Hdr(op: UInt8, bodyDw: UInt32, compute: Bool) -> UInt32 {
+    let cnt: UInt32 = if bodyDw > 0 { bodyDw - 1 } else { 0 }
+    (3 << 30) | ((cnt & 0x3fff) << 16) | (op.to[UInt32]() << 8) | (if compute { 2 } else { 0 })
+}
+
+func lo32(_ v: UInt64) -> UInt32 { (v & 0xffff_ffff).toWrapping[UInt32]() }
+func hi32(_ v: UInt64) -> UInt32 { (v >> 32).toWrapping[UInt32]() }
+
+public func pm4WriteData32(_ out: inout MutSpan[UInt32], compute: Bool, dstVa: UInt64, value: UInt32) -> Int {
+    if out.count < 5 { return 0 }
+    out[0] = pm4Hdr(op: PM4_WRITE_DATA, bodyDw: 4, compute: compute)
+    out[1] = (5 << 8) | (1 << 20) // dest=mem, wr_confirm
+    out[2] = lo32(dstVa)
+    out[3] = hi32(dstVa)
+    out[4] = value
+    5
+}
+
+public func pm4WaitMemEq(
+    _ out: inout MutSpan[UInt32],
+    compute: Bool,
+    va: UInt64,
+    ref: UInt32,
+    mask: UInt32,
+    interval: UInt32
+) -> Int {
+    if out.count < 7 { return 0 }
+    out[0] = pm4Hdr(op: PM4_WAIT_REG_MEM, bodyDw: 6, compute: compute)
+    out[1] = WAIT_FN_EQ | (1 << 4) // EQ, mem_space
+    out[2] = lo32(va)
+    out[3] = hi32(va)
+    out[4] = ref
+    out[5] = mask
+    out[6] = interval
+    7
+}
+
+// INDIRECT_BUFFER: chain to a 4-byte aligned IB of `ibDw` dwords under `vmid`.
+public func pm4IndirectBuffer(_ out: inout MutSpan[UInt32], compute: Bool, ibVa: UInt64, ibDw: UInt32, vmid: UInt8) -> Int {
+    if out.count < 4 { return 0 }
+    out[0] = pm4Hdr(op: PM4_INDIRECT_BUFFER, bodyDw: 3, compute: compute)
+    out[1] = lo32(ibVa) & 0xffff_fffc
+    out[2] = hi32(ibVa) & 0xffff
+    out[3] = (ibDw & 0xfffff) | ((vmid.to[UInt32]() & 0xf) << 24)
+    4
+}
+
+// RDNA2 RELEASE_MEM end-of-pipe fence: 64-bit `seq` to `fenceVa`, optional interrupt.
+public func pm4ReleaseMem(_ out: inout MutSpan[UInt32], compute: Bool, fenceVa: UInt64, seq: UInt64, interrupt: Bool) -> Int {
+    if out.count < 8 { return 0 }
+    let intSel: UInt32 = if interrupt { 2 } else { 0 }
+    out[0] = pm4Hdr(op: PM4_RELEASE_MEM, bodyDw: 7, compute: compute)
+    out[1] = EOP_EVENT
+    out[2] = (2 << 29) | (intSel << 24) // DATA_SEL=64-bit, INT_SEL
+    out[3] = lo32(fenceVa) & 0xffff_fffc
+    out[4] = hi32(fenceVa)
+    out[5] = lo32(seq)
+    out[6] = hi32(seq)
+    out[7] = 0
+    8
+}
+
+// RDNA2 ACQUIRE_MEM full-range GCR invalidate.
+public func pm4AcquireMem(_ out: inout MutSpan[UInt32], compute: Bool, gcrCntl: UInt32) -> Int {
+    if out.count < 8 { return 0 }
+    out[0] = pm4Hdr(op: PM4_ACQUIRE_MEM, bodyDw: 7, compute: compute)
+    out[1] = 0
+    out[2] = 0xffff_ffff
+    out[3] = 0x00ff_ffff
+    out[4] = 0
+    out[5] = 0
+    out[6] = 0x0000_000a
+    out[7] = gcrCntl
+    8
+}
+
+public func pm4ContextControl(_ out: inout MutSpan[UInt32]) -> Int {
+    if out.count < 3 { return 0 }
+    out[0] = pm4Hdr(op: PM4_CONTEXT_CONTROL, bodyDw: 2, compute: false)
+    out[1] = 0x8000_0000
+    out[2] = 0x8000_0000
+    3
+}
+
+// SI SURFACE_SYNC full-range coherency (CP_COHER_CNTL bits).
+public func pm4SurfaceSync(_ out: inout MutSpan[UInt32], coherCntl: UInt32) -> Int {
+    if out.count < 5 { return 0 }
+    out[0] = pm4Hdr(op: PM4_SURFACE_SYNC, bodyDw: 4, compute: false)
+    out[1] = coherCntl
+    out[2] = 0xffff_ffff
+    out[3] = 0
+    out[4] = 0x0000_000a
+    5
+}
+
+// SI EVENT_WRITE_EOP end-of-pipe fence (40-bit address).
+public func pm4EventWriteEop(_ out: inout MutSpan[UInt32], fenceVa: UInt64, seq: UInt64, interrupt: Bool) -> Int {
+    if out.count < 6 { return 0 }
+    let intSel: UInt32 = if interrupt { 2 } else { 0 }
+    out[0] = pm4Hdr(op: PM4_EVENT_WRITE_EOP, bodyDw: 5, compute: false)
+    out[1] = EOP_EVENT
+    out[2] = lo32(fenceVa) & 0xffff_fffc
+    out[3] = (hi32(fenceVa) & 0xffff) | (2 << 29) | (intSel << 24)
+    out[4] = lo32(seq)
+    out[5] = hi32(seq)
+    6
+}
+
+public func pm4SwitchBuffer(_ out: inout MutSpan[UInt32]) -> Int {
+    if out.count < 2 { return 0 }
+    out[0] = pm4Hdr(op: PM4_SWITCH_BUFFER, bodyDw: 1, compute: false)
+    out[1] = 0
+    2
+}
+
+// Pads with PM4 type-2 filler dwords; returns the number written.
+public func pm4Fill(_ out: inout MutSpan[UInt32], count: Int) -> Int {
+    var i: Int = 0
+    while i < count && i < out.count {
+        out[i] = PM4_FILLER
+        i = i + 1
+    }
+    i
+}
+
+public func sdma5Write32(_ out: inout MutSpan[UInt32], dstVa: UInt64, value: UInt32) -> Int {
+    if out.count < 5 { return 0 }
+    out[0] = SDMA5_OP_WRITE
+    out[1] = lo32(dstVa)
+    out[2] = hi32(dstVa)
+    out[3] = 0 // count - 1 = 0 (1 dword)
+    out[4] = value
+    5
+}
+
+public func sdma5Copy(_ out: inout MutSpan[UInt32], srcVa: UInt64, dstVa: UInt64, bytes: UInt32) -> Int {
+    if out.count < 7 || bytes == 0 { return 0 }
+    out[0] = SDMA5_OP_COPY
+    out[1] = (bytes - 1) & 0x3f_ffff
+    out[2] = 0
+    out[3] = lo32(srcVa)
+    out[4] = hi32(srcVa)
+    out[5] = lo32(dstVa)
+    out[6] = hi32(dstVa)
+    7
+}
+
+public func sdma5ConstFill(_ out: inout MutSpan[UInt32], dstVa: UInt64, fill: UInt32, bytes: UInt32) -> Int {
+    if out.count < 5 || bytes == 0 { return 0 }
+    out[0] = SDMA5_OP_CONST_FILL | (2 << 30) // 32-bit fill
+    out[1] = lo32(dstVa)
+    out[2] = hi32(dstVa)
+    out[3] = fill
+    out[4] = (bytes - 1) & 0x3f_ffff
+    5
+}
+
+public func sdma5PollRegmem(
+    _ out: inout MutSpan[UInt32],
+    va: UInt64,
+    ref: UInt32,
+    mask: UInt32,
+    function: UInt32,
+    interval: UInt32
+) -> Int {
+    if out.count < 6 { return 0 }
+    out[0] = SDMA5_OP_POLL_REGMEM | ((function & 7) << 28) | (1 << 31) // mem_poll
+    out[1] = lo32(va)
+    out[2] = hi32(va)
+    out[3] = ref
+    out[4] = mask
+    out[5] = (interval & 0xffff) | (0xfff << 16)
+    6
+}
+
+public func sdma5Fence(_ out: inout MutSpan[UInt32], va: UInt64, value: UInt32) -> Int {
+    if out.count < 4 { return 0 }
+    out[0] = SDMA5_OP_FENCE
+    out[1] = lo32(va) & 0xffff_fffc
+    out[2] = hi32(va)
+    out[3] = value
+    4
+}
+
+public func sdma5Trap(_ out: inout MutSpan[UInt32], ctxId: UInt32) -> Int {
+    if out.count < 2 { return 0 }
+    out[0] = SDMA5_OP_TRAP
+    out[1] = ctxId & 0x0fff_ffff
+    2
+}
+
+public func sdma5Indirect(_ out: inout MutSpan[UInt32], ibVa: UInt64, ibDw: UInt32, vmid: UInt8) -> Int {
+    if out.count < 6 { return 0 }
+    out[0] = SDMA5_OP_INDIRECT | ((vmid.to[UInt32]() & 0xf) << 16)
+    out[1] = lo32(ibVa) & 0xffff_ffe0
+    out[2] = hi32(ibVa)
+    out[3] = ibDw
+    out[4] = 0
+    out[5] = 0
+    6
+}
+
+public func sidmaWrite32(_ out: inout MutSpan[UInt32], dstVa: UInt64, value: UInt32) -> Int {
+    if out.count < 4 { return 0 }
+    out[0] = (SIDMA_OP_WRITE << 28) | 1
+    out[1] = lo32(dstVa)
+    out[2] = hi32(dstVa) & 0xff
+    out[3] = value
+    4
+}
+
+// SI DMA linear byte copy: DMA_PACKET(COPY, b=1, t=0, s=0, bytes).
+public func sidmaCopy(_ out: inout MutSpan[UInt32], srcVa: UInt64, dstVa: UInt64, bytes: UInt32) -> Int {
+    if out.count < 5 || bytes == 0 { return 0 }
+    out[0] = (SIDMA_OP_COPY << 28) | (1 << 26) | (bytes & 0xfffff)
+    out[1] = lo32(dstVa)
+    out[2] = lo32(srcVa)
+    out[3] = hi32(dstVa) & 0xff
+    out[4] = hi32(srcVa) & 0xff
+    5
+}
+
+public func sidmaNop(_ out: inout MutSpan[UInt32]) -> Int {
+    if out.count < 1 { return 0 }
+    out[0] = SIDMA_OP_NOP << 28
+    1
+}
+
+// MARK: - IH 5.2.1 32-Byte Entry Codec
+
+public const IH_ENTRY_DWORDS: Int = 8
+public const IH_CLIENT_DCE: UInt8     = 0x04
+public const IH_CLIENT_SDMA0: UInt8   = 0x08
+public const IH_CLIENT_VMC: UInt8     = 0x12
+public const IH_CLIENT_GRBM_CP: UInt8 = 0x14
+public const IH_SRC_VBLANK: UInt8     = 1
+public const IH_SRC_VM_FAULT: UInt8   = 146
+public const IH_SRC_CP_EOP: UInt8     = 181
+public const IH_SRC_SDMA_TRAP: UInt8  = 224
+
+public struct IhEntry {
+    public var clientId: UInt8
+    public var srcId: UInt8
+    public var ringId: UInt8
+    public var vmid: UInt8
+    public var timestamp: UInt64
+    public var srcData: [4]UInt32
+
+    public comptime static func empty() -> IhEntry {
+        IhEntry(clientId: 0, srcId: 0, ringId: 0, vmid: 0, timestamp: 0, srcData: [0; 4])
+    }
+}
+
+public func ihDecode(_ raw: Span[UInt32]) -> IhEntry {
+    let w0 = raw.get(0) ?? 0
+    IhEntry(
+        clientId: (w0 & 0xff).toWrapping[UInt8](),
+        srcId: ((w0 >> 8) & 0xff).toWrapping[UInt8](),
+        ringId: ((w0 >> 16) & 0xff).toWrapping[UInt8](),
+        vmid: ((w0 >> 24) & 0xf).toWrapping[UInt8](),
+        timestamp: (raw.get(1) ?? 0).to[UInt64]() | (((raw.get(2) ?? 0) & 0xffff).to[UInt64]() << 32),
+        srcData: [raw.get(4) ?? 0, raw.get(5) ?? 0, raw.get(6) ?? 0, raw.get(7) ?? 0]
+    )
+}
+
+public func ihEncode(_ e: IhEntry) -> [8]UInt32 {
+    var raw: [8]UInt32 = [0; 8]
+    raw[0] = e.clientId.to[UInt32]()
+        | (e.srcId.to[UInt32]() << 8)
+        | (e.ringId.to[UInt32]() << 16)
+        | ((e.vmid.to[UInt32]() & 0xf) << 24)
+    raw[1] = lo32(e.timestamp)
+    raw[2] = hi32(e.timestamp) & 0xffff
+    raw[4] = e.srcData[0]
+    raw[5] = e.srcData[1]
+    raw[6] = e.srcData[2]
+    raw[7] = e.srcData[3]
+    raw
+}
+
+// MARK: - Southern Islands PowerPlay DPM Policy (integer milli-units only)
+
+public const SI_CLASS_UI_MASK: UInt16        = 0x0007
+public const SI_CLASS_UI_BATTERY: UInt16     = 0x0001
+public const SI_CLASS_UI_PERFORMANCE: UInt16 = 0x0002
+public const SI_CLASS_THERMAL: UInt16        = 0x0010
+public const SI_CLASS_ACPI: UInt16           = 0x0020
+public const SI_SHORTEST_BLANK_US: UInt32    = 450
+public const SI_HOT_MC: Int32                = 120_000
+public const SI_COOL_MC: Int32               = 90_000
+public const SI_MAX_STATES: Int              = 6
+public const SI_MAX_LEVELS: Int              = 4
+public const SI_MAX_CORE_STEPS: Int          = 16
+
+public struct SiLevel {
+    public var engine10khz: UInt32
+    public var memory10khz: UInt32
+    public var vddcMv: UInt16
+    public var vddciMv: UInt16
+
+    public comptime static func empty() -> SiLevel {
+        SiLevel(engine10khz: 0, memory10khz: 0, vddcMv: 0, vddciMv: 0)
+    }
+}
+
+public struct SiState {
+    public var classFlags: UInt16
+    public var singleDisplayOnly: Bool
+    public var levelCount: UInt8
+    public var levels: [4]SiLevel
+
+    public comptime static func empty() -> SiState {
+        SiState(classFlags: 0, singleDisplayOnly: false, levelCount: 0, levels: [SiLevel.empty(); 4])
+    }
+}
+
+public struct SiPp {
+    public var stateCount: UInt8
+    public var states: [6]SiState
+    public var coreStepCount: UInt8
+    public var coreStepsMv: [16]UInt16
+
+    public comptime static func empty() -> SiPp {
+        SiPp(stateCount: 0, states: [SiState.empty(); 6], coreStepCount: 0, coreStepsMv: [0; 16])
+    }
+}
+
+public struct SiEnv {
+    public var displaysKnown: Bool
+    public var displayCount: UInt32
+    public var blankUs: UInt32
+    public var dispclk10khz: UInt32
+    public var platformLimit: Bool
+    public var tempMc: Int32
+    public var prevGpuTooHot: Bool
+}
+
+public struct SiPlan {
+    public var stateIdx: UInt8
+    public var levelCount: UInt8
+    public var levels: [4]SiLevel
+    public var lowOnly: Bool
+    public var memSwitchingOff: Bool
+    public var gpuTooHot: Bool
+
+    public comptime static func empty() -> SiPlan {
+        SiPlan(
+            stateIdx: 0,
+            levelCount: 0,
+            levels: [SiLevel.empty(); 4],
+            lowOnly: false,
+            memSwitchingOff: false,
+            gpuTooHot: false
+        )
+    }
+
+    // The level the hardware runs at: lowest when held back, else the top level.
+    public func activeLevel() -> SiLevel {
+        if self.levelCount == 0 { return SiLevel.empty() }
+        let idx: Int = if self.lowOnly { 0 } else { self.levelCount.to[Int]() - 1 }
+        if idx >= SI_MAX_LEVELS { return SiLevel.empty() }
+        self.levels[idx]
+    }
+}
+
+const D700_CORE_STEPS: [16]UInt16 = [
+    800, 825, 850, 875, 881, 900, 918, 950,
+    975, 1000, 1025, 1043, 1062, 1100, 1125, 1156,
+]
+
+func siLevel(_ e: UInt32, _ m: UInt32, _ vddc: UInt16, _ vddci: UInt16) -> SiLevel {
+    SiLevel(engine10khz: e, memory10khz: m, vddcMv: vddc, vddciMv: vddci)
+}
+
+// Mac Pro 6,1 FirePro D700: 16 core voltage steps (800..1156 mV) and 2 states:
+// battery (300/150 MHz - thermal fallback since D700 has no thermal state) and
+// performance (300/150, 450/1370, 650/1370, 850/1370 MHz).
+public func siD700DefaultPp() -> SiPp {
+    var pp = SiPp.empty()
+    pp.coreStepCount = 16
+    pp.coreStepsMv = D700_CORE_STEPS
+
+    pp.stateCount = 2
+    // State 0: battery (300 MHz / 150 MHz @ 800 mV) - target when platform_limit or hot.
+    pp.states[0].classFlags = SI_CLASS_UI_BATTERY
+    pp.states[0].levelCount = 1
+    pp.states[0].levels[0] = siLevel(30_000, 15_000, 800, 800)
+
+    // State 1: performance (4 levels up to 850 / 1370 MHz).
+    pp.states[1].classFlags = SI_CLASS_UI_PERFORMANCE
+    pp.states[1].levelCount = 4
+    pp.states[1].levels[0] = siLevel(30_000, 15_000, 825, 800)
+    pp.states[1].levels[1] = siLevel(45_000, 137_000, 881, 850)
+    pp.states[1].levels[2] = siLevel(65_000, 137_000, 975, 900)
+    pp.states[1].levels[3] = siLevel(85_000, 137_000, 1062, 900)
+    pp
+}
+
+func siDispVoltageFloor(_ dispclk10khz: UInt32) -> UInt16 {
+    if dispclk10khz == 0 { return 0 } // Mac Pro fork 3aadfdfe05: no floor when display clock unused
+    if dispclk10khz <= 36_000 { return 720 }
+    if dispclk10khz <= 54_000 { return 810 }
+    if dispclk10khz <= 72_000 { return 900 }
+    1156
+}
+
+func siSnapStep(_ pp: SiPp, _ mv: UInt16) -> UInt16 {
+    let n = pp.coreStepCount.to[Int]()
+    if n == 0 { return mv }
+    var i: Int = 0
+    while i < n && i < SI_MAX_CORE_STEPS {
+        if mv <= pp.coreStepsMv[i] { return pp.coreStepsMv[i] }
+        i = i + 1
+    }
+    let last = if n > SI_MAX_CORE_STEPS { SI_MAX_CORE_STEPS } else { n }
+    pp.coreStepsMv[last - 1]
+}
+
+func siStateMatches(_ s: SiState, _ want: Int) -> Bool {
+    if want == 0 { return (s.classFlags & SI_CLASS_THERMAL) != 0 }
+    if want == 1 { return (s.classFlags & SI_CLASS_ACPI) != 0 }
+    if want == 2 { return (s.classFlags & SI_CLASS_UI_MASK) == SI_CLASS_UI_BATTERY }
+    (s.classFlags & SI_CLASS_UI_MASK) == SI_CLASS_UI_PERFORMANCE
+}
+
+public func siDpmPlan(_ pp: SiPp, _ env: SiEnv) throws(errno.Errno) -> SiPlan {
+    if pp.stateCount == 0 || pp.stateCount.to[Int]() > SI_MAX_STATES { throw errno.EINVAL }
+
+    // Hysteresis: hot from >= 120 C until < 90 C (sensor failure / negative counts as hot).
+    var gpuHot = env.prevGpuTooHot
+    if env.tempMc >= SI_HOT_MC || env.tempMc < 0 {
+        gpuHot = true
+    } else if env.tempMc < SI_COOL_MC {
+        gpuHot = false
+    }
+    // `platformLimit` is a persistent state (not an edge): it holds the D700 low.
+    let holdBack = env.platformLimit || gpuHot
+
+    let memOff = !env.displaysKnown
+        || env.displayCount > 1
+        || (env.displayCount == 1 && env.blankUs < SI_SHORTEST_BLANK_US)
+    let oneDisp = env.displaysKnown && env.displayCount == 1
+
+    // Pick state: cool -> performance; hot/plimit -> thermal -> acpi -> battery -> perf.
+    var picked: Int = -1
+    var pass: Int = if holdBack { 0 } else { 3 }
+    while pass < 4 && picked < 0 {
+        var i: Int = 0
+        while i < pp.stateCount.to[Int]() {
+            let lc = pp.states[i].levelCount.to[Int]()
+            let usable = lc != 0 && lc <= SI_MAX_LEVELS && !(pp.states[i].singleDisplayOnly && !oneDisp)
+            if usable && siStateMatches(pp.states[i], pass) {
+                picked = i
+                break
+            }
+            i = i + 1
+        }
+        pass = pass + 1
+    }
+    if picked < 0 { throw errno.ENOENT }
+
+    let lc = pp.states[picked].levelCount.to[Int]()
+    var plan = SiPlan.empty()
+    plan.stateIdx = picked.toWrapping[UInt8]()
+    plan.levelCount = pp.states[picked].levelCount
+    plan.lowOnly = holdBack
+    plan.memSwitchingOff = memOff
+    plan.gpuTooHot = gpuHot
+
+    // No display-clock voltage floor unless a display is active.
+    let dispFloor: UInt16 = if env.displaysKnown && env.displayCount > 0 { siDispVoltageFloor(env.dispclk10khz) } else { 0 }
+    var i: Int = 0
+    while i < lc {
+        var lv = pp.states[picked].levels[i]
+        if lv.vddcMv < dispFloor { lv.vddcMv = dispFloor }
+        // Keep core and memory-interface voltage gap <= 200 mV.
+        if lv.vddcMv.to[UInt32]() > lv.vddciMv.to[UInt32]() + 200 {
+            lv.vddciMv = lv.vddcMv - 200
+        }
+        lv.vddcMv = siSnapStep(pp, lv.vddcMv)
+        plan.levels[i] = lv
+        i = i + 1
+    }
+    // Monotonicity across levels.
+    var j = lc
+    while j > 1 {
+        if plan.levels[j - 2].vddcMv > plan.levels[j - 1].vddcMv {
+            plan.levels[j - 2].vddcMv = plan.levels[j - 1].vddcMv
+        }
+        j = j - 1
+    }
+    // If memory clock switching is disabled while displays are active, hold top memory clock.
+    if memOff && lc > 1 && !holdBack {
+        let topMclk = plan.levels[lc - 1].memory10khz
+        var k: Int = 0
+        while k < lc {
+            plan.levels[k].memory10khz = topMclk
+            k = k + 1
+        }
+    }
+    plan
+}

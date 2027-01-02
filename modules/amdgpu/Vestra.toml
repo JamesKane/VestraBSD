@@ -1,0 +1,28 @@
+# SPDX-License-Identifier: BSD-2-Clause
+# Copyright (c) 2026, James R Kane
+#
+# Layer 7 zero-unsafe loadable `.ko` driver for AMD Radeon RDNA2 & Southern
+# Islands GPUs (`amdgpu.ko`, Track G5, docs/lld/radeon.md).
+# Supports dynamic `kldload amdgpu` / `kldunload amdgpu` binding cleanly to
+# the kernel lease hierarchy with zero unsafe code in `impl`.
+
+[package]
+name = "amdgpu"
+targets = ["vestrabsd-amd64", "vestrabsd-arm64", "vestrabsd-riscv64"]
+
+[dependencies]
+foundation = { path = "../../packages/foundation" }
+vb_ko_rt   = { path = "../vb_ko_rt" }
+
+[modules]
+"amdgpu.impl"  = ["src/impl.vst"]
+"amdgpu.entry" = ["src/entry.vst"]
+
+[[image]]
+name  = "amdgpu"
+kind  = "program"
+entry = "vb_ko_entry"
+pie   = true
+
+[build]
+nofp = true

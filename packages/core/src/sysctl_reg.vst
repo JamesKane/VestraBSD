@@ -1,0 +1,791 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Layer 3 Dynamic, Lease-Backed Sysctl Registry (Track G5, docs/lld/radeon.md
+// §2 L3 row, §4 sysctls, §5 lifetimes; docs/lld/sysctl-projection.md).
+//
+// Built-in drivers, services, and loadable `.ko` modules register and remove
+// sysctl leaves at attach/detach time without hardcoding OIDs or driver
+// internals in Layer 6 (`contract_syscall.sysctl`). Handlers only ever see
+// kernel memory: L6 performs every copyin/copyout.
+//
+// OID numbering: the first name component maps to the static FreeBSD CTL_*
+// root (`kern`=1 .. `dev`=10). Every later non-numeric component is interned
+// once into a bounded atom table and numbered `SYSCTL_AUTO_BASE + atom`; a
+// numeric component (a unit number, `0`..`4095`) is its own OID number. The
+// second component must be non-numeric, so every dynamic OID has
+// `oid[1] >= SYSCTL_AUTO_BASE` and can never collide with the static tree,
+// whose second components are all below 4096. Atoms are never freed, so a
+// name keeps the same OID across unbind/rebind and `kldunload`/`kldload`:
+//
+//   hw.dri.<slot>.name      -> { CTL_HW,  atom("dri"),     slot, atom("name") }
+//   dev.panthor.<unit>.mcu  -> { CTL_DEV, atom("panthor"), unit, atom("mcu")  }
+//   dev.drmn.<unit>.chip    -> { CTL_DEV, atom("drmn"),    unit, atom("chip") }
+//
+// Interior nodes (`hw.dri`, `dev.panthor.0`) exist implicitly while at least
+// one live leaf lies beneath them, so `sysctl hw.dri` and `sysctl dev.panthor`
+// resolve to CTLTYPE_NODE and walk their leaves with CTL_SYSCTL_NEXT.
+//
+// Teardown safety: `sysctlInvoke` takes an in-flight reference under the
+// registry lock and enters the owner's lease gate around the handler call.
+// `sysctlUnregister`/`sysctlUnregisterOwner` mark nodes `removing` (invisible
+// to every lookup) and wait for in-flight handlers to drain before the slot is
+// freed, so a driver may destroy its state as soon as they return. A handler
+// must never unregister its own node (it would wait for itself).
+
+module core.sysctl_reg
+forbid RawMemory, Mmio, Asm, Extern
+
+import core.exec_sched
+import core.lease
+import foundation.errno
+import foundation.sync
+
+// FreeBSD CTLTYPE_* / CTLFLAG_* wire encoding (sys/sysctl.h).
+public const SYSCTL_TYPE_NODE: UInt32 = 1
+public const SYSCTL_TYPE_INT: UInt32 = 2
+public const SYSCTL_TYPE_STRING: UInt32 = 3
+public const SYSCTL_TYPE_UINT: UInt32 = 6
+public const SYSCTL_TYPE_U64: UInt32 = 9
+public const SYSCTL_TYPE_MASK: UInt32 = 0xf
+public const SYSCTL_RD: UInt32 = 0x8000_0000
+public const SYSCTL_WR: UInt32 = 0x4000_0000
+public const SYSCTL_RW: UInt32 = 0xc000_0000
+public const SYSCTL_SKIP: UInt32 = 0x0100_0000
+
+public const SYSCTL_REG_MAX_NODES: Int = 128
+public const SYSCTL_REG_MAX_ATOMS: Int = 96
+public const SYSCTL_NAME_MAX: Int = 64
+public const SYSCTL_DESCR_MAX: Int = 80
+public const SYSCTL_ATOM_MAX: Int = 24
+public const SYSCTL_MAX_DEPTH: Int = 6
+public const SYSCTL_AUTO_BASE: Int32 = 0x1000
+public const SYSCTL_ID_NONE: UInt32 = 0
+public const SYSCTL_OWNER_NONE: UInt64 = 0
+// Kernel-side request buffer bounds used by L6 (handlers never see more).
+public const SYSCTL_OUT_MAX: Int = 256
+public const SYSCTL_IN_MAX: Int = 128
+
+// Handler: (ctx, arg, out, input) -> (errOpt, outLen).
+// `out` is a kernel buffer of `SYSCTL_OUT_MAX` bytes; `input` holds the new
+// value copied in by L6 (`input.count == 0` means read-only request).
+// `ctx`/`arg` are the values given at registration (e.g. a unit and a leaf
+// selector). The handler runs inside the owner's lease gate (if any).
+
+struct RegNode {
+    var used: Bool
+    var removing: Bool
+    var id: UInt32
+    var inFlight: UInt32
+    var oid: [6]Int32
+    var oidLen: Int
+    var kind: UInt32
+    var name: [64]UInt8
+    var nameLen: Int
+    var descr: [80]UInt8
+    var descrLen: Int
+    var handler: (fn(UInt64, UInt32, inout MutSpan[UInt8], Span[UInt8]) using exec_sched.Sleepable -> (errno.Errno?, Int))?
+    var ctx: UInt64
+    var arg: UInt32
+    var owner: UInt64
+    var leaseId: UInt32
+
+    comptime static func empty() -> RegNode {
+        RegNode(
+            used: false,
+            removing: false,
+            id: SYSCTL_ID_NONE,
+            inFlight: 0,
+            oid: [0; 6],
+            oidLen: 0,
+            kind: 0,
+            name: [0; 64],
+            nameLen: 0,
+            descr: [0; 80],
+            descrLen: 0,
+            handler: nil,
+            ctx: 0,
+            arg: 0,
+            owner: SYSCTL_OWNER_NONE,
+            leaseId: lease.LEASE_NONE
+        )
+    }
+}
+
+struct RegAtom {
+    var text: [24]UInt8
+    var len: Int
+
+    comptime static func empty() -> RegAtom {
+        RegAtom(text: [0; 24], len: 0)
+    }
+}
+
+struct RegState {
+    var nodes: [128]RegNode
+    var atoms: [96]RegAtom
+    var atomCount: Int
+    var nextId: UInt32
+    var nextOwner: UInt64
+
+    comptime static func initial() -> RegState {
+        RegState(
+            nodes: [RegNode.empty(); 128],
+            atoms: [RegAtom.empty(); 96],
+            atomCount: 0,
+            nextId: 1,
+            nextOwner: 0x5359_5300_0000_0001
+        )
+    }
+}
+
+// Leaf spinlock: never held across a handler call, a lease gate, or a yield.
+static gReg: sync.SpinLock[RegState] = sync.SpinLock[RegState].make(RegState.initial())
+
+// MARK: - Public Value Types
+
+// Metadata snapshot handed to Layer 6 introspection (NAME/OIDFMT/OIDDESCR/NEXT).
+public struct SysctlInfo {
+    public var oid: [6]Int32
+    public var oidLen: Int
+    public var kind: UInt32
+    public var name: [64]UInt8
+    public var nameLen: Int
+    public var descr: [80]UInt8
+    public var descrLen: Int
+
+    public comptime static func empty() -> SysctlInfo {
+        SysctlInfo(oid: [0; 6], oidLen: 0, kind: 0, name: [0; 64], nameLen: 0, descr: [0; 80], descrLen: 0)
+    }
+
+    public func isNode() -> Bool {
+        (self.kind & SYSCTL_TYPE_MASK) == SYSCTL_TYPE_NODE
+    }
+
+    // FreeBSD OIDFMT format string for this node's type.
+    public func fmt() -> StrConst {
+        let t = self.kind & SYSCTL_TYPE_MASK
+        if t == SYSCTL_TYPE_NODE { "N" }
+        else if t == SYSCTL_TYPE_INT { "I" }
+        else if t == SYSCTL_TYPE_UINT { "IU" }
+        else if t == SYSCTL_TYPE_U64 { "QU" }
+        else { "A" }
+    }
+}
+
+// Bounded dotted-name builder for drivers composing `prefix.<unit>.leaf`.
+public struct SysctlName {
+    public var buf: [64]UInt8
+    public var len: Int
+    public var overflow: Bool
+
+    public comptime static func empty() -> SysctlName {
+        SysctlName(buf: [0; 64], len: 0, overflow: false)
+    }
+
+    public inout func appendByte(_ b: UInt8) {
+        if self.len >= SYSCTL_NAME_MAX - 1 {
+            self.overflow = true
+            return
+        }
+        self.buf[self.len] = b
+        self.len = self.len &+ 1
+    }
+
+    public inout func appendStr(_ s: Str) {
+        for b in s.bytes() {
+            self.appendByte(b)
+        }
+    }
+
+    public inout func appendDec(_ v: UInt64) {
+        var tmp: [20]UInt8 = [0; 20]
+        var n: Int = 0
+        var x = v
+        if x == 0 {
+            tmp[0] = b'0'
+            n = 1
+        }
+        while x > 0 && n < 20 {
+            tmp[n] = b'0' &+ (x % 10).toWrapping[UInt8]()
+            x = x / 10
+            n = n &+ 1
+        }
+        while n > 0 {
+            n = n &- 1
+            self.appendByte(tmp[n])
+        }
+    }
+}
+
+// MARK: - Name / OID Helpers (pure, lock held by caller where noted)
+
+func topOid(_ c: Span[UInt8]) -> Int32 {
+    if spanEqLit(c, "kern") { return 1 }
+    if spanEqLit(c, "vm") { return 2 }
+    if spanEqLit(c, "vfs") { return 3 }
+    if spanEqLit(c, "net") { return 4 }
+    if spanEqLit(c, "debug") { return 5 }
+    if spanEqLit(c, "hw") { return 6 }
+    if spanEqLit(c, "user") { return 8 }
+    if spanEqLit(c, "security") { return 9 }
+    if spanEqLit(c, "dev") { return 10 }
+    0
+}
+
+func topName(_ v: Int32) -> StrConst {
+    if v == 1 { return "kern" }
+    if v == 2 { return "vm" }
+    if v == 3 { return "vfs" }
+    if v == 4 { return "net" }
+    if v == 5 { return "debug" }
+    if v == 6 { return "hw" }
+    if v == 8 { return "user" }
+    if v == 9 { return "security" }
+    if v == 10 { return "dev" }
+    ""
+}
+
+func spanEqLit(_ a: Span[UInt8], _ lit: Str) -> Bool {
+    let b = lit.bytes()
+    if a.count != b.count { return false }
+    var i: Int = 0
+    while i < a.count {
+        if (a.get(i) ?? 0) != (b.get(i) ?? 1) { return false }
+        i = i &+ 1
+    }
+    true
+}
+
+// Decimal unit component (`0`, `1`, .., `4095`); no sign, no leading zeros.
+func numericComponent(_ c: Span[UInt8]) -> Int32? {
+    if c.count == 0 || c.count > 4 { return nil }
+    if c.count > 1 && (c.get(0) ?? 0) == b'0' { return nil }
+    var v: Int32 = 0
+    for ch in c {
+        if ch < b'0' || ch > b'9' { return nil }
+        v = v &* 10 &+ (ch &- b'0').to[Int32]()
+    }
+    if v >= SYSCTL_AUTO_BASE { return nil }
+    v
+}
+
+func atomEq(_ a: RegAtom, _ c: Span[UInt8]) -> Bool {
+    if a.len != c.count { return false }
+    var i: Int = 0
+    while i < a.len {
+        if a.text[i] != (c.get(i) ?? 0) { return false }
+        i = i &+ 1
+    }
+    true
+}
+
+// Returns the atom index for `c`, interning it when `intern` is set; -1 if absent/full.
+func atomLocked(_ st: inout RegState, _ c: Span[UInt8], intern: Bool) -> Int {
+    if c.count == 0 || c.count >= SYSCTL_ATOM_MAX { return -1 }
+    var i: Int = 0
+    while i < st.atomCount {
+        if atomEq(st.atoms[i], c) { return i }
+        i = i &+ 1
+    }
+    if !intern || st.atomCount >= SYSCTL_REG_MAX_ATOMS { return -1 }
+    let idx = st.atomCount
+    var k: Int = 0
+    while k < c.count {
+        st.atoms[idx].text[k] = c.get(k) ?? 0
+        k = k &+ 1
+    }
+    st.atoms[idx].len = c.count
+    st.atomCount = idx &+ 1
+    idx
+}
+
+func validNameByte(_ ch: UInt8) -> Bool {
+    (ch >= b'a' && ch <= b'z') || (ch >= b'A' && ch <= b'Z') || (ch >= b'0' && ch <= b'9')
+        || ch == b'_' || ch == b'%' || ch == b'-'
+}
+
+// Resolves a dotted name to its OID; returns the OID length (0 if unresolvable).
+func resolveLocked(_ st: inout RegState, _ name: Span[UInt8], intern: Bool, out: inout [6]Int32) -> Int {
+    let n = name.count
+    if n == 0 || n >= SYSCTL_NAME_MAX { return 0 }
+    var depth: Int = 0
+    var start: Int = 0
+    var i: Int = 0
+    while i <= n {
+        let ch: UInt8 = if i == n { b'.' } else { name.get(i) ?? 0 }
+        if ch == b'.' {
+            if i == start || depth >= SYSCTL_MAX_DEPTH { return 0 }
+            let comp = if let c = name.slice(from: start, to: i) { c } else { return 0 }
+            var v: Int32 = 0
+            if depth == 0 {
+                v = topOid(comp)
+                if v == 0 { return 0 }
+            } else if let num = numericComponent(comp) {
+                // The second component must be an atom so dynamic OIDs never alias static ones.
+                if depth == 1 { return 0 }
+                v = num
+            } else {
+                let a = atomLocked(&st, comp, intern: intern)
+                if a < 0 { return 0 }
+                v = SYSCTL_AUTO_BASE &+ a.toWrapping[Int32]()
+            }
+            out[depth] = v
+            depth = depth &+ 1
+            start = i &+ 1
+        } else if !validNameByte(ch) {
+            return 0
+        }
+        i = i &+ 1
+    }
+    if depth < 2 { return 0 }
+    depth
+}
+
+func oidCmp(_ a: [6]Int32, _ alen: Int, _ b: [6]Int32, _ blen: Int) -> Int {
+    var i: Int = 0
+    while i < alen && i < blen {
+        if a[i] < b[i] { return -1 }
+        if a[i] > b[i] { return 1 }
+        i = i &+ 1
+    }
+    if alen < blen { return -1 }
+    if alen > blen { return 1 }
+    0
+}
+
+// True when `a` lies strictly beneath `p` (p is a proper prefix of a).
+func oidUnder(_ a: [6]Int32, _ alen: Int, _ p: [6]Int32, _ plen: Int) -> Bool {
+    if alen <= plen { return false }
+    var i: Int = 0
+    while i < plen {
+        if a[i] != p[i] { return false }
+        i = i &+ 1
+    }
+    true
+}
+
+func loadOid(_ s: Span[Int32], _ out: inout [6]Int32) -> Int {
+    var n: Int = 0
+    while n < s.count && n < SYSCTL_MAX_DEPTH {
+        out[n] = s.get(n) ?? 0
+        n = n &+ 1
+    }
+    n
+}
+
+func nodeLive(_ nd: RegNode) -> Bool {
+    nd.used && !nd.removing
+}
+
+func leafInfo(_ nd: RegNode) -> SysctlInfo {
+    SysctlInfo(
+        oid: nd.oid,
+        oidLen: nd.oidLen,
+        kind: nd.kind,
+        name: copy nd.name,
+        nameLen: nd.nameLen,
+        descr: copy nd.descr,
+        descrLen: nd.descrLen
+    )
+}
+
+func infoAppend(_ info: inout SysctlInfo, _ b: UInt8) {
+    if info.nameLen < SYSCTL_NAME_MAX - 1 {
+        info.name[info.nameLen] = b
+        info.nameLen = info.nameLen &+ 1
+    }
+}
+
+// Interior node snapshot: rebuilds the dotted name from the OID components.
+func interiorInfoLocked(_ st: inout RegState, _ oid: [6]Int32, _ olen: Int) -> SysctlInfo {
+    var info = SysctlInfo.empty()
+    info.oid = oid
+    info.oidLen = olen
+    info.kind = SYSCTL_TYPE_NODE | SYSCTL_RD
+    var i: Int = 0
+    while i < olen {
+        if i > 0 { infoAppend(&info, b'.') }
+        let v = oid[i]
+        if i == 0 {
+            for b in topName(v).bytes() { infoAppend(&info, b) }
+        } else if v >= SYSCTL_AUTO_BASE {
+            let a = (v &- SYSCTL_AUTO_BASE).to[Int]()
+            if a < st.atomCount {
+                var k: Int = 0
+                while k < st.atoms[a].len {
+                    infoAppend(&info, st.atoms[a].text[k])
+                    k = k &+ 1
+                }
+            }
+        } else {
+            var tmp: [8]UInt8 = [0; 8]
+            var n: Int = 0
+            var x = v
+            if x == 0 { tmp[0] = b'0'; n = 1 }
+            while x > 0 && n < 8 {
+                tmp[n] = b'0' &+ (x % 10).toWrapping[UInt8]()
+                x = x / 10
+                n = n &+ 1
+            }
+            while n > 0 {
+                n = n &- 1
+                infoAppend(&info, tmp[n])
+            }
+        }
+        i = i &+ 1
+    }
+    let d = "Dynamic sysctl node"
+    for b in d.bytes() {
+        if info.descrLen < SYSCTL_DESCR_MAX - 1 {
+            info.descr[info.descrLen] = b
+            info.descrLen = info.descrLen &+ 1
+        }
+    }
+    info
+}
+
+// Exact leaf, else implicit interior node with at least one live leaf beneath it.
+func infoForOidLocked(_ st: inout RegState, _ oid: [6]Int32, _ olen: Int) -> SysctlInfo? {
+    var interior = false
+    var i: Int = 0
+    while i < SYSCTL_REG_MAX_NODES {
+        if nodeLive(st.nodes[i]) {
+            if oidCmp(st.nodes[i].oid, st.nodes[i].oidLen, oid, olen) == 0 {
+                return leafInfo(st.nodes[i])
+            }
+            if oidUnder(st.nodes[i].oid, st.nodes[i].oidLen, oid, olen) {
+                interior = true
+            }
+        }
+        i = i &+ 1
+    }
+    if !interior { return nil }
+    interiorInfoLocked(&st, oid, olen)
+}
+
+// MARK: - Registration API (L3/L4/L5 and loadable `.ko` modules)
+
+// Allocates a fresh owner tag for `sysctlUnregisterOwner`.
+public func sysctlOwnerAlloc() -> UInt64 {
+    gReg.withLock({ st =>
+        let o = st.nextOwner
+        st.nextOwner = o &+ 1
+        o
+    })
+}
+
+// Registers one dynamic leaf. `kind` is SYSCTL_TYPE_{INT,UINT,U64,STRING};
+// `flags` is SYSCTL_RD optionally | SYSCTL_WR | SYSCTL_SKIP. `owner` (non-zero)
+// groups nodes for bulk removal; `leaseId` (or LEASE_NONE) is entered around
+// every handler call. Returns the registration id.
+public func sysctlRegister(
+    name: Span[UInt8],
+    descr: Str,
+    kind: UInt32,
+    flags: UInt32,
+    handler: fn(UInt64, UInt32, inout MutSpan[UInt8], Span[UInt8]) using exec_sched.Sleepable -> (errno.Errno?, Int),
+    ctx: UInt64,
+    arg: UInt32,
+    owner: UInt64,
+    leaseId: UInt32
+) throws(errno.Errno) -> UInt32 {
+    if kind != SYSCTL_TYPE_INT && kind != SYSCTL_TYPE_UINT && kind != SYSCTL_TYPE_U64 && kind != SYSCTL_TYPE_STRING {
+        throw errno.EINVAL
+    }
+    if owner == SYSCTL_OWNER_NONE || name.count == 0 { throw errno.EINVAL }
+    if name.count >= SYSCTL_NAME_MAX { throw errno.ENAMETOOLONG }
+    let cleanFlags = (flags & (SYSCTL_WR | SYSCTL_SKIP)) | SYSCTL_RD
+    let (err, id): (errno.Errno?, UInt32) = gReg.withLock({ st =>
+        var oid: [6]Int32 = [0; 6]
+        let olen = resolveLocked(&st, name, intern: true, out: &oid)
+        if olen == 0 { return (errno.EINVAL, SYSCTL_ID_NONE) }
+        var free: Int = -1
+        var i: Int = 0
+        while i < SYSCTL_REG_MAX_NODES {
+            if st.nodes[i].used {
+                if !st.nodes[i].removing {
+                    let nl = st.nodes[i].oidLen
+                    if oidCmp(st.nodes[i].oid, nl, oid, olen) == 0
+                        || oidUnder(st.nodes[i].oid, nl, oid, olen)
+                        || oidUnder(oid, olen, st.nodes[i].oid, nl)
+                    {
+                        return (errno.EEXIST, SYSCTL_ID_NONE)
+                    }
+                }
+            } else if free < 0 {
+                free = i
+            }
+            i = i &+ 1
+        }
+        if free < 0 { return (errno.ENOSPC, SYSCTL_ID_NONE) }
+        var nid = st.nextId
+        if nid == SYSCTL_ID_NONE { nid = 1 }
+        st.nextId = nid &+ 1
+        var nd = RegNode.empty()
+        nd.used = true
+        nd.id = nid
+        nd.oid = oid
+        nd.oidLen = olen
+        nd.kind = kind | cleanFlags
+        var k: Int = 0
+        while k < name.count {
+            nd.name[k] = name.get(k) ?? 0
+            k = k &+ 1
+        }
+        nd.nameLen = name.count
+        k = 0
+        for b in descr.bytes() {
+            if k >= SYSCTL_DESCR_MAX - 1 { break }
+            nd.descr[k] = b
+            k = k &+ 1
+        }
+        nd.descrLen = k
+        nd.handler = handler
+        nd.ctx = ctx
+        nd.arg = arg
+        nd.owner = owner
+        nd.leaseId = leaseId
+        st.nodes[free] = nd
+        (nil, nid)
+    })
+    if let e = err { throw e }
+    id
+}
+
+// Registers `<prefix>.<unit>.<leaf>` (e.g. `dev.drmn`, 1, `plimit`).
+public func sysctlRegisterUnit(
+    prefix: Str,
+    unit: UInt32,
+    leaf: Str,
+    descr: Str,
+    kind: UInt32,
+    flags: UInt32,
+    handler: fn(UInt64, UInt32, inout MutSpan[UInt8], Span[UInt8]) using exec_sched.Sleepable -> (errno.Errno?, Int),
+    ctx: UInt64,
+    arg: UInt32,
+    owner: UInt64,
+    leaseId: UInt32
+) throws(errno.Errno) -> UInt32 {
+    var nb = SysctlName.empty()
+    nb.appendStr(prefix)
+    nb.appendByte(b'.')
+    nb.appendDec(unit.to[UInt64]())
+    nb.appendByte(b'.')
+    nb.appendStr(leaf)
+    if nb.overflow { throw errno.ENAMETOOLONG }
+    let nm = if let s = nb.buf.span().slice(from: 0, to: nb.len) { s } else { throw errno.EINVAL }
+    try sysctlRegister(
+        name: nm,
+        descr: descr,
+        kind: kind,
+        flags: flags,
+        handler: handler,
+        ctx: ctx,
+        arg: arg,
+        owner: owner,
+        leaseId: leaseId
+    )
+}
+
+// Hides every node matching `id` or `owner`, waits for in-flight handlers to
+// drain, then frees the slots. Returns the number of nodes removed.
+func drainRemove(id: UInt32, owner: UInt64) -> Int {
+    var removed: Int = 0
+    while true {
+        let (waiting, n): (Bool, Int) = gReg.withLock({ st =>
+            var w = false
+            var cnt: Int = 0
+            var i: Int = 0
+            while i < SYSCTL_REG_MAX_NODES {
+                let hit = st.nodes[i].used
+                    && ((id != SYSCTL_ID_NONE && st.nodes[i].id == id)
+                        || (owner != SYSCTL_OWNER_NONE && st.nodes[i].owner == owner))
+                if hit {
+                    st.nodes[i].removing = true
+                    if st.nodes[i].inFlight > 0 {
+                        w = true
+                    } else {
+                        st.nodes[i] = RegNode.empty()
+                        cnt = cnt &+ 1
+                    }
+                }
+                i = i &+ 1
+            }
+            (w, cnt)
+        })
+        removed = removed &+ n
+        if !waiting { return removed }
+        exec_sched.yield()
+    }
+}
+
+public func sysctlUnregister(_ id: UInt32) -> Int {
+    if id == SYSCTL_ID_NONE { return 0 }
+    drainRemove(id: id, owner: SYSCTL_OWNER_NONE)
+}
+
+public func sysctlUnregisterOwner(_ owner: UInt64) -> Int {
+    if owner == SYSCTL_OWNER_NONE { return 0 }
+    drainRemove(id: SYSCTL_ID_NONE, owner: owner)
+}
+
+public func sysctlOwnerCount(_ owner: UInt64) -> Int {
+    gReg.withLock({ st =>
+        var n: Int = 0
+        var i: Int = 0
+        while i < SYSCTL_REG_MAX_NODES {
+            if nodeLive(st.nodes[i]) && st.nodes[i].owner == owner { n = n &+ 1 }
+            i = i &+ 1
+        }
+        n
+    })
+}
+
+// MARK: - Layer 6 Introspection & Invocation API
+
+// True when `oid` lies in the dynamic namespace (`oid[1] >= SYSCTL_AUTO_BASE`).
+public func sysctlIsDynamicOid(_ oid: Span[Int32]) -> Bool {
+    oid.count >= 2 && (oid.get(1) ?? 0) >= SYSCTL_AUTO_BASE
+}
+
+public func sysctlFindByName(_ name: Span[UInt8]) -> SysctlInfo? {
+    gReg.withLock({ st =>
+        var oid: [6]Int32 = [0; 6]
+        let olen = resolveLocked(&st, name, intern: false, out: &oid)
+        if olen == 0 { return nil }
+        infoForOidLocked(&st, oid, olen)
+    })
+}
+
+public func sysctlFindByOid(_ oid: Span[Int32]) -> SysctlInfo? {
+    if oid.count < 2 || oid.count > SYSCTL_MAX_DEPTH { return nil }
+    var key: [6]Int32 = [0; 6]
+    let klen = loadOid(oid, &key)
+    gReg.withLock({ st => infoForOidLocked(&st, key, klen) })
+}
+
+// Smallest live leaf strictly after `after` in OID order (CTL_SYSCTL_NEXT).
+public func sysctlFindNext(after: Span[Int32], noskip: Bool) -> SysctlInfo? {
+    var key: [6]Int32 = [0; 6]
+    let klen = loadOid(after, &key)
+    gReg.withLock({ st =>
+        var best: Int = -1
+        var i: Int = 0
+        while i < SYSCTL_REG_MAX_NODES {
+            if nodeLive(st.nodes[i]) && (noskip || (st.nodes[i].kind & SYSCTL_SKIP) == 0) {
+                let nl = st.nodes[i].oidLen
+                if oidCmp(st.nodes[i].oid, nl, key, klen) > 0 {
+                    if best < 0 || oidCmp(st.nodes[i].oid, nl, st.nodes[best].oid, st.nodes[best].oidLen) < 0 {
+                        best = i
+                    }
+                }
+            }
+            i = i &+ 1
+        }
+        if best < 0 { nil } else { leafInfo(st.nodes[best]) }
+    })
+}
+
+func releaseInFlight(_ slot: Int) {
+    gReg.withLock({ st =>
+        if st.nodes[slot].inFlight > 0 {
+            st.nodes[slot].inFlight = st.nodes[slot].inFlight &- 1
+        }
+    })
+}
+
+// Invokes the leaf handler for `oid`. `out` is a kernel buffer; `input` is the
+// new value already copied in by L6 (empty for reads). Returns bytes produced.
+public func sysctlInvoke(
+    _ oid: Span[Int32],
+    out: inout MutSpan[UInt8],
+    input: Span[UInt8]
+) using exec_sched.Sleepable throws(errno.Errno) -> Int {
+    if oid.count < 2 || oid.count > SYSCTL_MAX_DEPTH { throw errno.ENOENT }
+    var key: [6]Int32 = [0; 6]
+    let klen = loadOid(oid, &key)
+    let (slot, kind, handler, ctx, arg, leaseId): (
+        Int,
+        UInt32,
+        (fn(UInt64, UInt32, inout MutSpan[UInt8], Span[UInt8]) using exec_sched.Sleepable -> (errno.Errno?, Int))?,
+        UInt64,
+        UInt32,
+        UInt32
+    ) = gReg.withLock({ st =>
+        var i: Int = 0
+        while i < SYSCTL_REG_MAX_NODES {
+            if nodeLive(st.nodes[i]) && oidCmp(st.nodes[i].oid, st.nodes[i].oidLen, key, klen) == 0 {
+                st.nodes[i].inFlight = st.nodes[i].inFlight &+ 1
+                return (i, st.nodes[i].kind, st.nodes[i].handler, st.nodes[i].ctx, st.nodes[i].arg, st.nodes[i].leaseId)
+            }
+            i = i &+ 1
+        }
+        (-1, 0, nil, 0, 0, lease.LEASE_NONE)
+    })
+    if slot < 0 { throw errno.ENOENT }
+    defer { releaseInFlight(slot) }
+    if input.count > 0 && (kind & SYSCTL_WR) == 0 { throw errno.EPERM }
+    let h = if let f = handler { f } else { throw errno.ENOENT }
+    let (err, n): (errno.Errno?, Int) = if leaseId != lease.LEASE_NONE {
+        let tok = try lease.leaseEnter(leaseId)
+        let r = h(ctx, arg, &out, input)
+        lease.leaseLeave(tok)
+        r
+    } else {
+        h(ctx, arg, &out, input)
+    }
+    if let e = err { throw e }
+    if n < 0 { 0 } else if n > out.count { out.count } else { n }
+}
+
+// MARK: - Handler Output / Input Helpers
+
+// Writes `s` plus a terminating NUL (truncating to fit); returns (nil, len + 1).
+public func sysctlOutBytes(_ out: inout MutSpan[UInt8], _ s: Span[UInt8]) -> (errno.Errno?, Int) {
+    if out.count == 0 { return (errno.ENOMEM, 0) }
+    var n: Int = 0
+    while n < s.count && n < out.count &- 1 {
+        out[n] = s.get(n) ?? 0
+        n = n &+ 1
+    }
+    out[n] = 0
+    (nil, n &+ 1)
+}
+
+public func sysctlOutStr(_ out: inout MutSpan[UInt8], _ s: Str) -> (errno.Errno?, Int) {
+    sysctlOutBytes(&out, s.bytes())
+}
+
+public func sysctlOutU32(_ out: inout MutSpan[UInt8], _ v: UInt32) -> (errno.Errno?, Int) {
+    if out.count < 4 { return (errno.ENOMEM, 0) }
+    out[0] = (v & 0xff).toWrapping[UInt8]()
+    out[1] = ((v >> 8) & 0xff).toWrapping[UInt8]()
+    out[2] = ((v >> 16) & 0xff).toWrapping[UInt8]()
+    out[3] = ((v >> 24) & 0xff).toWrapping[UInt8]()
+    (nil, 4)
+}
+
+public func sysctlOutI32(_ out: inout MutSpan[UInt8], _ v: Int32) -> (errno.Errno?, Int) {
+    sysctlOutU32(&out, v.toWrapping[UInt32]())
+}
+
+public func sysctlOutU64(_ out: inout MutSpan[UInt8], _ v: UInt64) -> (errno.Errno?, Int) {
+    if out.count < 8 { return (errno.ENOMEM, 0) }
+    var i: Int = 0
+    while i < 8 {
+        out[i] = ((v >> (i * 8).to[UInt64]()) & 0xff).toWrapping[UInt8]()
+        i = i &+ 1
+    }
+    (nil, 8)
+}
+
+// Little-endian 32-bit new value (all VestraBSD ISAs are little-endian).
+public func sysctlInU32(_ input: Span[UInt8]) -> UInt32? {
+    if input.count < 4 { return nil }
+    let b0 = (input.get(0) ?? 0).to[UInt32]()
+    let b1 = (input.get(1) ?? 0).to[UInt32]()
+    let b2 = (input.get(2) ?? 0).to[UInt32]()
+    let b3 = (input.get(3) ?? 0).to[UInt32]()
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}

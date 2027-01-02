@@ -3028,4 +3028,153 @@ extension BridgeEpairLoopModel: engine.Model {
     }
 }
 
+// =========================================================================
+// Model 38 (Track G5): Radeon Ring/Chip Reset vs CS Submit & DMA Quarantine
+// =========================================================================
+// Actor 0 (CS submitter) acquires resetLock (shared/exclusive), submits IB to ring, releases resetLock.
+// Actor 1 (watchdog resetter) acquires resetLock, resets hung ring/chip; if ring reset fails,
+// DMA buffers remain quarantined (never freed while GPU may DMA).
+// Planted bug frees DMA buffer while ring reset failed (un-quiesced GPU) -> use-after-free DMA violation!
+
+public struct RadeonResetVsSubmitModel {
+    public let bugFreeWithoutQuiesce: Bool
+}
+
+extension RadeonResetVsSubmitModel: engine.Model {
+    public func initWorld(_ w: inout engine.WorldState) {
+        w.actorCount = 2
+        w.actors[0].cpu = 0
+        w.actors[1].cpu = 1
+        let _ = engine.wordAlloc(&w, initial: 0) // 0: resetLock (0=free, 1=held)
+        let _ = engine.wordAlloc(&w, initial: 1) // 1: gpuDmaActive (1=ring hung/active, 0=quiesced)
+        let _ = engine.wordAlloc(&w, initial: 0) // 2: bufFreed (0=live/quarantined, 1=freed)
+        let _ = engine.wordAlloc(&w, initial: 0) // 3: violation (freed while gpuDmaActive==1)
+    }
+
+    public func stepActor(_ w: inout engine.WorldState, actorId: Int) -> UInt8 {
+        let pc = w.actors[actorId].pc
+        let cpu = w.actors[actorId].cpu
+        if actorId == 0 {
+            if pc == 0 {
+                if engine.wordCas(&w, cpu: cpu, 0, expected: 0, desired: 1, mo: engine.MO_SEQ_CST) {
+                    w.actors[0].pc = 1
+                }
+                return engine.STEP_CONT
+            } else {
+                // Submitter observes buffer while GPU active
+                if engine.wordLoad(&w, cpu: cpu, 2, mo: engine.MO_SEQ_CST) != 0 &&
+                    engine.wordLoad(&w, cpu: cpu, 1, mo: engine.MO_SEQ_CST) != 0 {
+                    engine.wordStore(&w, cpu: cpu, 3, value: 1, mo: engine.MO_SEQ_CST)
+                }
+                engine.wordStore(&w, cpu: cpu, 0, value: 0, mo: engine.MO_SEQ_CST)
+                return engine.STEP_DONE
+            }
+        } else {
+            if pc == 0 {
+                if engine.wordCas(&w, cpu: cpu, 0, expected: 0, desired: 1, mo: engine.MO_SEQ_CST) {
+                    w.actors[1].pc = 1
+                }
+                return engine.STEP_CONT
+            } else if pc == 1 {
+                // Ring reset failed -> gpuDmaActive stays 1 unless quarantined
+                if self.bugFreeWithoutQuiesce {
+                    engine.wordStore(&w, cpu: cpu, 2, value: 1, mo: engine.MO_SEQ_CST)
+                } else {
+                    // Quarantine: do NOT free while gpuDmaActive == 1; perform chip reset first
+                    engine.wordStore(&w, cpu: cpu, 1, value: 0, mo: engine.MO_SEQ_CST)
+                    engine.wordStore(&w, cpu: cpu, 2, value: 1, mo: engine.MO_SEQ_CST)
+                }
+                w.actors[1].pc = 2
+                return engine.STEP_CONT
+            } else {
+                engine.wordStore(&w, cpu: cpu, 0, value: 0, mo: engine.MO_SEQ_CST)
+                return engine.STEP_DONE
+            }
+        }
+    }
+
+    public func checkInvariant(_ w: engine.WorldState, atEnd: Bool) -> Bool {
+        if engine.wordPeek(w, 3) != 0 { return false }
+        // Never freed while GPU DMA is still active
+        if engine.wordPeek(w, 2) != 0 && engine.wordPeek(w, 1) != 0 { return false }
+        if atEnd && engine.wordPeek(w, 0) != 0 { return false }
+        true
+    }
+}
+
+// =========================================================================
+// Model 39 (Track G5): Mac Pro 6,1 SI Thermal Safety & Persistent plimit
+// =========================================================================
+// Actor 0 (thermal/plimit setter) asserts platform_limit=1 under stateLock before DPM starts.
+// Actor 1 (SI DPM worker) reads platform_limit state under stateLock when programming clocks.
+// Planted bug treats plimit as an edge (missed if asserted before DPM start) -> runs 850 MHz while plimit==1!
+
+public struct RadeonSiThermalPlimitModel {
+    public let bugEdgeOnlyPlimit: Bool
+}
+
+extension RadeonSiThermalPlimitModel: engine.Model {
+    public func initWorld(_ w: inout engine.WorldState) {
+        w.actorCount = 2
+        w.actors[0].cpu = 0
+        w.actors[1].cpu = 1
+        let _ = engine.wordAlloc(&w, initial: 0) // 0: stateLock
+        let _ = engine.wordAlloc(&w, initial: 0) // 1: platformLimitState (0 or 1)
+        let _ = engine.wordAlloc(&w, initial: 0) // 2: dpmStarted (0 or 1)
+        let _ = engine.wordAlloc(&w, initial: 300) // 3: programmedClkMhz (300 or 850)
+        let _ = engine.wordAlloc(&w, initial: 0) // 4: thermalViolation
+    }
+
+    public func stepActor(_ w: inout engine.WorldState, actorId: Int) -> UInt8 {
+        let pc = w.actors[actorId].pc
+        let cpu = w.actors[actorId].cpu
+        if actorId == 0 {
+            if pc == 0 {
+                if engine.wordCas(&w, cpu: cpu, 0, expected: 0, desired: 1, mo: engine.MO_SEQ_CST) {
+                    w.actors[0].pc = 1
+                }
+                return engine.STEP_CONT
+            } else {
+                engine.wordStore(&w, cpu: cpu, 1, value: 1, mo: engine.MO_SEQ_CST)
+                // If DPM already started, clamp immediately
+                if engine.wordLoad(&w, cpu: cpu, 2, mo: engine.MO_SEQ_CST) != 0 {
+                    engine.wordStore(&w, cpu: cpu, 3, value: 300, mo: engine.MO_SEQ_CST)
+                }
+                engine.wordStore(&w, cpu: cpu, 0, value: 0, mo: engine.MO_SEQ_CST)
+                return engine.STEP_DONE
+            }
+        } else {
+            if pc == 0 {
+                if engine.wordCas(&w, cpu: cpu, 0, expected: 0, desired: 1, mo: engine.MO_SEQ_CST) {
+                    w.actors[1].pc = 1
+                }
+                return engine.STEP_CONT
+            } else {
+                engine.wordStore(&w, cpu: cpu, 2, value: 1, mo: engine.MO_SEQ_CST)
+                let pl = engine.wordLoad(&w, cpu: cpu, 1, mo: engine.MO_SEQ_CST)
+                if self.bugEdgeOnlyPlimit {
+                    // Bug: ignores persistent platformLimitState at DPM start
+                    engine.wordStore(&w, cpu: cpu, 3, value: 850, mo: engine.MO_SEQ_CST)
+                } else {
+                    let clk: UInt64 = if pl != 0 { 300 } else { 850 }
+                    engine.wordStore(&w, cpu: cpu, 3, value: clk, mo: engine.MO_SEQ_CST)
+                }
+                engine.wordStore(&w, cpu: cpu, 0, value: 0, mo: engine.MO_SEQ_CST)
+                return engine.STEP_DONE
+            }
+        }
+    }
+
+    public func checkInvariant(_ w: engine.WorldState, atEnd: Bool) -> Bool {
+        if engine.wordPeek(w, 4) != 0 { return false }
+        if atEnd {
+            if engine.wordPeek(w, 0) != 0 { return false }
+            // With platform_limit asserted, clock MUST be clamped to 300 MHz
+            if engine.wordPeek(w, 1) != 0 && engine.wordPeek(w, 3) > 300 { return false }
+        }
+        true
+    }
+}
+
+
 

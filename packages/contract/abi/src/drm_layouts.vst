@@ -95,6 +95,26 @@ public const PANTHOR_GROUP_STATE_TIMEDOUT: UInt32        = 1 << 0
 public const PANTHOR_GROUP_STATE_FATAL_FAULT: UInt32     = 1 << 1
 public const PANTHOR_GROUP_STATE_INNOCENT: UInt32        = 1 << 2
 
+// amdgpu 3.64.0 UAPI command numbers (DRM_COMMAND_BASE 0x40 + nr, docs/lld/radeon.md §4)
+public const DRM_NR_AMDGPU_GEM_CREATE: UInt8       = 0x40
+public const DRM_NR_AMDGPU_GEM_MMAP: UInt8         = 0x41
+public const DRM_NR_AMDGPU_CTX: UInt8              = 0x42
+public const DRM_NR_AMDGPU_BO_LIST: UInt8          = 0x43
+public const DRM_NR_AMDGPU_CS: UInt8               = 0x44
+public const DRM_NR_AMDGPU_INFO: UInt8             = 0x45
+public const DRM_NR_AMDGPU_GEM_METADATA: UInt8     = 0x46
+public const DRM_NR_AMDGPU_GEM_WAIT_IDLE: UInt8    = 0x47
+public const DRM_NR_AMDGPU_GEM_VA: UInt8           = 0x48
+public const DRM_NR_AMDGPU_WAIT_CS: UInt8          = 0x49
+public const DRM_NR_AMDGPU_GEM_OP: UInt8           = 0x50
+public const DRM_NR_AMDGPU_GEM_USERPTR: UInt8      = 0x51
+public const DRM_NR_AMDGPU_WAIT_FENCES: UInt8      = 0x52
+public const DRM_NR_AMDGPU_VM: UInt8               = 0x53
+public const DRM_NR_AMDGPU_FENCE_TO_HANDLE: UInt8  = 0x54
+public const DRM_NR_AMDGPU_USERQ: UInt8            = 0x56
+public const DRM_NR_AMDGPU_USERQ_SIGNAL: UInt8     = 0x57
+public const DRM_NR_AMDGPU_USERQ_WAIT: UInt8       = 0x58
+
 // Media ('M') and NPU ('N') ioctl command numbers (docs/lld/media-interface.md)
 public const MEDIA_NR_QUERY_CAPS: UInt8        = 1
 public const MEDIA_NR_SUBMIT_DECODE: UInt8     = 2
@@ -398,7 +418,141 @@ public struct NpuJobReq {
     public var appliedFreqKhz: UInt32
 }
 
+@repr(C)
+public struct AmdgpuGemCreate {
+    public var boSize: UInt64
+    public var alignment: UInt64
+    public var domains: UInt64
+    public var domainFlags: UInt64
+}
+
+@repr(C)
+public struct AmdgpuGemMmap {
+    public var handle: UInt32
+    public var pad: UInt32
+}
+
+@repr(C)
+public struct AmdgpuCtx {
+    public var op: UInt32
+    public var flags: UInt32
+    public var ctxId: UInt32
+    public var priority: Int32
+}
+
+@repr(C)
+public struct AmdgpuBoList {
+    public var operation: UInt32
+    public var listHandle: UInt32
+    public var boNumber: UInt32
+    public var boInfoSize: UInt32
+    public var boInfoPtr: UInt64
+}
+
+@repr(C)
+public struct AmdgpuCs {
+    public var ctxId: UInt32
+    public var boListHandle: UInt32
+    public var numChunks: UInt32
+    public var flags: UInt32
+    public var chunks: UInt64
+}
+
+@repr(C)
+public struct AmdgpuInfo {
+    public var returnPointer: UInt64
+    public var returnSize: UInt32
+    public var query: UInt32
+    public var arg0: UInt64
+    public var arg1: UInt64
+}
+
+@repr(C)
+public struct AmdgpuGemMetadata {
+    public var handle: UInt32
+    public var op: UInt32
+    public var flags: UInt64
+    public var tilingInfo: UInt64
+    public var dataSizeBytes: UInt32
+    public var data: [64]UInt32
+    public var pad: UInt32
+}
+
+@repr(C)
+public struct AmdgpuGemWaitIdle {
+    public var handle: UInt32
+    public var flags: UInt32
+    public var timeout: UInt64
+}
+
+@repr(C)
+public struct AmdgpuGemVa {
+    public var handle: UInt32
+    public var pad: UInt32
+    public var operation: UInt32
+    public var flags: UInt32
+    public var vaAddress: UInt64
+    public var offsetInBo: UInt64
+    public var mapSize: UInt64
+}
+
+@repr(C)
+public struct AmdgpuWaitCs {
+    public var handle: UInt64
+    public var timeout: UInt64
+    public var ipType: UInt32
+    public var ipInstance: UInt32
+    public var ring: UInt32
+    public var ctxId: UInt32
+}
+
+@repr(C)
+public struct AmdgpuGemOp {
+    public var handle: UInt32
+    public var op: UInt32
+    public var value: UInt64
+}
+
+@repr(C)
+public struct AmdgpuWaitFences {
+    public var fences: UInt64
+    public var fenceCount: UInt32
+    public var waitAll: UInt32
+    public var timeoutNs: UInt64
+}
+
+@repr(C)
+public struct AmdgpuVm {
+    public var op: UInt32
+    public var flags: UInt32
+}
+
+@repr(C)
+public struct AmdgpuFenceToHandle {
+    public var ctxId: UInt32
+    public var ipType: UInt32
+    public var ipInstance: UInt32
+    public var ring: UInt32
+    public var seqNo: UInt64
+    public var what: UInt32
+    public var pad: UInt32
+}
+
 comptime {
+    assert(Type.of(AmdgpuGemCreate).size == 32, "AmdgpuGemCreate size mismatch")
+    assert(Type.of(AmdgpuGemMmap).size == 8, "AmdgpuGemMmap size mismatch")
+    assert(Type.of(AmdgpuCtx).size == 16, "AmdgpuCtx size mismatch")
+    assert(Type.of(AmdgpuBoList).size == 24, "AmdgpuBoList size mismatch")
+    assert(Type.of(AmdgpuCs).size == 24, "AmdgpuCs size mismatch")
+    assert(Type.of(AmdgpuInfo).size == 32, "AmdgpuInfo size mismatch")
+    assert(Type.of(AmdgpuGemMetadata).size == 288, "AmdgpuGemMetadata size mismatch")
+    assert(Type.of(AmdgpuGemWaitIdle).size == 16, "AmdgpuGemWaitIdle size mismatch")
+    assert(Type.of(AmdgpuGemVa).size == 40, "AmdgpuGemVa size mismatch")
+    assert(Type.of(AmdgpuWaitCs).size == 32, "AmdgpuWaitCs size mismatch")
+    assert(Type.of(AmdgpuGemOp).size == 16, "AmdgpuGemOp size mismatch")
+    assert(Type.of(AmdgpuWaitFences).size == 24, "AmdgpuWaitFences size mismatch")
+    assert(Type.of(AmdgpuVm).size == 8, "AmdgpuVm size mismatch")
+    assert(Type.of(AmdgpuFenceToHandle).size == 32, "AmdgpuFenceToHandle size mismatch")
     assert(Type.of(DrmVersion).size == 64, "DrmVersion size mismatch")
     assert(Type.of(DrmGetCap).size == 16, "DrmGetCap size mismatch")
     assert(Type.of(DrmModeCreateDumb).size == 32, "DrmModeCreateDumb size mismatch")

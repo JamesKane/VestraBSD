@@ -1,0 +1,2127 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Layer 4 Zero-Unsafe Native Vestra Radeon RDNA2 (Raphael, Navi 22) & Southern
+// Islands (Tahiti XT / FirePro D700) `amdgpu` 3.64.0 DRM Driver
+// (Track G5, docs/lld/radeon.md).
+//
+// Drives up to 2 units (`drmn0` = Raphael RDNA2 APU or physical AMD PCI GPU 0,
+// `drmn1` = FirePro D700 Tahiti XT SI or physical AMD PCI GPU 1) with:
+//   - Real per-file 4-level (RDNA2) & 2-level (SI) GPUVM page tables
+//   - Near/Far VRAM allocator with 1/4-pool cap, 8 MiB far alignment, EPERM on NO_CPU_ACCESS
+//   - Full amdgpu 3.64.0 UAPI (`0x40..0x54`, `USERQ*` `0x56..0x58` -> EOPNOTSUPP)
+//   - GFX/Compute/SDMA/SI-DMA command submission via `radeon_lib.sim` over real EngineBuffers
+//   - Ring hang detection + isolated ring reset (`STATE_RESET|STATE_GUILTY=5`, innocent=1,
+//     `ECANCELED` on subsequent CS, idle/new context survival)
+//   - Mode-2 (Raphael), Mode-1 (Navi 22), and PCI-config (Tahiti + shadow compare) chip reset
+//   - Mac Pro 6,1 SI PowerPlay DPM & persistent `platform_limit` thermal clamp (850 <-> 300 MHz)
+//   - Dynamic `dev.drmn.<N>.*` sysctls via `core.sysctl_reg` + `amdgpu.ko` clean unload
+
+module drivers.radeon
+forbid RawMemory, Mmio, Asm, Extern
+
+import accel_lib
+import core.accel_buf
+import core.accel_fence
+import core.exec_sched
+import core.lease
+import core.sysctl_reg
+import drivers.accel_core
+import foundation.errno
+import foundation.log
+import foundation.sync
+import lease_core
+import radeon_lib
+import radeon_lib.sim
+
+const RAD_MAX_UNITS: Int     = 2
+const RAD_MAX_FILES: Int     = 8
+const RAD_MAX_BOS: Int       = 48
+const RAD_MAX_CTXS: Int      = 16
+const RAD_MAX_BOLISTS: Int   = 16
+const RAD_MAX_MAPS: Int      = 32
+const RAD_MAX_FENCES: Int    = 64
+const RAD_MAX_RINGS: Int     = sim.SIM_MAX_RINGS
+const RAD_PT_MAX_TABLES: Int = 96
+const RAD_PT_ENTRIES: Int    = 512
+const RAD_BO_PA_STRIDE: UInt64 = 0x0100_0000 // 16 MiB GPU-PA stride per BO slot
+
+// Dynamic sysctl leaf selectors for `dev.drmn.<unit>.*`
+const RAD_SC_DESC: UInt32       = 1
+const RAD_SC_CHIP: UInt32       = 2
+const RAD_SC_VRAM: UInt32       = 3
+const RAD_SC_IRQ: UInt32        = 4
+const RAD_SC_RESETS: UInt32     = 5
+const RAD_SC_CHIP_RESET: UInt32 = 6
+const RAD_SC_DPM: UInt32        = 7
+const RAD_SC_PLIMIT: UInt32     = 8
+const RAD_SC_SINK: UInt32       = 9
+
+// MARK: - Little-Endian Helpers
+
+func rd32(_ s: Span[UInt8], _ off: Int) -> UInt32 {
+    let b0 = (s.get(off) ?? 0).to[UInt32]()
+    let b1 = (s.get(off &+ 1) ?? 0).to[UInt32]()
+    let b2 = (s.get(off &+ 2) ?? 0).to[UInt32]()
+    let b3 = (s.get(off &+ 3) ?? 0).to[UInt32]()
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+func rd64(_ s: Span[UInt8], _ off: Int) -> UInt64 {
+    rd32(s, off).to[UInt64]() | (rd32(s, off &+ 4).to[UInt64]() << 32)
+}
+
+func mRd32(_ s: MutSpan[UInt8], _ off: Int) -> UInt32 {
+    let b0 = (s.get(off) ?? 0).to[UInt32]()
+    let b1 = (s.get(off &+ 1) ?? 0).to[UInt32]()
+    let b2 = (s.get(off &+ 2) ?? 0).to[UInt32]()
+    let b3 = (s.get(off &+ 3) ?? 0).to[UInt32]()
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+func mRd64(_ s: MutSpan[UInt8], _ off: Int) -> UInt64 {
+    mRd32(s, off).to[UInt64]() | (mRd32(s, off &+ 4).to[UInt64]() << 32)
+}
+
+func wr32(_ s: inout MutSpan[UInt8], _ off: Int, _ v: UInt32) {
+    if off >= 0 && off &+ 4 <= s.count {
+        s[off] = (v & 0xff).toWrapping[UInt8]()
+        s[off &+ 1] = ((v >> 8) & 0xff).toWrapping[UInt8]()
+        s[off &+ 2] = ((v >> 16) & 0xff).toWrapping[UInt8]()
+        s[off &+ 3] = ((v >> 24) & 0xff).toWrapping[UInt8]()
+    }
+}
+
+func wr64(_ s: inout MutSpan[UInt8], _ off: Int, _ v: UInt64) {
+    wr32(&s, off, (v & 0xffff_ffff).toWrapping[UInt32]())
+    wr32(&s, off &+ 4, (v >> 32).toWrapping[UInt32]())
+}
+
+// MARK: - Page Table Backing Pool (off-stack static pool)
+
+struct RadPtPool {
+    var used: [96]Bool
+    var ownerUnit: [96]UInt8
+    var ownerFile: [96]UInt64
+    var entries: [49152]UInt64 // 96 * 512 entries
+
+    comptime static func empty() -> RadPtPool {
+        RadPtPool(
+            used: [false; 96],
+            ownerUnit: [0; 96],
+            ownerFile: [0; 96],
+            entries: [0; 49152]
+        )
+    }
+}
+
+static gRadPt: sync.SpinLock[RadPtPool] = sync.SpinLock[RadPtPool].make(RadPtPool.empty())
+
+func ptFreeForFile(unit: UInt8, fileId: UInt64) {
+    gRadPt.withLock({ p =>
+        var i: Int = 0
+        while i < RAD_PT_MAX_TABLES {
+            if p.used[i] && p.ownerUnit[i] == unit && p.ownerFile[i] == fileId {
+                p.used[i] = false
+                p.ownerFile[i] = 0
+            }
+            i = i &+ 1
+        }
+    })
+}
+
+func ptFreeForUnit(unit: UInt8) {
+    gRadPt.withLock({ p =>
+        var i: Int = 0
+        while i < RAD_PT_MAX_TABLES {
+            if p.used[i] && p.ownerUnit[i] == unit {
+                p.used[i] = false
+                p.ownerFile[i] = 0
+            }
+            i = i &+ 1
+        }
+    })
+}
+
+struct RadPtAdapter {
+    var unit: UInt8
+    var fileId: UInt64
+}
+
+extension RadPtAdapter: radeon_lib.RadeonTables {
+    public inout func allocTable(_ bytes: Int) -> UInt64? {
+        let slots = (bytes + 4095) / 4096
+        if slots <= 0 || slots > 8 { return nil }
+        let u = self.unit
+        let fid = self.fileId
+        gRadPt.withLock({ p =>
+            // Find `slots` contiguous free tables
+            var i: Int = 0
+            while i + slots <= RAD_PT_MAX_TABLES {
+                var ok = true
+                var k: Int = 0
+                while k < slots {
+                    if p.used[i + k] { ok = false; break }
+                    k = k &+ 1
+                }
+                if ok {
+                    var j: Int = 0
+                    while j < slots {
+                        p.used[i + j] = true
+                        p.ownerUnit[i + j] = u
+                        p.ownerFile[i + j] = fid
+                        let base = (i + j) * RAD_PT_ENTRIES
+                        var e: Int = 0
+                        while e < RAD_PT_ENTRIES {
+                            p.entries[base + e] = 0
+                            e = e &+ 1
+                        }
+                        j = j &+ 1
+                    }
+                    return (i.to[UInt64]() + 1) * 4096
+                }
+                i = i &+ 1
+            }
+            nil
+        })
+    }
+
+    public func readDesc(_ tableAddr: UInt64, _ idx: Int) -> UInt64 {
+        if tableAddr < 4096 || idx < 0 { return 0 }
+        let baseTable = (tableAddr / 4096).to[Int]() - 1
+        let off = baseTable * RAD_PT_ENTRIES + idx
+        if off < 0 || off >= 49152 { return 0 }
+        gRadPt.withLock({ p => p.entries[off] })
+    }
+
+    public inout func writeDesc(_ tableAddr: UInt64, _ idx: Int, _ desc: UInt64) {
+        if tableAddr < 4096 || idx < 0 { return }
+        let baseTable = (tableAddr / 4096).to[Int]() - 1
+        let off = baseTable * RAD_PT_ENTRIES + idx
+        if off < 0 || off >= 49152 { return }
+        gRadPt.withLock({ p => p.entries[off] = desc })
+    }
+}
+
+// MARK: - Per-Unit Driver Data Structures
+
+struct RadBo {
+    var used: Bool
+    var bufId: UInt32
+    var size: UInt64
+    var domains: UInt64
+    var domainFlags: UInt64
+    var inVram: Bool
+    var isFar: Bool
+    var vramAlloc: radeon_lib.VramAlloc
+    var metaFlags: UInt64
+    var tilingInfo: UInt64
+    var metaSize: UInt32
+    var metaData: [64]UInt32
+    var lastFenceId: UInt32
+
+    comptime static func empty() -> RadBo {
+        RadBo(
+            used: false,
+            bufId: accel_buf.BUF_NONE,
+            size: 0,
+            domains: 0,
+            domainFlags: 0,
+            inVram: false,
+            isFar: false,
+            vramAlloc: radeon_lib.VramAlloc(offset: 0, bytes: 0, isFar: false),
+            metaFlags: 0,
+            tilingInfo: 0,
+            metaSize: 0,
+            metaData: [0; 64],
+            lastFenceId: accel_fence.FENCE_NONE
+        )
+    }
+}
+
+struct RadVaMap {
+    var used: Bool
+    var va: UInt64
+    var size: UInt64
+    var boSlot: UInt16
+    var boOff: UInt64
+    var paBase: UInt64
+
+    comptime static func empty() -> RadVaMap {
+        RadVaMap(used: false, va: 0, size: 0, boSlot: 0, boOff: 0, paBase: 0)
+    }
+}
+
+struct RadFileVm {
+    var used: Bool
+    var fileId: UInt64
+    var vmRoot: UInt64
+    var mapCount: Int
+    var maps: [32]RadVaMap
+
+    comptime static func empty() -> RadFileVm {
+        RadFileVm(used: false, fileId: 0, vmRoot: 0, mapCount: 0, maps: [RadVaMap.empty(); 32])
+    }
+}
+
+struct RadCtx {
+    var used: Bool
+    var id: UInt32
+    var fileId: UInt64
+    var priority: Int32
+    var stablePstate: UInt32
+    var reset: Bool
+    var guilty: Bool
+    var vramLostSnap: UInt32
+
+    comptime static func empty() -> RadCtx {
+        RadCtx(
+            used: false,
+            id: 0,
+            fileId: 0,
+            priority: 0,
+            stablePstate: 0,
+            reset: false,
+            guilty: false,
+            vramLostSnap: 0
+        )
+    }
+}
+
+struct RadBoList {
+    var used: Bool
+    var id: UInt32
+    var fileId: UInt64
+    var count: Int
+    var handles: [16]UInt32
+
+    comptime static func empty() -> RadBoList {
+        RadBoList(used: false, id: 0, fileId: 0, count: 0, handles: [0; 16])
+    }
+}
+
+struct RadFenceRec {
+    var used: Bool
+    var ctxId: UInt32
+    var ipType: UInt32
+    var ipInstance: UInt32
+    var ring: UInt32
+    var seqNo: UInt64
+    var fenceId: UInt32
+
+    comptime static func empty() -> RadFenceRec {
+        RadFenceRec(
+            used: false,
+            ctxId: 0,
+            ipType: 0,
+            ipInstance: 0,
+            ring: 0,
+            seqNo: 0,
+            fenceId: accel_fence.FENCE_NONE
+        )
+    }
+}
+
+struct RadHungQueue {
+    var hung: Bool
+    var guiltyCtxId: UInt32
+    var guiltyFenceId: UInt32
+    var queuedCount: Int
+    var queuedCtxIds: [8]UInt32
+    var queuedFenceIds: [8]UInt32
+
+    comptime static func empty() -> RadHungQueue {
+        RadHungQueue(
+            hung: false,
+            guiltyCtxId: 0,
+            guiltyFenceId: accel_fence.FENCE_NONE,
+            queuedCount: 0,
+            queuedCtxIds: [0; 8],
+            queuedFenceIds: [accel_fence.FENCE_NONE; 8]
+        )
+    }
+}
+
+struct RadUnit {
+    var active: Bool
+    var unit: UInt32
+    var part: radeon_lib.Part
+    var devInfo: radeon_lib.DeviceInfo
+    var sim: sim.RadeonSim
+    var vram: radeon_lib.Vram
+    var gttTotal: UInt64
+    var gttUsed: UInt64
+    var vbios: [512]UInt8
+    var vbiosLen: Int
+    var leaseId: UInt32
+    var drmSlot: UInt32
+    var sysctlOwner: UInt64
+    var nextCtxId: UInt32
+    var nextBoListId: UInt32
+    var ringSeq: [11]UInt64
+    var fenceCursor: Int
+    var bos: [48]RadBo
+    var files: [8]RadFileVm
+    var ctxs: [16]RadCtx
+    var boLists: [16]RadBoList
+    var fences: [64]RadFenceRec
+    var hungRings: [11]RadHungQueue
+
+    comptime static func empty() -> RadUnit {
+        RadUnit(
+            active: false,
+            unit: 0,
+            part: radeon_lib.Part.raphael,
+            devInfo: radeon_lib.DeviceInfo.empty(),
+            sim: sim.RadeonSim.empty(),
+            vram: radeon_lib.Vram.empty(),
+            gttTotal: 1024 * 1024 * 1024,
+            gttUsed: 0,
+            vbios: [0; 512],
+            vbiosLen: 0,
+            leaseId: lease.LEASE_NONE,
+            drmSlot: 0xffff_ffff,
+            sysctlOwner: sysctl_reg.SYSCTL_OWNER_NONE,
+            nextCtxId: 1,
+            nextBoListId: 1,
+            ringSeq: [0; 11],
+            fenceCursor: 0,
+            bos: [RadBo.empty(); 48],
+            files: [RadFileVm.empty(); 8],
+            ctxs: [RadCtx.empty(); 16],
+            boLists: [RadBoList.empty(); 16],
+            fences: [RadFenceRec.empty(); 64],
+            hungRings: [RadHungQueue.empty(); 11]
+        )
+    }
+}
+
+struct RadGlobal {
+    var attached: Bool
+    var units: [2]RadUnit
+
+    comptime static func empty() -> RadGlobal {
+        RadGlobal(attached: false, units: [RadUnit.empty(); 2])
+    }
+}
+
+static gRad: sync.SpinLock[RadGlobal] = sync.SpinLock[RadGlobal].make(RadGlobal.empty())
+
+struct RadBoMap {
+    var bufIds: [96]UInt32 // 2 units * 48 BO slots
+
+    comptime static func empty() -> RadBoMap {
+        RadBoMap(bufIds: [accel_buf.BUF_NONE; 96])
+    }
+}
+
+static gRadBoMap: sync.SpinLock[RadBoMap] = sync.SpinLock[RadBoMap].make(RadBoMap.empty())
+
+func boMapSet(unitIdx: Int, slot: Int, bufId: UInt32) {
+    if unitIdx >= 0 && unitIdx < RAD_MAX_UNITS && slot >= 0 && slot < RAD_MAX_BOS {
+        gRadBoMap.withLock({ m => m.bufIds[unitIdx * RAD_MAX_BOS + slot] = bufId })
+    }
+}
+
+func boMapClearUnit(unitIdx: Int) {
+    if unitIdx >= 0 && unitIdx < RAD_MAX_UNITS {
+        gRadBoMap.withLock({ m =>
+            var i: Int = 0
+            while i < RAD_MAX_BOS {
+                m.bufIds[unitIdx * RAD_MAX_BOS + i] = accel_buf.BUF_NONE
+                i = i &+ 1
+            }
+        })
+    }
+}
+
+// MARK: - GPU Memory Adapter (maps GPU PA back to EngineBuffer backing pages)
+
+struct RadMemAdapter {
+    var unitIdx: Int
+}
+
+extension RadMemAdapter: sim.RadeonMem {
+    public func readMem(_ addr: UInt64, _ isSystem: Bool, _ dst: inout MutSpan[UInt8], _ len: Int) -> Bool {
+        let _ = isSystem
+        if addr < RAD_BO_PA_STRIDE || len < 0 || len > dst.count { return false }
+        let slot = (addr / RAD_BO_PA_STRIDE).to[Int]() - 1
+        let off = addr % RAD_BO_PA_STRIDE
+        if slot < 0 || slot >= RAD_MAX_BOS { return false }
+        let u = self.unitIdx
+        if u < 0 || u >= RAD_MAX_UNITS { return false }
+        let bid: UInt32 = gRadBoMap.withLock({ m => m.bufIds[u * RAD_MAX_BOS + slot] })
+        if bid == accel_buf.BUF_NONE { return false }
+        do {
+            let n = try accel_buf.bufRead(bid, offset: off, dst: &dst, len: len)
+            n == len
+        } catch _ { false }
+    }
+
+    public inout func writeMem(_ addr: UInt64, _ isSystem: Bool, _ src: Span[UInt8], _ len: Int) -> Bool {
+        let _ = isSystem
+        if addr < RAD_BO_PA_STRIDE || len < 0 || len > src.count { return false }
+        let slot = (addr / RAD_BO_PA_STRIDE).to[Int]() - 1
+        let off = addr % RAD_BO_PA_STRIDE
+        if slot < 0 || slot >= RAD_MAX_BOS { return false }
+        let u = self.unitIdx
+        if u < 0 || u >= RAD_MAX_UNITS { return false }
+        let bid: UInt32 = gRadBoMap.withLock({ m => m.bufIds[u * RAD_MAX_BOS + slot] })
+        if bid == accel_buf.BUF_NONE { return false }
+        do {
+            let n = try accel_buf.bufWrite(bid, offset: off, src: src, len: len)
+            n == len
+        } catch _ { false }
+    }
+}
+
+struct RadSimRegAdapter {
+    var unitIdx: Int
+}
+
+extension RadSimRegAdapter: radeon_lib.RadeonRegs {
+    public inout func read32(_ reg: UInt32) -> UInt32 {
+        let u = self.unitIdx
+        gRad.withLock({ g =>
+            if u < 0 || u >= RAD_MAX_UNITS || !g.units[u].active { return 0 }
+            sim.simRead32(g.units[u].sim, reg)
+        })
+    }
+
+    public inout func write32(_ reg: UInt32, _ v: UInt32) {
+        let u = self.unitIdx
+        gRad.withLock({ g =>
+            if u >= 0 && u < RAD_MAX_UNITS && g.units[u].active {
+                sim.simWrite32(&g.units[u].sim, reg, v)
+            }
+        })
+    }
+}
+
+// MARK: - Internal Helpers
+
+func mapRingIndex(ipType: UInt32, ring: UInt32) -> Int {
+    if ipType == radeon_lib.AMDGPU_IP_GFX { return sim.SIM_RING_GFX }
+    if ipType == radeon_lib.AMDGPU_IP_COMPUTE {
+        let r = (ring & 7).to[Int]()
+        return sim.SIM_RING_COMP0 + r
+    }
+    if ipType == radeon_lib.AMDGPU_IP_DMA {
+        return if ring == 0 { sim.SIM_RING_DMA0 } else { sim.SIM_RING_DMA1 }
+    }
+    -1
+}
+
+func ensureFileVm(_ unitIdx: Int, fileId: UInt64) throws(errno.Errno) -> UInt64 {
+    let existing: UInt64 = gRad.withLock({ g =>
+        var i: Int = 0
+        while i < RAD_MAX_FILES {
+            if g.units[unitIdx].files[i].used && g.units[unitIdx].files[i].fileId == fileId {
+                return g.units[unitIdx].files[i].vmRoot
+            }
+            i = i &+ 1
+        }
+        0
+    })
+    if existing != 0 { return existing }
+
+    var pt = RadPtAdapter(unit: unitIdx.toWrapping[UInt8](), fileId: fileId)
+    let root = if let r = pt.allocTable(4096) { r } else { throw errno.ENOMEM }
+
+    let installed: Bool = gRad.withLock({ g =>
+        var i: Int = 0
+        while i < RAD_MAX_FILES {
+            if !g.units[unitIdx].files[i].used {
+                g.units[unitIdx].files[i] = RadFileVm.empty()
+                g.units[unitIdx].files[i].used = true
+                g.units[unitIdx].files[i].fileId = fileId
+                g.units[unitIdx].files[i].vmRoot = root
+                return true
+            }
+            i = i &+ 1
+        }
+        false
+    })
+    if !installed {
+        ptFreeForFile(unit: unitIdx.toWrapping[UInt8](), fileId: fileId)
+        throw errno.ENOSPC
+    }
+    root
+}
+
+func findBoSlotByBufId(_ u: RadUnit, bufId: UInt32) -> Int {
+    var i: Int = 0
+    while i < RAD_MAX_BOS {
+        if u.bos[i].used && u.bos[i].bufId == bufId { return i }
+        i = i &+ 1
+    }
+    -1
+}
+
+func recordFence(_ u: inout RadUnit, ctxId: UInt32, ipType: UInt32, ipInst: UInt32, ring: UInt32, seqNo: UInt64, fenceId: UInt32) -> UInt32 {
+    let slot = u.fenceCursor % RAD_MAX_FENCES
+    u.fenceCursor = u.fenceCursor &+ 1
+    let old = if u.fences[slot].used { u.fences[slot].fenceId } else { accel_fence.FENCE_NONE }
+    accel_fence.fenceRetain(fenceId)
+    u.fences[slot] = RadFenceRec(
+        used: true,
+        ctxId: ctxId,
+        ipType: ipType,
+        ipInstance: ipInst,
+        ring: ring,
+        seqNo: seqNo,
+        fenceId: fenceId
+    )
+    old
+}
+
+func lookupFence(_ unitIdx: Int, ctxId: UInt32, ipType: UInt32, ipInst: UInt32, ring: UInt32, seqNo: UInt64) -> UInt32 {
+    let fid: UInt32 = gRad.withLock({ g =>
+        var i: Int = 0
+        while i < RAD_MAX_FENCES {
+            let f = g.units[unitIdx].fences[i]
+            if f.used && f.ctxId == ctxId && f.ipType == ipType && f.ipInstance == ipInst && f.ring == ring && f.seqNo == seqNo {
+                return f.fenceId
+            }
+            i = i &+ 1
+        }
+        accel_fence.FENCE_NONE
+    })
+    if fid != accel_fence.FENCE_NONE { accel_fence.fenceRetain(fid) }
+    fid
+}
+
+// Perform isolated ring reset on a hung ring: marks guilty ctx (STATE_RESET | STATE_GUILTY = 5),
+// marks queued innocent ctxs (STATE_RESET = 1), fails their pending fences with ECANCELED,
+// and resets ONLY that ring in RadeonSim.
+func recoverHungRing(_ unitIdx: Int, ringIdx: Int) {
+    var failFences: [10]UInt32 = [accel_fence.FENCE_NONE; 10]
+    var nf: Int = 0
+    gRad.withLock({ g =>
+        if !g.units[unitIdx].active { return }
+        if !g.units[unitIdx].hungRings[ringIdx].hung { return }
+        let gCtx = g.units[unitIdx].hungRings[ringIdx].guiltyCtxId
+        let gFid = g.units[unitIdx].hungRings[ringIdx].guiltyFenceId
+        if gFid != accel_fence.FENCE_NONE && nf < 10 {
+            failFences[nf] = gFid
+            nf = nf &+ 1
+        }
+        // Mark guilty context
+        var c: Int = 0
+        while c < RAD_MAX_CTXS {
+            if g.units[unitIdx].ctxs[c].used && g.units[unitIdx].ctxs[c].id == gCtx {
+                g.units[unitIdx].ctxs[c].reset = true
+                g.units[unitIdx].ctxs[c].guilty = true
+            }
+            c = c &+ 1
+        }
+        // Mark queued innocent contexts on that same ring
+        var q: Int = 0
+        let qn = g.units[unitIdx].hungRings[ringIdx].queuedCount
+        while q < qn {
+            let qCtx = g.units[unitIdx].hungRings[ringIdx].queuedCtxIds[q]
+            let qFid = g.units[unitIdx].hungRings[ringIdx].queuedFenceIds[q]
+            if qFid != accel_fence.FENCE_NONE && nf < 10 {
+                failFences[nf] = qFid
+                nf = nf &+ 1
+            }
+            var j: Int = 0
+            while j < RAD_MAX_CTXS {
+                if g.units[unitIdx].ctxs[j].used && g.units[unitIdx].ctxs[j].id == qCtx {
+                    g.units[unitIdx].ctxs[j].reset = true
+                }
+                j = j &+ 1
+            }
+            q = q &+ 1
+        }
+        g.units[unitIdx].hungRings[ringIdx] = RadHungQueue.empty()
+        let _ = sim.simRingReset(&g.units[unitIdx].sim, ring: ringIdx)
+    })
+    var k: Int = 0
+    while k < nf {
+        accel_fence.fenceCompletePlaceholder(failFences[k], err: errno.ECANCELED)
+        accel_fence.fenceRelease(failFences[k])
+        k = k &+ 1
+    }
+}
+
+func doChipReset(_ unitIdx: Int) {
+    // First drain any hung rings
+    var r: Int = 0
+    while r < RAD_MAX_RINGS {
+        recoverHungRing(unitIdx, ringIdx: r)
+        r = r &+ 1
+    }
+    // For SI (Tahiti), verify 2-level page tables against shadows before PCI-config reset
+    var shadowMismatch = false
+    let (isSi, part): (Bool, radeon_lib.Part) = gRad.withLock({ g =>
+        (g.units[unitIdx].part == radeon_lib.Part.tahiti, g.units[unitIdx].part)
+    })
+    if isSi {
+        var f: Int = 0
+        while f < RAD_MAX_FILES {
+            let (used, fid, root, mapCnt): (Bool, UInt64, UInt64, Int) = gRad.withLock({ g =>
+                (
+                    g.units[unitIdx].files[f].used,
+                    g.units[unitIdx].files[f].fileId,
+                    g.units[unitIdx].files[f].vmRoot,
+                    g.units[unitIdx].files[f].mapCount
+                )
+            })
+            if used && root != 0 && mapCnt > 0 {
+                let pt = RadPtAdapter(unit: unitIdx.toWrapping[UInt8](), fileId: fid)
+                let m0: RadVaMap = gRad.withLock({ g => g.units[unitIdx].files[f].maps[0] })
+                if m0.used {
+                    let p0: [1]UInt64 = [m0.paBase &+ m0.boOff]
+                    if !radeon_lib.vm2ShadowMatches(pt, dir: root, va: m0.va, addrs: p0.span()) {
+                        shadowMismatch = true
+                    }
+                }
+            }
+            f = f &+ 1
+        }
+    }
+    let kind = sim.chipResetKind(part)
+    gRad.withLock({ g =>
+        if !g.units[unitIdx].active { return }
+        let _ = sim.simChipReset(&g.units[unitIdx].sim, kind: kind, forceVramLost: shadowMismatch)
+    })
+}
+
+// MARK: - amdgpu 3.64.0 Private Ioctls (`0x40..0x58`)
+
+func handleGemCreate(_ unitIdx: Int, icx: accel_core.DrmIoctlCtx, arg: inout MutSpan[UInt8]) throws(errno.Errno) {
+    let boSize = mRd64(arg, 0)
+    let alignIn = mRd64(arg, 8)
+    let domains = mRd64(arg, 16)
+    let domainFlags = mRd64(arg, 24)
+
+    if boSize == 0 || boSize > 16 * 1024 * 1024 { throw errno.EINVAL }
+    let alignedSize = (boSize &+ 4095) & ~4095
+    let align = if alignIn > 4096 { alignIn } else { 4096 }
+
+    let wantVram = (domains & radeon_lib.AMDGPU_DOMAIN_VRAM) != 0
+    var vAlloc = radeon_lib.VramAlloc(offset: 0, bytes: 0, isFar: false)
+    var inVram = false
+
+    if wantVram {
+        let reach = radeon_lib.reachForGemFlags(domainFlags)
+        let taken: radeon_lib.VramAlloc? = gRad.withLock({ g =>
+            radeon_lib.vramTake(&g.units[unitIdx].vram, bytes: alignedSize, align: align, reach: reach)
+        })
+        if let a = taken {
+            vAlloc = a
+            inVram = true
+        } else if (domains & radeon_lib.AMDGPU_DOMAIN_GTT) == 0 {
+            throw errno.ENOMEM
+        }
+    }
+
+    let bid = do {
+        try accel_buf.bufCreate(backing: accel_buf.BUF_BACKING_SYSTEM, size: alignedSize, width: 0, height: 0, pitch: 0, fourcc: 0)
+    } catch let e {
+        if inVram {
+            gRad.withLock({ g => radeon_lib.vramGive(&g.units[unitIdx].vram, vAlloc) })
+        }
+        throw e
+    }
+
+    let gemInsert = if let f = icx.gemInsert { f } else {
+        accel_buf.bufRelease(bid)
+        if inVram { gRad.withLock({ g => radeon_lib.vramGive(&g.units[unitIdx].vram, vAlloc) }) }
+        throw errno.ENXIO
+    }
+    let (insErr, handle) = gemInsert(icx.clientId, bid)
+    if let e = insErr {
+        accel_buf.bufRelease(bid)
+        if inVram { gRad.withLock({ g => radeon_lib.vramGive(&g.units[unitIdx].vram, vAlloc) }) }
+        throw e
+    }
+
+    let storedSlot: Int = gRad.withLock({ g =>
+        var i: Int = 0
+        while i < RAD_MAX_BOS {
+            if !g.units[unitIdx].bos[i].used {
+                g.units[unitIdx].bos[i] = RadBo.empty()
+                g.units[unitIdx].bos[i].used = true
+                g.units[unitIdx].bos[i].bufId = bid
+                g.units[unitIdx].bos[i].size = alignedSize
+                g.units[unitIdx].bos[i].domains = domains
+                g.units[unitIdx].bos[i].domainFlags = domainFlags
+                g.units[unitIdx].bos[i].inVram = inVram
+                g.units[unitIdx].bos[i].isFar = vAlloc.isFar
+                g.units[unitIdx].bos[i].vramAlloc = vAlloc
+                if !inVram { g.units[unitIdx].gttUsed = g.units[unitIdx].gttUsed &+ alignedSize }
+                return i
+            }
+            i = i &+ 1
+        }
+        -1
+    })
+    if storedSlot >= 0 { boMapSet(unitIdx: unitIdx, slot: storedSlot, bufId: bid) }
+    accel_buf.bufRelease(bid)
+    if storedSlot < 0 {
+        if inVram { gRad.withLock({ g => radeon_lib.vramGive(&g.units[unitIdx].vram, vAlloc) }) }
+        throw errno.ENOSPC
+    }
+    wr32(&arg, 0, handle)
+    wr32(&arg, 4, 0)
+}
+
+func handleGemMmap(_ unitIdx: Int, icx: accel_core.DrmIoctlCtx, arg: inout MutSpan[UInt8]) throws(errno.Errno) {
+    let handle = mRd32(arg, 0)
+    let gemLookup = if let f = icx.gemLookup { f } else { throw errno.ENXIO }
+    let (bid, mmapOff) = gemLookup(icx.clientId, handle)
+    if bid == accel_buf.BUF_NONE { throw errno.ENOENT }
+    defer { accel_buf.bufRelease(bid) }
+
+    let (found, inVram, isFar, dflags): (Bool, Bool, Bool, UInt64) = gRad.withLock({ g =>
+        let idx = findBoSlotByBufId(g.units[unitIdx], bufId: bid)
+        if idx < 0 { return (false, false, false, 0) }
+        (
+            true,
+            g.units[unitIdx].bos[idx].inVram,
+            g.units[unitIdx].bos[idx].isFar,
+            g.units[unitIdx].bos[idx].domainFlags
+        )
+    })
+    if found {
+        try radeon_lib.cpuMapCheck(inVram: inVram, isFar: isFar, gemFlags: dflags)
+    }
+    wr64(&arg, 0, mmapOff)
+}
+
+func handleCtx(_ unitIdx: Int, icx: accel_core.DrmIoctlCtx, arg: inout MutSpan[UInt8]) throws(errno.Errno) {
+    let op = mRd32(arg, 0)
+    let flags = mRd32(arg, 4)
+    let ctxId = mRd32(arg, 8)
+    let prio = mRd32(arg, 12).toWrapping[Int32]()
+
+    if op == radeon_lib.AMDGPU_CTX_OP_ALLOC {
+        let newId: UInt32 = gRad.withLock({ g =>
+            var i: Int = 0
+            while i < RAD_MAX_CTXS {
+                if !g.units[unitIdx].ctxs[i].used {
+                    let id = g.units[unitIdx].nextCtxId
+                    g.units[unitIdx].nextCtxId = id &+ 1
+                    g.units[unitIdx].ctxs[i] = RadCtx(
+                        used: true,
+                        id: id,
+                        fileId: icx.fileId,
+                        priority: prio,
+                        stablePstate: 0,
+                        reset: false,
+                        guilty: false,
+                        vramLostSnap: g.units[unitIdx].sim.vramLostCount
+                    )
+                    return id
+                }
+                i = i &+ 1
+            }
+            0
+        })
+        if newId == 0 { throw errno.ENOSPC }
+        wr32(&arg, 0, newId)
+        wr32(&arg, 4, 0)
+        return
+    }
+
+    if op == radeon_lib.AMDGPU_CTX_OP_FREE {
+        let ok: Bool = gRad.withLock({ g =>
+            var i: Int = 0
+            while i < RAD_MAX_CTXS {
+                if g.units[unitIdx].ctxs[i].used && g.units[unitIdx].ctxs[i].id == ctxId && g.units[unitIdx].ctxs[i].fileId == icx.fileId {
+                    g.units[unitIdx].ctxs[i] = RadCtx.empty()
+                    return true
+                }
+                i = i &+ 1
+            }
+            false
+        })
+        if !ok { throw errno.ENOENT }
+        return
+    }
+
+    if op == radeon_lib.AMDGPU_CTX_OP_QUERY || op == radeon_lib.AMDGPU_CTX_OP_QUERY2 {
+        // Recover any hung rings before reporting reset state so queries reflect watchdog recovery
+        var r: Int = 0
+        while r < RAD_MAX_RINGS {
+            recoverHungRing(unitIdx, ringIdx: r)
+            r = r &+ 1
+        }
+        let (found, stBits, resetCnt): (Bool, UInt64, UInt32) = gRad.withLock({ g =>
+            var i: Int = 0
+            while i < RAD_MAX_CTXS {
+                let c = g.units[unitIdx].ctxs[i]
+                if c.used && c.id == ctxId && c.fileId == icx.fileId {
+                    var bits: UInt64 = 0
+                    if c.reset { bits = bits | radeon_lib.AMDGPU_CTX_STATE_RESET }
+                    if c.guilty { bits = bits | radeon_lib.AMDGPU_CTX_STATE_GUILTY }
+                    if g.units[unitIdx].sim.vramLostCount != c.vramLostSnap {
+                        bits = bits | radeon_lib.AMDGPU_CTX_STATE_VRAM_LOST
+                    }
+                    let rc = g.units[unitIdx].sim.ringResets &+ g.units[unitIdx].sim.chipResets
+                    return (true, bits, rc)
+                }
+                i = i &+ 1
+            }
+            (false, 0, 0)
+        })
+        if !found { throw errno.ENOENT }
+        if op == radeon_lib.AMDGPU_CTX_OP_QUERY {
+            let status: UInt32 = if (stBits & radeon_lib.AMDGPU_CTX_STATE_GUILTY) != 0 {
+                1
+            } else if (stBits & radeon_lib.AMDGPU_CTX_STATE_RESET) != 0 {
+                2
+            } else { 0 }
+            wr32(&arg, 0, status)
+            wr32(&arg, 4, resetCnt)
+        } else {
+            wr64(&arg, 0, stBits)
+        }
+        return
+    }
+
+    if op == radeon_lib.AMDGPU_CTX_OP_GET_STABLE_PSTATE {
+        let (found, ps): (Bool, UInt32) = gRad.withLock({ g =>
+            var i: Int = 0
+            while i < RAD_MAX_CTXS {
+                let c = g.units[unitIdx].ctxs[i]
+                if c.used && c.id == ctxId && c.fileId == icx.fileId { return (true, c.stablePstate) }
+                i = i &+ 1
+            }
+            (false, 0)
+        })
+        if !found { throw errno.ENOENT }
+        wr32(&arg, 0, ps)
+        return
+    }
+
+    if op == radeon_lib.AMDGPU_CTX_OP_SET_STABLE_PSTATE {
+        let ok: Bool = gRad.withLock({ g =>
+            var i: Int = 0
+            while i < RAD_MAX_CTXS {
+                if g.units[unitIdx].ctxs[i].used && g.units[unitIdx].ctxs[i].id == ctxId && g.units[unitIdx].ctxs[i].fileId == icx.fileId {
+                    g.units[unitIdx].ctxs[i].stablePstate = flags
+                    return true
+                }
+                i = i &+ 1
+            }
+            false
+        })
+        if !ok { throw errno.ENOENT }
+        return
+    }
+
+    throw errno.EINVAL
+}
+
+func handleBoList(_ unitIdx: Int, icx: accel_core.DrmIoctlCtx, arg: inout MutSpan[UInt8]) throws(errno.Errno) {
+    let op = mRd32(arg, 0)
+    let listH = mRd32(arg, 4)
+    let boNum = mRd32(arg, 8).to[Int]()
+    let boSize = mRd32(arg, 12).to[Int]()
+    let boPtr = mRd64(arg, 16)
+
+    if op == radeon_lib.AMDGPU_BO_LIST_DESTROY {
+        let ok: Bool = gRad.withLock({ g =>
+            var i: Int = 0
+            while i < RAD_MAX_BOLISTS {
+                if g.units[unitIdx].boLists[i].used && g.units[unitIdx].boLists[i].id == listH && g.units[unitIdx].boLists[i].fileId == icx.fileId {
+                    g.units[unitIdx].boLists[i] = RadBoList.empty()
+                    return true
+                }
+                i = i &+ 1
+            }
+            false
+        })
+        if !ok { throw errno.ENOENT }
+        return
+    }
+
+    if op != radeon_lib.AMDGPU_BO_LIST_CREATE && op != radeon_lib.AMDGPU_BO_LIST_UPDATE {
+        throw errno.EINVAL
+    }
+    if boNum > 16 { throw errno.EINVAL }
+    let copyIn = if let f = icx.copyIn { f } else { throw errno.EFAULT }
+    let entryStride = if boSize >= 8 { boSize } else { 8 }
+    var handles: [16]UInt32 = [0; 16]
+    var i: Int = 0
+    while i < boNum {
+        var entry: [8]UInt8 = [0; 8]
+        var esp = entry.mutSpan()
+        if !copyIn(boPtr &+ (i * entryStride).to[UInt64](), &esp, 8) { throw errno.EFAULT }
+        handles[i] = rd32(entry.span(), 0)
+        i = i &+ 1
+    }
+
+    if op == radeon_lib.AMDGPU_BO_LIST_CREATE {
+        let newId: UInt32 = gRad.withLock({ g =>
+            var s: Int = 0
+            while s < RAD_MAX_BOLISTS {
+                if !g.units[unitIdx].boLists[s].used {
+                    let id = g.units[unitIdx].nextBoListId
+                    g.units[unitIdx].nextBoListId = id &+ 1
+                    g.units[unitIdx].boLists[s] = RadBoList.empty()
+                    g.units[unitIdx].boLists[s].used = true
+                    g.units[unitIdx].boLists[s].id = id
+                    g.units[unitIdx].boLists[s].fileId = icx.fileId
+                    g.units[unitIdx].boLists[s].count = boNum
+                    var k: Int = 0
+                    while k < boNum {
+                        g.units[unitIdx].boLists[s].handles[k] = handles[k]
+                        k = k &+ 1
+                    }
+                    return id
+                }
+                s = s &+ 1
+            }
+            0
+        })
+        if newId == 0 { throw errno.ENOSPC }
+        wr32(&arg, 0, newId)
+        return
+    }
+
+    let updated: Bool = gRad.withLock({ g =>
+        var s: Int = 0
+        while s < RAD_MAX_BOLISTS {
+            if g.units[unitIdx].boLists[s].used && g.units[unitIdx].boLists[s].id == listH && g.units[unitIdx].boLists[s].fileId == icx.fileId {
+                g.units[unitIdx].boLists[s].count = boNum
+                var k: Int = 0
+                while k < boNum {
+                    g.units[unitIdx].boLists[s].handles[k] = handles[k]
+                    k = k &+ 1
+                }
+                return true
+            }
+            s = s &+ 1
+        }
+        false
+    })
+    if !updated { throw errno.ENOENT }
+    wr32(&arg, 0, listH)
+}
+
+func handleGemVa(_ unitIdx: Int, icx: accel_core.DrmIoctlCtx, arg: inout MutSpan[UInt8]) throws(errno.Errno) {
+    let handle = mRd32(arg, 0)
+    let op = mRd32(arg, 8)
+    let vaFlags = mRd32(arg, 12)
+    let va = mRd64(arg, 16)
+    let boOff = mRd64(arg, 24)
+    let mapSize = mRd64(arg, 32)
+
+    if (va & 0xfff) != 0 || (boOff & 0xfff) != 0 || mapSize == 0 || (mapSize & 0xfff) != 0 {
+        throw errno.EINVAL
+    }
+    let root = try ensureFileVm(unitIdx, fileId: icx.fileId)
+    let isRdna = gRad.withLock({ g => radeon_lib.isRdna2(g.units[unitIdx].part) })
+    var pt = RadPtAdapter(unit: unitIdx.toWrapping[UInt8](), fileId: icx.fileId)
+
+    if op == radeon_lib.AMDGPU_VA_UNMAP || op == radeon_lib.AMDGPU_VA_CLEAR {
+        if isRdna {
+            try radeon_lib.vm4Unmap(&pt, root: root, va: va, bytes: mapSize)
+        } else {
+            try radeon_lib.vm2Unmap(&pt, dir: root, va: va, bytes: mapSize)
+        }
+        gRad.withLock({ g =>
+            var f: Int = 0
+            while f < RAD_MAX_FILES {
+                if g.units[unitIdx].files[f].used && g.units[unitIdx].files[f].fileId == icx.fileId {
+                    var m: Int = 0
+                    while m < RAD_MAX_MAPS {
+                        if g.units[unitIdx].files[f].maps[m].used && g.units[unitIdx].files[f].maps[m].va == va {
+                            g.units[unitIdx].files[f].maps[m] = RadVaMap.empty()
+                        }
+                        m = m &+ 1
+                    }
+                }
+                f = f &+ 1
+            }
+        })
+        return
+    }
+
+    if op != radeon_lib.AMDGPU_VA_MAP && op != radeon_lib.AMDGPU_VA_REPLACE {
+        throw errno.EINVAL
+    }
+    let gemLookup = if let f = icx.gemLookup { f } else { throw errno.ENXIO }
+    let (bid, _) = gemLookup(icx.clientId, handle)
+    if bid == accel_buf.BUF_NONE { throw errno.ENOENT }
+    defer { accel_buf.bufRelease(bid) }
+
+    // Ensure BO exists in unit's BO table (handles PRIME-imported buffers too)
+    let boSlot: Int = gRad.withLock({ g =>
+        let ex = findBoSlotByBufId(g.units[unitIdx], bufId: bid)
+        if ex >= 0 { return ex }
+        var i: Int = 0
+        while i < RAD_MAX_BOS {
+            if !g.units[unitIdx].bos[i].used {
+                g.units[unitIdx].bos[i] = RadBo.empty()
+                g.units[unitIdx].bos[i].used = true
+                g.units[unitIdx].bos[i].bufId = bid
+                g.units[unitIdx].bos[i].size = accel_buf.bufGetSize(bid)
+                return i
+            }
+            i = i &+ 1
+        }
+        -1
+    })
+    if boSlot < 0 { throw errno.ENOSPC }
+    boMapSet(unitIdx: unitIdx, slot: boSlot, bufId: bid)
+
+    let pageCount = (mapSize / 4096).to[Int]()
+    if pageCount <= 0 || pageCount > 64 { throw errno.EINVAL }
+    let paBase = (boSlot.to[UInt64]() + 1) * RAD_BO_PA_STRIDE
+    var addrs: [64]UInt64 = [0; 64]
+    var p: Int = 0
+    while p < pageCount {
+        addrs[p] = paBase &+ boOff &+ (p.to[UInt64]() * 4096)
+        p = p &+ 1
+    }
+    let fl = radeon_lib.VmFlags(
+        readable: (vaFlags & 1) != 0 || vaFlags == 0,
+        writeable: (vaFlags & 2) != 0 || vaFlags == 0,
+        executable: (vaFlags & 4) != 0,
+        system: false,
+        snooped: false,
+        mtype: radeon_lib.Mtype.nc
+    )
+    let addrSlice = if let s = addrs.span().slice(from: 0, to: pageCount) { s } else { throw errno.EINVAL }
+    if isRdna {
+        try radeon_lib.vm4MapPages(&pt, root: root, va: va, addrs: addrSlice, flags: fl, allowLargePde: false, tablesInSystem: false)
+    } else {
+        try radeon_lib.vm2MapPages(&pt, dir: root, va: va, addrs: addrSlice, flags: fl)
+    }
+
+    gRad.withLock({ g =>
+        var f: Int = 0
+        while f < RAD_MAX_FILES {
+            if g.units[unitIdx].files[f].used && g.units[unitIdx].files[f].fileId == icx.fileId {
+                var m: Int = 0
+                while m < RAD_MAX_MAPS {
+                    if !g.units[unitIdx].files[f].maps[m].used || g.units[unitIdx].files[f].maps[m].va == va {
+                        g.units[unitIdx].files[f].maps[m] = RadVaMap(
+                            used: true,
+                            va: va,
+                            size: mapSize,
+                            boSlot: boSlot.toWrapping[UInt16](),
+                            boOff: boOff,
+                            paBase: paBase
+                        )
+                        if m >= g.units[unitIdx].files[f].mapCount {
+                            g.units[unitIdx].files[f].mapCount = m &+ 1
+                        }
+                        break
+                    }
+                    m = m &+ 1
+                }
+            }
+            f = f &+ 1
+        }
+    })
+}
+
+func handleCs(_ unitIdx: Int, icx: accel_core.DrmIoctlCtx, arg: inout MutSpan[UInt8]) using exec_sched.Sleepable throws(errno.Errno) {
+    let ctxId = mRd32(arg, 0)
+    let numChunks = mRd32(arg, 8).to[Int]()
+    let chunksPtr = mRd64(arg, 16)
+
+    if numChunks <= 0 || numChunks > 16 { throw errno.EINVAL }
+    let copyIn = if let f = icx.copyIn { f } else { throw errno.EFAULT }
+
+    // Validate context and check if it was already reset (ECANCELED)
+    let (ctxFound, ctxReset): (Bool, Bool) = gRad.withLock({ g =>
+        var i: Int = 0
+        while i < RAD_MAX_CTXS {
+            let c = g.units[unitIdx].ctxs[i]
+            if c.used && c.id == ctxId && c.fileId == icx.fileId {
+                return (true, c.reset)
+            }
+            i = i &+ 1
+        }
+        (false, false)
+    })
+    if !ctxFound { throw errno.ENOENT }
+    if ctxReset { throw errno.ECANCELED }
+
+    let vmRoot = try ensureFileVm(unitIdx, fileId: icx.fileId)
+
+    // Parse CS chunks: IB, DEPENDENCIES, SYNCOBJ_IN, SYNCOBJ_OUT, TIMELINE_WAIT, TIMELINE_SIGNAL
+    var ibCount: Int = 0
+    var ibVa: [4]UInt64 = [0; 4]
+    var ibBytes: [4]UInt32 = [0; 4]
+    var ibIpType: [4]UInt32 = [0; 4]
+    var ibIpInst: [4]UInt32 = [0; 4]
+    var ibRing: [4]UInt32 = [0; 4]
+
+    var outSyncCount: Int = 0
+    var outSyncHandles: [8]UInt32 = [0; 8]
+    var outSyncPoints: [8]UInt64 = [0; 8]
+
+    var ci: Int = 0
+    while ci < numChunks {
+        var ptrBuf: [8]UInt8 = [0; 8]
+        var pSp = ptrBuf.mutSpan()
+        if !copyIn(chunksPtr &+ (ci * 8).to[UInt64](), &pSp, 8) { throw errno.EFAULT }
+        let chunkAddr = rd64(ptrBuf.span(), 0)
+
+        var chHdr: [16]UInt8 = [0; 16]
+        var hSp = chHdr.mutSpan()
+        if !copyIn(chunkAddr, &hSp, 16) { throw errno.EFAULT }
+        let chunkId = rd32(chHdr.span(), 0)
+        let lengthDw = rd32(chHdr.span(), 4).to[Int]()
+        let chunkData = rd64(chHdr.span(), 8)
+
+        if chunkId == radeon_lib.AMDGPU_CHUNK_IB {
+            var ibBuf: [32]UInt8 = [0; 32]
+            var bSp = ibBuf.mutSpan()
+            if !copyIn(chunkData, &bSp, 32) { throw errno.EFAULT }
+            if ibCount < 4 {
+                ibVa[ibCount] = rd64(ibBuf.span(), 8)
+                ibBytes[ibCount] = rd32(ibBuf.span(), 16)
+                ibIpType[ibCount] = rd32(ibBuf.span(), 20)
+                ibIpInst[ibCount] = rd32(ibBuf.span(), 24)
+                ibRing[ibCount] = rd32(ibBuf.span(), 28)
+                ibCount = ibCount &+ 1
+            }
+        } else if chunkId == radeon_lib.AMDGPU_CHUNK_SYNCOBJ_IN {
+            let nSem = lengthDw
+            var k: Int = 0
+            while k < nSem && k < 8 {
+                var sb: [4]UInt8 = [0; 4]
+                var sSp = sb.mutSpan()
+                if !copyIn(chunkData &+ (k * 4).to[UInt64](), &sSp, 4) { throw errno.EFAULT }
+                let sh = rd32(sb.span(), 0)
+                if let getF = icx.syncobjGetFence {
+                    let (ex, fid) = getF(icx.clientId, sh, false, 0)
+                    if !ex { throw errno.ENOENT }
+                    if fid != accel_fence.FENCE_NONE {
+                        let _ = try? accel_fence.fenceWaitMs(fid, timeoutMs: 2000)
+                        accel_fence.fenceRelease(fid)
+                    }
+                }
+                k = k &+ 1
+            }
+        } else if chunkId == radeon_lib.AMDGPU_CHUNK_SYNCOBJ_OUT {
+            let nSem = lengthDw
+            var k: Int = 0
+            while k < nSem && outSyncCount < 8 {
+                var sb: [4]UInt8 = [0; 4]
+                var sSp = sb.mutSpan()
+                if !copyIn(chunkData &+ (k * 4).to[UInt64](), &sSp, 4) { throw errno.EFAULT }
+                outSyncHandles[outSyncCount] = rd32(sb.span(), 0)
+                outSyncPoints[outSyncCount] = 0
+                outSyncCount = outSyncCount &+ 1
+                k = k &+ 1
+            }
+        } else if chunkId == radeon_lib.AMDGPU_CHUNK_SYNCOBJ_TIMELINE_WAIT {
+            let nSem = lengthDw / 6 // 24 bytes per drm_amdgpu_cs_chunk_sem_timeline (handle, flags, point, pad)
+            var k: Int = 0
+            while k < nSem && k < 8 {
+                var tb: [16]UInt8 = [0; 16]
+                var tSp = tb.mutSpan()
+                if !copyIn(chunkData &+ (k * 24).to[UInt64](), &tSp, 16) { throw errno.EFAULT }
+                let sh = rd32(tb.span(), 0)
+                let pt = rd64(tb.span(), 8)
+                if let getF = icx.syncobjGetFence {
+                    let (ex, fid) = getF(icx.clientId, sh, pt != 0, pt)
+                    if !ex { throw errno.ENOENT }
+                    if fid != accel_fence.FENCE_NONE {
+                        let _ = try? accel_fence.fenceWaitMs(fid, timeoutMs: 2000)
+                        accel_fence.fenceRelease(fid)
+                    }
+                }
+                k = k &+ 1
+            }
+        } else if chunkId == radeon_lib.AMDGPU_CHUNK_SYNCOBJ_TIMELINE_SIGNAL {
+            let nSem = lengthDw / 6
+            var k: Int = 0
+            while k < nSem && outSyncCount < 8 {
+                var tb: [16]UInt8 = [0; 16]
+                var tSp = tb.mutSpan()
+                if !copyIn(chunkData &+ (k * 24).to[UInt64](), &tSp, 16) { throw errno.EFAULT }
+                outSyncHandles[outSyncCount] = rd32(tb.span(), 0)
+                outSyncPoints[outSyncCount] = rd64(tb.span(), 8)
+                outSyncCount = outSyncCount &+ 1
+                k = k &+ 1
+            }
+        } else if chunkId == radeon_lib.AMDGPU_CHUNK_DEPENDENCIES || chunkId == radeon_lib.AMDGPU_CHUNK_SCHED_DEPS {
+            // Each dependency is 24 bytes: ip_type, ip_instance, ring, ctx_id, handle(seq)
+            let nDep = lengthDw / 6
+            var k: Int = 0
+            while k < nDep && k < 8 {
+                var db: [24]UInt8 = [0; 24]
+                var dSp = db.mutSpan()
+                if !copyIn(chunkData &+ (k * 24).to[UInt64](), &dSp, 24) { throw errno.EFAULT }
+                let dip = rd32(db.span(), 0)
+                let dinst = rd32(db.span(), 4)
+                let dring = rd32(db.span(), 8)
+                let dctx = rd32(db.span(), 12)
+                let dseq = rd64(db.span(), 16)
+                let dfid = lookupFence(unitIdx, ctxId: dctx, ipType: dip, ipInst: dinst, ring: dring, seqNo: dseq)
+                if dfid != accel_fence.FENCE_NONE {
+                    let _ = try? accel_fence.fenceWaitMs(dfid, timeoutMs: 2000)
+                    accel_fence.fenceRelease(dfid)
+                }
+                k = k &+ 1
+            }
+        }
+        ci = ci &+ 1
+    }
+
+    if ibCount == 0 { throw errno.EINVAL }
+
+    let primaryIp = ibIpType[0]
+    let primaryInst = ibIpInst[0]
+    let primaryRing = ibRing[0]
+    let ringIdx = mapRingIndex(ipType: primaryIp, ring: primaryRing)
+    if ringIdx < 0 { throw errno.EINVAL }
+
+    // Allocate sequence number on this ring
+    let (seqNo, alreadyHung): (UInt64, Bool) = gRad.withLock({ g =>
+        let s = g.units[unitIdx].ringSeq[ringIdx] &+ 1
+        g.units[unitIdx].ringSeq[ringIdx] = s
+        (s, g.units[unitIdx].hungRings[ringIdx].hung)
+    })
+
+    // If the ring is currently hung (waiting for watchdog reset), queue this context behind the guilty one!
+    if alreadyHung {
+        let phFence = try accel_fence.fenceCreatePlaceholder(driverName: "amdgpu", timelineName: "ring", contextId: ctxId)
+        let oldFence: UInt32 = gRad.withLock({ g =>
+            let qn = g.units[unitIdx].hungRings[ringIdx].queuedCount
+            if qn < 8 {
+                accel_fence.fenceRetain(phFence)
+                g.units[unitIdx].hungRings[ringIdx].queuedCtxIds[qn] = ctxId
+                g.units[unitIdx].hungRings[ringIdx].queuedFenceIds[qn] = phFence
+                g.units[unitIdx].hungRings[ringIdx].queuedCount = qn &+ 1
+            }
+            recordFence(&g.units[unitIdx], ctxId: ctxId, ipType: primaryIp, ipInst: primaryInst, ring: primaryRing, seqNo: seqNo, fenceId: phFence)
+        })
+        if oldFence != accel_fence.FENCE_NONE { accel_fence.fenceRelease(oldFence) }
+        accel_fence.fenceRelease(phFence)
+        wr64(&arg, 0, seqNo)
+        return
+    }
+
+    // Execute all IBs in order via RadeonSim with real 4-level/2-level GPUVM walks over EngineBuffers
+    // Run `simSubmit` on a local snapshot with ZERO spinlocks held so `RadMemAdapter` can freely
+    // invoke `accel_buf.bufRead`/`bufWrite` without lock nesting.
+    let pt = RadPtAdapter(unit: unitIdx.toWrapping[UInt8](), fileId: icx.fileId)
+    var mem = RadMemAdapter(unitIdx: unitIdx)
+    var localSim = gRad.withLock({ g => copy g.units[unitIdx].sim })
+    var overallStatus = sim.ExecStatus.done
+    var k: Int = 0
+    while k < ibCount {
+        let rIdx = mapRingIndex(ipType: ibIpType[k], ring: ibRing[k])
+        if rIdx < 0 { throw errno.EINVAL }
+        let res = sim.simSubmit(
+            &localSim,
+            pt,
+            &mem,
+            ring: rIdx,
+            vmRoot: vmRoot,
+            ibVa: ibVa[k],
+            ibBytes: ibBytes[k],
+            seq: seqNo,
+            maxSteps: 128
+        )
+        if res.status != sim.ExecStatus.done {
+            overallStatus = res.status
+            break
+        }
+        k = k &+ 1
+    }
+    gRad.withLock({ g => g.units[unitIdx].sim = copy localSim })
+
+    if overallStatus != sim.ExecStatus.done {
+        // Ring stalled or faulted -> enter hung state (watchdog / WAIT_CS will reset ring & mark guilty/innocent)
+        let phFence = try accel_fence.fenceCreatePlaceholder(driverName: "amdgpu", timelineName: "ring", contextId: ctxId)
+        let oldFence: UInt32 = gRad.withLock({ g =>
+            accel_fence.fenceRetain(phFence)
+            g.units[unitIdx].hungRings[ringIdx] = RadHungQueue.empty()
+            g.units[unitIdx].hungRings[ringIdx].hung = true
+            g.units[unitIdx].hungRings[ringIdx].guiltyCtxId = ctxId
+            g.units[unitIdx].hungRings[ringIdx].guiltyFenceId = phFence
+            recordFence(&g.units[unitIdx], ctxId: ctxId, ipType: primaryIp, ipInst: primaryInst, ring: primaryRing, seqNo: seqNo, fenceId: phFence)
+        })
+        if oldFence != accel_fence.FENCE_NONE { accel_fence.fenceRelease(oldFence) }
+        accel_fence.fenceRelease(phFence)
+        wr64(&arg, 0, seqNo)
+        return
+    }
+
+    // Completed cleanly -> create signaled fence, record it, and attach to all out syncobjs
+    let doneFence = try accel_fence.fenceCreateSignalled(driverName: "amdgpu")
+    let oldFence: UInt32 = gRad.withLock({ g =>
+        recordFence(&g.units[unitIdx], ctxId: ctxId, ipType: primaryIp, ipInst: primaryInst, ring: primaryRing, seqNo: seqNo, fenceId: doneFence)
+    })
+    if oldFence != accel_fence.FENCE_NONE { accel_fence.fenceRelease(oldFence) }
+
+    if let setF = icx.syncobjSetFence {
+        var s: Int = 0
+        while s < outSyncCount {
+            let _ = setF(icx.clientId, outSyncHandles[s], outSyncPoints[s] != 0, outSyncPoints[s], doneFence)
+            s = s &+ 1
+        }
+    }
+    accel_fence.fenceRelease(doneFence)
+    wr64(&arg, 0, seqNo)
+}
+
+func handleInfo(_ unitIdx: Int, icx: accel_core.DrmIoctlCtx, arg: inout MutSpan[UInt8]) throws(errno.Errno) {
+    let retPtr = mRd64(arg, 0)
+    let retSize = mRd32(arg, 8).to[Int]()
+    let query = mRd32(arg, 12)
+    let a0 = mRd32(arg, 16)
+    let a1 = mRd32(arg, 20)
+    let a2 = mRd32(arg, 24)
+    let a3 = mRd32(arg, 28)
+
+    let copyOut = if let f = icx.copyOut { f } else { throw errno.EFAULT }
+    if retPtr == 0 || retSize == 0 { return }
+
+    if query == radeon_lib.AMDGPU_INFO_ACCEL_WORKING {
+        var b: [4]UInt8 = [1, 0, 0, 0]
+        let n = if retSize < 4 { retSize } else { 4 }
+        if !copyOut(retPtr, b.span(), n) { throw errno.EFAULT }
+        return
+    }
+    if query == radeon_lib.AMDGPU_INFO_DEV_INFO {
+        let di = gRad.withLock({ g => copy g.units[unitIdx].devInfo })
+        let enc = radeon_lib.encodeDeviceInfo(di)
+        let n = if retSize < radeon_lib.DEVICE_INFO_SIZE { retSize } else { radeon_lib.DEVICE_INFO_SIZE }
+        if !copyOut(retPtr, enc.span(), n) { throw errno.EFAULT }
+        return
+    }
+    if query == radeon_lib.AMDGPU_INFO_HW_IP_INFO {
+        let part = gRad.withLock({ g => g.units[unitIdx].part })
+        let ip = if let x = radeon_lib.hwIpForPart(part, ipType: a0) { x } else { throw errno.EINVAL }
+        let enc = radeon_lib.encodeHwIp(ip)
+        let n = if retSize < radeon_lib.HW_IP_INFO_SIZE { retSize } else { radeon_lib.HW_IP_INFO_SIZE }
+        if !copyOut(retPtr, enc.span(), n) { throw errno.EFAULT }
+        return
+    }
+    if query == radeon_lib.AMDGPU_INFO_HW_IP_COUNT {
+        let part = gRad.withLock({ g => g.units[unitIdx].part })
+        let cnt: UInt32 = if let _ = radeon_lib.hwIpForPart(part, ipType: a0) { 1 } else { 0 }
+        var b: [4]UInt8 = [0; 4]
+        var sp = b.mutSpan()
+        wr32(&sp, 0, cnt)
+        let n = if retSize < 4 { retSize } else { 4 }
+        if !copyOut(retPtr, b.span(), n) { throw errno.EFAULT }
+        return
+    }
+    if query == radeon_lib.AMDGPU_INFO_MEMORY {
+        let (vramH, visH, gttH): (radeon_lib.Heap, radeon_lib.Heap, radeon_lib.Heap) = gRad.withLock({ g =>
+            let vt = g.units[unitIdx].vram.nearPool.totalBytes &+ g.units[unitIdx].vram.farPool.totalBytes
+            let vu = g.units[unitIdx].vram.nearPool.usedBytes &+ g.units[unitIdx].vram.farPool.usedBytes
+            let vh = radeon_lib.Heap(total: vt, usable: vt, usage: vu, maxAllocation: vt / 4)
+            let vis = radeon_lib.Heap(
+                total: g.units[unitIdx].vram.nearPool.totalBytes,
+                usable: g.units[unitIdx].vram.nearPool.totalBytes,
+                usage: g.units[unitIdx].vram.nearPool.usedBytes,
+                maxAllocation: g.units[unitIdx].vram.nearPool.totalBytes / 4
+            )
+            let gh = radeon_lib.Heap(
+                total: g.units[unitIdx].gttTotal,
+                usable: g.units[unitIdx].gttTotal,
+                usage: g.units[unitIdx].gttUsed,
+                maxAllocation: g.units[unitIdx].gttTotal / 4
+            )
+            (vh, vis, gh)
+        })
+        let enc = radeon_lib.encodeMemoryInfo(vram: vramH, visible: visH, gtt: gttH)
+        let n = if retSize < radeon_lib.MEMORY_INFO_SIZE { retSize } else { radeon_lib.MEMORY_INFO_SIZE }
+        if !copyOut(retPtr, enc.span(), n) { throw errno.EFAULT }
+        return
+    }
+    if query == radeon_lib.AMDGPU_INFO_VRAM_GTT {
+        let (vt, vis, gtt): (UInt64, UInt64, UInt64) = gRad.withLock({ g =>
+            (
+                g.units[unitIdx].vram.nearPool.totalBytes &+ g.units[unitIdx].vram.farPool.totalBytes,
+                g.units[unitIdx].vram.nearPool.totalBytes,
+                g.units[unitIdx].gttTotal
+            )
+        })
+        let enc = radeon_lib.encodeVramGtt(vram: vt, visible: vis, gtt: gtt)
+        let n = if retSize < radeon_lib.VRAM_GTT_SIZE { retSize } else { radeon_lib.VRAM_GTT_SIZE }
+        if !copyOut(retPtr, enc.span(), n) { throw errno.EFAULT }
+        return
+    }
+    if query == radeon_lib.AMDGPU_INFO_VBIOS {
+        let sub = a0
+        let (vlen, rom): (Int, [512]UInt8) = gRad.withLock({ g => (g.units[unitIdx].vbiosLen, copy g.units[unitIdx].vbios) })
+        if sub == 1 { // VBIOS_SIZE
+            var b: [4]UInt8 = [0; 4]
+            var sp = b.mutSpan()
+            wr32(&sp, 0, vlen.to[UInt32]())
+            let n = if retSize < 4 { retSize } else { 4 }
+            if !copyOut(retPtr, b.span(), n) { throw errno.EFAULT }
+            return
+        }
+        // VBIOS_IMAGE (sub == 2)
+        let off = a1.to[Int]()
+        if off >= vlen { throw errno.EINVAL }
+        let avail = vlen - off
+        let n = if retSize < avail { retSize } else { avail }
+        if let sl = rom.span().slice(from: off, to: off + n) {
+            if !copyOut(retPtr, sl, n) { throw errno.EFAULT }
+        }
+        return
+    }
+    if query == radeon_lib.AMDGPU_INFO_READ_MMR_REG {
+        let regOff = a0
+        let count = a1
+        let _ = a2; let _ = a3
+        if count == 0 || count > 8 { throw errno.EINVAL }
+        let part = gRad.withLock({ g => g.units[unitIdx].part })
+        var regs = RadSimRegAdapter(unitIdx: unitIdx)
+        var out: [32]UInt8 = [0; 32]
+        var osp = out.mutSpan()
+        var i: UInt32 = 0
+        while i < count {
+            let v = if let rv = radeon_lib.mmrRead(&regs, part: part, reg: regOff &+ i) { rv } else { throw errno.EACCES }
+            wr32(&osp, (i * 4).to[Int](), v)
+            i = i &+ 1
+        }
+        let want = (count * 4).to[Int]()
+        let n = if retSize < want { retSize } else { want }
+        if !copyOut(retPtr, out.span(), n) { throw errno.EFAULT }
+        return
+    }
+    if query == radeon_lib.AMDGPU_INFO_SENSOR {
+        let val: UInt32 = gRad.withLock({ g => sim.simSensor(g.units[unitIdx].sim, sensor: a0) })
+        var b: [4]UInt8 = [0; 4]
+        var sp = b.mutSpan()
+        wr32(&sp, 0, val)
+        let n = if retSize < 4 { retSize } else { 4 }
+        if !copyOut(retPtr, b.span(), n) { throw errno.EFAULT }
+        return
+    }
+    if query == radeon_lib.AMDGPU_INFO_VRAM_LOST_COUNTER {
+        let cnt: UInt32 = gRad.withLock({ g => g.units[unitIdx].sim.vramLostCount })
+        var b: [4]UInt8 = [0; 4]
+        var sp = b.mutSpan()
+        wr32(&sp, 0, cnt)
+        let n = if retSize < 4 { retSize } else { 4 }
+        if !copyOut(retPtr, b.span(), n) { throw errno.EFAULT }
+        return
+    }
+    if query == radeon_lib.AMDGPU_INFO_TIMESTAMP {
+        let ts: UInt64 = gRad.withLock({ g =>
+            g.units[unitIdx].sim.timestampTicks = g.units[unitIdx].sim.timestampTicks &+ 1000
+            g.units[unitIdx].sim.timestampTicks
+        })
+        var b: [8]UInt8 = [0; 8]
+        var sp = b.mutSpan()
+        wr64(&sp, 0, ts)
+        let n = if retSize < 8 { retSize } else { 8 }
+        if !copyOut(retPtr, b.span(), n) { throw errno.EFAULT }
+        return
+    }
+    if query == radeon_lib.AMDGPU_INFO_FW_VERSION {
+        let enc = radeon_lib.encodeFirmware(version: 1, feature: 0)
+        let n = if retSize < 8 { retSize } else { 8 }
+        if !copyOut(retPtr, enc.span(), n) { throw errno.EFAULT }
+        return
+    }
+    if query == radeon_lib.AMDGPU_INFO_VRAM_USAGE || query == radeon_lib.AMDGPU_INFO_VIS_VRAM_USAGE || query == radeon_lib.AMDGPU_INFO_GTT_USAGE {
+        let v: UInt64 = gRad.withLock({ g =>
+            if query == radeon_lib.AMDGPU_INFO_GTT_USAGE { g.units[unitIdx].gttUsed }
+            else if query == radeon_lib.AMDGPU_INFO_VIS_VRAM_USAGE { g.units[unitIdx].vram.nearPool.usedBytes }
+            else { g.units[unitIdx].vram.nearPool.usedBytes &+ g.units[unitIdx].vram.farPool.usedBytes }
+        })
+        var b: [8]UInt8 = [0; 8]
+        var sp = b.mutSpan()
+        wr64(&sp, 0, v)
+        let n = if retSize < 8 { retSize } else { 8 }
+        if !copyOut(retPtr, b.span(), n) { throw errno.EFAULT }
+        return
+    }
+    if query == radeon_lib.AMDGPU_INFO_NUM_BYTES_MOVED || query == radeon_lib.AMDGPU_INFO_NUM_EVICTIONS || query == radeon_lib.AMDGPU_INFO_NUM_VRAM_CPU_PAGE_FAULTS {
+        var b: [8]UInt8 = [0; 8]
+        let n = if retSize < 8 { retSize } else { 8 }
+        if !copyOut(retPtr, b.span(), n) { throw errno.EFAULT }
+        return
+    }
+    if query == radeon_lib.AMDGPU_INFO_MAX_IBS {
+        var b: [4]UInt8 = [4, 0, 0, 0]
+        let n = if retSize < 4 { retSize } else { 4 }
+        if !copyOut(retPtr, b.span(), n) { throw errno.EFAULT }
+        return
+    }
+    throw errno.EINVAL
+}
+
+func handleGemMetadata(_ unitIdx: Int, icx: accel_core.DrmIoctlCtx, arg: inout MutSpan[UInt8]) throws(errno.Errno) {
+    let handle = mRd32(arg, 0)
+    let op = mRd32(arg, 4)
+    let gemLookup = if let f = icx.gemLookup { f } else { throw errno.ENXIO }
+    let (bid, _) = gemLookup(icx.clientId, handle)
+    if bid == accel_buf.BUF_NONE { throw errno.ENOENT }
+    defer { accel_buf.bufRelease(bid) }
+
+    if op == 1 { // SET_METADATA
+        let flags = mRd64(arg, 8)
+        let tiling = mRd64(arg, 16)
+        var dsz = mRd32(arg, 24)
+        if dsz > 256 { dsz = 256 }
+        var tmp: [64]UInt32 = [0; 64]
+        var i: Int = 0
+        while i < 64 {
+            tmp[i] = mRd32(arg, 28 &+ i * 4)
+            i = i &+ 1
+        }
+        let ok: Bool = gRad.withLock({ g =>
+            let idx = findBoSlotByBufId(g.units[unitIdx], bufId: bid)
+            if idx < 0 { return false }
+            g.units[unitIdx].bos[idx].metaFlags = flags
+            g.units[unitIdx].bos[idx].tilingInfo = tiling
+            g.units[unitIdx].bos[idx].metaSize = dsz
+            g.units[unitIdx].bos[idx].metaData = copy tmp
+            true
+        })
+        if !ok { throw errno.ENOENT }
+        return
+    }
+
+    // GET_METADATA (op == 0)
+    let (ok, flags, tiling, dsz, md): (Bool, UInt64, UInt64, UInt32, [64]UInt32) = gRad.withLock({ g =>
+        let idx = findBoSlotByBufId(g.units[unitIdx], bufId: bid)
+        if idx < 0 { return (false, 0, 0, 0, [0; 64]) }
+        (
+            true,
+            g.units[unitIdx].bos[idx].metaFlags,
+            g.units[unitIdx].bos[idx].tilingInfo,
+            g.units[unitIdx].bos[idx].metaSize,
+            copy g.units[unitIdx].bos[idx].metaData
+        )
+    })
+    if !ok { throw errno.ENOENT }
+    wr64(&arg, 8, flags)
+    wr64(&arg, 16, tiling)
+    wr32(&arg, 24, dsz)
+    var i: Int = 0
+    while i < 64 {
+        wr32(&arg, 28 &+ i * 4, md[i])
+        i = i &+ 1
+    }
+}
+
+func handleWaitCs(_ unitIdx: Int, arg: inout MutSpan[UInt8]) using exec_sched.Sleepable throws(errno.Errno) {
+    let seqNo = mRd64(arg, 0)
+    let timeoutNs = mRd64(arg, 8)
+    let ipType = mRd32(arg, 16)
+    let ipInst = mRd32(arg, 20)
+    let ring = mRd32(arg, 24)
+    let ctxId = mRd32(arg, 28)
+
+    let ringIdx = mapRingIndex(ipType: ipType, ring: ring)
+    if ringIdx < 0 { throw errno.EINVAL }
+
+    // If this ring is hung, trigger watchdog ring recovery now so caller observes recovery cleanly
+    let isHung: Bool = gRad.withLock({ g => g.units[unitIdx].hungRings[ringIdx].hung })
+    if isHung {
+        recoverHungRing(unitIdx, ringIdx: ringIdx)
+    }
+
+    let fid = lookupFence(unitIdx, ctxId: ctxId, ipType: ipType, ipInst: ipInst, ring: ring, seqNo: seqNo)
+    if fid == accel_fence.FENCE_NONE {
+        wr64(&arg, 0, 0) // status = 0 (idle/completed)
+        return
+    }
+    defer { accel_fence.fenceRelease(fid) }
+    if !accel_fence.fenceIsDone(fid) && timeoutNs > 0 {
+        let _ = try? accel_fence.fenceWaitNs(fid, timeoutNs: timeoutNs)
+    }
+    let busy: UInt64 = if accel_fence.fenceIsDone(fid) { 0 } else { 1 }
+    wr64(&arg, 0, busy)
+}
+
+func handleWaitFences(_ unitIdx: Int, icx: accel_core.DrmIoctlCtx, arg: inout MutSpan[UInt8]) using exec_sched.Sleepable throws(errno.Errno) {
+    let fencesPtr = mRd64(arg, 0)
+    let count = mRd32(arg, 8).to[Int]()
+    let waitAll = mRd32(arg, 12) != 0
+    let timeoutNs = mRd64(arg, 16)
+    if count <= 0 || count > 16 { throw errno.EINVAL }
+    let copyIn = if let f = icx.copyIn { f } else { throw errno.EFAULT }
+
+    var firstDone: UInt32 = 0
+    var anyDone = false
+    var allDone = true
+    var i: Int = 0
+    while i < count {
+        var fb: [24]UInt8 = [0; 24]
+        var fsp = fb.mutSpan()
+        if !copyIn(fencesPtr &+ (i * 24).to[UInt64](), &fsp, 24) { throw errno.EFAULT }
+        let ctxId = rd32(fb.span(), 0)
+        let ipType = rd32(fb.span(), 4)
+        let ipInst = rd32(fb.span(), 8)
+        let ring = rd32(fb.span(), 12)
+        let seqNo = rd64(fb.span(), 16)
+        let fid = lookupFence(unitIdx, ctxId: ctxId, ipType: ipType, ipInst: ipInst, ring: ring, seqNo: seqNo)
+        var done = true
+        if fid != accel_fence.FENCE_NONE {
+            if !accel_fence.fenceIsDone(fid) && timeoutNs > 0 {
+                let _ = try? accel_fence.fenceWaitNs(fid, timeoutNs: timeoutNs)
+            }
+            done = accel_fence.fenceIsDone(fid)
+            accel_fence.fenceRelease(fid)
+        }
+        if done && !anyDone {
+            anyDone = true
+            firstDone = i.toWrapping[UInt32]()
+        }
+        if !done { allDone = false }
+        i = i &+ 1
+    }
+    let status: UInt32 = if waitAll { if allDone { 1 } else { 0 } } else { if anyDone { 1 } else { 0 } }
+    wr32(&arg, 0, status)
+    wr32(&arg, 4, firstDone)
+}
+
+func handleFenceToHandle(_ unitIdx: Int, icx: accel_core.DrmIoctlCtx, arg: inout MutSpan[UInt8]) throws(errno.Errno) {
+    let ctxId = mRd32(arg, 0)
+    let ipType = mRd32(arg, 4)
+    let ipInst = mRd32(arg, 8)
+    let ring = mRd32(arg, 12)
+    let seqNo = mRd64(arg, 16)
+    let what = mRd32(arg, 24)
+
+    var fid = lookupFence(unitIdx, ctxId: ctxId, ipType: ipType, ipInst: ipInst, ring: ring, seqNo: seqNo)
+    if fid == accel_fence.FENCE_NONE {
+        fid = try accel_fence.fenceCreateSignalled(driverName: "amdgpu")
+    }
+    defer { accel_fence.fenceRelease(fid) }
+
+    if what == 0 || what == 1 { // GET_SYNC_FILE_FD or GET_SYNCOBJ_FD
+        let inst = if let f = icx.installSyncFileFd { f } else { throw errno.ENOSYS }
+        let (errOpt, fdNum) = inst(fid)
+        if let e = errOpt { throw e }
+        wr32(&arg, 0, fdNum.toWrapping[UInt32]())
+        return
+    }
+    throw errno.EINVAL
+}
+
+func radPrivIoctl(
+    drvCtx: UInt64,
+    icx: accel_core.DrmIoctlCtx,
+    nr: UInt8,
+    argBuf: inout MutSpan[UInt8],
+    argLen: Int
+) using exec_sched.Sleepable -> errno.Errno? {
+    let _ = argLen
+    let unitIdx = drvCtx.to[Int]()
+    if unitIdx < 0 || unitIdx >= RAD_MAX_UNITS { return errno.ENXIO }
+    let active = gRad.withLock({ g => g.units[unitIdx].active })
+    if !active { return errno.ENXIO }
+
+    let cmd = nr &- 0x40
+    do {
+        if cmd == radeon_lib.AMDGPU_CMD_GEM_CREATE {
+            try handleGemCreate(unitIdx, icx: icx, arg: &argBuf)
+        } else if cmd == radeon_lib.AMDGPU_CMD_GEM_MMAP {
+            try handleGemMmap(unitIdx, icx: icx, arg: &argBuf)
+        } else if cmd == radeon_lib.AMDGPU_CMD_CTX {
+            try handleCtx(unitIdx, icx: icx, arg: &argBuf)
+        } else if cmd == radeon_lib.AMDGPU_CMD_BO_LIST {
+            try handleBoList(unitIdx, icx: icx, arg: &argBuf)
+        } else if cmd == radeon_lib.AMDGPU_CMD_CS {
+            try handleCs(unitIdx, icx: icx, arg: &argBuf)
+        } else if cmd == radeon_lib.AMDGPU_CMD_INFO {
+            try handleInfo(unitIdx, icx: icx, arg: &argBuf)
+        } else if cmd == radeon_lib.AMDGPU_CMD_GEM_METADATA {
+            try handleGemMetadata(unitIdx, icx: icx, arg: &argBuf)
+        } else if cmd == radeon_lib.AMDGPU_CMD_GEM_WAIT_IDLE {
+            wr32(&argBuf, 0, 0) // status = idle
+        } else if cmd == radeon_lib.AMDGPU_CMD_GEM_VA {
+            try handleGemVa(unitIdx, icx: icx, arg: &argBuf)
+        } else if cmd == radeon_lib.AMDGPU_CMD_WAIT_CS {
+            try handleWaitCs(unitIdx, arg: &argBuf)
+        } else if cmd == radeon_lib.AMDGPU_CMD_GEM_OP {
+            // GET_GEM_CREATE_INFO / SET_PLACEMENT
+            let op = mRd32(argBuf, 4)
+            if op != 0 && op != 1 { throw errno.EINVAL }
+        } else if cmd == radeon_lib.AMDGPU_CMD_WAIT_FENCES {
+            try handleWaitFences(unitIdx, icx: icx, arg: &argBuf)
+        } else if cmd == radeon_lib.AMDGPU_CMD_VM {
+            let _ = try ensureFileVm(unitIdx, fileId: icx.fileId)
+        } else if cmd == radeon_lib.AMDGPU_CMD_FENCE_TO_HANDLE {
+            try handleFenceToHandle(unitIdx, icx: icx, arg: &argBuf)
+        } else if cmd == radeon_lib.AMDGPU_CMD_USERQ || cmd == radeon_lib.AMDGPU_CMD_USERQ_SIGNAL || cmd == radeon_lib.AMDGPU_CMD_USERQ_WAIT {
+            throw errno.EOPNOTSUPP
+        } else {
+            throw errno.ENOTTY
+        }
+        nil
+    } catch let e {
+        e
+    }
+}
+
+func radFileClosed(drvCtx: UInt64, fileId: UInt64) {
+    let unitIdx = drvCtx.to[Int]()
+    if unitIdx < 0 || unitIdx >= RAD_MAX_UNITS { return }
+    gRad.withLock({ g =>
+        if !g.units[unitIdx].active { return }
+        var i: Int = 0
+        while i < RAD_MAX_FILES {
+            if g.units[unitIdx].files[i].used && g.units[unitIdx].files[i].fileId == fileId {
+                g.units[unitIdx].files[i] = RadFileVm.empty()
+            }
+            i = i &+ 1
+        }
+        i = 0
+        while i < RAD_MAX_CTXS {
+            if g.units[unitIdx].ctxs[i].used && g.units[unitIdx].ctxs[i].fileId == fileId {
+                g.units[unitIdx].ctxs[i] = RadCtx.empty()
+            }
+            i = i &+ 1
+        }
+        i = 0
+        while i < RAD_MAX_BOLISTS {
+            if g.units[unitIdx].boLists[i].used && g.units[unitIdx].boLists[i].fileId == fileId {
+                g.units[unitIdx].boLists[i] = RadBoList.empty()
+            }
+            i = i &+ 1
+        }
+    })
+    ptFreeForFile(unit: unitIdx.toWrapping[UInt8](), fileId: fileId)
+}
+
+func radAtomicCommit(
+    drvCtx: UInt64,
+    req: accel_lib.KmsAtomicReq,
+    scanoutBufId: UInt32,
+    inFenceId: UInt32
+) using exec_sched.Sleepable -> (errno.Errno?, UInt32) {
+    let _ = scanoutBufId
+    let unitIdx = drvCtx.to[Int]()
+    if unitIdx < 0 || unitIdx >= RAD_MAX_UNITS { return (errno.ENXIO, accel_fence.FENCE_NONE) }
+    if inFenceId != accel_fence.FENCE_NONE {
+        let _ = try? accel_fence.fenceWaitMs(inFenceId, timeoutMs: 2000)
+    }
+    gRad.withLock({ g =>
+        if g.units[unitIdx].active { sim.simVblank(&g.units[unitIdx].sim) }
+    })
+    let outF = do {
+        try accel_fence.fenceCreateSignalled(driverName: "amdgpu_kms")
+    } catch let e { return (e, accel_fence.FENCE_NONE) }
+    (nil, outF)
+}
+
+// MARK: - Dynamic Sysctl Handler (`dev.drmn.<unit>.*`)
+
+func appendStr(_ dst: inout [128]UInt8, _ pos: inout Int, _ s: Str) {
+    let bs = s.bytes()
+    var i: Int = 0
+    while i < bs.count && pos < 127 {
+        dst[pos] = bs.get(i) ?? 0
+        pos = pos &+ 1
+        i = i &+ 1
+    }
+}
+
+func appendDec(_ dst: inout [128]UInt8, _ pos: inout Int, _ val: UInt64) {
+    var v = val
+    var tmp: [24]UInt8 = [0; 24]
+    var n: Int = 0
+    if v == 0 {
+        tmp[0] = b'0'
+        n = 1
+    } else {
+        while v > 0 && n < 24 {
+            tmp[n] = (b'0'.to[UInt64]() + (v % 10)).toWrapping[UInt8]()
+            v = v / 10
+            n = n &+ 1
+        }
+    }
+    while n > 0 && pos < 127 {
+        n = n &- 1
+        dst[pos] = tmp[n]
+        pos = pos &+ 1
+    }
+}
+
+func radSysctlHandler(
+    ctx: UInt64,
+    arg: UInt32,
+    out: inout MutSpan[UInt8],
+    input: Span[UInt8]
+) using exec_sched.Sleepable -> (errno.Errno?, Int) {
+    let unitIdx = ctx.to[Int]()
+    if unitIdx < 0 || unitIdx >= RAD_MAX_UNITS { return (errno.ENXIO, 0) }
+    let active = gRad.withLock({ g => g.units[unitIdx].active })
+    if !active { return (errno.ENXIO, 0) }
+
+    if arg == RAD_SC_DESC {
+        let part = gRad.withLock({ g => g.units[unitIdx].part })
+        if part == radeon_lib.Part.raphael { return sysctl_reg.sysctlOutStr(&out, "AMD Radeon 610M (Raphael RDNA2)") }
+        if part == radeon_lib.Part.navi22 { return sysctl_reg.sysctlOutStr(&out, "AMD Radeon RX 6700 XT (Navi 22 RDNA2)") }
+        return sysctl_reg.sysctlOutStr(&out, "AMD FirePro D700 (Tahiti XT SI)")
+    }
+    if arg == RAD_SC_CHIP {
+        let part = gRad.withLock({ g => g.units[unitIdx].part })
+        if part == radeon_lib.Part.raphael { return sysctl_reg.sysctlOutStr(&out, "raphael") }
+        if part == radeon_lib.Part.navi22 { return sysctl_reg.sysctlOutStr(&out, "navi22") }
+        return sysctl_reg.sysctlOutStr(&out, "tahiti")
+    }
+    if arg == RAD_SC_VRAM {
+        let vramBytes: UInt64 = gRad.withLock({ g =>
+            g.units[unitIdx].vram.nearPool.totalBytes &+ g.units[unitIdx].vram.farPool.totalBytes
+        })
+        return sysctl_reg.sysctlOutU64(&out, vramBytes)
+    }
+    if arg == RAD_SC_IRQ {
+        let irq: UInt64 = gRad.withLock({ g => g.units[unitIdx].sim.ihCount })
+        return sysctl_reg.sysctlOutU64(&out, irq)
+    }
+    if arg == RAD_SC_RESETS {
+        let rc: UInt32 = gRad.withLock({ g => g.units[unitIdx].sim.ringResets &+ g.units[unitIdx].sim.chipResets })
+        return sysctl_reg.sysctlOutU32(&out, rc)
+    }
+    if arg == RAD_SC_CHIP_RESET {
+        if input.count > 0 {
+            if let v = sysctl_reg.sysctlInU32(input) {
+                if v != 0 { doChipReset(unitIdx) }
+            } else { return (errno.EINVAL, 0) }
+        }
+        let cr: UInt32 = gRad.withLock({ g => g.units[unitIdx].sim.chipResets })
+        return sysctl_reg.sysctlOutU32(&out, cr)
+    }
+    if arg == RAD_SC_DPM {
+        let (sclk, mclk, tempMc, plim): (UInt32, UInt32, Int32, Bool) = gRad.withLock({ g =>
+            (
+                sim.simSensor(g.units[unitIdx].sim, sensor: sim.SENSOR_GFX_SCLK),
+                sim.simSensor(g.units[unitIdx].sim, sensor: sim.SENSOR_GFX_MCLK),
+                g.units[unitIdx].sim.tempMc,
+                g.units[unitIdx].sim.siPlimit
+            )
+        })
+        var txt: [128]UInt8 = [0; 128]
+        var pos: Int = 0
+        appendStr(&txt, &pos, "sclk=")
+        appendDec(&txt, &pos, sclk.to[UInt64]())
+        appendStr(&txt, &pos, "MHz mclk=")
+        appendDec(&txt, &pos, mclk.to[UInt64]())
+        appendStr(&txt, &pos, "MHz temp=")
+        let tc = if tempMc > 0 { (tempMc / 1000).to[UInt64]() } else { 0 }
+        appendDec(&txt, &pos, tc)
+        appendStr(&txt, &pos, "C plimit=")
+        appendDec(&txt, &pos, if plim { 1 } else { 0 })
+        if let sl = txt.span().slice(from: 0, to: pos) {
+            return sysctl_reg.sysctlOutBytes(&out, sl)
+        }
+        return sysctl_reg.sysctlOutStr(&out, "ok")
+    }
+    if arg == RAD_SC_PLIMIT {
+        if input.count > 0 {
+            if let v = sysctl_reg.sysctlInU32(input) {
+                gRad.withLock({ g =>
+                    sim.simSetPlatformLimit(&g.units[unitIdx].sim, on: v != 0)
+                })
+            } else { return (errno.EINVAL, 0) }
+        }
+        let pl: UInt32 = gRad.withLock({ g => if g.units[unitIdx].sim.siPlimit { 1 } else { 0 } })
+        return sysctl_reg.sysctlOutU32(&out, pl)
+    }
+    if arg == RAD_SC_SINK {
+        return sysctl_reg.sysctlOutStr(&out, "1920x1080@60Hz")
+    }
+    (errno.ENOENT, 0)
+}
+
+func registerUnitSysctls(unitIdx: Int, unit: UInt32, owner: UInt64, leaseId: UInt32) {
+    let u64 = unitIdx.to[UInt64]()
+    let _ = try? sysctl_reg.sysctlRegisterUnit(prefix: "dev.drmn", unit: unit, leaf: "%desc", descr: "AMD Radeon GPU description", kind: sysctl_reg.SYSCTL_TYPE_STRING, flags: sysctl_reg.SYSCTL_RD, handler: radSysctlHandler, ctx: u64, arg: RAD_SC_DESC, owner: owner, leaseId: leaseId)
+    let _ = try? sysctl_reg.sysctlRegisterUnit(prefix: "dev.drmn", unit: unit, leaf: "chip", descr: "AMD Radeon chip family", kind: sysctl_reg.SYSCTL_TYPE_STRING, flags: sysctl_reg.SYSCTL_RD, handler: radSysctlHandler, ctx: u64, arg: RAD_SC_CHIP, owner: owner, leaseId: leaseId)
+    let _ = try? sysctl_reg.sysctlRegisterUnit(prefix: "dev.drmn", unit: unit, leaf: "vram", descr: "VRAM size in bytes", kind: sysctl_reg.SYSCTL_TYPE_U64, flags: sysctl_reg.SYSCTL_RD, handler: radSysctlHandler, ctx: u64, arg: RAD_SC_VRAM, owner: owner, leaseId: leaseId)
+    let _ = try? sysctl_reg.sysctlRegisterUnit(prefix: "dev.drmn", unit: unit, leaf: "irq", descr: "IH interrupt count", kind: sysctl_reg.SYSCTL_TYPE_U64, flags: sysctl_reg.SYSCTL_RD, handler: radSysctlHandler, ctx: u64, arg: RAD_SC_IRQ, owner: owner, leaseId: leaseId)
+    let _ = try? sysctl_reg.sysctlRegisterUnit(prefix: "dev.drmn", unit: unit, leaf: "resets", descr: "Ring and chip reset count", kind: sysctl_reg.SYSCTL_TYPE_UINT, flags: sysctl_reg.SYSCTL_RD, handler: radSysctlHandler, ctx: u64, arg: RAD_SC_RESETS, owner: owner, leaseId: leaseId)
+    let _ = try? sysctl_reg.sysctlRegisterUnit(prefix: "dev.drmn", unit: unit, leaf: "chip_reset", descr: "Trigger full ASIC reset", kind: sysctl_reg.SYSCTL_TYPE_UINT, flags: sysctl_reg.SYSCTL_RW, handler: radSysctlHandler, ctx: u64, arg: RAD_SC_CHIP_RESET, owner: owner, leaseId: leaseId)
+    let _ = try? sysctl_reg.sysctlRegisterUnit(prefix: "dev.drmn", unit: unit, leaf: "dpm", descr: "Dynamic power management state", kind: sysctl_reg.SYSCTL_TYPE_STRING, flags: sysctl_reg.SYSCTL_RD, handler: radSysctlHandler, ctx: u64, arg: RAD_SC_DPM, owner: owner, leaseId: leaseId)
+    let _ = try? sysctl_reg.sysctlRegisterUnit(prefix: "dev.drmn", unit: unit, leaf: "plimit", descr: "Platform thermal limit clamp", kind: sysctl_reg.SYSCTL_TYPE_UINT, flags: sysctl_reg.SYSCTL_RW, handler: radSysctlHandler, ctx: u64, arg: RAD_SC_PLIMIT, owner: owner, leaseId: leaseId)
+    let _ = try? sysctl_reg.sysctlRegisterUnit(prefix: "dev.drmn", unit: unit, leaf: "sink", descr: "Active display sink", kind: sysctl_reg.SYSCTL_TYPE_STRING, flags: sysctl_reg.SYSCTL_RD, handler: radSysctlHandler, ctx: u64, arg: RAD_SC_SINK, owner: owner, leaseId: leaseId)
+}
+
+// MARK: - Attach & Unbind Lifecycle
+
+func radLeaseStop(_ lid: UInt32, _ drvCtx: UInt64, _ cause: lease_core.EndCause) {
+    let _ = lid; let _ = drvCtx; let _ = cause
+}
+
+func initUnit(unitIdx: Int, part: radeon_lib.Part, parentLeaseId: UInt32, busid: Str, desc: Str) throws(errno.Errno) {
+    let lops = lease.LeaseOps(stop: radLeaseStop, failInflight: nil, destroy: nil, busIsolate: nil)
+    let lid = try lease.leaseCreate(
+        name: if unitIdx == 0 { "drmn0" } else { "drmn1" },
+        parentId: parentLeaseId,
+        ops: lops,
+        drvCtx: unitIdx.to[UInt64](),
+        busCtx: 0
+    )
+    let owner = sysctl_reg.sysctlOwnerAlloc()
+
+    let mb: UInt64 = 1024 * 1024
+    let nearBytes: UInt64 = 256 * mb
+    let totalVram: UInt64 = if part == radeon_lib.Part.raphael {
+        512 * mb
+    } else if part == radeon_lib.Part.navi22 {
+        12272 * mb
+    } else {
+        6144 * mb
+    }
+
+    var vbBuf: [512]UInt8 = [0; 512]
+    var vbSp = vbBuf.mutSpan()
+    let vbLen = radeon_lib.vbiosBuildSynth(part, &vbSp)
+
+    gRad.withLock({ g =>
+        g.units[unitIdx] = RadUnit.empty()
+        g.units[unitIdx].active = true
+        g.units[unitIdx].unit = unitIdx.toWrapping[UInt32]()
+        g.units[unitIdx].part = part
+        g.units[unitIdx].devInfo = radeon_lib.defaultDeviceInfo(part)
+        sim.simInit(&g.units[unitIdx].sim, part: part)
+        radeon_lib.vramInit(&g.units[unitIdx].vram, nearStart: 0, nearEnd: nearBytes, farStart: nearBytes, farEnd: totalVram)
+        g.units[unitIdx].gttTotal = 1024 * mb
+        g.units[unitIdx].gttUsed = 0
+        g.units[unitIdx].vbios = copy vbBuf
+        g.units[unitIdx].vbiosLen = vbLen
+        g.units[unitIdx].leaseId = lid
+        g.units[unitIdx].sysctlOwner = owner
+    })
+
+    var ops = accel_core.DrmDevOps.empty()
+    ops.atomicCommit = radAtomicCommit
+    ops.privIoctl = radPrivIoctl
+    ops.fileClosed = radFileClosed
+
+    var d = accel_core.DrmDevDesc.empty()
+    d.hasCard = true
+    d.hasRender = true
+    d.cardMinor = accel_core.DRM_MINOR_NONE
+    d.renderMinor = accel_core.DRM_MINOR_NONE
+    d.kind = accel_core.DRM_DEV_RENDER
+    d.caps = accel_core.DRM_CAP_MODESET | accel_core.DRM_CAP_RENDER | accel_core.DRM_CAP_PRIME | accel_core.DRM_CAP_SYNCOBJ | accel_core.DRM_CAP_ATOMIC
+    d.versionMajor = 3
+    d.versionMinor = 64
+    d.versionPatchlevel = 0
+    d.nameLen = accel_core.copyStrToBuf32(&d.name, "amdgpu")
+    d.descLen = accel_core.copyStrToBuf64(&d.desc, desc)
+    d.busidLen = accel_core.copyStrToBuf48(&d.busid, busid)
+    d.modeW = 1920
+    d.modeH = 1080
+    d.refreshMhz = 60000
+    d.leaseId = lid
+    d.drvCtx = unitIdx.to[UInt64]()
+    d.ops = ops
+
+    let slot = do {
+        try accel_core.accelDrmRegister(d)
+    } catch let e {
+        gRad.withLock({ g => g.units[unitIdx].active = false })
+        let _ = lease.leaseEnd(lid, cause: .failed)
+        throw e
+    }
+    lease.leaseMarkLive(lid)
+    gRad.withLock({ g => g.units[unitIdx].drmSlot = slot })
+    registerUnitSysctls(unitIdx: unitIdx, unit: unitIdx.toWrapping[UInt32](), owner: owner, leaseId: lid)
+}
+
+public func radeonIsActive() -> Bool {
+    gRad.withLock({ g => g.attached })
+}
+
+public func radeonAttach(parentLeaseId: UInt32) throws(errno.Errno) {
+    let already = gRad.withLock({ g => g.attached })
+    if already { throw errno.EEXIST }
+
+    try initUnit(
+        unitIdx: 0,
+        part: radeon_lib.Part.raphael,
+        parentLeaseId: parentLeaseId,
+        busid: "pci:0000:00:0c.0",
+        desc: "AMD Radeon 610M (Raphael RDNA2)"
+    )
+    do {
+        try initUnit(
+            unitIdx: 1,
+            part: radeon_lib.Part.tahiti,
+            parentLeaseId: parentLeaseId,
+            busid: "pci:0000:06:00.0",
+            desc: "AMD FirePro D700 (Tahiti XT SI)"
+        )
+    } catch let e {
+        let (s0, o0, l0): (UInt32, UInt64, UInt32) = gRad.withLock({ g =>
+            let r = (g.units[0].drmSlot, g.units[0].sysctlOwner, g.units[0].leaseId)
+            g.units[0] = RadUnit.empty()
+            r
+        })
+        if o0 != sysctl_reg.SYSCTL_OWNER_NONE { let _ = sysctl_reg.sysctlUnregisterOwner(o0) }
+        if s0 != 0xffff_ffff { accel_core.accelDrmUnregister(s0) }
+        if l0 != lease.LEASE_NONE { let _ = lease.leaseEnd(l0, cause: .failed) }
+        throw e
+    }
+
+    gRad.withLock({ g => g.attached = true })
+    var lg = log.LogBuf.empty()
+    lg.appendStr("  drm: radeon attached drmn0 (Raphael RDNA2) + drmn1 (FirePro D700 SI) [amdgpu 3.64.0]")
+    lg.flush()
+}
+
+public func radeonUnbind() using exec_sched.Sleepable throws(errno.Errno) -> UInt32 {
+    var totalRem: UInt32 = 0
+    var u: Int = 0
+    while u < RAD_MAX_UNITS {
+        var dropFences: [64]UInt32 = [accel_fence.FENCE_NONE; 64]
+        var nf: Int = 0
+        let (wasActive, slot, owner, lid): (Bool, UInt32, UInt64, UInt32) = gRad.withLock({ g =>
+            if !g.units[u].active {
+                return (false, 0xffff_ffff, sysctl_reg.SYSCTL_OWNER_NONE, lease.LEASE_NONE)
+            }
+            var i: Int = 0
+            while i < RAD_MAX_FENCES {
+                if g.units[u].fences[i].used && g.units[u].fences[i].fenceId != accel_fence.FENCE_NONE {
+                    dropFences[nf] = g.units[u].fences[i].fenceId
+                    nf = nf &+ 1
+                }
+                i = i &+ 1
+            }
+            let s = g.units[u].drmSlot
+            let o = g.units[u].sysctlOwner
+            let l = g.units[u].leaseId
+            g.units[u].active = false
+            (true, s, o, l)
+        })
+        if wasActive {
+            if owner != sysctl_reg.SYSCTL_OWNER_NONE {
+                let _ = sysctl_reg.sysctlUnregisterOwner(owner)
+            }
+            if slot != 0xffff_ffff {
+                accel_core.accelDrmUnregister(slot)
+            }
+            var k: Int = 0
+            while k < nf {
+                accel_fence.fenceRelease(dropFences[k])
+                k = k &+ 1
+            }
+            ptFreeForUnit(unit: u.toWrapping[UInt8]())
+            boMapClearUnit(unitIdx: u)
+            gRad.withLock({ g => g.units[u] = RadUnit.empty() })
+            if lid != lease.LEASE_NONE {
+                let rep = lease.leaseEnd(lid, cause: .gone)
+                totalRem = totalRem &+ rep.leakedGrants.toWrapping[UInt32]()
+            }
+        }
+        u = u &+ 1
+    }
+    gRad.withLock({ g => g.attached = false })
+    var lg = log.LogBuf.empty()
+    lg.appendStr("  drm: radeon detach complete (ledger_rem=")
+    lg.appendDec(totalRem.to[UInt64]())
+    lg.appendStr(")")
+    lg.flush()
+    totalRem
+}

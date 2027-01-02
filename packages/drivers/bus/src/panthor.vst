@@ -33,6 +33,7 @@ import core.lease
 import core.mem_vmobj
 import core.power_islands
 import core.power_thermal
+import core.sysctl_reg
 import drivers.accel_core
 import foundation.errno
 import foundation.log
@@ -3196,6 +3197,8 @@ func ptPubRevoke(_ ctx: UInt64) {
 
 func ptLeaseStop(_ leaseId: UInt32, _ ctx: UInt64, _ cause: lease_core.EndCause) {
     let _ = leaseId; let _ = ctx; let _ = cause
+    // Parent-cascade / forced endings: hide dev.panthor.0.* and drain in-flight handlers.
+    let _ = sysctl_reg.sysctlUnregisterOwner(PT_SYSCTL_OWNER)
     gPt.withLock({ st =>
         st.gone = true
         st.active = false
@@ -3208,6 +3211,8 @@ public func panthorUnbind() using exec_sched.Sleepable throws(errno.Errno) -> UI
     let (lid, cLk): (UInt32, UInt16) = gPt.withLock({ st => (st.leaseId, st.coreLockId) })
     if lid == lease.LEASE_NONE { throw errno.ENOENT }
 
+    // 1. Remove dev.panthor.0.* first; waits for in-flight sysctl handlers to drain.
+    let _ = sysctl_reg.sysctlUnregisterOwner(PT_SYSCTL_OWNER)
     gPt.withLock({ st => st.exitWorker = true })
     var w: Int = 0
     while w < 50 && gPt.withLock({ st => st.workerStarted }) {
@@ -3356,6 +3361,7 @@ public func panthorAttach(parentLeaseId: UInt32) throws(errno.Errno) {
         st.drmSlot = slot
         st.workerStarted = true
     })
+    ptRegisterSysctls(lid)
     let _ = try? exec_sched.threadSpawn(
         name: "panthor-sched",
         entry: ptWorkerMain,
@@ -3382,9 +3388,78 @@ public func panthorInit(_ g: graph.Graph) {
     let _ = try? panthorAttach(parentLeaseId: lease.LEASE_NONE)
 }
 
-// MARK: - Sysctl Projections (`dev.panthor.0.*`)
+// MARK: - Dynamic Sysctls (`dev.panthor.0.*`, core.sysctl_reg)
 
-public func panthorSysctlMcu(out: inout MutSpan[UInt8]) -> Int {
+const PT_SYSCTL_OWNER: UInt64 = 0x5054_4852_0000_0000
+const PT_SYSCTL_UNIT: UInt32 = 0
+const PT_SYSCTL_DESC: UInt32 = 0
+const PT_SYSCTL_MCU: UInt32 = 1
+const PT_SYSCTL_POWER: UInt32 = 2
+const PT_SYSCTL_RESETS: UInt32 = 3
+const PT_SYSCTL_TEST_HANG: UInt32 = 4
+const PT_SYSCTL_MCU_BOOT: UInt32 = 5
+
+func ptSysctl(
+    _ ctx: UInt64,
+    _ arg: UInt32,
+    _ out: inout MutSpan[UInt8],
+    _ input: Span[UInt8]
+) using exec_sched.Sleepable -> (errno.Errno?, Int) {
+    let _ = ctx
+    if !panthorIsActive() { return (errno.ENXIO, 0) }
+    if arg == PT_SYSCTL_DESC {
+        return sysctl_reg.sysctlOutStr(&out, "Arm Mali-G720-Immortalis CSF GPU")
+    }
+    if arg == PT_SYSCTL_MCU || arg == PT_SYSCTL_POWER {
+        var sbuf: [128]UInt8 = [0; 128]
+        var sSp = sbuf.mutSpan()
+        let slen = if arg == PT_SYSCTL_MCU { ptSysctlMcu(out: &sSp) } else { ptSysctlPower(out: &sSp) }
+        return sysctl_reg.sysctlOutBytes(&out, sbuf.span().slice(from: 0, to: slen) ?? sbuf.span())
+    }
+    if arg == PT_SYSCTL_RESETS {
+        return sysctl_reg.sysctlOutU64(&out, gPt.withLock({ st => st.resetCount }))
+    }
+    if arg == PT_SYSCTL_TEST_HANG {
+        if input.count > 0 {
+            let kind = if let v = sysctl_reg.sysctlInU32(input) { v } else { return (errno.EINVAL, 0) }
+            ptSysctlTestHang(kind)
+        }
+        return sysctl_reg.sysctlOutU32(&out, 0)
+    }
+    if arg == PT_SYSCTL_MCU_BOOT {
+        if input.count > 0 {
+            let v = if let x = sysctl_reg.sysctlInU32(input) { x } else { return (errno.EINVAL, 0) }
+            if v != 0 {
+                gPt.withLock({ st => st.bootRequested = true })
+                exec_sched.sleepMs(20)
+            }
+        }
+        return sysctl_reg.sysctlOutU32(&out, gPt.withLock({ st => if st.fwActive { 1 } else { 0 } }))
+    }
+    (errno.ENOENT, 0)
+}
+
+func ptRegisterOne(_ leaf: Str, _ descr: Str, _ kind: UInt32, _ flags: UInt32, _ arg: UInt32, _ lid: UInt32) {
+    let _ = try? sysctl_reg.sysctlRegisterUnit(
+        prefix: "dev.panthor", unit: PT_SYSCTL_UNIT, leaf: leaf, descr: descr,
+        kind: kind, flags: flags, handler: ptSysctl, ctx: 0, arg: arg,
+        owner: PT_SYSCTL_OWNER, leaseId: lid
+    )
+}
+
+func ptRegisterSysctls(_ lid: UInt32) {
+    let rd = sysctl_reg.SYSCTL_RD
+    let rw = sysctl_reg.SYSCTL_RW
+    let str = sysctl_reg.SYSCTL_TYPE_STRING
+    ptRegisterOne("%desc", "Arm Mali GPU (CIX Sky1) device description", str, rd, PT_SYSCTL_DESC, lid)
+    ptRegisterOne("mcu", "Where the GPU's microcontroller is", str, rd, PT_SYSCTL_MCU, lid)
+    ptRegisterOne("power", "Whether the GPU has power, and how often it was switched off when idle", str, rd, PT_SYSCTL_POWER, lid)
+    ptRegisterOne("resets", "How often the GPU was reset because its firmware hung", sysctl_reg.SYSCTL_TYPE_U64, rd, PT_SYSCTL_RESETS, lid)
+    ptRegisterOne("test_hang", "Stop the GPU firmware behind the driver's back (write 1 or 2)", sysctl_reg.SYSCTL_TYPE_INT, rw, PT_SYSCTL_TEST_HANG, lid)
+    ptRegisterOne("mcu_boot", "Boot the GPU microcontroller (write 1)", sysctl_reg.SYSCTL_TYPE_INT, rw, PT_SYSCTL_MCU_BOOT, lid)
+}
+
+func ptSysctlMcu(out: inout MutSpan[UInt8]) -> Int {
     gPt.withLock({ st =>
         let n = if st.mcuStatusLen < out.count { st.mcuStatusLen } else { out.count }
         var i: Int = 0
@@ -3422,7 +3497,7 @@ func appendU64(_ out: inout MutSpan[UInt8], _ pos: inout Int, _ v: UInt64) {
     }
 }
 
-public func panthorSysctlPower(out: inout MutSpan[UInt8]) -> Int {
+func ptSysctlPower(out: inout MutSpan[UInt8]) -> Int {
     let (phase, offs): (UInt8, UInt64) = gPt.withLock({ st => (st.powerPhase, st.powerOffCount) })
     var pos: Int = 0
     if phase == PT_PWR_ON { appendLit(&out, &pos, "on, switched off ") }
@@ -3433,25 +3508,13 @@ public func panthorSysctlPower(out: inout MutSpan[UInt8]) -> Int {
     pos
 }
 
-public func panthorSysctlResets() -> UInt64 {
-    gPt.withLock({ st => st.resetCount })
-}
-
-public func panthorSysctlMcuBoot() -> UInt32 {
-    gPt.withLock({ st => if st.fwActive { 1 } else { 0 } })
-}
-
 public func panthorIsActive() -> Bool {
     gPt.withLock({ st => st.active })
 }
 
-public func panthorSysctlTriggerBoot() {
-    gPt.withLock({ st => st.bootRequested = true })
-}
-
 // `dev.panthor.0.test_hang`: kind=1 stops MCU with immediate status IRQ; kind=2
 // masks MCU status IRQ and stops MCU so ping/watchdog detects & recovers it.
-public func panthorSysctlTestHang(_ kind: UInt32) {
+func ptSysctlTestHang(_ kind: UInt32) {
     if kind == 1 {
         var regs = PtRegAdapter()
         regs.write32(panthor_lib.REG_MCU_CONTROL, panthor_lib.MCU_CTRL_DISABLE)

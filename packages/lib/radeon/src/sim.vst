@@ -1,0 +1,761 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Register-Faithful RDNA2 + Southern Islands Hardware Simulator (Track G5,
+// docs/lld/radeon.md §3 item 9). Ported from ModernBSD `mb_radeon_sim_*`
+// (3af2ef1) and extended with the ring / IH / reset / DPM state the L4 driver
+// drives (`ring_resets`, `chip_resets`, `vram_lost_count`, `vblank_count`).
+//
+// Strictly zero-unsafe and allocation-free: the simulator owns only bounded
+// fixed-size state (~1.5 KiB); GPU-visible memory is reached exclusively through
+// the caller-supplied `RadeonMem` protocol and page tables through
+// `radeon_lib.RadeonTables` (backed by zero-unsafe `core.dma` + `core.accel_buf`
+// in the kernel, or flat arrays in host tests). Page walks are the real
+// 4-level (RDNA2) / 2-level (SI) walks from `radeon_lib`.
+
+module radeon_lib.sim
+forbid RawMemory, Mmio, Asm, Extern
+
+import radeon_lib
+
+public const SIM_MAX_RINGS: Int = 11 // 0=GFX, 1=DMA0, 2..9=COMP0..7, 10=DMA1
+public const SIM_RING_GFX: Int   = 0
+public const SIM_RING_DMA0: Int  = 1
+public const SIM_RING_COMP0: Int = 2
+public const SIM_RING_DMA1: Int  = 10
+public const SIM_IH_SLOTS: Int   = 16
+public const SIM_REG_SLOTS: Int  = 16
+public const SIM_IB_DEPTH: Int   = 2 // top-level IB + one chained INDIRECT_BUFFER
+public const SIM_BOOT_TEMP_MC: Int32 = 54_000
+
+public const GRBM_GUI_ACTIVE: UInt32 = 1 << 31
+
+// GPU-visible memory (VRAM aperture when `isSystem == false`, GART/system pages
+// otherwise). `len` bytes at `addr`; both calls fail closed.
+public protocol RadeonMem {
+    func readMem(_ addr: UInt64, _ isSystem: Bool, _ dst: inout MutSpan[UInt8], _ len: Int) -> Bool
+    inout func writeMem(_ addr: UInt64, _ isSystem: Bool, _ src: Span[UInt8], _ len: Int) -> Bool
+}
+
+public enum ExecStatus: UInt8 {
+    case done    = 0
+    case stalled = 1 // WAIT_REG_MEM / POLL_REGMEM condition never met (hang!)
+    case fault   = 2 // Unmapped VA or permission fault
+}
+derive(Eq) for ExecStatus
+
+public struct SimExec {
+    public var status: ExecStatus
+    public var faultVa: UInt64
+    public var steps: UInt32
+}
+
+public enum ResetKind: UInt8 {
+    case mode1     = 0 // Navi 22: whole-ASIC reset, VRAM contents lost
+    case mode2     = 1 // Raphael: GFX/SDMA reset, VRAM (carve-out) preserved
+    case pciConfig = 2 // Tahiti: PCI-config reset, VRAM preserved (shadow-compare verified)
+}
+derive(Eq) for ResetKind
+
+public struct SimRing {
+    public var submitted: UInt64
+    public var completed: UInt64
+    public var hung: Bool
+    public var faults: UInt32
+
+    public comptime static func empty() -> SimRing {
+        SimRing(submitted: 0, completed: 0, hung: false, faults: 0)
+    }
+}
+
+public struct RadeonSim {
+    public var part: radeon_lib.Part
+    public var isRdna2: Bool
+    public var timestampTicks: UInt64
+    public var ihCount: UInt64
+    public var vramLostCount: UInt32
+    public var ringResets: UInt32
+    public var chipResets: UInt32
+    public var vblankCount: UInt32
+    // SI DPM / thermal state
+    public var siPp: radeon_lib.SiPp
+    public var siPlan: radeon_lib.SiPlan
+    public var siPlimit: Bool
+    public var tempMc: Int32
+    public var displaysKnown: Bool
+    public var displayCount: UInt32
+    public var blankUs: UInt32
+    public var dispclk10khz: UInt32
+    // Rings, IH ring, register file
+    public var rings: [11]SimRing
+    public var ih: [16]radeon_lib.IhEntry
+    public var ihHead: Int
+    public var ihLen: Int
+    public var ihDropped: UInt32
+    public var regKeys: [16]UInt32
+    public var regVals: [16]UInt32
+    public var regUsed: Int
+    public var lastFaultVa: UInt64
+
+    public comptime static func empty() -> RadeonSim {
+        RadeonSim(
+            part: radeon_lib.Part.raphael,
+            isRdna2: true,
+            timestampTicks: 0,
+            ihCount: 0,
+            vramLostCount: 0,
+            ringResets: 0,
+            chipResets: 0,
+            vblankCount: 0,
+            siPp: radeon_lib.SiPp.empty(),
+            siPlan: radeon_lib.SiPlan.empty(),
+            siPlimit: false,
+            tempMc: 0,
+            displaysKnown: false,
+            displayCount: 0,
+            blankUs: 0,
+            dispclk10khz: 0,
+            rings: [SimRing.empty(); 11],
+            ih: [radeon_lib.IhEntry.empty(); 16],
+            ihHead: 0,
+            ihLen: 0,
+            ihDropped: 0,
+            regKeys: [0; 16],
+            regVals: [0; 16],
+            regUsed: 0,
+            lastFaultVa: 0
+        )
+    }
+}
+
+// MARK: - Init & DPM
+
+public func simInit(_ sim: inout RadeonSim, part: radeon_lib.Part) {
+    sim = RadeonSim.empty()
+    sim.part = part
+    sim.isRdna2 = radeon_lib.isRdna2(part)
+    sim.tempMc = SIM_BOOT_TEMP_MC
+    if part == radeon_lib.Part.tahiti {
+        sim.siPp = radeon_lib.siD700DefaultPp()
+        sim.displaysKnown = true
+        sim.displayCount = 1
+        sim.blankUs = 461
+        sim.dispclk10khz = 0
+        let _ = simReplan(&sim)
+    }
+}
+
+// Re-runs the SI DPM planner from the simulator's environment. The previous
+// plan's `gpuTooHot` feeds the 120 C / 90 C hysteresis; `siPlimit` is a state.
+public func simReplan(_ sim: inout RadeonSim) -> Bool {
+    if sim.part != radeon_lib.Part.tahiti { return false }
+    let env = radeon_lib.SiEnv(
+        displaysKnown: sim.displaysKnown,
+        displayCount: sim.displayCount,
+        blankUs: sim.blankUs,
+        dispclk10khz: sim.dispclk10khz,
+        platformLimit: sim.siPlimit,
+        tempMc: sim.tempMc,
+        prevGpuTooHot: sim.siPlan.gpuTooHot
+    )
+    let plan = do { try radeon_lib.siDpmPlan(sim.siPp, env) } catch _ { return false }
+    sim.siPlan = plan
+    true
+}
+
+public func simSetPlatformLimit(_ sim: inout RadeonSim, on: Bool) {
+    sim.siPlimit = on
+    let _ = simReplan(&sim)
+}
+
+public func simSetTemperature(_ sim: inout RadeonSim, mc: Int32) {
+    sim.tempMc = mc
+    let _ = simReplan(&sim)
+}
+
+public func simSetDisplays(_ sim: inout RadeonSim, known: Bool, count: UInt32, blankUs: UInt32, dispclk10khz: UInt32) {
+    sim.displaysKnown = known
+    sim.displayCount = count
+    sim.blankUs = blankUs
+    sim.dispclk10khz = dispclk10khz
+    let _ = simReplan(&sim)
+}
+
+public const SENSOR_GFX_SCLK: UInt32 = 0x1
+public const SENSOR_GFX_MCLK: UInt32 = 0x2
+public const SENSOR_GPU_TEMP: UInt32 = 0x3
+
+// AMDGPU_INFO_SENSOR: SCLK/MCLK in MHz (SI from the live DPM level), temp in m°C.
+public func simSensor(_ sim: RadeonSim, sensor: UInt32) -> UInt32 {
+    if sensor == SENSOR_GPU_TEMP { return sim.tempMc.toWrapping[UInt32]() }
+    let si = sim.part == radeon_lib.Part.tahiti && sim.siPlan.levelCount > 0
+    let lv = sim.siPlan.activeLevel()
+    if sensor == SENSOR_GFX_SCLK {
+        if si { return lv.engine10khz / 100 }
+        return (radeon_lib.defaultDeviceInfo(sim.part).maxEngineClock / 1000).toWrapping[UInt32]()
+    }
+    if sensor == SENSOR_GFX_MCLK {
+        if si { return lv.memory10khz / 100 }
+        return (radeon_lib.defaultDeviceInfo(sim.part).maxMemoryClock / 1000).toWrapping[UInt32]()
+    }
+    0
+}
+
+// MARK: - IH Ring (bounded, drop-newest on overflow)
+
+public func simIhPush(_ sim: inout RadeonSim, _ e: radeon_lib.IhEntry) {
+    if sim.ihLen >= SIM_IH_SLOTS {
+        sim.ihDropped = sim.ihDropped &+ 1
+        return
+    }
+    let slot = (sim.ihHead + sim.ihLen) % SIM_IH_SLOTS
+    sim.ih[slot] = e
+    sim.ihLen = sim.ihLen + 1
+}
+
+public func simIhPop(_ sim: inout RadeonSim) -> radeon_lib.IhEntry? {
+    if sim.ihLen <= 0 { return nil }
+    let e = sim.ih[sim.ihHead]
+    sim.ihHead = (sim.ihHead + 1) % SIM_IH_SLOTS
+    sim.ihLen = sim.ihLen - 1
+    e
+}
+
+public func simIhPending(_ sim: RadeonSim) -> Int { sim.ihLen }
+
+func simIhEvent(_ sim: inout RadeonSim, client: UInt8, src: UInt8, ring: Int, d0: UInt32, d1: UInt32) {
+    var e = radeon_lib.IhEntry.empty()
+    e.clientId = client
+    e.srcId = src
+    e.ringId = ring.toWrapping[UInt8]()
+    e.timestamp = sim.timestampTicks & 0xffff_ffff_ffff
+    e.srcData[0] = d0
+    e.srcData[1] = d1
+    simIhPush(&sim, e)
+}
+
+// Display vblank interrupt (DCE/DCN client).
+public func simVblank(_ sim: inout RadeonSim) {
+    sim.vblankCount = sim.vblankCount &+ 1
+    sim.ihCount = sim.ihCount &+ 1
+    simIhEvent(&sim, client: radeon_lib.IH_CLIENT_DCE, src: radeon_lib.IH_SRC_VBLANK, ring: 0, d0: sim.vblankCount, d1: 0)
+}
+
+// MARK: - Register File (`radeon_lib.RadeonRegs`)
+
+public func simRead32(_ sim: RadeonSim, _ reg: UInt32) -> UInt32 {
+    if reg == radeon_lib.MMR_GRBM_STATUS {
+        var r: Int = 0
+        while r < SIM_MAX_RINGS {
+            if sim.rings[r].hung { return GRBM_GUI_ACTIVE }
+            r = r + 1
+        }
+        return 0
+    }
+    if let kept = radeon_lib.mmrKeptValue(sim.part, reg: reg) { return kept }
+    var i: Int = 0
+    while i < sim.regUsed && i < SIM_REG_SLOTS {
+        if sim.regKeys[i] == reg { return sim.regVals[i] }
+        i = i + 1
+    }
+    0
+}
+
+public func simWrite32(_ sim: inout RadeonSim, _ reg: UInt32, _ v: UInt32) {
+    if reg == radeon_lib.MMR_GRBM_STATUS { return } // read-only status
+    var i: Int = 0
+    while i < sim.regUsed && i < SIM_REG_SLOTS {
+        if sim.regKeys[i] == reg {
+            sim.regVals[i] = v
+            return
+        }
+        i = i + 1
+    }
+    if sim.regUsed < SIM_REG_SLOTS {
+        let n = sim.regUsed
+        sim.regKeys[n] = reg
+        sim.regVals[n] = v
+        sim.regUsed = n + 1
+    }
+}
+
+extension RadeonSim: radeon_lib.RadeonRegs {
+    public inout func read32(_ reg: UInt32) -> UInt32 { simRead32(self, reg) }
+    public inout func write32(_ reg: UInt32, _ v: UInt32) { simWrite32(&self, reg, v) }
+}
+
+// MARK: - Rings & Resets
+
+public func ringIpType(_ ring: Int) -> UInt32 {
+    if ring == SIM_RING_DMA0 || ring == SIM_RING_DMA1 { return radeon_lib.AMDGPU_IP_DMA }
+    if ring >= SIM_RING_COMP0 && ring < SIM_RING_DMA1 { return radeon_lib.AMDGPU_IP_COMPUTE }
+    radeon_lib.AMDGPU_IP_GFX
+}
+
+public func chipResetKind(_ part: radeon_lib.Part) -> ResetKind {
+    match part {
+        case .navi22: ResetKind.mode1
+        case .raphael: ResetKind.mode2
+        case .tahiti: ResetKind.pciConfig
+    }
+}
+
+// Per-ring soft reset (RDNA2 only: Southern Islands has no per-ring soft reset
+// and needs a full PCI-config chip reset; returns false there).
+public func simRingReset(_ sim: inout RadeonSim, ring: Int) -> Bool {
+    if !sim.isRdna2 || ring < 0 || ring >= SIM_MAX_RINGS { return false }
+    sim.ringResets = sim.ringResets &+ 1
+    sim.rings[ring].hung = false
+    sim.rings[ring].completed = sim.rings[ring].submitted
+    true
+}
+
+// Full chip reset; returns whether VRAM contents were lost (Mode-1 only, or
+// `forceVramLost` when the shadow compare failed).
+public func simChipReset(_ sim: inout RadeonSim, kind: ResetKind, forceVramLost: Bool) -> Bool {
+    sim.chipResets = sim.chipResets &+ 1
+    let lost = forceVramLost || kind == ResetKind.mode1
+    if lost { sim.vramLostCount = sim.vramLostCount &+ 1 }
+    var r: Int = 0
+    while r < SIM_MAX_RINGS {
+        sim.rings[r].hung = false
+        sim.rings[r].completed = sim.rings[r].submitted
+        r = r + 1
+    }
+    sim.ihHead = 0
+    sim.ihLen = 0
+    sim.regUsed = 0
+    if sim.part == radeon_lib.Part.tahiti { let _ = simReplan(&sim) }
+    lost
+}
+
+// MARK: - GPU-Virtual Memory Access (real page walks)
+
+func simWalk[T: radeon_lib.RadeonTables](_ rdna: Bool, _ tbl: T, _ root: UInt64, _ va: UInt64) -> radeon_lib.VmWalk? {
+    if rdna { radeon_lib.vm4Walk(tbl, root: root, va: va) } else { radeon_lib.vm2Walk(tbl, dir: root, va: va) }
+}
+
+func simVaRead[T: radeon_lib.RadeonTables, M: RadeonMem](
+    _ rdna: Bool,
+    _ tbl: T,
+    _ mem: M,
+    _ root: UInt64,
+    _ va: UInt64,
+    _ dst: inout MutSpan[UInt8],
+    _ len: Int
+) -> Bool {
+    if len > dst.count { return false }
+    var tmp: [64]UInt8 = [0; 64]
+    var done: Int = 0
+    while done < len {
+        let cur = va &+ done.to[UInt64]()
+        var chunk = (radeon_lib.PAGE - (cur & 0xfff)).to[Int]()
+        if chunk > len - done { chunk = len - done }
+        if chunk > 64 { chunk = 64 }
+        let w = if let x = simWalk(rdna, tbl, root, cur) { x } else { return false }
+        let isSys = (w.pte & radeon_lib.PTE_SYSTEM) != 0
+        var tsp = tmp.mutSpan()
+        if !mem.readMem(w.addr, isSys, &tsp, chunk) { return false }
+        var k: Int = 0
+        while k < chunk {
+            dst[done + k] = tmp[k]
+            k = k + 1
+        }
+        done = done + chunk
+    }
+    true
+}
+
+func simVaWrite[T: radeon_lib.RadeonTables, M: RadeonMem](
+    _ rdna: Bool,
+    _ tbl: T,
+    _ mem: inout M,
+    _ root: UInt64,
+    _ va: UInt64,
+    _ src: Span[UInt8],
+    _ len: Int
+) -> Bool {
+    if len > src.count { return false }
+    var done: Int = 0
+    while done < len {
+        let cur = va &+ done.to[UInt64]()
+        var chunk = (radeon_lib.PAGE - (cur & 0xfff)).to[Int]()
+        if chunk > len - done { chunk = len - done }
+        let w = if let x = simWalk(rdna, tbl, root, cur) { x } else { return false }
+        if (w.pte & radeon_lib.PTE_WRITEABLE) == 0 { return false }
+        let isSys = (w.pte & radeon_lib.PTE_SYSTEM) != 0
+        let sub = if let s = src.slice(from: done, to: done + chunk) { s } else { return false }
+        if !mem.writeMem(w.addr, isSys, sub, chunk) { return false }
+        done = done + chunk
+    }
+    true
+}
+
+func simRdU32[T: radeon_lib.RadeonTables, M: RadeonMem](_ rdna: Bool, _ tbl: T, _ mem: M, _ root: UInt64, _ va: UInt64) -> UInt32? {
+    var b: [4]UInt8 = [0; 4]
+    var sp = b.mutSpan()
+    if !simVaRead(rdna, tbl, mem, root, va, &sp, 4) { return nil }
+    b[0].to[UInt32]() | (b[1].to[UInt32]() << 8) | (b[2].to[UInt32]() << 16) | (b[3].to[UInt32]() << 24)
+}
+
+func simWrU32[T: radeon_lib.RadeonTables, M: RadeonMem](_ rdna: Bool, _ tbl: T, _ mem: inout M, _ root: UInt64, _ va: UInt64, _ v: UInt32) -> Bool {
+    let b: [4]UInt8 = [
+        (v & 0xff).toWrapping[UInt8](),
+        ((v >> 8) & 0xff).toWrapping[UInt8](),
+        ((v >> 16) & 0xff).toWrapping[UInt8](),
+        ((v >> 24) & 0xff).toWrapping[UInt8](),
+    ]
+    simVaWrite(rdna, tbl, &mem, root, va, b.span(), 4)
+}
+
+// Copies `bytes` GPU-virtual bytes through a bounded 64-byte bounce buffer.
+func simVaCopy[T: radeon_lib.RadeonTables, M: RadeonMem](
+    _ rdna: Bool,
+    _ tbl: T,
+    _ mem: inout M,
+    _ root: UInt64,
+    _ src: UInt64,
+    _ dst: UInt64,
+    _ bytes: UInt32
+) -> UInt64? {
+    var tmp: [64]UInt8 = [0; 64]
+    var copied: UInt32 = 0
+    while copied < bytes {
+        let chunk: UInt32 = if bytes - copied > 64 { 64 } else { bytes - copied }
+        var tsp = tmp.mutSpan()
+        if !simVaRead(rdna, tbl, mem, root, src &+ copied.to[UInt64](), &tsp, chunk.to[Int]()) {
+            return src &+ copied.to[UInt64]()
+        }
+        if !simVaWrite(rdna, tbl, &mem, root, dst &+ copied.to[UInt64](), tmp.span(), chunk.to[Int]()) {
+            return dst &+ copied.to[UInt64]()
+        }
+        copied = copied + chunk
+    }
+    nil
+}
+
+func simCheckCond(_ funcOp: UInt32, _ got: UInt32, _ ref: UInt32, _ mask: UInt32) -> Bool {
+    let v = got & mask
+    let r = ref & mask
+    let f = funcOp & 7
+    if f == 1 { return v < r }
+    if f == 2 { return v <= r }
+    if f == 3 { return v == r }
+    if f == 4 { return v != r }
+    if f == 5 { return v >= r }
+    if f == 6 { return v > r }
+    true
+}
+
+func execResult(_ s: ExecStatus, _ va: UInt64, _ steps: UInt32) -> SimExec {
+    SimExec(status: s, faultVa: va, steps: steps)
+}
+
+func ibVa(_ base: UInt64, _ dw: UInt32) -> UInt64 { base &+ dw.to[UInt64]() &* 4 }
+
+// MARK: - IB Execution (PM4 on GFX/Compute, SDMA 5.2 or SI DMA 1.0 on DMA)
+
+func simRunStream[T: radeon_lib.RadeonTables, M: RadeonMem](
+    _ sim: inout RadeonSim,
+    _ tbl: T,
+    _ mem: inout M,
+    _ root: UInt64,
+    _ ipType: UInt32,
+    _ base: UInt64,
+    _ nDw: UInt32,
+    _ maxSteps: UInt32,
+    _ steps: inout UInt32,
+    _ depth: Int
+) -> SimExec {
+    let rdna = sim.isRdna2
+    var pc: UInt32 = 0
+    while pc < nDw && steps < maxSteps {
+        steps = steps + 1
+        sim.timestampTicks = sim.timestampTicks &+ 100
+        let hdr = if let h = simRdU32(rdna, tbl, mem, root, ibVa(base, pc)) { h } else {
+            return execResult(ExecStatus.fault, ibVa(base, pc), steps)
+        }
+
+        if ipType == radeon_lib.AMDGPU_IP_DMA {
+            if rdna {
+                // SDMA 5.2 packet stream
+                let op = hdr & 0xff
+                if op == radeon_lib.SDMA5_OP_NOP {
+                    pc = pc + 1
+                    continue
+                }
+                if op == radeon_lib.SDMA5_OP_WRITE {
+                    if pc + 4 > nDw { break }
+                    let lo = if let x = simRdU32(rdna, tbl, mem, root, ibVa(base, pc + 1)) { x } else { return execResult(ExecStatus.fault, ibVa(base, pc + 1), steps) }
+                    let hi = if let x = simRdU32(rdna, tbl, mem, root, ibVa(base, pc + 2)) { x } else { return execResult(ExecStatus.fault, ibVa(base, pc + 2), steps) }
+                    let cnt = if let x = simRdU32(rdna, tbl, mem, root, ibVa(base, pc + 3)) { x } else { return execResult(ExecStatus.fault, ibVa(base, pc + 3), steps) }
+                    let words = (cnt & 0xfffff) + 1
+                    if words > 256 || pc + 4 + words > nDw { break }
+                    let dst = lo.to[UInt64]() | (hi.to[UInt64]() << 32)
+                    var k: UInt32 = 0
+                    while k < words {
+                        let wva = dst &+ k.to[UInt64]() &* 4
+                        let v = if let x = simRdU32(rdna, tbl, mem, root, ibVa(base, pc + 4 + k)) { x } else { return execResult(ExecStatus.fault, wva, steps) }
+                        if !simWrU32(rdna, tbl, &mem, root, wva, v) { return execResult(ExecStatus.fault, wva, steps) }
+                        k = k + 1
+                    }
+                    pc = pc + 4 + words
+                    continue
+                }
+                if op == radeon_lib.SDMA5_OP_COPY {
+                    if pc + 7 > nDw { break }
+                    var w: [6]UInt32 = [0; 6]
+                    var k: UInt32 = 0
+                    while k < 6 {
+                        w[k.to[Int]()] = if let x = simRdU32(rdna, tbl, mem, root, ibVa(base, pc + 1 + k)) { x } else { return execResult(ExecStatus.fault, ibVa(base, pc + 1 + k), steps) }
+                        k = k + 1
+                    }
+                    let bytes = (w[0] & 0x3f_ffff) + 1
+                    let src = w[2].to[UInt64]() | (w[3].to[UInt64]() << 32)
+                    let dst = w[4].to[UInt64]() | (w[5].to[UInt64]() << 32)
+                    if let bad = simVaCopy(rdna, tbl, &mem, root, src, dst, bytes) {
+                        return execResult(ExecStatus.fault, bad, steps)
+                    }
+                    pc = pc + 7
+                    continue
+                }
+                if op == radeon_lib.SDMA5_OP_CONST_FILL {
+                    if pc + 5 > nDw { break }
+                    var w: [4]UInt32 = [0; 4]
+                    var k: UInt32 = 0
+                    while k < 4 {
+                        w[k.to[Int]()] = if let x = simRdU32(rdna, tbl, mem, root, ibVa(base, pc + 1 + k)) { x } else { return execResult(ExecStatus.fault, ibVa(base, pc + 1 + k), steps) }
+                        k = k + 1
+                    }
+                    let dst = w[0].to[UInt64]() | (w[1].to[UInt64]() << 32)
+                    let fill = w[2]
+                    let bytes = (w[3] & 0x3f_ffff) + 1
+                    var off: UInt32 = 0
+                    while off + 4 <= bytes {
+                        let wva = dst &+ off.to[UInt64]()
+                        if !simWrU32(rdna, tbl, &mem, root, wva, fill) { return execResult(ExecStatus.fault, wva, steps) }
+                        off = off + 4
+                    }
+                    pc = pc + 5
+                    continue
+                }
+                if op == radeon_lib.SDMA5_OP_POLL_REGMEM {
+                    if pc + 6 > nDw { break }
+                    var w: [5]UInt32 = [0; 5]
+                    var k: UInt32 = 0
+                    while k < 5 {
+                        w[k.to[Int]()] = if let x = simRdU32(rdna, tbl, mem, root, ibVa(base, pc + 1 + k)) { x } else { return execResult(ExecStatus.fault, ibVa(base, pc + 1 + k), steps) }
+                        k = k + 1
+                    }
+                    let va = w[0].to[UInt64]() | (w[1].to[UInt64]() << 32)
+                    let got = if let x = simRdU32(rdna, tbl, mem, root, va) { x } else { return execResult(ExecStatus.fault, va, steps) }
+                    if !simCheckCond((hdr >> 28) & 7, got, w[2], w[3]) {
+                        return execResult(ExecStatus.stalled, 0, steps)
+                    }
+                    pc = pc + 6
+                    continue
+                }
+                if op == radeon_lib.SDMA5_OP_INDIRECT {
+                    if pc + 6 > nDw { break }
+                    let lo = if let x = simRdU32(rdna, tbl, mem, root, ibVa(base, pc + 1)) { x } else { return execResult(ExecStatus.fault, ibVa(base, pc + 1), steps) }
+                    let hi = if let x = simRdU32(rdna, tbl, mem, root, ibVa(base, pc + 2)) { x } else { return execResult(ExecStatus.fault, ibVa(base, pc + 2), steps) }
+                    let dw = if let x = simRdU32(rdna, tbl, mem, root, ibVa(base, pc + 3)) { x } else { return execResult(ExecStatus.fault, ibVa(base, pc + 3), steps) }
+                    if depth + 1 < SIM_IB_DEPTH && dw > 0 {
+                        let nva = (lo & 0xffff_ffe0).to[UInt64]() | (hi.to[UInt64]() << 32)
+                        let r = simRunStream(&sim, tbl, &mem, root, ipType, nva, dw & 0xfffff, maxSteps, &steps, depth + 1)
+                        if r.status != ExecStatus.done { return r }
+                    }
+                    pc = pc + 6
+                    continue
+                }
+                pc = pc + 1
+                continue
+            }
+
+            // Southern Islands DMA 1.0 packet stream (opcode in bits 31:28).
+            let op = (hdr >> 28) & 0xf
+            if op == radeon_lib.SIDMA_OP_NOP {
+                pc = pc + 1
+                continue
+            }
+            if op == radeon_lib.SIDMA_OP_WRITE {
+                let words = hdr & 0xfffff
+                if words == 0 || words > 256 || pc + 3 + words > nDw { break }
+                let lo = if let x = simRdU32(rdna, tbl, mem, root, ibVa(base, pc + 1)) { x } else { return execResult(ExecStatus.fault, ibVa(base, pc + 1), steps) }
+                let hi = if let x = simRdU32(rdna, tbl, mem, root, ibVa(base, pc + 2)) { x } else { return execResult(ExecStatus.fault, ibVa(base, pc + 2), steps) }
+                let dst = lo.to[UInt64]() | ((hi & 0xff).to[UInt64]() << 32)
+                var k: UInt32 = 0
+                while k < words {
+                    let wva = dst &+ k.to[UInt64]() &* 4
+                    let v = if let x = simRdU32(rdna, tbl, mem, root, ibVa(base, pc + 3 + k)) { x } else { return execResult(ExecStatus.fault, wva, steps) }
+                    if !simWrU32(rdna, tbl, &mem, root, wva, v) { return execResult(ExecStatus.fault, wva, steps) }
+                    k = k + 1
+                }
+                pc = pc + 3 + words
+                continue
+            }
+            if op == radeon_lib.SIDMA_OP_COPY {
+                if pc + 5 > nDw { break }
+                var w: [4]UInt32 = [0; 4]
+                var k: UInt32 = 0
+                while k < 4 {
+                    w[k.to[Int]()] = if let x = simRdU32(rdna, tbl, mem, root, ibVa(base, pc + 1 + k)) { x } else { return execResult(ExecStatus.fault, ibVa(base, pc + 1 + k), steps) }
+                    k = k + 1
+                }
+                let bytes = hdr & 0xfffff
+                let dst = w[0].to[UInt64]() | ((w[2] & 0xff).to[UInt64]() << 32)
+                let src = w[1].to[UInt64]() | ((w[3] & 0xff).to[UInt64]() << 32)
+                if bytes > 0 {
+                    if let bad = simVaCopy(rdna, tbl, &mem, root, src, dst, bytes) {
+                        return execResult(ExecStatus.fault, bad, steps)
+                    }
+                }
+                pc = pc + 5
+                continue
+            }
+            if op == 5 { // SI DMA fence
+                pc = pc + 4
+                continue
+            }
+            if op == 8 { // Poll mem in SI DMA hang test
+                if pc + 5 > nDw { break }
+                var w: [4]UInt32 = [0; 4]
+                var k: UInt32 = 0
+                while k < 4 {
+                    w[k.to[Int]()] = if let x = simRdU32(rdna, tbl, mem, root, ibVa(base, pc + 1 + k)) { x } else { return execResult(ExecStatus.fault, ibVa(base, pc + 1 + k), steps) }
+                    k = k + 1
+                }
+                let va = w[0].to[UInt64]() | ((w[1] & 0xff).to[UInt64]() << 32)
+                let got = if let x = simRdU32(rdna, tbl, mem, root, va) { x } else { return execResult(ExecStatus.fault, va, steps) }
+                if (got & w[3]) != (w[2] & w[3]) {
+                    return execResult(ExecStatus.stalled, 0, steps)
+                }
+                pc = pc + 5
+                continue
+            }
+            pc = pc + 1 // op 0 (trap/wait) and unknown opcodes
+            continue
+        }
+
+        // PM4 Type-2 filler (0x80000000) or Type-3 packet (bits 31:30 == 3).
+        let ptype = (hdr >> 30) & 3
+        if ptype != 3 {
+            pc = pc + 1
+            continue
+        }
+        let bodyDw = ((hdr >> 16) & 0x3fff) + 1
+        let op = ((hdr >> 8) & 0xff).toWrapping[UInt8]()
+        if pc + 1 + bodyDw > nDw { break }
+
+        if op == radeon_lib.PM4_WRITE_DATA && bodyDw >= 4 {
+            let ctl = if let x = simRdU32(rdna, tbl, mem, root, ibVa(base, pc + 1)) { x } else { return execResult(ExecStatus.fault, ibVa(base, pc + 1), steps) }
+            let lo = if let x = simRdU32(rdna, tbl, mem, root, ibVa(base, pc + 2)) { x } else { return execResult(ExecStatus.fault, ibVa(base, pc + 2), steps) }
+            let hi = if let x = simRdU32(rdna, tbl, mem, root, ibVa(base, pc + 3)) { x } else { return execResult(ExecStatus.fault, ibVa(base, pc + 3), steps) }
+            let dest = (ctl >> 8) & 0xf
+            if dest == 5 || dest == 1 || dest == 2 { // memory (RDNA2=5, SI=1/2)
+                let dst = lo.to[UInt64]() | (hi.to[UInt64]() << 32)
+                let nwords = bodyDw - 3
+                var k: UInt32 = 0
+                while k < nwords {
+                    let wva = dst &+ k.to[UInt64]() &* 4
+                    let v = if let x = simRdU32(rdna, tbl, mem, root, ibVa(base, pc + 4 + k)) { x } else { return execResult(ExecStatus.fault, wva, steps) }
+                    if !simWrU32(rdna, tbl, &mem, root, wva, v) { return execResult(ExecStatus.fault, wva, steps) }
+                    k = k + 1
+                }
+            }
+        } else if op == radeon_lib.PM4_WAIT_REG_MEM && bodyDw >= 6 {
+            var w: [6]UInt32 = [0; 6]
+            var k: UInt32 = 0
+            while k < 6 {
+                w[k.to[Int]()] = if let x = simRdU32(rdna, tbl, mem, root, ibVa(base, pc + 1 + k)) { x } else { return execResult(ExecStatus.fault, ibVa(base, pc + 1 + k), steps) }
+                k = k + 1
+            }
+            if (w[0] & (1 << 4)) != 0 { // memory space
+                let va = w[1].to[UInt64]() | (w[2].to[UInt64]() << 32)
+                let got = if let x = simRdU32(rdna, tbl, mem, root, va) { x } else { return execResult(ExecStatus.fault, va, steps) }
+                if !simCheckCond(w[0] & 7, got, w[3], w[4]) {
+                    return execResult(ExecStatus.stalled, 0, steps)
+                }
+            }
+        } else if op == radeon_lib.PM4_INDIRECT_BUFFER && bodyDw >= 3 {
+            let lo = if let x = simRdU32(rdna, tbl, mem, root, ibVa(base, pc + 1)) { x } else { return execResult(ExecStatus.fault, ibVa(base, pc + 1), steps) }
+            let hi = if let x = simRdU32(rdna, tbl, mem, root, ibVa(base, pc + 2)) { x } else { return execResult(ExecStatus.fault, ibVa(base, pc + 2), steps) }
+            let ctl = if let x = simRdU32(rdna, tbl, mem, root, ibVa(base, pc + 3)) { x } else { return execResult(ExecStatus.fault, ibVa(base, pc + 3), steps) }
+            let dw = ctl & 0xfffff
+            if depth + 1 < SIM_IB_DEPTH && dw > 0 {
+                let nva = (lo & 0xffff_fffc).to[UInt64]() | ((hi & 0xffff).to[UInt64]() << 32)
+                let r = simRunStream(&sim, tbl, &mem, root, ipType, nva, dw, maxSteps, &steps, depth + 1)
+                if r.status != ExecStatus.done { return r }
+            }
+        }
+        pc = pc + 1 + bodyDw
+    }
+    execResult(ExecStatus.done, 0, steps)
+}
+
+// Faithful `mb_radeon_sim_exec_ib`: executes `ibBytes` of an IB at `ibVa` in the
+// address space rooted at `vmRoot` (4-level on RDNA2, 2-level on SI) for at most
+// `maxSteps` packets. Counts one IH event on completion.
+public func simExecIb[T: radeon_lib.RadeonTables, M: RadeonMem](
+    _ sim: inout RadeonSim,
+    _ tbl: T,
+    _ mem: inout M,
+    vmRoot: UInt64,
+    ipType: UInt32,
+    ibVa: UInt64,
+    ibBytes: UInt32,
+    maxSteps: UInt32
+) -> SimExec {
+    if ibBytes == 0 { return execResult(ExecStatus.done, 0, 0) }
+    var steps: UInt32 = 0
+    let r = simRunStream(&sim, tbl, &mem, vmRoot, ipType, ibVa, ibBytes / 4, maxSteps, &steps, 0)
+    if r.status == ExecStatus.fault { sim.lastFaultVa = r.faultVa }
+    if r.status == ExecStatus.done { sim.ihCount = sim.ihCount &+ 1 }
+    r
+}
+
+// Ring-level submit: runs the IB on `ring` (GFX/DMA0/COMP0..7/DMA1), retires
+// `seq` and delivers the EOP / SDMA-trap IH entry on completion, marks the ring
+// hung on a stall, and delivers a VM-fault IH entry on a fault. A hung ring
+// refuses work until `simRingReset` / `simChipReset`.
+public func simSubmit[T: radeon_lib.RadeonTables, M: RadeonMem](
+    _ sim: inout RadeonSim,
+    _ tbl: T,
+    _ mem: inout M,
+    ring: Int,
+    vmRoot: UInt64,
+    ibVa: UInt64,
+    ibBytes: UInt32,
+    seq: UInt64,
+    maxSteps: UInt32
+) -> SimExec {
+    if ring < 0 || ring >= SIM_MAX_RINGS { return execResult(ExecStatus.fault, 0, 0) }
+    if sim.rings[ring].hung { return execResult(ExecStatus.stalled, 0, 0) }
+    sim.rings[ring].submitted = seq
+    let ip = ringIpType(ring)
+    let r = simExecIb(&sim, tbl, &mem, vmRoot: vmRoot, ipType: ip, ibVa: ibVa, ibBytes: ibBytes, maxSteps: maxSteps)
+    let s32 = (seq & 0xffff_ffff).toWrapping[UInt32]()
+    if r.status == ExecStatus.done {
+        sim.rings[ring].completed = seq
+        if ip == radeon_lib.AMDGPU_IP_DMA {
+            simIhEvent(&sim, client: radeon_lib.IH_CLIENT_SDMA0, src: radeon_lib.IH_SRC_SDMA_TRAP, ring: ring, d0: s32, d1: 0)
+        } else {
+            simIhEvent(&sim, client: radeon_lib.IH_CLIENT_GRBM_CP, src: radeon_lib.IH_SRC_CP_EOP, ring: ring, d0: s32, d1: 0)
+        }
+    } else if r.status == ExecStatus.stalled {
+        sim.rings[ring].hung = true
+    } else {
+        sim.rings[ring].hung = true
+        sim.rings[ring].faults = sim.rings[ring].faults &+ 1
+        sim.ihCount = sim.ihCount &+ 1
+        simIhEvent(
+            &sim,
+            client: radeon_lib.IH_CLIENT_VMC,
+            src: radeon_lib.IH_SRC_VM_FAULT,
+            ring: ring,
+            d0: (r.faultVa & 0xffff_ffff).toWrapping[UInt32](),
+            d1: (r.faultVa >> 32).toWrapping[UInt32]()
+        )
+    }
+    r
+}

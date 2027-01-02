@@ -189,6 +189,14 @@ public func main() -> Int32 {
     if !checkClean("bridge-epair-loop", models.BridgeEpairLoopModel(bugFloodBackToIngress: false), weak: true) { return 82 }
     if !checkBug("bridge-epair-loop/flood-back-to-ingress", models.BridgeEpairLoopModel(bugFloodBackToIngress: true), weak: true) { return 83 }
 
-    io.print("VB_CHECK_OK (37/37 clean models passed, 46/46 planted bugs caught)")
+    // Model 38 (Track G5): radeon ring/chip reset vs CS submit & DMA quarantine (clean + 1 planted bug)
+    if !checkClean("radeon-reset-vs-submit", models.RadeonResetVsSubmitModel(bugFreeWithoutQuiesce: false), weak: true) { return 84 }
+    if !checkBug("radeon-reset-vs-submit/free-without-quiesce", models.RadeonResetVsSubmitModel(bugFreeWithoutQuiesce: true), weak: true) { return 85 }
+
+    // Model 39 (Track G5): Mac Pro 6,1 SI thermal safety & persistent plimit (clean + 1 planted bug)
+    if !checkClean("radeon-si-thermal-plimit", models.RadeonSiThermalPlimitModel(bugEdgeOnlyPlimit: false), weak: false) { return 86 }
+    if !checkBug("radeon-si-thermal-plimit/edge-only-plimit", models.RadeonSiThermalPlimitModel(bugEdgeOnlyPlimit: true), weak: false) { return 87 }
+
+    io.print("VB_CHECK_OK (39/39 clean models passed, 48/48 planted bugs caught)")
     0
 }

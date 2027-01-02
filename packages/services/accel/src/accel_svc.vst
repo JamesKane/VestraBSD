@@ -970,6 +970,7 @@ public func drmSyncobjWait(
     count: Int,
     useTimeline: Bool,
     waitAll: Bool,
+    waitForSubmit: Bool,
     timeoutAbsNs: Int64
 ) using exec_sched.Sleepable throws(errno.Errno) -> UInt32 {
     if drmClientResolveDev(cid) == nil { throw errno.ENXIO }
@@ -984,7 +985,7 @@ public func drmSyncobjWait(
             let pt = if useTimeline { points.get(i) ?? 0 } else { 0 }
             let (exists, fid) = syncobjGetFence(cid, handle: h, timeline: useTimeline && pt != 0, point: pt)
             if !exists { throw errno.ENOENT }
-            if !useTimeline && fid == accel_fence.FENCE_NONE {
+            if !useTimeline && !waitForSubmit && fid == accel_fence.FENCE_NONE {
                 throw errno.EINVAL
             }
             let done = fid != accel_fence.FENCE_NONE && accel_fence.fenceIsDone(fid)

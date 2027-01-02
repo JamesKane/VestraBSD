@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: BSD-2-Clause
+# Copyright (c) 2026, James R Kane
+#
+# Layer 2 Zero-Unsafe Pure Radeon RDNA2 (Raphael, Navi 22) & Southern Islands
+# (Tahiti XT / FirePro D700) Hardware Engine & Register-Faithful RDNA2 + SI
+# Simulator (Track G5, docs/lld/radeon.md §3). Ported from ModernBSD
+# `lib/src/radeon.c` (3af2ef1).
+
+[package]
+name = "radeon_lib"
+targets = ["vestrabsd-amd64", "vestrabsd-arm64", "vestrabsd-riscv64"]
+forbid = ["RawMemory", "Mmio", "Asm", "Extern"]
+
+[dependencies]
+platform   = { path = "../../platform" }
+foundation = { path = "../../foundation" }
+
+[modules]
+"radeon_lib"     = ["src/radeon.vst"]
+"radeon_lib.sim" = ["src/sim.vst"]
+
+[build]
+nofp = true

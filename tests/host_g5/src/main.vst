@@ -1,0 +1,583 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Native host unit test suite & 50,000-iteration fuzzer for Track G5
+// (`radeon_lib` + `radeon_lib.sim`, docs/lld/radeon.md §7).
+
+module host_g5
+
+import foundation.errno
+import radeon_lib
+import radeon_lib.sim
+import std.io
+
+@extern("C") @symbol("vb_platform_irq_save") public func hostIrqSave() -> UInt64 { 0x200 }
+@extern("C") @symbol("vb_platform_irq_restore") public func hostIrqRestore(_ s: UInt64) { let _ = s }
+@extern("C") @symbol("vb_platform_cpu_relax") public func hostCpuRelax() {}
+@extern("C") @symbol("vb_platform_lock_check_acquire") public func hostLockAcq(_ r: UInt8) { let _ = r }
+@extern("C") @symbol("vb_platform_lock_check_release") public func hostLockRel(_ r: UInt8) { let _ = r }
+@extern("C") @symbol("vb_platform_post_irq_enable") public func hostPostIrq() {}
+@extern("C") @symbol("vb_platform_log_write") public func hostLogWrite(_ buf: Ptr[UInt8], _ len: UInt) {
+    let _ = buf; let _ = len
+}
+
+func fail(_ msg: Str) -> Int32 {
+    io.printError("FAIL host_g5: ")
+    io.printError(msg)
+    1
+}
+
+// MARK: - In-Memory Test Page Tables & GPU Memory
+
+const TEST_MAX_TABLES: Int = 32
+const TEST_TABLE_ENTRIES: Int = 512
+const TEST_MEM_BYTES: Int = 64 * 1024 // 64 KiB backing store for VRAM + GTT
+
+struct FlatTables {
+    var count: Int
+    var data: [16384]UInt64 // 32 * 512 entries
+
+    static func empty() -> FlatTables {
+        FlatTables(count: 0, data: [0; 16384])
+    }
+}
+
+extension FlatTables: radeon_lib.RadeonTables {
+    public inout func allocTable(_ bytes: Int) -> UInt64? {
+        let slots = (bytes + 4095) / 4096
+        if slots <= 0 { return nil }
+        if self.count + slots > TEST_MAX_TABLES { return nil }
+        let base = self.count
+        var i: Int = 0
+        while i < slots * TEST_TABLE_ENTRIES {
+            self.data[base * TEST_TABLE_ENTRIES + i] = 0
+            i = i &+ 1
+        }
+        self.count = self.count + slots
+        (base.to[UInt64]() + 1) * 4096
+    }
+
+    public func readDesc(_ tableAddr: UInt64, _ idx: Int) -> UInt64 {
+        if tableAddr < 4096 { return 0 }
+        let base = (tableAddr / 4096).to[Int]() - 1
+        let off = base * TEST_TABLE_ENTRIES + idx
+        if off < 0 || off >= 16384 { return 0 }
+        self.data[off]
+    }
+
+    public inout func writeDesc(_ tableAddr: UInt64, _ idx: Int, _ desc: UInt64) {
+        if tableAddr < 4096 { return }
+        let base = (tableAddr / 4096).to[Int]() - 1
+        let off = base * TEST_TABLE_ENTRIES + idx
+        if off >= 0 && off < 16384 {
+            self.data[off] = desc
+        }
+    }
+}
+
+struct FlatMem {
+    var vram: [65536]UInt8
+    var sys: [65536]UInt8
+
+    static func empty() -> FlatMem {
+        FlatMem(vram: [0; 65536], sys: [0; 65536])
+    }
+}
+
+extension FlatMem: sim.RadeonMem {
+    public func readMem(_ addr: UInt64, _ isSystem: Bool, _ dst: inout MutSpan[UInt8], _ len: Int) -> Bool {
+        if len < 0 || len > dst.count { return false }
+        if addr > TEST_MEM_BYTES.to[UInt64]() || addr + len.to[UInt64]() > TEST_MEM_BYTES.to[UInt64]() {
+            return false
+        }
+        let base = addr.to[Int]()
+        var i: Int = 0
+        while i < len {
+            dst[i] = if isSystem { self.sys[base + i] } else { self.vram[base + i] }
+            i = i &+ 1
+        }
+        true
+    }
+
+    public inout func writeMem(_ addr: UInt64, _ isSystem: Bool, _ src: Span[UInt8], _ len: Int) -> Bool {
+        if len < 0 || len > src.count { return false }
+        if addr > TEST_MEM_BYTES.to[UInt64]() || addr + len.to[UInt64]() > TEST_MEM_BYTES.to[UInt64]() {
+            return false
+        }
+        let base = addr.to[Int]()
+        var i: Int = 0
+        while i < len {
+            let b = src.get(i) ?? 0
+            if isSystem { self.sys[base + i] = b } else { self.vram[base + i] = b }
+            i = i &+ 1
+        }
+        true
+    }
+}
+
+struct SimRegWrap {
+    var s: sim.RadeonSim
+}
+
+extension SimRegWrap: radeon_lib.RadeonRegs {
+    public inout func read32(_ reg: UInt32) -> UInt32 { sim.simRead32(self.s, reg) }
+    public inout func write32(_ reg: UInt32, _ v: UInt32) { sim.simWrite32(&self.s, reg, v) }
+}
+
+func putU32Mem(_ mem: inout FlatMem, _ addr: Int, _ isSys: Bool, _ v: UInt32) {
+    let b0 = (v & 0xff).toWrapping[UInt8]()
+    let b1 = ((v >> 8) & 0xff).toWrapping[UInt8]()
+    let b2 = ((v >> 16) & 0xff).toWrapping[UInt8]()
+    let b3 = ((v >> 24) & 0xff).toWrapping[UInt8]()
+    if isSys {
+        mem.sys[addr] = b0; mem.sys[addr + 1] = b1; mem.sys[addr + 2] = b2; mem.sys[addr + 3] = b3
+    } else {
+        mem.vram[addr] = b0; mem.vram[addr + 1] = b1; mem.vram[addr + 2] = b2; mem.vram[addr + 3] = b3
+    }
+}
+
+func getU32Mem(_ mem: FlatMem, _ addr: Int, _ isSys: Bool) -> UInt32 {
+    let b0 = (if isSys { mem.sys[addr] } else { mem.vram[addr] }).to[UInt32]()
+    let b1 = (if isSys { mem.sys[addr + 1] } else { mem.vram[addr + 1] }).to[UInt32]()
+    let b2 = (if isSys { mem.sys[addr + 2] } else { mem.vram[addr + 2] }).to[UInt32]()
+    let b3 = (if isSys { mem.sys[addr + 3] } else { mem.vram[addr + 3] }).to[UInt32]()
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+func writeDwords(_ mem: inout FlatMem, _ addr: Int, _ isSys: Bool, _ dw: Span[UInt32], _ n: Int) {
+    var i: Int = 0
+    while i < n {
+        putU32Mem(&mem, addr + i * 4, isSys, dw.get(i) ?? 0)
+        i = i &+ 1
+    }
+}
+
+// MARK: - Unit Tests
+
+func testPciAndUapi() -> Int32 {
+    if radeon_lib.matchPci(vendor: 0x1002, device: 0x164e) != radeon_lib.Part.raphael { return fail("pci raphael") }
+    if radeon_lib.matchPci(vendor: 0x1002, device: 0x73df) != radeon_lib.Part.navi22 { return fail("pci navi22") }
+    if radeon_lib.matchPci(vendor: 0x1002, device: 0x6798) != radeon_lib.Part.tahiti { return fail("pci tahiti") }
+    if radeon_lib.matchPci(vendor: 0x8086, device: 0x164e) != nil { return fail("pci non-amd") }
+    if !radeon_lib.isRdna2(radeon_lib.Part.raphael) { return fail("isRdna2 raphael") }
+    if !radeon_lib.isRdna2(radeon_lib.Part.navi22) { return fail("isRdna2 navi22") }
+    if radeon_lib.isRdna2(radeon_lib.Part.tahiti) { return fail("isRdna2 tahiti") }
+
+    let di = radeon_lib.defaultDeviceInfo(radeon_lib.Part.raphael)
+    let enc = radeon_lib.encodeDeviceInfo(di)
+    if enc.span().count != 440 { return fail("encodeDeviceInfo len") }
+
+    let ipGfx = radeon_lib.hwIpForPart(radeon_lib.Part.raphael, ipType: radeon_lib.AMDGPU_IP_GFX)
+    if ipGfx == nil { return fail("hwIpForPart gfx") }
+    if let ip = ipGfx {
+        let e = radeon_lib.encodeHwIp(ip)
+        if e.span().count != 40 { return fail("encodeHwIp len") }
+    }
+
+    let memEnc = radeon_lib.encodeMemoryInfo(
+        vram: radeon_lib.Heap(total: 512 * 1024 * 1024, usable: 512 * 1024 * 1024, usage: 4096, maxAllocation: 128 * 1024 * 1024),
+        visible: radeon_lib.Heap(total: 256 * 1024 * 1024, usable: 256 * 1024 * 1024, usage: 4096, maxAllocation: 64 * 1024 * 1024),
+        gtt: radeon_lib.Heap(total: 1024 * 1024 * 1024, usable: 1024 * 1024 * 1024, usage: 0, maxAllocation: 256 * 1024 * 1024)
+    )
+    if memEnc.span().count != 96 { return fail("encodeMemoryInfo len") }
+    let vg = radeon_lib.encodeVramGtt(vram: 512 * 1024 * 1024, visible: 256 * 1024 * 1024, gtt: 1024 * 1024 * 1024)
+    if vg.span().count != 24 { return fail("encodeVramGtt len") }
+    let fw = radeon_lib.encodeFirmware(version: 1, feature: 2)
+    if fw.span().count != 8 { return fail("encodeFirmware len") }
+
+    var rw = SimRegWrap(s: sim.RadeonSim.empty())
+    sim.simInit(&rw.s, part: radeon_lib.Part.raphael)
+    // Disallowed MMR register must return nil
+    if radeon_lib.mmrRead(&rw, part: radeon_lib.Part.raphael, reg: 0xdeadbeef) != nil {
+        return fail("mmrRead disallowed")
+    }
+    // Live GRBM_STATUS (0x2004 on RDNA2) must be allowed
+    if radeon_lib.mmrRead(&rw, part: radeon_lib.Part.raphael, reg: radeon_lib.MMR_GRBM_STATUS) == nil {
+        return fail("mmrRead GRBM_STATUS")
+    }
+    0
+}
+
+func testDiscoveryAndVbios() -> Int32 {
+    var buf: [10240]UInt8 = [0; 10240]
+    var sp = buf.mutSpan()
+    let n = radeon_lib.discoveryBuildSynth(radeon_lib.Part.raphael, &sp)
+    if n <= 0 { return fail("discoveryBuildSynth raphael") }
+    var disc = radeon_lib.Discovery.empty()
+    let ok = do {
+        try radeon_lib.discoveryParse(buf.span(), &disc)
+        true
+    } catch _ { false }
+    if !ok || disc.ipCount == 0 { return fail("discoveryParse raphael") }
+    if radeon_lib.discoveryFind(disc, hwId: radeon_lib.HW_GC, instance: 0) == nil {
+        return fail("discoveryFind GC")
+    }
+
+    // Corrupt a checksum byte -> must fail
+    buf[8] = buf[8] ^ 0xff
+    var badDisc = radeon_lib.Discovery.empty()
+    let badOk = do {
+        try radeon_lib.discoveryParse(buf.span(), &badDisc)
+        true
+    } catch _ { false }
+    if badOk { return fail("discoveryParse corrupt checksum accepted") }
+
+    // Synthetic VBIOS + patch mem module
+    var rom: [4096]UInt8 = [0; 4096]
+    var rsp = rom.mutSpan()
+    let rlen = radeon_lib.vbiosBuildSynth(radeon_lib.Part.tahiti, &rsp)
+    if rlen <= 0 { return fail("vbiosBuildSynth tahiti") }
+    let vb = do {
+        try radeon_lib.vbiosParse(rom.span())
+    } catch _ { return fail("vbiosParse tahiti") }
+    if vb.bootEngine10khz == 0 || vb.bootMemory10khz == 0 { return fail("vbios boot clocks") }
+    var rsp2 = rom.mutSpan()
+    if !radeon_lib.vbiosPatchMemModule(&rsp2, moduleId: 3) { return fail("vbiosPatchMemModule") }
+
+    // Two-pass VFCT matching: two D700s on bus 2 and bus 6
+    var vfct: [256]UInt8 = [0; 256]
+    // ACPI header: "VFCT", table length = 256 at [4..7], first image offset = 0x38 (56) at [0x34..0x37]
+    vfct[0] = 0x56; vfct[1] = 0x46; vfct[2] = 0x43; vfct[3] = 0x54 // "VFCT"
+    vfct[4] = 0; vfct[5] = 1 // tblLen = 256
+    vfct[0x34] = 0x38 // first image offset = 56
+    // Image 0 at offset 56: bus[+0], dev[+4], fun[+8], ven[+0x0c], did[+0x0e], ilen[+0x18]
+    vfct[56] = 2
+    vfct[56 + 0x0c] = 0x02; vfct[56 + 0x0d] = 0x10; vfct[56 + 0x0e] = 0x98; vfct[56 + 0x0f] = 0x67
+    vfct[56 + 0x18] = 16
+    vfct[84] = 0x55; vfct[85] = 0xaa; vfct[86] = 0x22
+    // Image 1 at offset 56 + 28 + 16 = 100: bus=6
+    vfct[100] = 6
+    vfct[100 + 0x0c] = 0x02; vfct[100 + 0x0d] = 0x10; vfct[100 + 0x0e] = 0x98; vfct[100 + 0x0f] = 0x67
+    vfct[100 + 0x18] = 16
+    vfct[128] = 0x55; vfct[129] = 0xaa; vfct[130] = 0x66
+    let m6 = do {
+        try radeon_lib.vfctFind(vfct.span(), target: radeon_lib.PciBdf(vendor: 0x1002, device: 0x6798, bus: 6, dev: 0, function: 0))
+    } catch _ { return fail("vfctFind bus 6") }
+    if m6.imageOff != 128 || m6.imageLen != 16 || !m6.exactBusMatch { return fail("vfctFind bus 6 offset") }
+    0
+}
+
+func testGpuvmAndVram() -> Int32 {
+    // RDNA2 4-level GPUVM
+    var tbl4 = FlatTables.empty()
+    let root4 = if let r = tbl4.allocTable(4096) { r } else { return fail("alloc root4") }
+    let flags = radeon_lib.VmFlags(
+        readable: true, writeable: true, executable: true,
+        system: false, snooped: false, mtype: radeon_lib.Mtype.nc
+    )
+    let addrs4: [2]UInt64 = [0x1000, 0x2000]
+    let ok4 = do {
+        try radeon_lib.vm4MapPages(&tbl4, root: root4, va: 0x10_0000, addrs: addrs4.span(), flags: flags, allowLargePde: false, tablesInSystem: false)
+        true
+    } catch _ { false }
+    if !ok4 { return fail("vm4MapPages") }
+    if let w = radeon_lib.vm4Walk(tbl4, root: root4, va: 0x10_0000) {
+        if w.addr != 0x1000 { return fail("vm4Walk addr0") }
+    } else { return fail("vm4Walk nil0") }
+    if let w = radeon_lib.vm4Walk(tbl4, root: root4, va: 0x10_1000) {
+        if w.addr != 0x2000 { return fail("vm4Walk addr1") }
+    } else { return fail("vm4Walk nil1") }
+    let u4 = do {
+        try radeon_lib.vm4Unmap(&tbl4, root: root4, va: 0x10_0000, bytes: 4096)
+        true
+    } catch _ { false }
+    if !u4 { return fail("vm4Unmap") }
+    if radeon_lib.vm4Walk(tbl4, root: root4, va: 0x10_0000) != nil { return fail("vm4Walk after unmap") }
+    if radeon_lib.vm4Walk(tbl4, root: root4, va: 0x10_1000) == nil { return fail("vm4Walk neighbor clobbered") }
+
+    // SI 2-level GPUVM + shadow compare
+    var tbl2 = FlatTables.empty()
+    let dir2 = if let r = tbl2.allocTable(4096) { r } else { return fail("alloc dir2") }
+    let addrs2: [2]UInt64 = [0x4000, 0x5000]
+    let ok2 = do {
+        try radeon_lib.vm2MapPages(&tbl2, dir: dir2, va: 0x20_0000, addrs: addrs2.span(), flags: flags)
+        true
+    } catch _ { false }
+    if !ok2 { return fail("vm2MapPages") }
+    if !radeon_lib.vm2ShadowMatches(tbl2, dir: dir2, va: 0x20_0000, addrs: addrs2.span()) {
+        return fail("vm2ShadowMatches true")
+    }
+    let badAddrs2: [2]UInt64 = [0x4000, 0x9000]
+    if radeon_lib.vm2ShadowMatches(tbl2, dir: dir2, va: 0x20_0000, addrs: badAddrs2.span()) {
+        return fail("vm2ShadowMatches false")
+    }
+
+    // Near/Far VRAM allocator
+    var vram = radeon_lib.Vram.empty()
+    let mb: UInt64 = 1024 * 1024
+    radeon_lib.vramInit(&vram, nearStart: 0, nearEnd: 256 * mb, farStart: 256 * mb, farEnd: 1024 * mb)
+    // 1/4-pool single-allocation cap: > 64 MiB in 256 MiB near pool must fail for NEEDED
+    if radeon_lib.vramTake(&vram, bytes: 128 * mb, align: 4096, reach: radeon_lib.Reach.needed) != nil {
+        return fail("vramTake near 1/4 cap")
+    }
+    let a1 = if let a = radeon_lib.vramTake(&vram, bytes: 4 * mb, align: 4096, reach: radeon_lib.Reach.needed) {
+        a
+    } else { return fail("vramTake near") }
+    if a1.isFar { return fail("vramTake near got far") }
+    let a2 = if let a = radeon_lib.vramTake(&vram, bytes: 8 * mb, align: 4096, reach: radeon_lib.Reach.never) {
+        a
+    } else { return fail("vramTake far") }
+    if !a2.isFar || (a2.offset & (8 * mb - 1)) != 0 { return fail("vramTake far align") }
+    radeon_lib.vramGive(&vram, a1)
+    radeon_lib.vramGive(&vram, a2)
+    if vram.nearPool.usedBytes != 0 || vram.farPool.usedBytes != 0 { return fail("vramGive coalesce") }
+
+    // CPU map check: far + NO_CPU_ACCESS -> EPERM
+    let mapFarOk = do {
+        try radeon_lib.cpuMapCheck(inVram: true, isFar: true, gemFlags: radeon_lib.AMDGPU_GEM_NO_CPU_ACCESS)
+        true
+    } catch let e {
+        if e.code != errno.EPERM.code { return fail("cpuMapCheck far errno") }
+        false
+    }
+    if mapFarOk { return fail("cpuMapCheck far allowed") }
+    0
+}
+
+func testDpmAndSim() -> Int32 {
+    // SI D700 PowerPlay DPM planner
+    let pp = radeon_lib.siD700DefaultPp()
+    let envNorm = radeon_lib.SiEnv(
+        displaysKnown: true, displayCount: 1, blankUs: 600, dispclk10khz: 20000,
+        platformLimit: false, tempMc: 60_000, prevGpuTooHot: false
+    )
+    let pNorm = do { try radeon_lib.siDpmPlan(pp, envNorm) } catch _ { return fail("siDpmPlan normal") }
+    if pNorm.activeLevel().engine10khz != 85_000 { return fail("siDpmPlan normal 850MHz") }
+
+    // platform_limit forces 300 MHz battery state
+    let envPlim = radeon_lib.SiEnv(
+        displaysKnown: true, displayCount: 1, blankUs: 600, dispclk10khz: 20000,
+        platformLimit: true, tempMc: 60_000, prevGpuTooHot: false
+    )
+    let pPlim = do { try radeon_lib.siDpmPlan(pp, envPlim) } catch _ { return fail("siDpmPlan plimit") }
+    if pPlim.activeLevel().engine10khz != 30_000 { return fail("siDpmPlan plimit 300MHz") }
+
+    // 120 C hot / 90 C cool hysteresis
+    let envHot = radeon_lib.SiEnv(
+        displaysKnown: true, displayCount: 1, blankUs: 600, dispclk10khz: 20000,
+        platformLimit: false, tempMc: 121_000, prevGpuTooHot: false
+    )
+    let pHot = do { try radeon_lib.siDpmPlan(pp, envHot) } catch _ { return fail("siDpmPlan hot") }
+    if !pHot.gpuTooHot || pHot.activeLevel().engine10khz != 30_000 { return fail("siDpmPlan hot clamp") }
+    let envWarm = radeon_lib.SiEnv(
+        displaysKnown: true, displayCount: 1, blankUs: 600, dispclk10khz: 20000,
+        platformLimit: false, tempMc: 95_000, prevGpuTooHot: true
+    )
+    let pWarm = do { try radeon_lib.siDpmPlan(pp, envWarm) } catch _ { return fail("siDpmPlan warm") }
+    if !pWarm.gpuTooHot || pWarm.activeLevel().engine10khz != 30_000 { return fail("siDpmPlan hysteresis") }
+
+    // 450 us vblank threshold disables memory clock switching
+    let envShortBlank = radeon_lib.SiEnv(
+        displaysKnown: true, displayCount: 1, blankUs: 300, dispclk10khz: 20000,
+        platformLimit: false, tempMc: 60_000, prevGpuTooHot: false
+    )
+    let pSb = do { try radeon_lib.siDpmPlan(pp, envShortBlank) } catch _ { return fail("siDpmPlan short blank") }
+    if !pSb.memSwitchingOff { return fail("siDpmPlan short blank memSwitchingOff") }
+
+    // RadeonSim: Raphael PM4 WRITE_DATA + SDMA5 COPY + hang & ring reset + Mode-2 chip reset
+    var rsim = sim.RadeonSim.empty()
+    sim.simInit(&rsim, part: radeon_lib.Part.raphael)
+    var tbl = FlatTables.empty()
+    var mem = FlatMem.empty()
+    let root = if let r = tbl.allocTable(4096) { r } else { return fail("sim alloc root") }
+    let fl = radeon_lib.VmFlags(
+        readable: true, writeable: true, executable: true,
+        system: false, snooped: false, mtype: radeon_lib.Mtype.nc
+    )
+    let pages: [4]UInt64 = [0x0000, 0x1000, 0x2000, 0x3000]
+    let mapOk = do {
+        try radeon_lib.vm4MapPages(&tbl, root: root, va: 0x10_0000, addrs: pages.span(), flags: fl, allowLargePde: false, tablesInSystem: false)
+        true
+    } catch _ { false }
+    if !mapOk { return fail("sim vm4MapPages") }
+
+    // Build PM4 IB at VA 0x10_0000 writing 0xCAFEBABE to VA 0x10_1000
+    var pkts: [16]UInt32 = [0; 16]
+    var pSp = pkts.mutSpan()
+    let nDw = radeon_lib.pm4WriteData32(&pSp, compute: false, dstVa: 0x10_1000, value: 0xcafe_babe)
+    writeDwords(&mem, 0, false, pkts.span(), nDw)
+
+    let r1 = sim.simSubmit(&rsim, tbl, &mem, ring: sim.SIM_RING_GFX, vmRoot: root, ibVa: 0x10_0000, ibBytes: (nDw * 4).to[UInt32](), seq: 1, maxSteps: 64)
+    if r1.status != sim.ExecStatus.done { return fail("sim pm4 submit") }
+    if getU32Mem(mem, 0x1000, false) != 0xcafe_babe { return fail("sim pm4 write value") }
+    if sim.simIhPop(&rsim) == nil { return fail("sim ih pop") }
+
+    // SDMA5 COPY from 0x10_1000 to 0x10_2000
+    var spkts: [16]UInt32 = [0; 16]
+    var sSp = spkts.mutSpan()
+    let sDw = radeon_lib.sdma5Copy(&sSp, srcVa: 0x10_1000, dstVa: 0x10_2000, bytes: 4)
+    writeDwords(&mem, 0x0400, false, spkts.span(), sDw)
+    let r2 = sim.simSubmit(&rsim, tbl, &mem, ring: sim.SIM_RING_DMA0, vmRoot: root, ibVa: 0x10_0400, ibBytes: (sDw * 4).to[UInt32](), seq: 1, maxSteps: 64)
+    if r2.status != sim.ExecStatus.done { return fail("sim sdma5 copy") }
+    if getU32Mem(mem, 0x2000, false) != 0xcafe_babe { return fail("sim sdma5 copy value") }
+
+    // Hang via PM4 WAIT_REG_MEM on 0x10_3000 == 0x12345678 (never satisfied)
+    var hpkts: [16]UInt32 = [0; 16]
+    var hSp = hpkts.mutSpan()
+    let hDw = radeon_lib.pm4WaitMemEq(&hSp, compute: false, va: 0x10_3000, ref: 0x1234_5678, mask: 0xffff_ffff, interval: 10)
+    writeDwords(&mem, 0x0800, false, hpkts.span(), hDw)
+    let r3 = sim.simSubmit(&rsim, tbl, &mem, ring: sim.SIM_RING_GFX, vmRoot: root, ibVa: 0x10_0800, ibBytes: (hDw * 4).to[UInt32](), seq: 2, maxSteps: 16)
+    if r3.status != sim.ExecStatus.stalled { return fail("sim hang expected stalled") }
+    if !sim.simRingReset(&rsim, ring: sim.SIM_RING_GFX) { return fail("simRingReset") }
+    if sim.simChipReset(&rsim, kind: sim.ResetKind.mode2, forceVramLost: false) { return fail("simChipReset mode2 lost vram") }
+    if rsim.vramLostCount != 0 { return fail("mode2 should preserve vram") }
+    if !sim.simChipReset(&rsim, kind: sim.ResetKind.mode1, forceVramLost: false) { return fail("simChipReset mode1 should lose vram") }
+    if rsim.vramLostCount != 1 { return fail("mode1 should increment vramLostCount") }
+
+    // SI Tahiti RadeonSim: 2-level GPUVM + SI DMA WRITE + COPY + plimit
+    var ssim = sim.RadeonSim.empty()
+    sim.simInit(&ssim, part: radeon_lib.Part.tahiti)
+    var stbl = FlatTables.empty()
+    var smem = FlatMem.empty()
+    let sdir = if let r = stbl.allocTable(4096) { r } else { return fail("si alloc dir") }
+    let smapOk = do {
+        try radeon_lib.vm2MapPages(&stbl, dir: sdir, va: 0x20_0000, addrs: pages.span(), flags: fl)
+        true
+    } catch _ { false }
+    if !smapOk { return fail("si vm2MapPages") }
+    var sipkts: [16]UInt32 = [0; 16]
+    var siSp = sipkts.mutSpan()
+    let siDw = radeon_lib.sidmaWrite32(&siSp, dstVa: 0x20_1000, value: 0xdead_f00d)
+    writeDwords(&smem, 0, false, sipkts.span(), siDw)
+    let r4 = sim.simSubmit(&ssim, stbl, &smem, ring: sim.SIM_RING_DMA0, vmRoot: sdir, ibVa: 0x20_0000, ibBytes: (siDw * 4).to[UInt32](), seq: 1, maxSteps: 64)
+    if r4.status != sim.ExecStatus.done { return fail("si sidma write") }
+    if getU32Mem(smem, 0x1000, false) != 0xdead_f00d { return fail("si sidma write value") }
+    sim.simSetPlatformLimit(&ssim, on: true)
+    if sim.simSensor(ssim, sensor: sim.SENSOR_GFX_SCLK) != 300 { return fail("si plimit 300MHz") }
+    sim.simSetPlatformLimit(&ssim, on: false)
+    if sim.simSensor(ssim, sensor: sim.SENSOR_GFX_SCLK) != 850 { return fail("si plimit restore 850MHz") }
+
+    // IH 5.2.1 round-trip
+    let ih = radeon_lib.IhEntry(clientId: 0x14, srcId: 0xb5, ringId: 2, vmid: 1, timestamp: 0x1234_5678_9abc, srcData: [0x1111, 0x2222, 0, 0])
+    let raw = radeon_lib.ihEncode(ih)
+    let dec = radeon_lib.ihDecode(raw.span())
+    if dec.clientId != ih.clientId || dec.srcId != ih.srcId || dec.srcData[0] != ih.srcData[0] || dec.srcData[1] != ih.srcData[1] {
+        return fail("ih encode/decode round-trip")
+    }
+    0
+}
+
+// MARK: - 50,000-Iteration Fuzz Campaign
+
+func xorshift64(_ s: inout UInt64) -> UInt64 {
+    var x = s
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    s = x
+    x
+}
+
+func runFuzz50k() -> Int32 {
+    var rng: UInt64 = 0x5241_4445_4f4e_4735
+    let pp = radeon_lib.siD700DefaultPp()
+    var vram = radeon_lib.Vram.empty()
+    let mb: UInt64 = 1024 * 1024
+    radeon_lib.vramInit(&vram, nearStart: 0, nearEnd: 256 * mb, farStart: 256 * mb, farEnd: 1024 * mb)
+    var allocs: [8]radeon_lib.VramAlloc = [radeon_lib.VramAlloc(offset: 0, bytes: 0, isFar: false); 8]
+    var used: [8]Bool = [false; 8]
+
+    var smallBuf: [128]UInt8 = [0; 128]
+    var disc = radeon_lib.Discovery.empty()
+    var rsim = sim.RadeonSim.empty()
+    sim.simInit(&rsim, part: radeon_lib.Part.raphael)
+    var tbl = FlatTables.empty()
+    var mem = FlatMem.empty()
+    let root = if let r = tbl.allocTable(4096) { r } else { return fail("fuzz alloc root") }
+    let fl = radeon_lib.VmFlags(
+        readable: true, writeable: true, executable: true,
+        system: false, snooped: false, mtype: radeon_lib.Mtype.nc
+    )
+    let pages: [2]UInt64 = [0x0000, 0x1000]
+    let _ = do { try radeon_lib.vm4MapPages(&tbl, root: root, va: 0x10_0000, addrs: pages.span(), flags: fl, allowLargePde: false, tablesInSystem: false); true } catch _ { false }
+
+    var iter: Int = 0
+    while iter < 50_000 {
+        let r = xorshift64(&rng)
+        let mode = (r % 6).to[Int]()
+        if mode == 0 {
+            // Fuzz IP Discovery parser with mutated bytes (must never panic)
+            var j: Int = 0
+            while j < 128 {
+                smallBuf[j] = ((xorshift64(&rng) >> 8) & 0xff).toWrapping[UInt8]()
+                j = j &+ 1
+            }
+            let _ = do { try radeon_lib.discoveryParse(smallBuf.span(), &disc); true } catch _ { false }
+        } else if mode == 1 {
+            // Fuzz VFCT & VBIOS parsers
+            var j: Int = 0
+            while j < 128 {
+                smallBuf[j] = (xorshift64(&rng) & 0xff).toWrapping[UInt8]()
+                j = j &+ 1
+            }
+            let _ = do {
+                let _ = try radeon_lib.vfctFind(smallBuf.span(), target: radeon_lib.PciBdf(vendor: 0x1002, device: 0x6798, bus: 2, dev: 0, function: 0))
+                true
+            } catch _ { false }
+            let _ = do { let _ = try radeon_lib.vbiosParse(smallBuf.span()); true } catch _ { false }
+        } else if mode == 2 {
+            // Fuzz VRAM take/give + invariant check
+            let slot = ((r >> 8) & 7).to[Int]()
+            if used[slot] {
+                radeon_lib.vramGive(&vram, allocs[slot])
+                used[slot] = false
+            } else {
+                let sz = (((r >> 16) & 15) + 1) * 4096
+                let reach = if ((r >> 24) & 1) == 0 { radeon_lib.Reach.needed } else { radeon_lib.Reach.never }
+                if let a = radeon_lib.vramTake(&vram, bytes: sz, align: 4096, reach: reach) {
+                    allocs[slot] = a
+                    used[slot] = true
+                }
+            }
+        } else if mode == 3 {
+            // Fuzz SI DPM planner under random thermal/display/plimit inputs
+            let env = radeon_lib.SiEnv(
+                displaysKnown: ((r >> 4) & 1) != 0,
+                displayCount: ((r >> 5) & 3).to[UInt32](),
+                blankUs: ((r >> 8) & 1023).to[UInt32](),
+                dispclk10khz: (((r >> 18) & 0x3fff) * 10).to[UInt32](),
+                platformLimit: ((r >> 32) & 1) != 0,
+                tempMc: (30_000 + (((r >> 33) & 127).to[Int32]() * 1000)),
+                prevGpuTooHot: ((r >> 40) & 1) != 0
+            )
+            let p = do { try radeon_lib.siDpmPlan(pp, env) } catch _ { return fail("fuzz siDpmPlan err") }
+            if env.platformLimit && p.activeLevel().engine10khz > 30_000 {
+                return fail("fuzz plimit violated")
+            }
+        } else if mode == 4 {
+            // Fuzz IB simulator with random dwords (must bound steps & never panic)
+            var j: Int = 0
+            while j < 8 {
+                putU32Mem(&mem, j * 4, false, (xorshift64(&rng) & 0xffff_ffff).toWrapping[UInt32]())
+                j = j &+ 1
+            }
+            let ip = ((r >> 8) % 3).to[UInt32]()
+            let res = sim.simExecIb(&rsim, tbl, &mem, vmRoot: root, ipType: ip, ibVa: 0x10_0000, ibBytes: 32, maxSteps: 8)
+            if res.steps > 8 { return fail("fuzz ib step bound") }
+        } else {
+            // Fuzz GPUVM walk on random VAs
+            let va = (xorshift64(&rng) & 0x0000_ffff_ffff_f000)
+            let _ = radeon_lib.vm4Walk(tbl, root: root, va: va)
+        }
+        iter = iter &+ 1
+    }
+
+    // Drain all remaining VRAM allocations and verify zero leak
+    var k: Int = 0
+    while k < 8 {
+        if used[k] { radeon_lib.vramGive(&vram, allocs[k]); used[k] = false }
+        k = k &+ 1
+    }
+    if vram.nearPool.usedBytes != 0 || vram.farPool.usedBytes != 0 { return fail("fuzz vram leak") }
+    0
+}
+
+public func main() -> Int32 {
+    if testPciAndUapi() != 0 { return 1 }
+    if testDiscoveryAndVbios() != 0 { return 2 }
+    if testGpuvmAndVram() != 0 { return 3 }
+    if testDpmAndSim() != 0 { return 4 }
+    if runFuzz50k() != 0 { return 5 }
+    io.print("VB_HOST_G5_OK (all radeon_lib + RadeonSim unit tests + 50,000-iter fuzz passed)")
+    0
+}
