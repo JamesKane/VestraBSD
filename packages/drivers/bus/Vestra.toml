@@ -18,6 +18,7 @@ sound_lib  = { path = "../../lib/sound" }
 accel_lib   = { path = "../../lib/accel" }
 panthor_lib = { path = "../../lib/panthor" }
 radeon_lib  = { path = "../../lib/radeon" }
+adreno_lib  = { path = "../../lib/adreno" }
 powerlib    = { path = "../../lib/power" }
 arch        = { path = "../../arch" }
 machine    = { path = "../../machine" }
@@ -35,6 +36,7 @@ core       = { path = "../../core" }
 "drivers.sky1_display" = ["src/sky1_display.vst"]
 "drivers.panthor"      = ["src/panthor.vst"]
 "drivers.radeon"       = ["src/radeon.vst"]
+"drivers.adreno"       = ["src/adreno.vst"]
 "drivers.sky1_media"   = ["src/sky1_media.vst"]
 "drivers.virtio_blk"   = ["src/virtio_blk.vst"]
 "drivers.virtio_gpu"   = ["src/virtio_gpu.vst"]

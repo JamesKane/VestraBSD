@@ -1,0 +1,625 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Layer 2 Zero-Unsafe Pure Qualcomm Adreno 690 (`msm`) & SC8280XP MDSS v8.1
+// Display Hardware Engine (Track G6, docs/lld/adreno.md).
+// Cross-checked against AbyssBSD-v2 hardware-verified drivers on Radxa Dragon Q8B:
+//   - Power/GPUCC/GCC CX GDSC + RCG + branch ordering (adreno/hw/src/power.rs)
+//   - GPU SMMUv2 (Arm MMU-500) CB0/CB1 48-bit page tables (adreno/hw/src/smmu.rs)
+//   - GMU firmware block parser, HFI v2 4-dword padded rings, A690 OPPs (hfi.rs, gmu_fw.rs)
+//   - Odd-parity CP PM4 PKT4/PKT7 encoder & Zap PAS 13 (ring.rs, core3d.rs)
+//   - MDSS v8.1 DPU1, Q8B DP AUX (+16 B) & timing (+4 B), widebus, DISP_CC M/N/D, DP TU (dpu/hw/src/regs.rs)
+//   - MIT `msm_drm.h` v1.12/1.13 UAPI constants & validators (uapi.rs)
+
+module adreno_lib
+forbid RawMemory, Mmio, Asm, Extern
+
+import foundation.errno
+
+// MARK: - Adreno 690 (SC8280XP) Hardware Constants
+
+public const ADRENO_CHIP_ID: UInt64          = 0x0000_ffff_0609_0000
+public const ADRENO_GPU_ID: UInt64           = 690
+public const ADRENO_GMEM_SIZE: UInt64        = 4 * 1024 * 1024 // 4 MiB
+public const ADRENO_GMEM_BASE: UInt64        = 0x0100_0000
+public const ADRENO_MAX_FREQ_HZ: UInt64      = 690_000_000
+public const ADRENO_PRIORITIES: UInt64       = 4
+public const ADRENO_VA_START: UInt64         = 0x0000_0001_0000_0000 // 4 GiB
+public const ADRENO_VA_SIZE: UInt64          = 0x0000_ffff_0000_0000 // 48-bit VA - 4 GiB
+public const ADRENO_HBB: UInt64              = 16
+public const ADRENO_UBWC_SWIZZLE: UInt64     = 6
+public const ADRENO_MACROTILE_MODE: UInt64   = 1
+public const ADRENO_UCHE_TRAP_BASE: UInt64   = 0x0001_ffff_ffff_f000
+public const ADRENO_ZAP_PAS_ID: UInt32       = 13
+public const ADRENO_ZAP_MEM_BASE: UInt64     = 0x8bf0_0000
+public const ADRENO_ZAP_MEM_SIZE: UInt64     = 0x2000
+
+// ACPI \_SB.GPU0 (QCOM0636) physical bases (hardware-verified on Q8B)
+public const SC8280XP_MDSS_BASE: UInt64      = 0x0ae0_0000
+public const SC8280XP_GPU_BASE: UInt64       = 0x03d0_0000
+public const SC8280XP_GMU_RES_BASE: UInt64   = 0x03d6_0000 // overlaps GMU (+0xa000) & GPUCC (+0x30000)
+public const SC8280XP_GMU_OFFSET: UInt64     = 0x0000_a000
+public const SC8280XP_GPUCC_OFFSET: UInt64   = 0x0003_0000
+public const SC8280XP_SMMU_BASE: UInt64      = 0x03da_0000
+public const SC8280XP_GSIV_MDSS: UInt32      = 115
+public const SC8280XP_GSIV_GPU_3D: UInt32    = 332
+public const SC8280XP_GSIV_GMU_HFI: UInt32   = 336
+public const SC8280XP_GSIV_GMU_AO: UInt32    = 337
+
+// MARK: - Power State & OOB Kinds
+
+public enum PowerState: UInt8 {
+    case off      = 0
+    case cxOn     = 1
+    case gmuReady = 2
+    case active   = 3
+    case ifpc     = 4
+    case slumber  = 5
+    case fault    = 6
+}
+derive(Eq) for PowerState
+
+public enum OobKind: UInt8 {
+    case gpu         = 1
+    case perfcounter = 3
+}
+derive(Eq) for OobKind
+
+// Hardware-verified GCC & GPUCC offsets (AbyssBSD-v2 power.rs)
+public const GCC_GPLL_GPU_SOURCES: UInt32    = 0x0015_2000 // bits 15, 16
+public const GCC_GPU_CFG_AHB: UInt32         = 0x0017_1004
+public const GCC_DDRSS_GPU_AXI: UInt32       = 0x0017_115c
+public const GCC_GPU_MEMNOC_GFX: UInt32      = 0x0017_1010 // strictly after CX GDSC
+public const GCC_GPU_SNOC_DVM: UInt32        = 0x0017_1020 // GPU SMMU bus clock
+public const GPUCC_CX_GDSC: UInt32           = 0x106c
+public const GPUCC_CX_GDSC_STATUS: UInt32    = 0x1540
+public const GPUCC_GMU_RCG_CMD: UInt32       = 0x1120 // cfg 0x602 = 200 MHz
+public const GPUCC_HUB_RCG_CMD: UInt32       = 0x117c // cfg 0x505 = 200 MHz
+
+// Guard: 3D/GMU/SMMU MMIO requires CX_GDSC (and 3D requires ACTIVE or OOB_GPU).
+public func powerCheckAccess(state: PowerState, is3dCore: Bool, oobGpuHeld: Bool) throws(errno.Errno) {
+    if state == PowerState.off || state == PowerState.fault {
+        throw errno.ENXIO
+    }
+    if is3dCore && state != PowerState.active && !oobGpuHeld {
+        throw errno.ENXIO
+    }
+}
+
+// A690 GX OPP table (9 levels, 0..690 MHz) & CX OPP table (3 levels, 0..500 MHz)
+public const GX_OPP_COUNT: Int = 9
+public const GX_OPP_MHZ: [9]UInt32 = [0, 180, 270, 355, 443, 520, 587, 635, 690]
+public const GX_OPP_LVL: [9]UInt16 = [0, 64, 128, 192, 224, 256, 320, 384, 416]
+public const CX_OPP_COUNT: Int = 3
+public const CX_OPP_MHZ: [3]UInt32 = [0, 200, 500]
+
+public func gxOppFreqMhz(_ level: Int) -> UInt32 {
+    if level < 0 || level >= GX_OPP_COUNT { return 0 }
+    GX_OPP_MHZ[level]
+}
+
+// MARK: - msm v1.12 / v1.13 UAPI Constants (MIT msm_drm.h)
+
+public const MSM_CMD_GET_PARAM: UInt8         = 0x00 // 0x40
+public const MSM_CMD_SET_PARAM: UInt8         = 0x01 // 0x41
+public const MSM_CMD_GEM_NEW: UInt8           = 0x02 // 0x42
+public const MSM_CMD_GEM_INFO: UInt8          = 0x03 // 0x43
+public const MSM_CMD_GEM_CPU_PREP: UInt8      = 0x04 // 0x44
+public const MSM_CMD_GEM_CPU_FINI: UInt8      = 0x05 // 0x45
+public const MSM_CMD_GEM_SUBMIT: UInt8        = 0x06 // 0x46
+public const MSM_CMD_WAIT_FENCE: UInt8        = 0x07 // 0x47
+public const MSM_CMD_GEM_MADVISE: UInt8       = 0x08 // 0x48
+public const MSM_CMD_SUBMITQUEUE_NEW: UInt8   = 0x0a // 0x4a
+public const MSM_CMD_SUBMITQUEUE_CLOSE: UInt8 = 0x0b // 0x4b
+public const MSM_CMD_SUBMITQUEUE_QUERY: UInt8 = 0x0c // 0x4c
+public const MSM_CMD_VM_BIND: UInt8           = 0x0d // 0x4d
+public const MSM_CMD_PERFCNTR_CONFIG: UInt8   = 0x0e // 0x4e
+
+public const MSM_PIPE_3D0: UInt32             = 0x10
+
+public const MSM_PARAM_GPU_ID: UInt32           = 0x01
+public const MSM_PARAM_GMEM_SIZE: UInt32        = 0x02
+public const MSM_PARAM_CHIP_ID: UInt32          = 0x03
+public const MSM_PARAM_MAX_FREQ: UInt32         = 0x04
+public const MSM_PARAM_TIMESTAMP: UInt32        = 0x05
+public const MSM_PARAM_GMEM_BASE: UInt32        = 0x06
+public const MSM_PARAM_PRIORITIES: UInt32       = 0x07
+public const MSM_PARAM_PP_PGTABLE: UInt32       = 0x08
+public const MSM_PARAM_FAULTS: UInt32           = 0x09
+public const MSM_PARAM_SUSPENDS: UInt32         = 0x0a
+public const MSM_PARAM_SYSPROF: UInt32          = 0x0b
+public const MSM_PARAM_COMM: UInt32             = 0x0c
+public const MSM_PARAM_CMDLINE: UInt32          = 0x0d
+public const MSM_PARAM_VA_START: UInt32         = 0x0e
+public const MSM_PARAM_VA_SIZE: UInt32          = 0x0f
+public const MSM_PARAM_HIGHEST_BANK_BIT: UInt32 = 0x10
+public const MSM_PARAM_RAYTRACING: UInt32       = 0x11
+public const MSM_PARAM_UBWC_SWIZZLE: UInt32     = 0x12
+public const MSM_PARAM_MACROTILE_MODE: UInt32   = 0x13
+public const MSM_PARAM_UCHE_TRAP_BASE: UInt32   = 0x14
+public const MSM_PARAM_HAS_PRR: UInt32          = 0x15
+public const MSM_PARAM_EN_VM_BIND: UInt32       = 0x16
+public const MSM_PARAM_AQE: UInt32              = 0x17
+
+public const MSM_INFO_GET_OFFSET: UInt32   = 0x00
+public const MSM_INFO_GET_IOVA: UInt32     = 0x01
+public const MSM_INFO_SET_NAME: UInt32     = 0x02
+public const MSM_INFO_GET_NAME: UInt32     = 0x03
+public const MSM_INFO_SET_IOVA: UInt32     = 0x04
+public const MSM_INFO_GET_FLAGS: UInt32    = 0x05
+public const MSM_INFO_SET_METADATA: UInt32 = 0x06
+public const MSM_INFO_GET_METADATA: UInt32 = 0x07
+
+public const MSM_BO_SCANOUT: UInt32       = 0x0000_0001
+public const MSM_BO_GPU_READONLY: UInt32  = 0x0000_0002
+public const MSM_BO_WC: UInt32            = 0x0002_0000
+
+public const MSM_SUBMIT_CMD_BUF: UInt32             = 1
+public const MSM_SUBMIT_CMD_IB_TARGET_BUF: UInt32   = 2
+public const MSM_SUBMIT_CMD_CTX_RESTORE_BUF: UInt32 = 3
+
+public const MSM_SUBMIT_NO_IMPLICIT: UInt32   = 0x8000_0000
+public const MSM_SUBMIT_FENCE_FD_IN: UInt32   = 0x4000_0000
+public const MSM_SUBMIT_FENCE_FD_OUT: UInt32  = 0x2000_0000
+public const MSM_SUBMIT_SYNCOBJ_IN: UInt32    = 0x0800_0000
+public const MSM_SUBMIT_SYNCOBJ_OUT: UInt32   = 0x0400_0000
+
+public const MSM_VM_BIND_OP_MAP: UInt32   = 1
+public const MSM_VM_BIND_OP_UNMAP: UInt32 = 2
+
+public const MSM_QUEUE_PARAM_FAULTS: UInt32 = 0
+
+public func constantParam(_ param: UInt32) -> UInt64? {
+    if param == MSM_PARAM_GPU_ID { return ADRENO_GPU_ID }
+    if param == MSM_PARAM_GMEM_SIZE { return ADRENO_GMEM_SIZE }
+    if param == MSM_PARAM_CHIP_ID { return ADRENO_CHIP_ID }
+    if param == MSM_PARAM_MAX_FREQ { return ADRENO_MAX_FREQ_HZ }
+    if param == MSM_PARAM_GMEM_BASE { return ADRENO_GMEM_BASE }
+    if param == MSM_PARAM_PRIORITIES { return ADRENO_PRIORITIES }
+    if param == MSM_PARAM_PP_PGTABLE { return 1 }
+    if param == MSM_PARAM_VA_START { return ADRENO_VA_START }
+    if param == MSM_PARAM_VA_SIZE { return ADRENO_VA_SIZE }
+    if param == MSM_PARAM_HIGHEST_BANK_BIT { return ADRENO_HBB }
+    if param == MSM_PARAM_RAYTRACING { return 0 }
+    if param == MSM_PARAM_UBWC_SWIZZLE { return ADRENO_UBWC_SWIZZLE }
+    if param == MSM_PARAM_MACROTILE_MODE { return ADRENO_MACROTILE_MODE }
+    if param == MSM_PARAM_UCHE_TRAP_BASE { return ADRENO_UCHE_TRAP_BASE }
+    if param == MSM_PARAM_HAS_PRR { return 0 }
+    if param == MSM_PARAM_EN_VM_BIND { return 1 }
+    if param == MSM_PARAM_AQE { return 0 }
+    nil
+}
+
+// MARK: - Little-Endian Helpers
+
+func rdLe32(_ s: Span[UInt8], _ off: Int) -> UInt32 {
+    if off < 0 || off &+ 4 > s.count { return 0 }
+    let b0 = (s.get(off) ?? 0).to[UInt32]()
+    let b1 = (s.get(off &+ 1) ?? 0).to[UInt32]()
+    let b2 = (s.get(off &+ 2) ?? 0).to[UInt32]()
+    let b3 = (s.get(off &+ 3) ?? 0).to[UInt32]()
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+func wrLe32(_ out: inout MutSpan[UInt8], _ off: Int, _ v: UInt32) {
+    if off >= 0 && off &+ 4 <= out.count {
+        out[off] = (v & 0xff).toWrapping[UInt8]()
+        out[off &+ 1] = ((v >> 8) & 0xff).toWrapping[UInt8]()
+        out[off &+ 2] = ((v >> 16) & 0xff).toWrapping[UInt8]()
+        out[off &+ 3] = ((v >> 24) & 0xff).toWrapping[UInt8]()
+    }
+}
+
+// MARK: - GPU SMMUv2 (Arm MMU-500) 4-Level 48-Bit Page Tables (CB0 / CB1)
+
+public const SMMU_PAGE: UInt64       = 4096
+public const SMMU_VA_MASK: UInt64    = 0x0000_ffff_ffff_f000
+public const SMMU_PA_LIMIT: UInt64   = 1 << 36 // 36-bit PA reach
+public const SMMU_DESC_VALID: UInt64 = 1 << 0
+public const SMMU_DESC_TABLE: UInt64 = 1 << 1 // L0..L2 table / L3 page
+public const SMMU_DESC_AF: UInt64    = 1 << 10
+public const SMMU_DESC_AP_RO: UInt64 = 1 << 7
+public const SMMU_DESC_AP_EL0: UInt64 = 1 << 6
+public const SMMU_DESC_PXN: UInt64   = 1 << 53
+public const SMMU_DESC_UXN: UInt64   = 1 << 54
+public const SMMU_ADDR_MASK: UInt64  = 0x0000_ffff_ffff_f000
+
+// Hardware-verified SMMU CB0/CB1 registers (AbyssBSD-v2 smmu.rs)
+public const SMMU_TCR_SPLIT: UInt32  = 0xb510_3510
+public const SMMU_TCR_SINGLE: UInt32 = 0x0080_3510
+public const SMMU_MAIR0: UInt32      = 0xbbff_4400
+public const SMMU_MAIR1: UInt32      = 0x0044_f004
+public const SMMU_SID_GPU0: UInt16   = 0x0000
+public const SMMU_SID_GPU1: UInt16   = 0x0001
+public const SMMU_SID_GMU: UInt16    = 0x0005
+public const SMMU_SID_MASK: UInt16   = 0x0c00
+
+public protocol SmmuTables {
+    inout func allocTable(_ bytes: Int) -> UInt64?
+    func readDesc(_ tableAddr: UInt64, _ idx: Int) -> UInt64
+    inout func writeDesc(_ tableAddr: UInt64, _ idx: Int, _ desc: UInt64)
+}
+
+public struct SmmuWalk {
+    public var pa: UInt64
+    public var pte: UInt64
+    public var readOnly: Bool
+}
+
+public func smmuMakePte(pa: UInt64, readOnly: Bool, privileged: Bool, exec: Bool) -> UInt64 {
+    var d = (pa & SMMU_ADDR_MASK) | SMMU_DESC_VALID | SMMU_DESC_TABLE | SMMU_DESC_AF
+    if readOnly { d = d | SMMU_DESC_AP_RO }
+    if !privileged { d = d | SMMU_DESC_AP_EL0 }
+    if !exec { d = d | SMMU_DESC_PXN | SMMU_DESC_UXN }
+    d
+}
+
+public func smmuMapPages[T: SmmuTables](
+    _ t: inout T,
+    root: UInt64,
+    va: UInt64,
+    addrs: Span[UInt64],
+    readOnly: Bool,
+    privileged: Bool
+) throws(errno.Errno) {
+    if addrs.count == 0 || (va & 0xfff) != 0 { throw errno.EINVAL }
+    var i: Int = 0
+    while i < addrs.count {
+        let curVa = (va &+ (i.to[UInt64]() * SMMU_PAGE)) & SMMU_VA_MASK
+        let pa = addrs.get(i) ?? 0
+        if (pa & 0xfff) != 0 || pa >= SMMU_PA_LIMIT { throw errno.EINVAL }
+        let idx0 = ((curVa >> 39) & 0x1ff).to[Int]()
+        let idx1 = ((curVa >> 30) & 0x1ff).to[Int]()
+        let idx2 = ((curVa >> 21) & 0x1ff).to[Int]()
+        let idx3 = ((curVa >> 12) & 0x1ff).to[Int]()
+
+        var l1 = t.readDesc(root, idx0)
+        if (l1 & SMMU_DESC_VALID) == 0 {
+            let nt = if let a = t.allocTable(4096) { a } else { throw errno.ENOMEM }
+            l1 = (nt & SMMU_ADDR_MASK) | SMMU_DESC_VALID | SMMU_DESC_TABLE
+            t.writeDesc(root, idx0, l1)
+        }
+        let l1Base = l1 & SMMU_ADDR_MASK
+
+        var l2 = t.readDesc(l1Base, idx1)
+        if (l2 & SMMU_DESC_VALID) == 0 {
+            let nt = if let a = t.allocTable(4096) { a } else { throw errno.ENOMEM }
+            l2 = (nt & SMMU_ADDR_MASK) | SMMU_DESC_VALID | SMMU_DESC_TABLE
+            t.writeDesc(l1Base, idx1, l2)
+        }
+        let l2Base = l2 & SMMU_ADDR_MASK
+
+        var l3 = t.readDesc(l2Base, idx2)
+        if (l3 & SMMU_DESC_VALID) == 0 {
+            let nt = if let a = t.allocTable(4096) { a } else { throw errno.ENOMEM }
+            l3 = (nt & SMMU_ADDR_MASK) | SMMU_DESC_VALID | SMMU_DESC_TABLE
+            t.writeDesc(l2Base, idx2, l3)
+        }
+        let l3Base = l3 & SMMU_ADDR_MASK
+
+        t.writeDesc(l3Base, idx3, smmuMakePte(pa: pa, readOnly: readOnly, privileged: privileged, exec: privileged))
+        i = i &+ 1
+    }
+}
+
+public func smmuUnmap[T: SmmuTables](_ t: inout T, root: UInt64, va: UInt64, bytes: UInt64) throws(errno.Errno) {
+    if bytes == 0 || (va & 0xfff) != 0 || (bytes & 0xfff) != 0 { throw errno.EINVAL }
+    let pages = (bytes / SMMU_PAGE).to[Int]()
+    var i: Int = 0
+    while i < pages {
+        let curVa = (va &+ (i.to[UInt64]() * SMMU_PAGE)) & SMMU_VA_MASK
+        let l1 = t.readDesc(root, ((curVa >> 39) & 0x1ff).to[Int]())
+        if (l1 & SMMU_DESC_VALID) != 0 {
+            let l2 = t.readDesc(l1 & SMMU_ADDR_MASK, ((curVa >> 30) & 0x1ff).to[Int]())
+            if (l2 & SMMU_DESC_VALID) != 0 {
+                let l3 = t.readDesc(l2 & SMMU_ADDR_MASK, ((curVa >> 21) & 0x1ff).to[Int]())
+                if (l3 & SMMU_DESC_VALID) != 0 {
+                    t.writeDesc(l3 & SMMU_ADDR_MASK, ((curVa >> 12) & 0x1ff).to[Int](), 0)
+                }
+            }
+        }
+        i = i &+ 1
+    }
+}
+
+public func smmuWalk[T: SmmuTables](_ t: T, root: UInt64, va: UInt64) -> SmmuWalk? {
+    let curVa = va & SMMU_VA_MASK
+    let l1 = t.readDesc(root, ((curVa >> 39) & 0x1ff).to[Int]())
+    if (l1 & SMMU_DESC_VALID) == 0 { return nil }
+    let l2 = t.readDesc(l1 & SMMU_ADDR_MASK, ((curVa >> 30) & 0x1ff).to[Int]())
+    if (l2 & SMMU_DESC_VALID) == 0 { return nil }
+    let l3 = t.readDesc(l2 & SMMU_ADDR_MASK, ((curVa >> 21) & 0x1ff).to[Int]())
+    if (l3 & SMMU_DESC_VALID) == 0 { return nil }
+    let pte = t.readDesc(l3 & SMMU_ADDR_MASK, ((curVa >> 12) & 0x1ff).to[Int]())
+    if (pte & SMMU_DESC_VALID) == 0 { return nil }
+    SmmuWalk(pa: (pte & SMMU_ADDR_MASK) | (va & 0xfff), pte: pte, readOnly: (pte & SMMU_DESC_AP_RO) != 0)
+}
+
+// MARK: - GMU Firmware Block Parser (`a660_gmu.bin`) & HFI v2 Codec
+
+public const GMU_FW_BLOCK_HDR: Int = 12 // size(u32), addr(u32), type(u32)
+public const GMU_FW_INIT_OK: UInt32 = 0x100
+public const GMU_FW_VERSION_Q8B: UInt32 = 0x3001_000a // v3.1.10
+
+public struct GmuFwSummary {
+    public var blockCount: Int
+    public var totalPayloadBytes: Int
+    public var firstAddr: UInt32
+}
+
+public func gmuFwParse(_ fw: Span[UInt8]) throws(errno.Errno) -> GmuFwSummary {
+    if fw.count < GMU_FW_BLOCK_HDR { throw errno.EINVAL }
+    var off: Int = 0
+    var blocks: Int = 0
+    var payload: Int = 0
+    var firstAddr: UInt32 = 0
+    while off + GMU_FW_BLOCK_HDR <= fw.count {
+        let sz = rdLe32(fw, off).to[Int]()
+        let addr = rdLe32(fw, off + 4)
+        let _ = rdLe32(fw, off + 8)
+        if sz == 0 { break }
+        if (sz & 3) != 0 || sz > fw.count - (off + GMU_FW_BLOCK_HDR) {
+            throw errno.EINVAL
+        }
+        if blocks == 0 { firstAddr = addr }
+        blocks = blocks &+ 1
+        payload = payload &+ sz
+        off = off + GMU_FW_BLOCK_HDR + sz
+        if blocks > 64 { throw errno.EINVAL }
+    }
+    if blocks == 0 { throw errno.EINVAL }
+    GmuFwSummary(blockCount: blocks, totalPayloadBytes: payload, firstAddr: firstAddr)
+}
+
+public func gmuFwBuildSynth(_ out: inout MutSpan[UInt8]) -> Int {
+    if out.count < 40 { return 0 }
+    // Block 0: 16-byte ITCM payload at 0x4000, type 1; followed by 0-size terminator
+    wrLe32(&out, 0, 16)
+    wrLe32(&out, 4, 0x4000)
+    wrLe32(&out, 8, 1)
+    wrLe32(&out, 12, GMU_FW_VERSION_Q8B)
+    wrLe32(&out, 16, 0x1122_3344)
+    wrLe32(&out, 20, 0x5566_7788)
+    wrLe32(&out, 24, 0x99aa_bbcc)
+    wrLe32(&out, 28, 0)
+    wrLe32(&out, 32, 0)
+    wrLe32(&out, 36, 0)
+    40
+}
+
+// HFI v2 4-dword padded packet codec (AbyssBSD-v2 hfi.rs)
+public const HFI_PAD_WORD: UInt32     = 0xfafa_fafa
+public const HFI_MSG_PERF_TABLE: UInt8 = 4
+public const HFI_MSG_BW_TABLE: UInt8   = 3
+public const HFI_MSG_FEATURE_CTRL: UInt8 = 11
+public const HFI_MSG_CORE_FW_START: UInt8 = 14
+public const HFI_MSG_START: UInt8      = 10
+public const HFI_MSG_GX_VOTE: UInt8    = 30
+public const HFI_MSG_PREP_SLUMBER: UInt8 = 33
+
+public func hfiHeader(msgId: UInt8, sizeWords: UInt8, msgType: UInt8, seqNum: UInt16) -> UInt32 {
+    msgId.to[UInt32]()
+        | (sizeWords.to[UInt32]() << 8)
+        | ((msgType & 0xf).to[UInt32]() << 16)
+        | ((seqNum & 0xfff).to[UInt32]() << 20)
+}
+
+// Encodes an HFI message and pads to a 4-dword boundary with 0xFAFA_FAFA.
+public func hfiEncodePadded(
+    _ out: inout MutSpan[UInt32],
+    msgId: UInt8,
+    seqNum: UInt16,
+    payload: Span[UInt32]
+) -> Int {
+    let rawWords = 1 + payload.count
+    let padded = (rawWords + 3) & ~3
+    if padded > out.count || rawWords > 255 { return 0 }
+    out[0] = hfiHeader(msgId: msgId, sizeWords: rawWords.toWrapping[UInt8](), msgType: 0, seqNum: seqNum)
+    var i: Int = 0
+    while i < payload.count {
+        out[1 + i] = payload.get(i) ?? 0
+        i = i &+ 1
+    }
+    var p = rawWords
+    while p < padded {
+        out[p] = HFI_PAD_WORD
+        p = p &+ 1
+    }
+    padded
+}
+
+public struct HfiDecoded {
+    public var msgId: UInt8
+    public var sizeWords: UInt8
+    public var seqNum: UInt16
+}
+
+public func hfiDecodeHeader(_ hdr: UInt32) throws(errno.Errno) -> HfiDecoded {
+    let sz = ((hdr >> 8) & 0xff).toWrapping[UInt8]()
+    if sz == 0 || sz > 64 { throw errno.EINVAL }
+    HfiDecoded(
+        msgId: (hdr & 0xff).toWrapping[UInt8](),
+        sizeWords: sz,
+        seqNum: ((hdr >> 20) & 0xfff).toWrapping[UInt16]()
+    )
+}
+
+// MARK: - Odd-Parity CP PM4 Packet Encoder (PKT4 / PKT7, AbyssBSD-v2 ring.rs)
+
+public const CP_RB_CNTL_VALUE: UInt32    = 0x0000_020c
+public const CP_WAIT_REG_MEM: UInt8      = 0x3c
+public const CP_MEM_WRITE: UInt8         = 0x3d
+public const CP_REG_TO_MEM: UInt8        = 0x3e
+public const CP_INDIRECT_BUFFER: UInt8   = 0x3f
+public const CP_EVENT_WRITE: UInt8       = 0x46
+public const CP_ME_INIT: UInt8           = 0x48
+public const CP_SMMU_TABLE_UPDATE: UInt8 = 0x53
+public const CP_SET_PROTECTED_MODE: UInt8 = 0x5f
+public const CP_SET_SECURE_MODE: UInt8   = 0x66
+
+func oddParity(_ v: UInt32) -> UInt32 {
+    var x = v
+    var ones: UInt32 = 0
+    while x != 0 {
+        ones = ones &+ (x & 1)
+        x = x >> 1
+    }
+    (ones &+ 1) & 1
+}
+
+public func pm4Pkt4(reg: UInt32, count: UInt8) -> UInt32 {
+    let r = reg & 0x3_ffff
+    let c = (count & 0x7f).to[UInt32]()
+    0x4000_0000 | (oddParity(r) << 27) | (r << 8) | (oddParity(c) << 7) | c
+}
+
+public func pm4Pkt7(opcode: UInt8, count: UInt16) -> UInt32 {
+    let op = (opcode & 0x7f).to[UInt32]()
+    let c = (count & 0x7fff).to[UInt32]()
+    0x7000_0000 | (oddParity(op) << 23) | (op << 16) | (oddParity(c) << 15) | c
+}
+
+public func pm4VerifyPkt7(_ hdr: UInt32) -> Bool {
+    if (hdr >> 28) != 7 { return false }
+    let op = (hdr >> 16) & 0x7f
+    let pOp = (hdr >> 23) & 1
+    let cnt = hdr & 0x7fff
+    let pCnt = (hdr >> 15) & 1
+    pOp == oddParity(op) && pCnt == oddParity(cnt)
+}
+
+public func pm4MemWrite32(_ out: inout MutSpan[UInt32], dstVa: UInt64, value: UInt32) -> Int {
+    if out.count < 4 { return 0 }
+    out[0] = pm4Pkt7(opcode: CP_MEM_WRITE, count: 3)
+    out[1] = (dstVa & 0xffff_ffff).toWrapping[UInt32]()
+    out[2] = (dstVa >> 32).toWrapping[UInt32]()
+    out[3] = value
+    4
+}
+
+public func pm4WaitMemEq(_ out: inout MutSpan[UInt32], va: UInt64, ref: UInt32, mask: UInt32) -> Int {
+    if out.count < 7 { return 0 }
+    out[0] = pm4Pkt7(opcode: CP_WAIT_REG_MEM, count: 6)
+    out[1] = 3 | (1 << 4) // EQ, mem_space
+    out[2] = (va & 0xffff_ffff).toWrapping[UInt32]()
+    out[3] = (va >> 32).toWrapping[UInt32]()
+    out[4] = ref
+    out[5] = mask
+    out[6] = 10
+    7
+}
+
+public func pm4IndirectBuffer(_ out: inout MutSpan[UInt32], ibVa: UInt64, words: UInt32) -> Int {
+    if out.count < 4 { return 0 }
+    out[0] = pm4Pkt7(opcode: CP_INDIRECT_BUFFER, count: 3)
+    out[1] = (ibVa & 0xffff_ffff).toWrapping[UInt32]()
+    out[2] = (ibVa >> 32).toWrapping[UInt32]()
+    out[3] = words
+    4
+}
+
+public func pm4LeaveSecureMode(_ out: inout MutSpan[UInt32]) -> Int {
+    if out.count < 2 { return 0 }
+    out[0] = pm4Pkt7(opcode: CP_SET_SECURE_MODE, count: 1)
+    out[1] = 0
+    2
+}
+
+// MARK: - SC8280XP MDSS v8.1 Display, Widebus, DISP_CC M/N/D, & DP TU Solver
+
+public const MDSS_HW_VERSION_Q8B: UInt32     = 0x8000_0000
+public const MDSS_DPU_OFF: UInt32            = 0x1000
+public const MDSS_INTR_EN: UInt32            = 0x1010 // Q8B hardware-verified
+public const MDSS_INTR_STATUS: UInt32        = 0x1014 // Q8B hardware-verified
+public const MDSS_INTR_CLEAR: UInt32         = 0x1018
+public const MDSS_INTF6_FRAME_BIT: UInt32    = 1 << 17
+public const MDSS_CTL2_OFF: UInt32           = 0x18000 // DPU + 0x17000
+public const MDSS_VIG2_OFF: UInt32           = 0x09000 // DPU + 0x8000
+public const MDSS_VIG2_FLUSH_BIT: UInt32     = 1 << 2
+public const MDSS_SSPP_SRC0_ADDR: UInt32     = 0x14
+public const MDSS_SSPP_YSTRIDE0: UInt32      = 0x24
+public const MDSS_SSPP_FORMAT_BGRX: UInt32   = 0x0002_36ff
+public const MDSS_UEFI_FB_PA: UInt64         = 0xc620_0000
+public const MDSS_SSPP_ADDR_LIMIT: UInt64    = 0x0000_0001_0000_0000 // strictly < 4 GiB
+
+// Q8B hardware-verified DP2 offsets (+16 B AUX, +4 B timing)
+public const MDSS_DP2_OFF: UInt32            = 0x9a000
+public const DP_AUX_CTRL_Q8B: UInt32         = 0x230
+public const DP_AUX_DATA_Q8B: UInt32         = 0x234
+public const DP_AUX_TRANS_CTRL_Q8B: UInt32   = 0x238
+public const DP_AUX_STATUS_Q8B: UInt32       = 0x244
+public const DP_AUX_NATIVE_DONE_Q8B: UInt32  = 1 << 3
+public const DP_TOTAL_HOR_VER_Q8B: UInt32    = 0x41c
+public const DP_ACTIVE_HOR_VER_Q8B: UInt32   = 0x428
+
+public enum DpRate: UInt8 {
+    case rbr  = 0 // 162,000 kHz
+    case hbr  = 1 // 270,000 kHz
+    case hbr2 = 2 // 540,000 kHz
+    case hbr3 = 3 // 810,000 kHz
+}
+derive(Eq) for DpRate
+
+public func dpRateKhz(_ r: DpRate) -> UInt32 {
+    if r == DpRate.rbr { return 162_000 }
+    if r == DpRate.hbr { return 270_000 }
+    if r == DpRate.hbr2 { return 540_000 }
+    810_000
+}
+
+// Validates SSPP 32-bit (< 4 GiB) scanout constraint and 2-pixel widebus timing.
+public func mdssValidateFlip(pa: UInt64, width: UInt32, height: UInt32, stride: UInt32, interlaced: Bool) throws(errno.Errno) {
+    if pa >= MDSS_SSPP_ADDR_LIMIT { throw errno.EINVAL }
+    if interlaced || width == 0 || height == 0 || width > 2560 || (width & 1) != 0 {
+        throw errno.EINVAL
+    }
+    if stride < width * 4 { throw errno.EINVAL }
+}
+
+// DISP_CC rational M/N/D pixel clock solver (widebus runs at pclk/2 from 1350 MHz source).
+public struct DispCcMnd {
+    public var m: UInt32
+    public var n: UInt32
+    public var d2: UInt32
+}
+
+func gcd32(_ aIn: UInt32, _ bIn: UInt32) -> UInt32 {
+    var a = aIn
+    var b = bIn
+    while b != 0 {
+        let t = a % b
+        a = b
+        b = t
+    }
+    if a == 0 { 1 } else { a }
+}
+
+public func dispCcSolveMnd(pixelClkKhz: UInt32, srcClkKhz: UInt32, widebus: Bool) throws(errno.Errno) -> DispCcMnd {
+    if pixelClkKhz == 0 || srcClkKhz == 0 { throw errno.EINVAL }
+    let target = if widebus { pixelClkKhz / 2 } else { pixelClkKhz }
+    if target == 0 || target > srcClkKhz { throw errno.EINVAL }
+    let g = gcd32(target, srcClkKhz)
+    let m = target / g
+    let n = srcClkKhz / g
+    DispCcMnd(m: m, n: n, d2: n)
+}
+
+// DP Transfer Unit (TU = 64) integer solver (valid symbols per TU, zero float).
+public struct DpTuResult {
+    public var tuSize: UInt32
+    public var validBoundaryLink: UInt32
+    public var delayStartLink: UInt32
+}
+
+public func dpSolveTu(pixelClkKhz: UInt32, bpp: UInt32, rate: DpRate, lanes: UInt32) throws(errno.Errno) -> DpTuResult {
+    if pixelClkKhz == 0 || bpp == 0 || lanes == 0 || lanes > 4 { throw errno.EINVAL }
+    let linkKhz = dpRateKhz(rate)
+    let reqBitsPerSec = pixelClkKhz.to[UInt64]() * bpp.to[UInt64]()
+    let availBitsPerSec = linkKhz.to[UInt64]() * lanes.to[UInt64]() * 8
+    if reqBitsPerSec > availBitsPerSec { throw errno.EINVAL }
+    let tu: UInt64 = 64
+    var valid = ((reqBitsPerSec * tu) + availBitsPerSec - 1) / availBitsPerSec
+    if valid < 1 { valid = 1 }
+    if valid > tu { valid = tu }
+    DpTuResult(tuSize: 64, validBoundaryLink: valid.toWrapping[UInt32](), delayStartLink: 16)
+}

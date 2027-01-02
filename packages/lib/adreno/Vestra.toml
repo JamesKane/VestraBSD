@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: BSD-2-Clause
+# Copyright (c) 2026, James R Kane
+#
+# Layer 2 Zero-Unsafe Pure Qualcomm Adreno 690 (`msm`) & SC8280XP MDSS v8.1
+# Display Hardware Engine & Register-Faithful Simulator (Track G6,
+# docs/lld/adreno.md). Cross-checked against AbyssBSD-v2 hardware-verified
+# drivers (`drivers/gpu/qualcomm/{adreno,dpu}/hw`).
+
+[package]
+name = "adreno_lib"
+targets = ["vestrabsd-amd64", "vestrabsd-arm64", "vestrabsd-riscv64"]
+forbid = ["RawMemory", "Mmio", "Asm", "Extern"]
+
+[dependencies]
+platform   = { path = "../../platform" }
+foundation = { path = "../../foundation" }
+
+[modules]
+"adreno_lib"     = ["src/adreno.vst"]
+"adreno_lib.sim" = ["src/sim.vst"]
+
+[build]
+nofp = true

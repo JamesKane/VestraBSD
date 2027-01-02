@@ -1,0 +1,1070 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Layer 4 Zero-Unsafe Native Vestra Qualcomm Adreno 690 (`msm` v1.13.0) &
+// SC8280XP MDSS v8.1 Display Driver (Track G6, docs/lld/adreno.md).
+
+module drivers.adreno
+forbid RawMemory, Mmio, Asm, Extern
+
+import accel_lib
+import adreno_lib
+import adreno_lib.sim
+import core.accel_buf
+import core.accel_fence
+import core.exec_sched
+import core.lease
+import core.sysctl_reg
+import drivers.accel_core
+import foundation.errno
+import foundation.log
+import foundation.sync
+import lease_core
+
+const AD_MAX_FILES: Int       = 8
+const AD_MAX_BOS: Int         = 48
+const AD_MAX_QUEUES: Int      = 16
+const AD_MAX_FENCES: Int      = 64
+const AD_PT_MAX_TABLES: Int   = 64
+const AD_PT_ENTRIES: Int      = 512
+const AD_BO_PA_STRIDE: UInt64 = 0x0100_0000 // 16 MiB PA stride per BO slot (< 36-bit SMMU reach)
+
+// Dynamic sysctl leaf selectors for `dev.msm.0.*`
+const AD_SC_DESC: UInt32       = 1
+const AD_SC_CHIP_ID: UInt32    = 2
+const AD_SC_POWER: UInt32      = 3
+const AD_SC_FREQ: UInt32       = 4
+const AD_SC_IFPC: UInt32       = 5
+const AD_SC_FAULTS: UInt32     = 6
+const AD_SC_RESETS: UInt32     = 7
+const AD_SC_DISP_MODE: UInt32  = 8
+const AD_SC_VBLANKS: UInt32    = 9
+const AD_SC_HANG_TEST: UInt32  = 10
+
+// MARK: - Little-Endian Helpers
+
+func rd32(_ s: Span[UInt8], _ off: Int) -> UInt32 {
+    let b0 = (s.get(off) ?? 0).to[UInt32]()
+    let b1 = (s.get(off &+ 1) ?? 0).to[UInt32]()
+    let b2 = (s.get(off &+ 2) ?? 0).to[UInt32]()
+    let b3 = (s.get(off &+ 3) ?? 0).to[UInt32]()
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+func rd64(_ s: Span[UInt8], _ off: Int) -> UInt64 {
+    rd32(s, off).to[UInt64]() | (rd32(s, off &+ 4).to[UInt64]() << 32)
+}
+
+func mRd32(_ s: MutSpan[UInt8], _ off: Int) -> UInt32 {
+    let b0 = (s.get(off) ?? 0).to[UInt32]()
+    let b1 = (s.get(off &+ 1) ?? 0).to[UInt32]()
+    let b2 = (s.get(off &+ 2) ?? 0).to[UInt32]()
+    let b3 = (s.get(off &+ 3) ?? 0).to[UInt32]()
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+func mRd64(_ s: MutSpan[UInt8], _ off: Int) -> UInt64 {
+    mRd32(s, off).to[UInt64]() | (mRd32(s, off &+ 4).to[UInt64]() << 32)
+}
+
+func wr32(_ s: inout MutSpan[UInt8], _ off: Int, _ v: UInt32) {
+    if off >= 0 && off &+ 4 <= s.count {
+        s[off] = (v & 0xff).toWrapping[UInt8]()
+        s[off &+ 1] = ((v >> 8) & 0xff).toWrapping[UInt8]()
+        s[off &+ 2] = ((v >> 16) & 0xff).toWrapping[UInt8]()
+        s[off &+ 3] = ((v >> 24) & 0xff).toWrapping[UInt8]()
+    }
+}
+
+func wr64(_ s: inout MutSpan[UInt8], _ off: Int, _ v: UInt64) {
+    wr32(&s, off, (v & 0xffff_ffff).toWrapping[UInt32]())
+    wr32(&s, off &+ 4, (v >> 32).toWrapping[UInt32]())
+}
+
+// MARK: - Leaf Pools (SMMU CB0 Page Tables & BO-Slot -> EngineBuffer Map)
+
+struct AdPtPool {
+    var used: [64]Bool
+    var ownerFile: [64]UInt64
+    var entries: [32768]UInt64 // 64 * 512 entries
+
+    comptime static func empty() -> AdPtPool {
+        AdPtPool(used: [false; 64], ownerFile: [0; 64], entries: [0; 32768])
+    }
+}
+
+static gAdPt: sync.SpinLock[AdPtPool] = sync.SpinLock[AdPtPool].make(AdPtPool.empty())
+
+func adPtFreeForFile(_ fileId: UInt64) {
+    gAdPt.withLock({ p =>
+        var i: Int = 0
+        while i < AD_PT_MAX_TABLES {
+            if p.used[i] && p.ownerFile[i] == fileId {
+                p.used[i] = false
+                p.ownerFile[i] = 0
+            }
+            i = i &+ 1
+        }
+    })
+}
+
+func adPtFreeAll() {
+    gAdPt.withLock({ p =>
+        var i: Int = 0
+        while i < AD_PT_MAX_TABLES {
+            p.used[i] = false
+            p.ownerFile[i] = 0
+            i = i &+ 1
+        }
+    })
+}
+
+struct AdPtAdapter {
+    var fileId: UInt64
+}
+
+extension AdPtAdapter: adreno_lib.SmmuTables {
+    public inout func allocTable(_ bytes: Int) -> UInt64? {
+        let _ = bytes
+        let fid = self.fileId
+        gAdPt.withLock({ p =>
+            var i: Int = 0
+            while i < AD_PT_MAX_TABLES {
+                if !p.used[i] {
+                    p.used[i] = true
+                    p.ownerFile[i] = fid
+                    let base = i * AD_PT_ENTRIES
+                    var e: Int = 0
+                    while e < AD_PT_ENTRIES { p.entries[base + e] = 0; e = e &+ 1 }
+                    return (i.to[UInt64]() + 1) * 4096
+                }
+                i = i &+ 1
+            }
+            nil
+        })
+    }
+
+    public func readDesc(_ tableAddr: UInt64, _ idx: Int) -> UInt64 {
+        if tableAddr < 4096 || idx < 0 || idx >= AD_PT_ENTRIES { return 0 }
+        let off = ((tableAddr / 4096).to[Int]() - 1) * AD_PT_ENTRIES + idx
+        if off < 0 || off >= 32768 { return 0 }
+        gAdPt.withLock({ p => p.entries[off] })
+    }
+
+    public inout func writeDesc(_ tableAddr: UInt64, _ idx: Int, _ desc: UInt64) {
+        if tableAddr < 4096 || idx < 0 || idx >= AD_PT_ENTRIES { return }
+        let off = ((tableAddr / 4096).to[Int]() - 1) * AD_PT_ENTRIES + idx
+        if off >= 0 && off < 32768 {
+            gAdPt.withLock({ p => p.entries[off] = desc })
+        }
+    }
+}
+
+struct AdBoMap {
+    var bufIds: [48]UInt32
+    comptime static func empty() -> AdBoMap { AdBoMap(bufIds: [accel_buf.BUF_NONE; 48]) }
+}
+
+static gAdBoMap: sync.SpinLock[AdBoMap] = sync.SpinLock[AdBoMap].make(AdBoMap.empty())
+
+struct AdMemAdapter {
+    var dummy: UInt8
+}
+
+extension AdMemAdapter: sim.AdrenoMem {
+    public func readMem(_ pa: UInt64, _ dst: inout MutSpan[UInt8], _ len: Int) -> Bool {
+        if pa < AD_BO_PA_STRIDE || len < 0 || len > dst.count { return false }
+        let slot = (pa / AD_BO_PA_STRIDE).to[Int]() - 1
+        let off = pa % AD_BO_PA_STRIDE
+        if slot < 0 || slot >= AD_MAX_BOS { return false }
+        let bid = gAdBoMap.withLock({ m => m.bufIds[slot] })
+        if bid == accel_buf.BUF_NONE { return false }
+        do {
+            let n = try accel_buf.bufRead(bid, offset: off, dst: &dst, len: len)
+            n == len
+        } catch _ { false }
+    }
+
+    public inout func writeMem(_ pa: UInt64, _ src: Span[UInt8], _ len: Int) -> Bool {
+        if pa < AD_BO_PA_STRIDE || len < 0 || len > src.count { return false }
+        let slot = (pa / AD_BO_PA_STRIDE).to[Int]() - 1
+        let off = pa % AD_BO_PA_STRIDE
+        if slot < 0 || slot >= AD_MAX_BOS { return false }
+        let bid = gAdBoMap.withLock({ m => m.bufIds[slot] })
+        if bid == accel_buf.BUF_NONE { return false }
+        do {
+            let n = try accel_buf.bufWrite(bid, offset: off, src: src, len: len)
+            n == len
+        } catch _ { false }
+    }
+}
+
+// MARK: - Driver State
+
+struct AdBo {
+    var used: Bool
+    var bufId: UInt32
+    var size: UInt64
+    var flags: UInt32
+    var iova: UInt64
+    var madvise: UInt32
+    var name: [32]UInt8
+    var nameLen: Int
+
+    comptime static func empty() -> AdBo {
+        AdBo(used: false, bufId: accel_buf.BUF_NONE, size: 0, flags: 0, iova: 0, madvise: 0, name: [0; 32], nameLen: 0)
+    }
+}
+
+struct AdFileVm {
+    var used: Bool
+    var fileId: UInt64
+    var vmRoot: UInt64
+    var nextAutoVa: UInt64
+
+    comptime static func empty() -> AdFileVm {
+        AdFileVm(used: false, fileId: 0, vmRoot: 0, nextAutoVa: adreno_lib.ADRENO_VA_START)
+    }
+}
+
+struct AdQueue {
+    var used: Bool
+    var id: UInt32
+    var fileId: UInt64
+    var prio: UInt32
+    var faults: UInt32
+
+    comptime static func empty() -> AdQueue {
+        AdQueue(used: false, id: 0, fileId: 0, prio: 0, faults: 0)
+    }
+}
+
+struct AdFenceRec {
+    var used: Bool
+    var queueId: UInt32
+    var seq: UInt32
+    var fenceId: UInt32
+
+    comptime static func empty() -> AdFenceRec {
+        AdFenceRec(used: false, queueId: 0, seq: 0, fenceId: accel_fence.FENCE_NONE)
+    }
+}
+
+struct AdState {
+    var active: Bool
+    var leaseId: UInt32
+    var drmSlot: UInt32
+    var sysctlOwner: UInt64
+    var sim: sim.AdrenoSim
+    var nextQueueId: UInt32
+    var nextSeq: UInt32
+    var fenceCursor: Int
+    var sysprof: UInt64
+    var bos: [48]AdBo
+    var files: [8]AdFileVm
+    var queues: [16]AdQueue
+    var fences: [64]AdFenceRec
+
+    comptime static func empty() -> AdState {
+        AdState(
+            active: false,
+            leaseId: lease.LEASE_NONE,
+            drmSlot: 0xffff_ffff,
+            sysctlOwner: sysctl_reg.SYSCTL_OWNER_NONE,
+            sim: sim.AdrenoSim.empty(),
+            nextQueueId: 1,
+            nextSeq: 1,
+            fenceCursor: 0,
+            sysprof: 0,
+            bos: [AdBo.empty(); 48],
+            files: [AdFileVm.empty(); 8],
+            queues: [AdQueue.empty(); 16],
+            fences: [AdFenceRec.empty(); 64]
+        )
+    }
+}
+
+static gAd: sync.SpinLock[AdState] = sync.SpinLock[AdState].make(AdState.empty())
+
+// MARK: - Internal Helpers
+
+func ensureFileVm(_ fileId: UInt64) throws(errno.Errno) -> UInt64 {
+    let existing: UInt64 = gAd.withLock({ st =>
+        var i: Int = 0
+        while i < AD_MAX_FILES {
+            if st.files[i].used && st.files[i].fileId == fileId { return st.files[i].vmRoot }
+            i = i &+ 1
+        }
+        0
+    })
+    if existing != 0 { return existing }
+
+    var pt = AdPtAdapter(fileId: fileId)
+    let root = if let r = pt.allocTable(4096) { r } else { throw errno.ENOMEM }
+
+    let ok: Bool = gAd.withLock({ st =>
+        var i: Int = 0
+        while i < AD_MAX_FILES {
+            if !st.files[i].used {
+                st.files[i] = AdFileVm.empty()
+                st.files[i].used = true
+                st.files[i].fileId = fileId
+                st.files[i].vmRoot = root
+                return true
+            }
+            i = i &+ 1
+        }
+        false
+    })
+    if !ok {
+        adPtFreeForFile(fileId)
+        throw errno.ENOSPC
+    }
+    root
+}
+
+func findBoByBufId(_ st: AdState, _ bid: UInt32) -> Int {
+    var i: Int = 0
+    while i < AD_MAX_BOS {
+        if st.bos[i].used && st.bos[i].bufId == bid { return i }
+        i = i &+ 1
+    }
+    -1
+}
+
+func ensureBoSlot(_ bid: UInt32, size: UInt64, flags: UInt32) throws(errno.Errno) -> Int {
+    let slot: Int = gAd.withLock({ st =>
+        let ex = findBoByBufId(st, bid)
+        if ex >= 0 { return ex }
+        var i: Int = 0
+        while i < AD_MAX_BOS {
+            if !st.bos[i].used {
+                st.bos[i] = AdBo.empty()
+                st.bos[i].used = true
+                st.bos[i].bufId = bid
+                st.bos[i].size = size
+                st.bos[i].flags = flags
+                return i
+            }
+            i = i &+ 1
+        }
+        -1
+    })
+    if slot < 0 { throw errno.ENOSPC }
+    gAdBoMap.withLock({ m => m.bufIds[slot] = bid })
+    slot
+}
+
+func mapBoAtVa(fileId: UInt64, boSlot: Int, va: UInt64, boOff: UInt64, mapSize: UInt64, readOnly: Bool) throws(errno.Errno) {
+    if (va & 0xfff) != 0 || (boOff & 0xfff) != 0 || mapSize == 0 || (mapSize & 0xfff) != 0 {
+        throw errno.EINVAL
+    }
+    let root = try ensureFileVm(fileId)
+    let pages = (mapSize / 4096).to[Int]()
+    if pages <= 0 || pages > 64 { throw errno.EINVAL }
+    let paBase = (boSlot.to[UInt64]() + 1) * AD_BO_PA_STRIDE
+    var addrs: [64]UInt64 = [0; 64]
+    var i: Int = 0
+    while i < pages {
+        addrs[i] = paBase &+ boOff &+ (i.to[UInt64]() * 4096)
+        i = i &+ 1
+    }
+    var pt = AdPtAdapter(fileId: fileId)
+    let sl = if let s = addrs.span().slice(from: 0, to: pages) { s } else { throw errno.EINVAL }
+    try adreno_lib.smmuMapPages(&pt, root: root, va: va, addrs: sl, readOnly: readOnly, privileged: false)
+}
+
+func recordFence(_ st: inout AdState, queueId: UInt32, seq: UInt32, fenceId: UInt32) -> UInt32 {
+    let slot = st.fenceCursor % AD_MAX_FENCES
+    st.fenceCursor = st.fenceCursor &+ 1
+    let old = if st.fences[slot].used { st.fences[slot].fenceId } else { accel_fence.FENCE_NONE }
+    accel_fence.fenceRetain(fenceId)
+    st.fences[slot] = AdFenceRec(used: true, queueId: queueId, seq: seq, fenceId: fenceId)
+    old
+}
+
+func lookupFence(queueId: UInt32, seq: UInt32) -> UInt32 {
+    let fid: UInt32 = gAd.withLock({ st =>
+        var i: Int = 0
+        while i < AD_MAX_FENCES {
+            let f = st.fences[i]
+            if f.used && f.seq == seq && (queueId == 0 || f.queueId == queueId) { return f.fenceId }
+            i = i &+ 1
+        }
+        accel_fence.FENCE_NONE
+    })
+    if fid != accel_fence.FENCE_NONE { accel_fence.fenceRetain(fid) }
+    fid
+}
+
+// MARK: - msm v1.13.0 Private Ioctls (`0x40..0x4e`)
+
+func handleGetParam(_ arg: inout MutSpan[UInt8]) throws(errno.Errno) {
+    let pipe = mRd32(arg, 0) & 0xffff
+    let param = mRd32(arg, 4)
+    if pipe != 0 && pipe != adreno_lib.MSM_PIPE_3D0 { throw errno.EINVAL }
+    if let v = adreno_lib.constantParam(param) {
+        wr64(&arg, 8, v)
+        return
+    }
+    if param == adreno_lib.MSM_PARAM_TIMESTAMP {
+        let ts = gAd.withLock({ st =>
+            st.sim.timestampTicks = st.sim.timestampTicks &+ 100
+            st.sim.timestampTicks
+        })
+        wr64(&arg, 8, ts)
+        return
+    }
+    if param == adreno_lib.MSM_PARAM_FAULTS {
+        let f = gAd.withLock({ st => st.sim.totalFaults })
+        wr64(&arg, 8, f)
+        return
+    }
+    if param == adreno_lib.MSM_PARAM_SUSPENDS {
+        let s = gAd.withLock({ st => st.sim.ifpcCount })
+        wr64(&arg, 8, s)
+        return
+    }
+    if param == adreno_lib.MSM_PARAM_SYSPROF {
+        let sp = gAd.withLock({ st => st.sysprof })
+        wr64(&arg, 8, sp)
+        return
+    }
+    throw errno.EINVAL
+}
+
+func handleSetParam(_ arg: inout MutSpan[UInt8]) throws(errno.Errno) {
+    let param = mRd32(arg, 4)
+    let val = mRd64(arg, 8)
+    if param == adreno_lib.MSM_PARAM_SYSPROF {
+        gAd.withLock({ st => st.sysprof = val })
+        return
+    }
+    if param == adreno_lib.MSM_PARAM_COMM || param == adreno_lib.MSM_PARAM_CMDLINE {
+        return
+    }
+    throw errno.EINVAL
+}
+
+func handleGemNew(icx: accel_core.DrmIoctlCtx, arg: inout MutSpan[UInt8]) throws(errno.Errno) {
+    let sz = mRd64(arg, 0)
+    let flags = mRd32(arg, 8)
+    if sz == 0 || sz > 16 * 1024 * 1024 { throw errno.EINVAL }
+    let aligned = (sz &+ 4095) & ~4095
+    let bid = try accel_buf.bufCreate(backing: accel_buf.BUF_BACKING_SYSTEM, size: aligned, width: 0, height: 0, pitch: 0, fourcc: 0)
+    let gemIns = if let f = icx.gemInsert { f } else { accel_buf.bufRelease(bid); throw errno.ENXIO }
+    let (err, handle) = gemIns(icx.clientId, bid)
+    if let e = err { accel_buf.bufRelease(bid); throw e }
+    let slotRes: errno.Errno? = do {
+        let _ = try ensureBoSlot(bid, size: aligned, flags: flags)
+        nil
+    } catch let e { e }
+    accel_buf.bufRelease(bid)
+    if let e = slotRes { throw e }
+    wr32(&arg, 12, handle)
+}
+
+func handleGemInfo(icx: accel_core.DrmIoctlCtx, arg: inout MutSpan[UInt8]) throws(errno.Errno) {
+    let handle = mRd32(arg, 0)
+    let info = mRd32(arg, 4)
+    let valIn = mRd64(arg, 8)
+    let lenIn = mRd32(arg, 16).to[Int]()
+
+    let gemLookup = if let f = icx.gemLookup { f } else { throw errno.ENXIO }
+    let (bid, mmapOff) = gemLookup(icx.clientId, handle)
+    if bid == accel_buf.BUF_NONE { throw errno.ENOENT }
+    defer { accel_buf.bufRelease(bid) }
+
+    if info == adreno_lib.MSM_INFO_GET_OFFSET {
+        wr64(&arg, 8, mmapOff)
+        return
+    }
+    let boSize = accel_buf.bufGetSize(bid)
+    let slot = try ensureBoSlot(bid, size: boSize, flags: 0)
+
+    if info == adreno_lib.MSM_INFO_GET_IOVA {
+        let existing: UInt64 = gAd.withLock({ st => st.bos[slot].iova })
+        if existing != 0 {
+            wr64(&arg, 8, existing)
+            return
+        }
+        // Auto-assign a 48-bit VA in this file's SMMU CB0 table
+        let _ = try ensureFileVm(icx.fileId)
+        let va: UInt64 = gAd.withLock({ st =>
+            var i: Int = 0
+            while i < AD_MAX_FILES {
+                if st.files[i].used && st.files[i].fileId == icx.fileId {
+                    let v = st.files[i].nextAutoVa
+                    st.files[i].nextAutoVa = v &+ ((boSize &+ 0xffff) & ~0xffff)
+                    st.bos[slot].iova = v
+                    return v
+                }
+                i = i &+ 1
+            }
+            0
+        })
+        if va == 0 { throw errno.ENOMEM }
+        let ro = gAd.withLock({ st => (st.bos[slot].flags & adreno_lib.MSM_BO_GPU_READONLY) != 0 })
+        try mapBoAtVa(fileId: icx.fileId, boSlot: slot, va: va, boOff: 0, mapSize: boSize, readOnly: ro)
+        wr64(&arg, 8, va)
+        return
+    }
+    if info == adreno_lib.MSM_INFO_SET_IOVA {
+        let ro = gAd.withLock({ st => (st.bos[slot].flags & adreno_lib.MSM_BO_GPU_READONLY) != 0 })
+        try mapBoAtVa(fileId: icx.fileId, boSlot: slot, va: valIn, boOff: 0, mapSize: boSize, readOnly: ro)
+        gAd.withLock({ st => st.bos[slot].iova = valIn })
+        return
+    }
+    if info == adreno_lib.MSM_INFO_GET_FLAGS {
+        let fl = gAd.withLock({ st => st.bos[slot].flags.to[UInt64]() })
+        wr64(&arg, 8, fl)
+        return
+    }
+    if info == adreno_lib.MSM_INFO_SET_NAME {
+        let copyIn = if let f = icx.copyIn { f } else { throw errno.EFAULT }
+        let n = if lenIn > 31 { 31 } else if lenIn < 0 { 0 } else { lenIn }
+        var nb: [32]UInt8 = [0; 32]
+        if n > 0 {
+            var nsp = nb.mutSpan()
+            if !copyIn(valIn, &nsp, n) { throw errno.EFAULT }
+        }
+        gAd.withLock({ st => st.bos[slot].name = copy nb; st.bos[slot].nameLen = n })
+        return
+    }
+    if info == adreno_lib.MSM_INFO_GET_NAME {
+        let copyOut = if let f = icx.copyOut { f } else { throw errno.EFAULT }
+        let (nb, nlen): ([32]UInt8, Int) = gAd.withLock({ st => (copy st.bos[slot].name, st.bos[slot].nameLen) })
+        let n = if lenIn < nlen { lenIn } else { nlen }
+        if n > 0 && valIn != 0 {
+            if !copyOut(valIn, nb.span(), n) { throw errno.EFAULT }
+        }
+        wr32(&arg, 16, nlen.toWrapping[UInt32]())
+        return
+    }
+    if info == adreno_lib.MSM_INFO_SET_METADATA || info == adreno_lib.MSM_INFO_GET_METADATA {
+        return
+    }
+    throw errno.EINVAL
+}
+
+func handleVmBind(icx: accel_core.DrmIoctlCtx, arg: inout MutSpan[UInt8]) throws(errno.Errno) {
+    let op = mRd32(arg, 0)
+    let handle = mRd32(arg, 4)
+    let va = mRd64(arg, 8)
+    let boOff = mRd64(arg, 16)
+    let size = mRd64(arg, 24)
+    let flags = mRd32(arg, 32)
+
+    let root = try ensureFileVm(icx.fileId)
+    if op == adreno_lib.MSM_VM_BIND_OP_UNMAP {
+        var pt = AdPtAdapter(fileId: icx.fileId)
+        try adreno_lib.smmuUnmap(&pt, root: root, va: va, bytes: size)
+        return
+    }
+    if op != adreno_lib.MSM_VM_BIND_OP_MAP { throw errno.EINVAL }
+    let gemLookup = if let f = icx.gemLookup { f } else { throw errno.ENXIO }
+    let (bid, _) = gemLookup(icx.clientId, handle)
+    if bid == accel_buf.BUF_NONE { throw errno.ENOENT }
+    defer { accel_buf.bufRelease(bid) }
+    let slot = try ensureBoSlot(bid, size: accel_buf.bufGetSize(bid), flags: 0)
+    try mapBoAtVa(fileId: icx.fileId, boSlot: slot, va: va, boOff: boOff, mapSize: size, readOnly: (flags & 1) != 0)
+    gAd.withLock({ st => st.bos[slot].iova = va })
+}
+
+func handleSubmitqueue(icx: accel_core.DrmIoctlCtx, nr: UInt8, arg: inout MutSpan[UInt8]) throws(errno.Errno) {
+    let cmd = nr &- 0x40
+    if cmd == adreno_lib.MSM_CMD_SUBMITQUEUE_NEW {
+        let prio = mRd32(arg, 4)
+        if prio >= 4 { throw errno.EINVAL }
+        let qid: UInt32 = gAd.withLock({ st =>
+            var i: Int = 0
+            while i < AD_MAX_QUEUES {
+                if !st.queues[i].used {
+                    let id = st.nextQueueId
+                    st.nextQueueId = id &+ 1
+                    st.queues[i] = AdQueue(used: true, id: id, fileId: icx.fileId, prio: prio, faults: 0)
+                    return id
+                }
+                i = i &+ 1
+            }
+            0
+        })
+        if qid == 0 { throw errno.ENOSPC }
+        wr32(&arg, 8, qid)
+        return
+    }
+    if cmd == adreno_lib.MSM_CMD_SUBMITQUEUE_CLOSE {
+        let qid = mRd32(arg, 0)
+        let ok: Bool = gAd.withLock({ st =>
+            var i: Int = 0
+            while i < AD_MAX_QUEUES {
+                if st.queues[i].used && st.queues[i].id == qid && st.queues[i].fileId == icx.fileId {
+                    st.queues[i] = AdQueue.empty()
+                    return true
+                }
+                i = i &+ 1
+            }
+            false
+        })
+        if !ok { throw errno.ENOENT }
+        return
+    }
+    // SUBMITQUEUE_QUERY
+    let dataPtr = mRd64(arg, 0)
+    let qid = mRd32(arg, 8)
+    let param = mRd32(arg, 12)
+    let len = mRd32(arg, 16).to[Int]()
+    if param != adreno_lib.MSM_QUEUE_PARAM_FAULTS || len < 4 { throw errno.EINVAL }
+    let (found, faults): (Bool, UInt32) = gAd.withLock({ st =>
+        var i: Int = 0
+        while i < AD_MAX_QUEUES {
+            if st.queues[i].used && st.queues[i].id == qid && st.queues[i].fileId == icx.fileId {
+                return (true, st.queues[i].faults)
+            }
+            i = i &+ 1
+        }
+        (false, 0)
+    })
+    if !found { throw errno.ENOENT }
+    let copyOut = if let f = icx.copyOut { f } else { throw errno.EFAULT }
+    var out: [4]UInt8 = [0; 4]
+    var osp = out.mutSpan()
+    wr32(&osp, 0, faults)
+    if !copyOut(dataPtr, out.span(), 4) { throw errno.EFAULT }
+}
+
+func handleGemSubmit(icx: accel_core.DrmIoctlCtx, arg: inout MutSpan[UInt8]) using exec_sched.Sleepable throws(errno.Errno) {
+    let flags = mRd32(arg, 0)
+    let nrBos = mRd32(arg, 8).to[Int]()
+    let nrCmds = mRd32(arg, 12).to[Int]()
+    let bosPtr = mRd64(arg, 16)
+    let cmdsPtr = mRd64(arg, 24)
+    let queueId = mRd32(arg, 36)
+    let inSyncPtr = mRd64(arg, 40)
+    let outSyncPtr = mRd64(arg, 48)
+    let nrInSync = mRd32(arg, 56).to[Int]()
+    let nrOutSync = mRd32(arg, 60).to[Int]()
+    let syncStride = mRd32(arg, 64).to[Int]()
+
+    if nrBos <= 0 || nrBos > 16 || nrCmds <= 0 || nrCmds > 8 { throw errno.EINVAL }
+    let copyIn = if let f = icx.copyIn { f } else { throw errno.EFAULT }
+    let gemLookup = if let f = icx.gemLookup { f } else { throw errno.ENXIO }
+
+    // Validate queue
+    let (qFound, qPrio): (Bool, UInt32) = gAd.withLock({ st =>
+        var i: Int = 0
+        while i < AD_MAX_QUEUES {
+            if st.queues[i].used && st.queues[i].id == queueId && st.queues[i].fileId == icx.fileId {
+                return (true, st.queues[i].prio)
+            }
+            i = i &+ 1
+        }
+        (false, 0)
+    })
+    if !qFound { throw errno.ENOENT }
+
+    // Wait on input syncobjs
+    let sStride = if syncStride >= 16 { syncStride } else { 16 }
+    if (flags & adreno_lib.MSM_SUBMIT_SYNCOBJ_IN) != 0 && nrInSync > 0 {
+        var i: Int = 0
+        while i < nrInSync && i < 8 {
+            var sb: [16]UInt8 = [0; 16]
+            var sSp = sb.mutSpan()
+            if !copyIn(inSyncPtr &+ (i * sStride).to[UInt64](), &sSp, 16) { throw errno.EFAULT }
+            let sh = rd32(sb.span(), 0)
+            let pt = rd64(sb.span(), 8)
+            if let getF = icx.syncobjGetFence {
+                let (ex, fid) = getF(icx.clientId, sh, pt != 0, pt)
+                if !ex { throw errno.ENOENT }
+                if fid != accel_fence.FENCE_NONE {
+                    let _ = try? accel_fence.fenceWaitMs(fid, timeoutMs: 2000)
+                    accel_fence.fenceRelease(fid)
+                }
+            }
+            i = i &+ 1
+        }
+    }
+
+    // Resolve submitted BO handles -> their mapped GPU VAs
+    var boVas: [16]UInt64 = [0; 16]
+    var bi: Int = 0
+    while bi < nrBos {
+        var bb: [16]UInt8 = [0; 16]
+        var bSp = bb.mutSpan()
+        if !copyIn(bosPtr &+ (bi * 16).to[UInt64](), &bSp, 16) { throw errno.EFAULT }
+        let h = rd32(bb.span(), 0)
+        let (bid, _) = gemLookup(icx.clientId, h)
+        if bid == accel_buf.BUF_NONE { throw errno.ENOENT }
+        let va: UInt64 = gAd.withLock({ st =>
+            let s = findBoByBufId(st, bid)
+            if s >= 0 { st.bos[s].iova } else { 0 }
+        })
+        accel_buf.bufRelease(bid)
+        boVas[bi] = va
+        bi = bi &+ 1
+    }
+
+    // Parse & validate command buffers (A690 forbids relocations: nr_relocs != 0 -> EINVAL)
+    var cmdVa: [8]UInt64 = [0; 8]
+    var cmdWords: [8]UInt32 = [0; 8]
+    var ci: Int = 0
+    while ci < nrCmds {
+        var cb: [32]UInt8 = [0; 32]
+        var cSp = cb.mutSpan()
+        if !copyIn(cmdsPtr &+ (ci * 32).to[UInt64](), &cSp, 32) { throw errno.EFAULT }
+        let ctype = rd32(cb.span(), 0)
+        let boIdx = rd32(cb.span(), 4).to[Int]()
+        let off = rd32(cb.span(), 8)
+        let sz = rd32(cb.span(), 12)
+        let nrRelocs = rd32(cb.span(), 20)
+        if nrRelocs != 0 { throw errno.EINVAL } // Relocations forbidden on A690!
+        if ctype != adreno_lib.MSM_SUBMIT_CMD_BUF && ctype != adreno_lib.MSM_SUBMIT_CMD_CTX_RESTORE_BUF {
+            throw errno.EINVAL
+        }
+        if boIdx < 0 || boIdx >= nrBos || (off & 3) != 0 || sz == 0 || (sz & 3) != 0 {
+            throw errno.EINVAL
+        }
+        cmdVa[ci] = boVas[boIdx] &+ off.to[UInt64]()
+        cmdWords[ci] = sz / 4
+        ci = ci &+ 1
+    }
+
+    let root = try ensureFileVm(icx.fileId)
+    let seq = gAd.withLock({ st =>
+        let s = st.nextSeq
+        st.nextSeq = s &+ 1
+        s
+    })
+
+    // Snapshot sim, run IFPC fenced doorbell + PM4 execution over SMMU CB0 with zero spinlocks held
+    var localSim = gAd.withLock({ st => copy st.sim })
+    try sim.simFencedDoorbell(&localSim, ring: (qPrio & 3).to[Int](), seq: seq)
+    let pt = AdPtAdapter(fileId: icx.fileId)
+    var mem = AdMemAdapter(dummy: 0)
+    var overall = sim.ExecStatus.done
+    var k: Int = 0
+    while k < nrCmds {
+        let r = sim.simExecIb(&localSim, pt, &mem, root: root, ibVa: cmdVa[k], words: cmdWords[k], maxSteps: 128)
+        if r.status != sim.ExecStatus.done {
+            overall = r.status
+            break
+        }
+        k = k &+ 1
+    }
+
+    if overall != sim.ExecStatus.done {
+        // GPU hang / SMMU stall fault: recover SQE + CB0, increment queue faults, fail fence ECANCELED
+        sim.simRecover(&localSim)
+        let failFence = try accel_fence.fenceCreatePlaceholder(driverName: "msm", timelineName: "3d", contextId: queueId)
+        accel_fence.fenceCompletePlaceholder(failFence, err: errno.ECANCELED)
+        let oldF = gAd.withLock({ st =>
+            st.sim = copy localSim
+            var q: Int = 0
+            while q < AD_MAX_QUEUES {
+                if st.queues[q].used && st.queues[q].id == queueId {
+                    st.queues[q].faults = st.queues[q].faults &+ 1
+                    break
+                }
+                q = q &+ 1
+            }
+            recordFence(&st, queueId: queueId, seq: seq, fenceId: failFence)
+        })
+        if oldF != accel_fence.FENCE_NONE { accel_fence.fenceRelease(oldF) }
+        accel_fence.fenceRelease(failFence)
+        wr32(&arg, 4, seq)
+        return
+    }
+
+    let doneFence = try accel_fence.fenceCreateSignalled(driverName: "msm")
+    let oldF = gAd.withLock({ st =>
+        st.sim = copy localSim
+        recordFence(&st, queueId: queueId, seq: seq, fenceId: doneFence)
+    })
+    if oldF != accel_fence.FENCE_NONE { accel_fence.fenceRelease(oldF) }
+
+    // Signal output syncobjs
+    if (flags & adreno_lib.MSM_SUBMIT_SYNCOBJ_OUT) != 0 && nrOutSync > 0 {
+        if let setF = icx.syncobjSetFence {
+            var i: Int = 0
+            while i < nrOutSync && i < 8 {
+                var sb: [16]UInt8 = [0; 16]
+                var sSp = sb.mutSpan()
+                if !copyIn(outSyncPtr &+ (i * sStride).to[UInt64](), &sSp, 16) {
+                    accel_fence.fenceRelease(doneFence)
+                    throw errno.EFAULT
+                }
+                let sh = rd32(sb.span(), 0)
+                let pt = rd64(sb.span(), 8)
+                let _ = setF(icx.clientId, sh, pt != 0, pt, doneFence)
+                i = i &+ 1
+            }
+        }
+    }
+
+    // Export sync_file out-fence if requested
+    if (flags & adreno_lib.MSM_SUBMIT_FENCE_FD_OUT) != 0 {
+        if let inst = icx.installSyncFileFd {
+            let (fe, fdNum) = inst(doneFence)
+            if let e = fe { accel_fence.fenceRelease(doneFence); throw e }
+            wr32(&arg, 32, fdNum.toWrapping[UInt32]())
+        }
+    }
+
+    accel_fence.fenceRelease(doneFence)
+    wr32(&arg, 4, seq)
+}
+
+func handleWaitFence(_ arg: inout MutSpan[UInt8]) using exec_sched.Sleepable throws(errno.Errno) {
+    let seq = mRd32(arg, 0)
+    let qid = mRd32(arg, 24)
+    let fid = lookupFence(queueId: qid, seq: seq)
+    if fid == accel_fence.FENCE_NONE { return }
+    defer { accel_fence.fenceRelease(fid) }
+    if !accel_fence.fenceIsDone(fid) {
+        let _ = try? accel_fence.fenceWaitMs(fid, timeoutMs: 2000)
+    }
+    let fe = accel_fence.fenceGetError(fid)
+    if fe.isErr() { throw fe }
+}
+
+func adPrivIoctl(
+    drvCtx: UInt64,
+    icx: accel_core.DrmIoctlCtx,
+    nr: UInt8,
+    argBuf: inout MutSpan[UInt8],
+    argLen: Int
+) using exec_sched.Sleepable -> errno.Errno? {
+    let _ = drvCtx; let _ = argLen
+    if !gAd.withLock({ st => st.active }) { return errno.ENXIO }
+    let cmd = nr &- 0x40
+    do {
+        if cmd == adreno_lib.MSM_CMD_GET_PARAM {
+            try handleGetParam(&argBuf)
+        } else if cmd == adreno_lib.MSM_CMD_SET_PARAM {
+            try handleSetParam(&argBuf)
+        } else if cmd == adreno_lib.MSM_CMD_GEM_NEW {
+            try handleGemNew(icx: icx, arg: &argBuf)
+        } else if cmd == adreno_lib.MSM_CMD_GEM_INFO {
+            try handleGemInfo(icx: icx, arg: &argBuf)
+        } else if cmd == adreno_lib.MSM_CMD_GEM_CPU_PREP || cmd == adreno_lib.MSM_CMD_GEM_CPU_FINI {
+            // Coherent CPU prep/fini
+        } else if cmd == adreno_lib.MSM_CMD_GEM_SUBMIT {
+            try handleGemSubmit(icx: icx, arg: &argBuf)
+        } else if cmd == adreno_lib.MSM_CMD_WAIT_FENCE {
+            try handleWaitFence(&argBuf)
+        } else if cmd == adreno_lib.MSM_CMD_GEM_MADVISE {
+            wr32(&argBuf, 8, 1) // retained = 1
+        } else if cmd == adreno_lib.MSM_CMD_SUBMITQUEUE_NEW || cmd == adreno_lib.MSM_CMD_SUBMITQUEUE_CLOSE || cmd == adreno_lib.MSM_CMD_SUBMITQUEUE_QUERY {
+            try handleSubmitqueue(icx: icx, nr: nr, arg: &argBuf)
+        } else if cmd == adreno_lib.MSM_CMD_VM_BIND {
+            try handleVmBind(icx: icx, arg: &argBuf)
+        } else if cmd == adreno_lib.MSM_CMD_PERFCNTR_CONFIG {
+            // Accept perfcntr config
+        } else {
+            throw errno.ENOTTY
+        }
+        nil
+    } catch let e { e }
+}
+
+func adFileClosed(drvCtx: UInt64, fileId: UInt64) {
+    let _ = drvCtx
+    gAd.withLock({ st =>
+        var i: Int = 0
+        while i < AD_MAX_FILES {
+            if st.files[i].used && st.files[i].fileId == fileId { st.files[i] = AdFileVm.empty() }
+            i = i &+ 1
+        }
+        i = 0
+        while i < AD_MAX_QUEUES {
+            if st.queues[i].used && st.queues[i].fileId == fileId { st.queues[i] = AdQueue.empty() }
+            i = i &+ 1
+        }
+    })
+    adPtFreeForFile(fileId)
+}
+
+func adAtomicCommit(
+    drvCtx: UInt64,
+    req: accel_lib.KmsAtomicReq,
+    scanoutBufId: UInt32,
+    inFenceId: UInt32
+) using exec_sched.Sleepable -> (errno.Errno?, UInt32) {
+    let _ = drvCtx; let _ = scanoutBufId
+    if inFenceId != accel_fence.FENCE_NONE {
+        let _ = try? accel_fence.fenceWaitMs(inFenceId, timeoutMs: 2000)
+    }
+    let w: UInt32 = 1920
+    let h: UInt32 = 1080
+    let flipErr: errno.Errno? = gAd.withLock({ st =>
+        do {
+            try sim.simMdssFlip(&st.sim, pa: adreno_lib.MDSS_UEFI_FB_PA, w: w, h: h, stride: w * 4)
+            nil
+        } catch let e { e }
+    })
+    if let e = flipErr { return (e, accel_fence.FENCE_NONE) }
+    let outF = do { try accel_fence.fenceCreateSignalled(driverName: "msm_mdss") } catch let e { return (e, accel_fence.FENCE_NONE) }
+    (nil, outF)
+}
+
+// MARK: - Dynamic Sysctls (`dev.msm.0.*`)
+
+func adSysctlHandler(
+    ctx: UInt64,
+    arg: UInt32,
+    out: inout MutSpan[UInt8],
+    input: Span[UInt8]
+) using exec_sched.Sleepable -> (errno.Errno?, Int) {
+    let _ = ctx
+    if !gAd.withLock({ st => st.active }) { return (errno.ENXIO, 0) }
+    if arg == AD_SC_DESC { return sysctl_reg.sysctlOutStr(&out, "Qualcomm Adreno 690 (SC8280XP) + MDSS v8.1") }
+    if arg == AD_SC_CHIP_ID { return sysctl_reg.sysctlOutU64(&out, adreno_lib.ADRENO_CHIP_ID) }
+    if arg == AD_SC_POWER {
+        let ps = gAd.withLock({ st => st.sim.powerState })
+        if ps == adreno_lib.PowerState.active { return sysctl_reg.sysctlOutStr(&out, "active") }
+        if ps == adreno_lib.PowerState.ifpc { return sysctl_reg.sysctlOutStr(&out, "ifpc") }
+        return sysctl_reg.sysctlOutStr(&out, "off")
+    }
+    if arg == AD_SC_FREQ {
+        let lvl = gAd.withLock({ st => st.sim.gxOppLevel })
+        return sysctl_reg.sysctlOutU32(&out, adreno_lib.gxOppFreqMhz(lvl))
+    }
+    if arg == AD_SC_IFPC {
+        if input.count > 0 {
+            if let v = sysctl_reg.sysctlInU32(input) {
+                if v != 0 { gAd.withLock({ st => sim.simEnterIfpc(&st.sim) }) }
+            }
+        }
+        return sysctl_reg.sysctlOutU64(&out, gAd.withLock({ st => st.sim.ifpcCount }))
+    }
+    if arg == AD_SC_FAULTS { return sysctl_reg.sysctlOutU64(&out, gAd.withLock({ st => st.sim.totalFaults })) }
+    if arg == AD_SC_RESETS { return sysctl_reg.sysctlOutU32(&out, gAd.withLock({ st => st.sim.resetCount })) }
+    if arg == AD_SC_DISP_MODE { return sysctl_reg.sysctlOutStr(&out, "1920x1080@60Hz (MDSS v8.1 VIG2->LM2->CTL2->INTF6->DP2)") }
+    if arg == AD_SC_VBLANKS { return sysctl_reg.sysctlOutU64(&out, gAd.withLock({ st => st.sim.vblankCount })) }
+    if arg == AD_SC_HANG_TEST {
+        if input.count > 0 {
+            if let v = sysctl_reg.sysctlInU32(input) {
+                if v != 0 { gAd.withLock({ st => sim.simRecover(&st.sim) }) }
+            }
+        }
+        return sysctl_reg.sysctlOutU32(&out, gAd.withLock({ st => st.sim.resetCount }))
+    }
+    (errno.ENOENT, 0)
+}
+
+func registerAdSysctls(owner: UInt64, leaseId: UInt32) {
+    let _ = try? sysctl_reg.sysctlRegisterUnit(prefix: "dev.msm", unit: 0, leaf: "%desc", descr: "Qualcomm Adreno 690 GPU & MDSS display", kind: sysctl_reg.SYSCTL_TYPE_STRING, flags: sysctl_reg.SYSCTL_RD, handler: adSysctlHandler, ctx: 0, arg: AD_SC_DESC, owner: owner, leaseId: leaseId)
+    let _ = try? sysctl_reg.sysctlRegisterUnit(prefix: "dev.msm", unit: 0, leaf: "chip_id", descr: "Adreno chip ID", kind: sysctl_reg.SYSCTL_TYPE_U64, flags: sysctl_reg.SYSCTL_RD, handler: adSysctlHandler, ctx: 0, arg: AD_SC_CHIP_ID, owner: owner, leaseId: leaseId)
+    let _ = try? sysctl_reg.sysctlRegisterUnit(prefix: "dev.msm", unit: 0, leaf: "power_state", descr: "GMU/GX power state", kind: sysctl_reg.SYSCTL_TYPE_STRING, flags: sysctl_reg.SYSCTL_RD, handler: adSysctlHandler, ctx: 0, arg: AD_SC_POWER, owner: owner, leaseId: leaseId)
+    let _ = try? sysctl_reg.sysctlRegisterUnit(prefix: "dev.msm", unit: 0, leaf: "freq_mhz", descr: "Adreno GX clock MHz", kind: sysctl_reg.SYSCTL_TYPE_UINT, flags: sysctl_reg.SYSCTL_RD, handler: adSysctlHandler, ctx: 0, arg: AD_SC_FREQ, owner: owner, leaseId: leaseId)
+    let _ = try? sysctl_reg.sysctlRegisterUnit(prefix: "dev.msm", unit: 0, leaf: "ifpc_count", descr: "IFPC GX collapse count", kind: sysctl_reg.SYSCTL_TYPE_U64, flags: sysctl_reg.SYSCTL_RW, handler: adSysctlHandler, ctx: 0, arg: AD_SC_IFPC, owner: owner, leaseId: leaseId)
+    let _ = try? sysctl_reg.sysctlRegisterUnit(prefix: "dev.msm", unit: 0, leaf: "faults", descr: "GPU/SMMU fault count", kind: sysctl_reg.SYSCTL_TYPE_U64, flags: sysctl_reg.SYSCTL_RD, handler: adSysctlHandler, ctx: 0, arg: AD_SC_FAULTS, owner: owner, leaseId: leaseId)
+    let _ = try? sysctl_reg.sysctlRegisterUnit(prefix: "dev.msm", unit: 0, leaf: "resets", descr: "GPU recovery reset count", kind: sysctl_reg.SYSCTL_TYPE_UINT, flags: sysctl_reg.SYSCTL_RD, handler: adSysctlHandler, ctx: 0, arg: AD_SC_RESETS, owner: owner, leaseId: leaseId)
+    let _ = try? sysctl_reg.sysctlRegisterUnit(prefix: "dev.msm", unit: 0, leaf: "display_mode", descr: "MDSS v8.1 active display pipeline", kind: sysctl_reg.SYSCTL_TYPE_STRING, flags: sysctl_reg.SYSCTL_RD, handler: adSysctlHandler, ctx: 0, arg: AD_SC_DISP_MODE, owner: owner, leaseId: leaseId)
+    let _ = try? sysctl_reg.sysctlRegisterUnit(prefix: "dev.msm", unit: 0, leaf: "vblanks", descr: "MDSS INTF_6 vblank count", kind: sysctl_reg.SYSCTL_TYPE_U64, flags: sysctl_reg.SYSCTL_RD, handler: adSysctlHandler, ctx: 0, arg: AD_SC_VBLANKS, owner: owner, leaseId: leaseId)
+    let _ = try? sysctl_reg.sysctlRegisterUnit(prefix: "dev.msm", unit: 0, leaf: "hang_test", descr: "Trigger GPU hang recovery", kind: sysctl_reg.SYSCTL_TYPE_UINT, flags: sysctl_reg.SYSCTL_RW, handler: adSysctlHandler, ctx: 0, arg: AD_SC_HANG_TEST, owner: owner, leaseId: leaseId)
+}
+
+// MARK: - Attach & Unbind Lifecycle
+
+func adLeaseStop(_ lid: UInt32, _ drvCtx: UInt64, _ cause: lease_core.EndCause) {
+    let _ = lid; let _ = drvCtx; let _ = cause
+}
+
+public func adrenoIsActive() -> Bool {
+    gAd.withLock({ st => st.active })
+}
+
+public func adrenoAttach(parentLeaseId: UInt32) throws(errno.Errno) {
+    if gAd.withLock({ st => st.active }) { throw errno.EEXIST }
+
+    let lops = lease.LeaseOps(stop: adLeaseStop, failInflight: nil, destroy: nil, busIsolate: nil)
+    let lid = try lease.leaseCreate(name: "msm0", parentId: parentLeaseId, ops: lops, drvCtx: 0, busCtx: 0)
+    let owner = sysctl_reg.sysctlOwnerAlloc()
+
+    gAd.withLock({ st =>
+        st = AdState.empty()
+        st.active = true
+        st.leaseId = lid
+        st.sysctlOwner = owner
+        sim.simBoot(&st.sim)
+    })
+
+    var ops = accel_core.DrmDevOps.empty()
+    ops.atomicCommit = adAtomicCommit
+    ops.privIoctl = adPrivIoctl
+    ops.fileClosed = adFileClosed
+
+    var d = accel_core.DrmDevDesc.empty()
+    d.hasCard = true
+    d.hasRender = true
+    d.cardMinor = accel_core.DRM_MINOR_NONE
+    d.renderMinor = accel_core.DRM_MINOR_NONE
+    d.kind = accel_core.DRM_DEV_RENDER
+    d.caps = accel_core.DRM_CAP_MODESET | accel_core.DRM_CAP_RENDER | accel_core.DRM_CAP_PRIME | accel_core.DRM_CAP_SYNCOBJ | accel_core.DRM_CAP_ATOMIC
+    d.versionMajor = 1
+    d.versionMinor = 13
+    d.versionPatchlevel = 0
+    d.nameLen = accel_core.copyStrToBuf32(&d.name, "msm")
+    d.descLen = accel_core.copyStrToBuf64(&d.desc, "Qualcomm Adreno 690 + SC8280XP MDSS v8.1")
+    d.busidLen = accel_core.copyStrToBuf48(&d.busid, "platform:msm0")
+    d.modeW = 1920
+    d.modeH = 1080
+    d.refreshMhz = 60000
+    d.leaseId = lid
+    d.drvCtx = 0
+    d.ops = ops
+
+    let slot = do {
+        try accel_core.accelDrmRegister(d)
+    } catch let e {
+        gAd.withLock({ st => st.active = false })
+        let _ = lease.leaseEnd(lid, cause: .failed)
+        throw e
+    }
+    lease.leaseMarkLive(lid)
+    gAd.withLock({ st => st.drmSlot = slot })
+    registerAdSysctls(owner: owner, leaseId: lid)
+
+    var lg = log.LogBuf.empty()
+    lg.appendStr("  drm: msm0 Adreno 690 (0xffff06090000, 690 MHz) + MDSS v8.1 attached [msm 1.13.0]")
+    lg.flush()
+}
+
+public func adrenoUnbind() using exec_sched.Sleepable throws(errno.Errno) -> UInt32 {
+    var dropFences: [64]UInt32 = [accel_fence.FENCE_NONE; 64]
+    var nf: Int = 0
+    let (wasActive, slot, owner, lid): (Bool, UInt32, UInt64, UInt32) = gAd.withLock({ st =>
+        if !st.active { return (false, 0xffff_ffff, sysctl_reg.SYSCTL_OWNER_NONE, lease.LEASE_NONE) }
+        var i: Int = 0
+        while i < AD_MAX_FENCES {
+            if st.fences[i].used && st.fences[i].fenceId != accel_fence.FENCE_NONE {
+                dropFences[nf] = st.fences[i].fenceId
+                nf = nf &+ 1
+            }
+            i = i &+ 1
+        }
+        let r = (true, st.drmSlot, st.sysctlOwner, st.leaseId)
+        st.active = false
+        r
+    })
+    if !wasActive { return 0 }
+    if owner != sysctl_reg.SYSCTL_OWNER_NONE { let _ = sysctl_reg.sysctlUnregisterOwner(owner) }
+    if slot != 0xffff_ffff { accel_core.accelDrmUnregister(slot) }
+    var k: Int = 0
+    while k < nf { accel_fence.fenceRelease(dropFences[k]); k = k &+ 1 }
+    adPtFreeAll()
+    gAdBoMap.withLock({ m => m = AdBoMap.empty() })
+    gAd.withLock({ st => st = AdState.empty() })
+    var rem: UInt32 = 0
+    if lid != lease.LEASE_NONE {
+        let rep = lease.leaseEnd(lid, cause: .gone)
+        rem = rep.leakedGrants.toWrapping[UInt32]()
+    }
+    var lg = log.LogBuf.empty()
+    lg.appendStr("  drm: msm0 detach complete (ledger_rem=")
+    lg.appendDec(rem.to[UInt64]())
+    lg.appendStr(")")
+    lg.flush()
+    rem
+}

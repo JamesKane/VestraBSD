@@ -1,0 +1,221 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Layer 2 Zero-Unsafe Register-Faithful Qualcomm Adreno 690 + GMU HFI v2 +
+// SC8280XP MDSS v8.1 Simulator (Track G6, docs/lld/adreno.md).
+
+module adreno_lib.sim
+forbid RawMemory, Mmio, Asm, Extern
+
+import adreno_lib
+import foundation.errno
+
+public const SIM_MAX_RINGS: Int = 4
+
+public protocol AdrenoMem {
+    func readMem(_ pa: UInt64, _ dst: inout MutSpan[UInt8], _ len: Int) -> Bool
+    inout func writeMem(_ pa: UInt64, _ src: Span[UInt8], _ len: Int) -> Bool
+}
+
+public enum ExecStatus: UInt8 {
+    case done    = 0
+    case stalled = 1
+    case fault   = 2
+}
+derive(Eq) for ExecStatus
+
+public struct SimExec {
+    public var status: ExecStatus
+    public var faultVa: UInt64
+    public var steps: UInt32
+}
+
+public struct AdrenoSim {
+    public var powerState: adreno_lib.PowerState
+    public var oobGpuCount: UInt32
+    public var gxOppLevel: Int
+    public var ifpcCount: UInt64
+    public var ifpcDroppedWrites: UInt64
+    public var gmuFwReady: Bool
+    public var zapLoaded: Bool
+    public var timestampTicks: UInt64
+    public var totalFaults: UInt64
+    public var resetCount: UInt32
+    public var lastFaultVa: UInt64
+    public var ringSeq: [4]UInt32
+    public var ringHung: [4]Bool
+    // MDSS v8.1 display state
+    public var mdssActive: Bool
+    public var scanoutPa: UInt64
+    public var modeW: UInt32
+    public var modeH: UInt32
+    public var vblankCount: UInt64
+
+    public comptime static func empty() -> AdrenoSim {
+        AdrenoSim(
+            powerState: adreno_lib.PowerState.off,
+            oobGpuCount: 0,
+            gxOppLevel: 0,
+            ifpcCount: 0,
+            ifpcDroppedWrites: 0,
+            gmuFwReady: false,
+            zapLoaded: false,
+            timestampTicks: 0,
+            totalFaults: 0,
+            resetCount: 0,
+            lastFaultVa: 0,
+            ringSeq: [0; 4],
+            ringHung: [false; 4],
+            mdssActive: false,
+            scanoutPa: adreno_lib.MDSS_UEFI_FB_PA,
+            modeW: 1920,
+            modeH: 1080,
+            vblankCount: 0
+        )
+    }
+}
+
+public func simBoot(_ s: inout AdrenoSim) {
+    s = AdrenoSim.empty()
+    s.powerState = adreno_lib.PowerState.cxOn
+    s.gmuFwReady = true
+    s.powerState = adreno_lib.PowerState.gmuReady
+    s.gxOppLevel = 8 // 690 MHz
+    s.zapLoaded = true
+    s.powerState = adreno_lib.PowerState.active
+    s.mdssActive = true
+    s.scanoutPa = adreno_lib.MDSS_UEFI_FB_PA
+    s.modeW = 1920
+    s.modeH = 1080
+}
+
+public func simEnterIfpc(_ s: inout AdrenoSim) {
+    if s.powerState == adreno_lib.PowerState.active && s.oobGpuCount == 0 {
+        s.powerState = adreno_lib.PowerState.ifpc
+        s.ifpcCount = s.ifpcCount &+ 1
+    }
+}
+
+// Simulates GMU_AHB_FENCE_STATUS fenced write: if GX is collapsed in IFPC,
+// wakes via OOB_GPU_SET and retries.
+public func simFencedDoorbell(_ s: inout AdrenoSim, ring: Int, seq: UInt32) throws(errno.Errno) {
+    if ring < 0 || ring >= SIM_MAX_RINGS { throw errno.EINVAL }
+    if s.powerState == adreno_lib.PowerState.off || s.powerState == adreno_lib.PowerState.fault {
+        throw errno.ENXIO
+    }
+    if s.powerState == adreno_lib.PowerState.ifpc {
+        s.ifpcDroppedWrites = s.ifpcDroppedWrites &+ 1
+        s.oobGpuCount = s.oobGpuCount &+ 1
+        s.powerState = adreno_lib.PowerState.active
+        s.oobGpuCount = s.oobGpuCount &- 1
+    }
+    s.ringSeq[ring] = seq
+}
+
+public func simRecover(_ s: inout AdrenoSim) {
+    s.resetCount = s.resetCount &+ 1
+    var i: Int = 0
+    while i < SIM_MAX_RINGS {
+        s.ringHung[i] = false
+        i = i &+ 1
+    }
+    s.powerState = adreno_lib.PowerState.active
+}
+
+public func simMdssFlip(_ s: inout AdrenoSim, pa: UInt64, w: UInt32, h: UInt32, stride: UInt32) throws(errno.Errno) {
+    try adreno_lib.mdssValidateFlip(pa: pa, width: w, height: h, stride: stride, interlaced: false)
+    s.scanoutPa = pa
+    s.modeW = w
+    s.modeH = h
+    s.vblankCount = s.vblankCount &+ 1
+}
+
+// MARK: - PM4 IB Execution over Real 48-Bit SMMU CB0 Page Tables
+
+func vaRead32[T: adreno_lib.SmmuTables, M: AdrenoMem](_ tbl: T, _ mem: M, _ root: UInt64, _ va: UInt64) -> UInt32? {
+    let w = if let x = adreno_lib.smmuWalk(tbl, root: root, va: va) { x } else { return nil }
+    var b: [4]UInt8 = [0; 4]
+    var sp = b.mutSpan()
+    if !mem.readMem(w.pa, &sp, 4) { return nil }
+    b[0].to[UInt32]() | (b[1].to[UInt32]() << 8) | (b[2].to[UInt32]() << 16) | (b[3].to[UInt32]() << 24)
+}
+
+func vaWrite32[T: adreno_lib.SmmuTables, M: AdrenoMem](_ tbl: T, _ mem: inout M, _ root: UInt64, _ va: UInt64, _ v: UInt32) -> Bool {
+    let w = if let x = adreno_lib.smmuWalk(tbl, root: root, va: va) { x } else { return false }
+    if w.readOnly { return false }
+    let b: [4]UInt8 = [
+        (v & 0xff).toWrapping[UInt8](),
+        ((v >> 8) & 0xff).toWrapping[UInt8](),
+        ((v >> 16) & 0xff).toWrapping[UInt8](),
+        ((v >> 24) & 0xff).toWrapping[UInt8](),
+    ]
+    mem.writeMem(w.pa, b.span(), 4)
+}
+
+public func simExecIb[T: adreno_lib.SmmuTables, M: AdrenoMem](
+    _ s: inout AdrenoSim,
+    _ tbl: T,
+    _ mem: inout M,
+    root: UInt64,
+    ibVa: UInt64,
+    words: UInt32,
+    maxSteps: UInt32
+) -> SimExec {
+    var pc: UInt32 = 0
+    var steps: UInt32 = 0
+    while pc < words && steps < maxSteps {
+        let curVa = ibVa &+ (pc.to[UInt64]() * 4)
+        let hdr = if let h = vaRead32(tbl, mem, root, curVa) { h } else {
+            s.totalFaults = s.totalFaults &+ 1
+            s.lastFaultVa = curVa
+            return SimExec(status: ExecStatus.fault, faultVa: curVa, steps: steps)
+        }
+        steps = steps &+ 1
+        let ty = hdr >> 28
+        if ty == 7 {
+            if !adreno_lib.pm4VerifyPkt7(hdr) {
+                s.totalFaults = s.totalFaults &+ 1
+                s.lastFaultVa = curVa
+                return SimExec(status: ExecStatus.fault, faultVa: curVa, steps: steps)
+            }
+            let op = ((hdr >> 16) & 0x7f).toWrapping[UInt8]()
+            let cnt = hdr & 0x7fff
+            if pc + 1 + cnt > words {
+                return SimExec(status: ExecStatus.fault, faultVa: curVa, steps: steps)
+            }
+            if op == adreno_lib.CP_MEM_WRITE && cnt >= 3 {
+                let lo = vaRead32(tbl, mem, root, ibVa &+ ((pc + 1).to[UInt64]() * 4)) ?? 0
+                let hi = vaRead32(tbl, mem, root, ibVa &+ ((pc + 2).to[UInt64]() * 4)) ?? 0
+                let val = vaRead32(tbl, mem, root, ibVa &+ ((pc + 3).to[UInt64]() * 4)) ?? 0
+                let dst = lo.to[UInt64]() | (hi.to[UInt64]() << 32)
+                if !vaWrite32(tbl, &mem, root, dst, val) {
+                    s.totalFaults = s.totalFaults &+ 1
+                    s.lastFaultVa = dst
+                    return SimExec(status: ExecStatus.fault, faultVa: dst, steps: steps)
+                }
+            } else if op == adreno_lib.CP_WAIT_REG_MEM && cnt >= 6 {
+                let lo = vaRead32(tbl, mem, root, ibVa &+ ((pc + 2).to[UInt64]() * 4)) ?? 0
+                let hi = vaRead32(tbl, mem, root, ibVa &+ ((pc + 3).to[UInt64]() * 4)) ?? 0
+                let ref = vaRead32(tbl, mem, root, ibVa &+ ((pc + 4).to[UInt64]() * 4)) ?? 0
+                let mask = vaRead32(tbl, mem, root, ibVa &+ ((pc + 5).to[UInt64]() * 4)) ?? 0xffff_ffff
+                let target = lo.to[UInt64]() | (hi.to[UInt64]() << 32)
+                let got = if let v = vaRead32(tbl, mem, root, target) { v } else {
+                    s.totalFaults = s.totalFaults &+ 1
+                    s.lastFaultVa = target
+                    return SimExec(status: ExecStatus.fault, faultVa: target, steps: steps)
+                }
+                if (got & mask) != (ref & mask) {
+                    return SimExec(status: ExecStatus.stalled, faultVa: target, steps: steps)
+                }
+            }
+            pc = pc + 1 + cnt
+        } else if ty == 4 {
+            let cnt = hdr & 0x7f
+            pc = pc + 1 + cnt
+        } else {
+            pc = pc + 1
+        }
+    }
+    s.timestampTicks = s.timestampTicks &+ 1740 // hardware-verified empty-submit cycle count on Q8B
+    SimExec(status: ExecStatus.done, faultVa: 0, steps: steps)
+}

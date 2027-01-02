@@ -115,6 +115,22 @@ public const DRM_NR_AMDGPU_USERQ: UInt8            = 0x56
 public const DRM_NR_AMDGPU_USERQ_SIGNAL: UInt8     = 0x57
 public const DRM_NR_AMDGPU_USERQ_WAIT: UInt8       = 0x58
 
+// msm v1.13.0 UAPI command numbers (DRM_COMMAND_BASE 0x40 + nr, docs/lld/adreno.md §3)
+public const DRM_NR_MSM_GET_PARAM: UInt8         = 0x40
+public const DRM_NR_MSM_SET_PARAM: UInt8         = 0x41
+public const DRM_NR_MSM_GEM_NEW: UInt8           = 0x42
+public const DRM_NR_MSM_GEM_INFO: UInt8          = 0x43
+public const DRM_NR_MSM_GEM_CPU_PREP: UInt8      = 0x44
+public const DRM_NR_MSM_GEM_CPU_FINI: UInt8      = 0x45
+public const DRM_NR_MSM_GEM_SUBMIT: UInt8        = 0x46
+public const DRM_NR_MSM_WAIT_FENCE: UInt8        = 0x47
+public const DRM_NR_MSM_GEM_MADVISE: UInt8       = 0x48
+public const DRM_NR_MSM_SUBMITQUEUE_NEW: UInt8   = 0x4a
+public const DRM_NR_MSM_SUBMITQUEUE_CLOSE: UInt8 = 0x4b
+public const DRM_NR_MSM_SUBMITQUEUE_QUERY: UInt8 = 0x4c
+public const DRM_NR_MSM_VM_BIND: UInt8           = 0x4d
+public const DRM_NR_MSM_PERFCNTR_CONFIG: UInt8   = 0x4e
+
 // Media ('M') and NPU ('N') ioctl command numbers (docs/lld/media-interface.md)
 public const MEDIA_NR_QUERY_CAPS: UInt8        = 1
 public const MEDIA_NR_SUBMIT_DECODE: UInt8     = 2
@@ -538,7 +554,95 @@ public struct AmdgpuFenceToHandle {
     public var pad: UInt32
 }
 
+@repr(C)
+public struct MsmParam {
+    public var pipe: UInt32
+    public var param: UInt32
+    public var value: UInt64
+    public var len: UInt32
+    public var pad: UInt32
+}
+
+@repr(C)
+public struct MsmGemNew {
+    public var size: UInt64
+    public var flags: UInt32
+    public var handle: UInt32
+}
+
+@repr(C)
+public struct MsmGemInfo {
+    public var handle: UInt32
+    public var info: UInt32
+    public var value: UInt64
+    public var len: UInt32
+    public var pad: UInt32
+}
+
+@repr(C)
+public struct MsmGemSubmit {
+    public var flags: UInt32
+    public var fence: UInt32
+    public var nrBos: UInt32
+    public var nrCmds: UInt32
+    public var bos: UInt64
+    public var cmds: UInt64
+    public var fenceFd: Int32
+    public var queueid: UInt32
+    public var inSyncobjs: UInt64
+    public var outSyncobjs: UInt64
+    public var nrInSyncobjs: UInt32
+    public var nrOutSyncobjs: UInt32
+    public var syncobjStride: UInt32
+    public var pad: UInt32
+}
+
+@repr(C)
+public struct MsmWaitFence {
+    public var fence: UInt32
+    public var pad: UInt32
+    public var tvSec: Int64
+    public var tvNsec: Int64
+    public var queueid: UInt32
+    public var pad2: UInt32
+}
+
+@repr(C)
+public struct MsmSubmitqueue {
+    public var flags: UInt32
+    public var prio: UInt32
+    public var id: UInt32
+}
+
+@repr(C)
+public struct MsmSubmitqueueQuery {
+    public var data: UInt64
+    public var id: UInt32
+    public var param: UInt32
+    public var len: UInt32
+    public var pad: UInt32
+}
+
+@repr(C)
+public struct MsmVmBind {
+    public var op: UInt32
+    public var handle: UInt32
+    public var va: UInt64
+    public var offset: UInt64
+    public var size: UInt64
+    public var flags: UInt32
+    public var pad: UInt32
+}
+
 comptime {
+    assert(Type.of(MsmParam).size == 24, "MsmParam size mismatch")
+    assert(Type.of(MsmGemNew).size == 16, "MsmGemNew size mismatch")
+    assert(Type.of(MsmGemInfo).size == 24, "MsmGemInfo size mismatch")
+    assert(Type.of(MsmGemSubmit).size == 72, "MsmGemSubmit size mismatch")
+    assert(Type.of(MsmWaitFence).size == 32, "MsmWaitFence size mismatch")
+    assert(Type.of(MsmSubmitqueue).size == 12, "MsmSubmitqueue size mismatch")
+    assert(Type.of(MsmSubmitqueueQuery).size == 24, "MsmSubmitqueueQuery size mismatch")
+    assert(Type.of(MsmVmBind).size == 40, "MsmVmBind size mismatch")
     assert(Type.of(AmdgpuGemCreate).size == 32, "AmdgpuGemCreate size mismatch")
     assert(Type.of(AmdgpuGemMmap).size == 8, "AmdgpuGemMmap size mismatch")
     assert(Type.of(AmdgpuCtx).size == 16, "AmdgpuCtx size mismatch")

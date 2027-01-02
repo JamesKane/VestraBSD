@@ -13,6 +13,7 @@ import arch.uaccess
 import auth
 import core.exec_sched
 import core.kld
+import drivers.adreno
 import drivers.panthor
 import drivers.pci
 import drivers.radeon
@@ -202,6 +203,18 @@ func bridgeKldCallSym(_ name: Span[UInt8], _ len: Int, _ arg: UInt64) -> (Bool, 
         if text.equal(sub, "vb_radeon_detach".bytes()) {
             return (true, 0)
         }
+        if text.equal(sub, "vb_adreno_attach".bytes()) {
+            let rc: UInt64 = do {
+                try adreno.adrenoAttach(parentLeaseId: arg.toWrapping[UInt32]())
+                0
+            } catch let e {
+                e.code.to[UInt64]()
+            }
+            return (true, rc)
+        }
+        if text.equal(sub, "vb_adreno_detach".bytes()) {
+            return (true, 0)
+        }
     }
     kld.kldCallExportedSym(name: name, len: len, arg: arg)
 }
@@ -247,6 +260,9 @@ public func sysKldUnload(fileid: Int32, flags: Int32) using exec_sched.Sleepable
             }
             if text.equal(ns, "amdgpu".bytes()) && radeon.radeonIsActive() {
                 let _ = try? radeon.radeonUnbind()
+            }
+            if text.equal(ns, "msm".bytes()) && adreno.adrenoIsActive() {
+                let _ = try? adreno.adrenoUnbind()
             }
         }
     }

@@ -1,0 +1,228 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026, James R Kane
+//
+// Native host unit test suite & 50,000-iteration fuzzer for Track G6
+// (`adreno_lib` + `adreno_lib.sim`, docs/lld/adreno.md §5).
+
+module host_g6
+
+import adreno_lib
+import adreno_lib.sim
+import foundation.errno
+import std.io
+
+@extern("C") @symbol("vb_platform_irq_save") public func hostIrqSave() -> UInt64 { 0x200 }
+@extern("C") @symbol("vb_platform_irq_restore") public func hostIrqRestore(_ s: UInt64) { let _ = s }
+@extern("C") @symbol("vb_platform_cpu_relax") public func hostCpuRelax() {}
+@extern("C") @symbol("vb_platform_lock_check_acquire") public func hostLockAcq(_ r: UInt8) { let _ = r }
+@extern("C") @symbol("vb_platform_lock_check_release") public func hostLockRel(_ r: UInt8) { let _ = r }
+@extern("C") @symbol("vb_platform_post_irq_enable") public func hostPostIrq() {}
+@extern("C") @symbol("vb_platform_log_write") public func hostLogWrite(_ buf: Ptr[UInt8], _ len: UInt) {
+    let _ = buf; let _ = len
+}
+
+func fail(_ msg: Str) -> Int32 {
+    io.printError("FAIL host_g6: ")
+    io.printError(msg)
+    1
+}
+
+struct FlatSmmuTables {
+    var count: Int
+    var data: [16384]UInt64
+
+    static func empty() -> FlatSmmuTables { FlatSmmuTables(count: 0, data: [0; 16384]) }
+}
+
+extension FlatSmmuTables: adreno_lib.SmmuTables {
+    public inout func allocTable(_ bytes: Int) -> UInt64? {
+        let _ = bytes
+        if self.count >= 32 { return nil }
+        let idx = self.count
+        var i: Int = 0
+        while i < 512 { self.data[idx * 512 + i] = 0; i = i &+ 1 }
+        self.count = self.count + 1
+        (idx.to[UInt64]() + 1) * 4096
+    }
+
+    public func readDesc(_ tableAddr: UInt64, _ idx: Int) -> UInt64 {
+        if tableAddr < 4096 { return 0 }
+        let off = ((tableAddr / 4096).to[Int]() - 1) * 512 + idx
+        if off < 0 || off >= 16384 { return 0 }
+        self.data[off]
+    }
+
+    public inout func writeDesc(_ tableAddr: UInt64, _ idx: Int, _ desc: UInt64) {
+        if tableAddr < 4096 { return }
+        let off = ((tableAddr / 4096).to[Int]() - 1) * 512 + idx
+        if off >= 0 && off < 16384 { self.data[off] = desc }
+    }
+}
+
+struct FlatMem {
+    var buf: [65536]UInt8
+    static func empty() -> FlatMem { FlatMem(buf: [0; 65536]) }
+}
+
+extension FlatMem: sim.AdrenoMem {
+    public func readMem(_ pa: UInt64, _ dst: inout MutSpan[UInt8], _ len: Int) -> Bool {
+        if len < 0 || len > dst.count || pa + len.to[UInt64]() > 65536 { return false }
+        var i: Int = 0
+        while i < len { dst[i] = self.buf[pa.to[Int]() + i]; i = i &+ 1 }
+        true
+    }
+
+    public inout func writeMem(_ pa: UInt64, _ src: Span[UInt8], _ len: Int) -> Bool {
+        if len < 0 || len > src.count || pa + len.to[UInt64]() > 65536 { return false }
+        var i: Int = 0
+        while i < len { self.buf[pa.to[Int]() + i] = src.get(i) ?? 0; i = i &+ 1 }
+        true
+    }
+}
+
+func putU32(_ mem: inout FlatMem, _ addr: Int, _ v: UInt32) {
+    mem.buf[addr] = (v & 0xff).toWrapping[UInt8]()
+    mem.buf[addr + 1] = ((v >> 8) & 0xff).toWrapping[UInt8]()
+    mem.buf[addr + 2] = ((v >> 16) & 0xff).toWrapping[UInt8]()
+    mem.buf[addr + 3] = ((v >> 24) & 0xff).toWrapping[UInt8]()
+}
+
+func getU32(_ mem: FlatMem, _ addr: Int) -> UInt32 {
+    mem.buf[addr].to[UInt32]()
+        | (mem.buf[addr + 1].to[UInt32]() << 8)
+        | (mem.buf[addr + 2].to[UInt32]() << 16)
+        | (mem.buf[addr + 3].to[UInt32]() << 24)
+}
+
+func testUnit() -> Int32 {
+    // Power guard: off -> ENXIO; cxOn without OOB for 3D -> ENXIO; active -> OK
+    let offOk = do { try adreno_lib.powerCheckAccess(state: adreno_lib.PowerState.off, is3dCore: false, oobGpuHeld: false); true } catch _ { false }
+    if offOk { return fail("power off allowed") }
+    let cx3d = do { try adreno_lib.powerCheckAccess(state: adreno_lib.PowerState.cxOn, is3dCore: true, oobGpuHeld: false); true } catch _ { false }
+    if cx3d { return fail("3d under cxOn without oob allowed") }
+    let cxOob = do { try adreno_lib.powerCheckAccess(state: adreno_lib.PowerState.cxOn, is3dCore: true, oobGpuHeld: true); true } catch _ { false }
+    if !cxOob { return fail("3d under cxOn with oob denied") }
+
+    // Constant params
+    if adreno_lib.constantParam(adreno_lib.MSM_PARAM_CHIP_ID) != adreno_lib.ADRENO_CHIP_ID { return fail("chip_id") }
+    if adreno_lib.constantParam(adreno_lib.MSM_PARAM_GMEM_SIZE) != adreno_lib.ADRENO_GMEM_SIZE { return fail("gmem_size") }
+    if adreno_lib.gxOppFreqMhz(8) != 690 { return fail("gx opp 8 == 690 MHz") }
+
+    // GMU FW parse
+    var fwBuf: [64]UInt8 = [0; 64]
+    var fwSp = fwBuf.mutSpan()
+    let fwN = adreno_lib.gmuFwBuildSynth(&fwSp)
+    if fwN != 40 { return fail("gmuFwBuildSynth") }
+    let fws = do { try adreno_lib.gmuFwParse(fwBuf.span()) } catch _ { return fail("gmuFwParse") }
+    if fws.blockCount != 1 || fws.firstAddr != 0x4000 { return fail("gmuFwParse summary") }
+
+    // HFI v2 4-dword padding
+    var hfiOut: [8]UInt32 = [0; 8]
+    var hSp = hfiOut.mutSpan()
+    let pl: [2]UInt32 = [0x11, 0x22]
+    let hw = adreno_lib.hfiEncodePadded(&hSp, msgId: adreno_lib.HFI_MSG_START, seqNum: 5, payload: pl.span())
+    if hw != 4 || hfiOut[3] != adreno_lib.HFI_PAD_WORD { return fail("hfi 4-dword pad") }
+    let hd = do { try adreno_lib.hfiDecodeHeader(hfiOut[0]) } catch _ { return fail("hfiDecodeHeader") }
+    if hd.msgId != adreno_lib.HFI_MSG_START || hd.seqNum != 5 { return fail("hfiDecodeHeader fields") }
+
+    // PM4 odd-parity check
+    let p7 = adreno_lib.pm4Pkt7(opcode: adreno_lib.CP_MEM_WRITE, count: 3)
+    if !adreno_lib.pm4VerifyPkt7(p7) { return fail("pm4VerifyPkt7 valid") }
+    if adreno_lib.pm4VerifyPkt7(p7 ^ (1 << 23)) { return fail("pm4VerifyPkt7 bad parity accepted") }
+
+    // MDSS widebus, SSPP < 4 GiB guard, DISP_CC M/N/D, DP TU solver
+    let okFlip = do { try adreno_lib.mdssValidateFlip(pa: 0xc620_0000, width: 1920, height: 1080, stride: 7680, interlaced: false); true } catch _ { false }
+    if !okFlip { return fail("mdssValidateFlip valid") }
+    let hiFlip = do { try adreno_lib.mdssValidateFlip(pa: 0x1_0000_0000, width: 1920, height: 1080, stride: 7680, interlaced: false); true } catch _ { false }
+    if hiFlip { return fail("mdssValidateFlip >= 4GiB allowed") }
+    let oddFlip = do { try adreno_lib.mdssValidateFlip(pa: 0xc620_0000, width: 1921, height: 1080, stride: 7684, interlaced: false); true } catch _ { false }
+    if oddFlip { return fail("mdssValidateFlip odd width allowed") }
+
+    let mnd = do { try adreno_lib.dispCcSolveMnd(pixelClkKhz: 148_500, srcClkKhz: 1_350_000, widebus: true) } catch _ { return fail("dispCcSolveMnd") }
+    if mnd.m != 11 || mnd.n != 200 { return fail("dispCcSolveMnd 1080p60 11/200") }
+
+    let tu = do { try adreno_lib.dpSolveTu(pixelClkKhz: 148_500, bpp: 24, rate: adreno_lib.DpRate.hbr3, lanes: 4) } catch _ { return fail("dpSolveTu") }
+    if tu.tuSize != 64 || tu.validBoundaryLink == 0 { return fail("dpSolveTu result") }
+
+    // SMMUv2 48-bit CB0 + AdrenoSim PM4 CP_MEM_WRITE + IFPC fenced doorbell + hang & recover
+    var tbl = FlatSmmuTables.empty()
+    var mem = FlatMem.empty()
+    let root = if let r = tbl.allocTable(4096) { r } else { return fail("smmu root") }
+    let pages: [2]UInt64 = [0x0000, 0x1000]
+    let mapOk = do { try adreno_lib.smmuMapPages(&tbl, root: root, va: 0x1_0000_0000, addrs: pages.span(), readOnly: false, privileged: false); true } catch _ { false }
+    if !mapOk { return fail("smmuMapPages") }
+
+    var pkts: [8]UInt32 = [0; 8]
+    var pSp = pkts.mutSpan()
+    let n = adreno_lib.pm4MemWrite32(&pSp, dstVa: 0x1_0000_1000, value: 0xa690_cafe)
+    var i: Int = 0
+    while i < n { putU32(&mem, i * 4, pkts[i]); i = i &+ 1 }
+
+    var asim = sim.AdrenoSim.empty()
+    sim.simBoot(&asim)
+    sim.simEnterIfpc(&asim)
+    let dbOk = do { try sim.simFencedDoorbell(&asim, ring: 0, seq: 1); true } catch _ { false }
+    if !dbOk || asim.ifpcDroppedWrites != 1 || asim.powerState != adreno_lib.PowerState.active {
+        return fail("ifpc fenced doorbell")
+    }
+    let res = sim.simExecIb(&asim, tbl, &mem, root: root, ibVa: 0x1_0000_0000, words: n.to[UInt32](), maxSteps: 32)
+    if res.status != sim.ExecStatus.done || getU32(mem, 0x1000) != 0xa690_cafe {
+        return fail("simExecIb CP_MEM_WRITE")
+    }
+    0
+}
+
+func xorshift64(_ s: inout UInt64) -> UInt64 {
+    var x = s
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    s = x
+    x
+}
+
+func runFuzz50k() -> Int32 {
+    var rng: UInt64 = 0x4144_5245_4e4f_3639
+    var small: [64]UInt8 = [0; 64]
+    var tbl = FlatSmmuTables.empty()
+    var mem = FlatMem.empty()
+    let root = if let r = tbl.allocTable(4096) { r } else { return fail("fuzz root") }
+    let pages: [2]UInt64 = [0x0000, 0x1000]
+    let _ = do { try adreno_lib.smmuMapPages(&tbl, root: root, va: 0x1_0000_0000, addrs: pages.span(), readOnly: false, privileged: false); true } catch _ { false }
+    var asim = sim.AdrenoSim.empty()
+    sim.simBoot(&asim)
+
+    var iter: Int = 0
+    while iter < 50_000 {
+        let r = xorshift64(&rng)
+        let mode = (r % 5).to[Int]()
+        if mode == 0 {
+            var j: Int = 0
+            while j < 64 { small[j] = (xorshift64(&rng) & 0xff).toWrapping[UInt8](); j = j &+ 1 }
+            let _ = do { let _ = try adreno_lib.gmuFwParse(small.span()); true } catch _ { false }
+        } else if mode == 1 {
+            let _ = do { let _ = try adreno_lib.hfiDecodeHeader((r & 0xffff_ffff).toWrapping[UInt32]()); true } catch _ { false }
+            let _ = adreno_lib.pm4VerifyPkt7(((r >> 32) & 0xffff_ffff).toWrapping[UInt32]())
+        } else if mode == 2 {
+            let pclk = ((r & 0x7ffff) + 1).toWrapping[UInt32]()
+            let _ = do { let _ = try adreno_lib.dispCcSolveMnd(pixelClkKhz: pclk, srcClkKhz: 1_350_000, widebus: true); true } catch _ { false }
+            let _ = do { let _ = try adreno_lib.dpSolveTu(pixelClkKhz: pclk, bpp: 24, rate: adreno_lib.DpRate.hbr3, lanes: 4); true } catch _ { false }
+        } else if mode == 3 {
+            let _ = adreno_lib.smmuWalk(tbl, root: root, va: r & adreno_lib.SMMU_VA_MASK)
+        } else {
+            var j: Int = 0
+            while j < 8 { putU32(&mem, j * 4, (xorshift64(&rng) & 0xffff_ffff).toWrapping[UInt32]()); j = j &+ 1 }
+            let res = sim.simExecIb(&asim, tbl, &mem, root: root, ibVa: 0x1_0000_0000, words: 8, maxSteps: 8)
+            if res.steps > 8 { return fail("fuzz ib step bound") }
+        }
+        iter = iter &+ 1
+    }
+    0
+}
+
+public func main() -> Int32 {
+    if testUnit() != 0 { return 1 }
+    if runFuzz50k() != 0 { return 2 }
+    io.print("VB_HOST_G6_OK (all adreno_lib + AdrenoSim unit tests + 50,000-iter fuzz passed)")
+    0
+}

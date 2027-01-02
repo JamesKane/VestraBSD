@@ -197,6 +197,14 @@ public func main() -> Int32 {
     if !checkClean("radeon-si-thermal-plimit", models.RadeonSiThermalPlimitModel(bugEdgeOnlyPlimit: false), weak: false) { return 86 }
     if !checkBug("radeon-si-thermal-plimit/edge-only-plimit", models.RadeonSiThermalPlimitModel(bugEdgeOnlyPlimit: true), weak: false) { return 87 }
 
-    io.print("VB_CHECK_OK (39/39 clean models passed, 48/48 planted bugs caught)")
+    // Model 40 (Track G6): Adreno GMU IFPC fenced write vs GX power collapse (clean + 1 planted bug)
+    if !checkClean("adreno-gmu-ifpc-fence", models.AdrenoGmuIfpcFenceModel(bugSkipFenceRetry: false), weak: true) { return 88 }
+    if !checkBug("adreno-gmu-ifpc-fence/skip-fence-retry", models.AdrenoGmuIfpcFenceModel(bugSkipFenceRetry: true), weak: true) { return 89 }
+
+    // Model 41 (Track G6): MDSS v8.1 atomic DPU flip vs VSYNC latch & old FB reuse (clean + 1 planted bug)
+    if !checkClean("mdss-atomic-vsync-flip", models.MdssAtomicVsyncFlipModel(bugFreeBeforeVsync: false), weak: true) { return 90 }
+    if !checkBug("mdss-atomic-vsync-flip/free-before-vsync", models.MdssAtomicVsyncFlipModel(bugFreeBeforeVsync: true), weak: true) { return 91 }
+
+    io.print("VB_CHECK_OK (41/41 clean models passed, 50/50 planted bugs caught)")
     0
 }

@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: BSD-2-Clause
+# Copyright (c) 2026, James R Kane
+#
+# Layer 7 zero-unsafe loadable `.ko` driver for Qualcomm Adreno 690 (`msm`)
+# & SC8280XP MDSS v8.1 Display (`msm.ko`, Track G6, docs/lld/adreno.md).
+
+[package]
+name = "msm"
+targets = ["vestrabsd-amd64", "vestrabsd-arm64", "vestrabsd-riscv64"]
+
+[dependencies]
+foundation = { path = "../../packages/foundation" }
+vb_ko_rt   = { path = "../vb_ko_rt" }
+
+[modules]
+"msm.impl"  = ["src/impl.vst"]
+"msm.entry" = ["src/entry.vst"]
+
+[[image]]
+name  = "msm"
+kind  = "program"
+entry = "vb_ko_entry"
+pie   = true
+
+[build]
+nofp = true

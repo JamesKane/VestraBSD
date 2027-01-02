@@ -37,6 +37,7 @@ from commands import (
     cmd_multiuser,
     cmd_nettest,
     cmd_oracle,
+    cmd_adrentest,
     cmd_panthtest,
     cmd_radtest,
     cmd_powertest,
@@ -76,6 +77,7 @@ def print_help() -> None:
         "  ./vb drmtest [isa...]            Run Track G1-G2 DRM core, simpledrm, dma-buf, sync_file & virtio-gpu suite\n"
         "  ./vb panthtest [isa...]          Run Track G4 Arm Mali-G720 CSF GPU UAPI, hang/watchdog, sched & panthor.ko suite\n"
         "  ./vb radtest [isa...]            Run Track G5 Radeon RDNA2 & Southern Islands amdgpu.ko 3-ISA suite\n"
+        "  ./vb adrentest [isa...]          Run Track G6 Adreno 690 & SC8280XP MDSS v8.1 msm.ko 3-ISA suite\n"
         "  ./vb heterotest [isa...]         Run M8 Sky1 DPU + Mali-G720 + VPU + NPU 12-frame 0-copy & thermal/unbind suite\n"
         "  ./vb ctest [isa...]              Run Track C1/C3 Jails + VNET + epair/bridge/vlan/tun/tap/lagg + pfctl suite\n"
         "  ./vb powertest [isa...]          Run M7 power islands, thermal budget, C-states, powerd(8) & quiesce suite\n"
@@ -112,6 +114,7 @@ COMMANDS: Dict[str, Callable[[WorkspaceEnv, Sequence[str]], int]] = {
     "drmtest": cmd_drmtest,
     "panthtest": cmd_panthtest,
     "radtest": cmd_radtest,
+    "adrentest": cmd_adrentest,
     "heterotest": cmd_heterotest,
     "ctest": cmd_ctest,
     "powertest": cmd_powertest,

@@ -3176,5 +3176,120 @@ extension RadeonSiThermalPlimitModel: engine.Model {
     }
 }
 
+// =========================================================================
+// Model 40 (Track G6): Adreno GMU IFPC Fenced Write vs GX Power Collapse
+// =========================================================================
+// Actor 0 (host doorbell) writes CP_RB_WPTR; if GX collapsed into IFPC, GMU_AHB_FENCE_STATUS
+// flags dropped write -> host wakes via OOB_GPU_SET and retries.
+// Actor 1 (GMU IFPC) collapses GX if OOB_GPU is not held.
+// Planted bug skips GMU_AHB_FENCE_STATUS check/retry -> doorbell is silently lost!
+
+public struct AdrenoGmuIfpcFenceModel {
+    public let bugSkipFenceRetry: Bool
+}
+
+extension AdrenoGmuIfpcFenceModel: engine.Model {
+    public func initWorld(_ w: inout engine.WorldState) {
+        w.actorCount = 2
+        w.actors[0].cpu = 0
+        w.actors[1].cpu = 1
+        let _ = engine.wordAlloc(&w, initial: 1) // 0: gxOn (1=active, 0=IFPC collapsed)
+        let _ = engine.wordAlloc(&w, initial: 0) // 1: oobGpuHeld
+        let _ = engine.wordAlloc(&w, initial: 0) // 2: doorbellReceived (must be 1 at end)
+    }
+
+    public func stepActor(_ w: inout engine.WorldState, actorId: Int) -> UInt8 {
+        let pc = w.actors[actorId].pc
+        let cpu = w.actors[actorId].cpu
+        if actorId == 0 {
+            if pc == 0 {
+                // Attempt fenced write
+                let gx = engine.wordLoad(&w, cpu: cpu, 0, mo: engine.MO_SEQ_CST)
+                if gx != 0 {
+                    engine.wordStore(&w, cpu: cpu, 2, value: 1, mo: engine.MO_SEQ_CST)
+                    return engine.STEP_DONE
+                }
+                if self.bugSkipFenceRetry {
+                    // Bug: ignores GMU_AHB_FENCE_STATUS drop -> doorbell lost!
+                    return engine.STEP_DONE
+                }
+                // Wake via OOB_GPU_SET and retry
+                engine.wordStore(&w, cpu: cpu, 1, value: 1, mo: engine.MO_SEQ_CST)
+                engine.wordStore(&w, cpu: cpu, 0, value: 1, mo: engine.MO_SEQ_CST)
+                w.actors[0].pc = 1
+                return engine.STEP_CONT
+            } else {
+                engine.wordStore(&w, cpu: cpu, 2, value: 1, mo: engine.MO_SEQ_CST)
+                engine.wordStore(&w, cpu: cpu, 1, value: 0, mo: engine.MO_SEQ_CST)
+                return engine.STEP_DONE
+            }
+        } else {
+            // GMU IFPC collapses GX only when OOB_GPU is not held
+            if engine.wordLoad(&w, cpu: cpu, 1, mo: engine.MO_SEQ_CST) == 0 {
+                engine.wordStore(&w, cpu: cpu, 0, value: 0, mo: engine.MO_SEQ_CST)
+            }
+            return engine.STEP_DONE
+        }
+    }
+
+    public func checkInvariant(_ w: engine.WorldState, atEnd: Bool) -> Bool {
+        if atEnd && engine.wordPeek(w, 2) != 1 { return false }
+        true
+    }
+}
+
+// =========================================================================
+// Model 41 (Track G6): MDSS v8.1 Atomic DPU Flip vs VSYNC Latch & Old FB Reuse
+// =========================================================================
+// Actor 0 (atomic flip) writes SSPP_SRC0_ADDR + CTL_FLUSH=1, waits for CTL_FLUSH==0 (VSYNC),
+// then releases old FB.
+// Actor 1 (INTF_6 VSYNC IRQ) latches new FB and clears CTL_FLUSH=0.
+// Planted bug frees old FB before CTL_FLUSH clears -> scanout UAF!
+
+public struct MdssAtomicVsyncFlipModel {
+    public let bugFreeBeforeVsync: Bool
+}
+
+extension MdssAtomicVsyncFlipModel: engine.Model {
+    public func initWorld(_ w: inout engine.WorldState) {
+        w.actorCount = 2
+        w.actors[0].cpu = 0
+        w.actors[1].cpu = 1
+        let _ = engine.wordAlloc(&w, initial: 1) // 0: ctlFlushPending (1=old FB still scanning out, 0=latched new FB)
+        let _ = engine.wordAlloc(&w, initial: 0) // 1: oldFbFreed
+        let _ = engine.wordAlloc(&w, initial: 0) // 2: scanoutUafViolation
+    }
+
+    public func stepActor(_ w: inout engine.WorldState, actorId: Int) -> UInt8 {
+        let cpu = w.actors[actorId].cpu
+        if actorId == 0 {
+            if self.bugFreeBeforeVsync {
+                engine.wordStore(&w, cpu: cpu, 1, value: 1, mo: engine.MO_SEQ_CST)
+                if engine.wordLoad(&w, cpu: cpu, 0, mo: engine.MO_SEQ_CST) != 0 {
+                    engine.wordStore(&w, cpu: cpu, 2, value: 1, mo: engine.MO_SEQ_CST)
+                }
+                return engine.STEP_DONE
+            }
+            if engine.wordLoad(&w, cpu: cpu, 0, mo: engine.MO_SEQ_CST) != 0 {
+                return engine.STEP_CONT
+            }
+            engine.wordStore(&w, cpu: cpu, 1, value: 1, mo: engine.MO_SEQ_CST)
+            return engine.STEP_DONE
+        } else {
+            // VSYNC latches new FB and clears CTL_FLUSH
+            engine.wordStore(&w, cpu: cpu, 0, value: 0, mo: engine.MO_SEQ_CST)
+            return engine.STEP_DONE
+        }
+    }
+
+    public func checkInvariant(_ w: engine.WorldState, atEnd: Bool) -> Bool {
+        if engine.wordPeek(w, 2) != 0 { return false }
+        if engine.wordPeek(w, 1) != 0 && engine.wordPeek(w, 0) != 0 { return false }
+        if atEnd && (engine.wordPeek(w, 0) != 0 || engine.wordPeek(w, 1) != 1) { return false }
+        true
+    }
+}
+
+
 
 

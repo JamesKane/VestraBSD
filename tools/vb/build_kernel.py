@@ -22,6 +22,7 @@ MODULE_NAMES: Tuple[str, ...] = (
     "vb_bad_abi",
     "panthor",
     "amdgpu",
+    "msm",
 )
 
 ISA_SPEC: Dict[str, Tuple[str, str, List[str]]] = {

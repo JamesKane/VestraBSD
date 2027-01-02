@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: BSD-2-Clause
+# Copyright (c) 2026, James R Kane
+#
+# Native host unit tests & 50,000-iteration fuzzer for Track G6
+# (`adreno_lib` + `adreno_lib.sim`: GPUCC power guard, SMMUv2 48-bit CB0/CB1,
+# GMU FW blocks, HFI v2 4-dword padding, odd-parity PM4, MDSS/DPU1 widebus,
+# DISP_CC M/N/D, DP TU solver, and AdrenoSim).
+
+[package]
+name = "host_g6"
+targets = ["x86_64-linux", "aarch64-macos"]
+
+[dependencies]
+foundation = { path = "../../packages/foundation" }
+adreno_lib = { path = "../../packages/lib/adreno" }
+std        = { toolchain = true }
+
+[modules]
+"host_g6" = ["src/main.vst"]
+
+[[image]]
+name = "test_g6"
+kind = "program"
+main = "host_g6.main"
+panic = "abort"
